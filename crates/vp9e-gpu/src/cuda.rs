@@ -4,13 +4,18 @@
 //! Every object holds the context. Each driver call makes it current for its duration and then
 //! restores whatever was current before, so the runtime can share threads with a host
 //! application's own CUDA work.
+//!
+//! The driver reserves each thread's stack (its local memory) for every thread the device can
+//! hold at once, for as long as the context lives: 1 KiB a thread by default, 44 MiB on a 30-SM
+//! GPU. The context starts with none and grows it as kernels load, to the most any of them needs,
+//! so that no launch has to grow it.
 
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::null_mut;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use vp9e_kernels::{Kernel, KernelParams};
-use vp9e_sys::cuda::extra::CU_MEMHOSTALLOC_DEVICEMAP;
+use vp9e_sys::cuda::extra::{CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_MEMHOSTALLOC_DEVICEMAP};
 use vp9e_sys::cuda::{Api, Cuda, CudaError, check};
 use vp9e_sys::ffi::windows::cuda::*;
 
@@ -28,6 +33,8 @@ struct Context {
     cuda: Cuda,
     context: CUcontext,
     stream: CUstream,
+    /// The stack each thread has: the most local memory any loaded kernel uses.
+    stack: Mutex<usize>,
 }
 
 // SAFETY: driver API calls are thread-safe, and every call makes the context current around
@@ -36,7 +43,31 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
+/// The local memory each thread of `function` uses, in bytes.
+fn local_size(api: &Api, function: CUfunction) -> Result<usize, CudaError> {
+    let mut bytes = 0;
+    // SAFETY: the driver writes one int.
+    check(unsafe {
+        (api.func_get_attribute)(&mut bytes, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, function)
+    })?;
+    Ok(usize::try_from(bytes).unwrap_or(0))
+}
+
 impl Context {
+    /// Grows each thread's stack to what `function` needs, if that is more than it has.
+    fn reserve_stack(&self, function: CUfunction) -> Result<(), Error> {
+        let mut stack = self.stack.lock().unwrap_or_else(PoisonError::into_inner);
+        self.run(|api| {
+            let needed = local_size(api, function)?;
+            if needed > *stack {
+                // SAFETY: a limit of the current context; the driver waits for work in flight.
+                check(unsafe { (api.ctx_set_limit)(CU_LIMIT_STACK_SIZE, needed) })?;
+                *stack = needed;
+            }
+            Ok(())
+        })
+    }
+
     /// Runs `f` with the context current on this thread, then restores the previous one.
     fn run<R>(&self, f: impl FnOnce(&Api) -> Result<R, CudaError>) -> Result<R, Error> {
         let api = &self.cuda.api;
@@ -104,6 +135,7 @@ impl CudaDevice {
             cuda,
             context,
             stream: null_mut(),
+            stack: Mutex::new(0),
         };
         let stream = cx.run(|api| {
             let (mut least, mut greatest) = (0, 0);
@@ -118,6 +150,10 @@ impl CudaDevice {
             Ok(stream)
         })?;
         cx.stream = stream;
+        cx.run(|api| {
+            // SAFETY: a limit of the current context, before any work.
+            check(unsafe { (api.ctx_set_limit)(CU_LIMIT_STACK_SIZE, 0) })
+        })?;
         Ok(Self {
             cx: Arc::new(cx),
             name,
@@ -353,12 +389,14 @@ impl Gpu for CudaDevice {
             }
             Ok((module, function))
         })?;
-        Ok(CudaKernel {
+        let kernel = CudaKernel {
             cx: Arc::clone(&self.cx),
             module,
             function,
             group: kernel.group,
-        })
+        };
+        self.cx.reserve_stack(function)?;
+        Ok(kernel)
     }
 
     fn batch(&self) -> Result<CudaBatch, Error> {
@@ -517,4 +555,35 @@ impl Gpu for CudaDevice {
 )]
 fn milliseconds_to_ns(ms: f32) -> u64 {
     (f64::from(ms) * 1e6).round().max(0.0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vp9e_kernels::{intra_sb, smoke};
+
+    fn stack(gpu: &CudaDevice) -> usize {
+        gpu.cx
+            .run(|api| {
+                let mut bytes = 0;
+                // SAFETY: the driver writes one size.
+                check(unsafe { (api.ctx_get_limit)(&mut bytes, CU_LIMIT_STACK_SIZE) })?;
+                Ok(bytes)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn each_thread_gets_the_stack_of_the_hungriest_loaded_kernel() {
+        let gpu = CudaDevice::open(0).unwrap();
+        assert_eq!(stack(&gpu), 0);
+        let intra = gpu.load(&intra_sb::KERNEL).unwrap();
+        let needed = gpu.cx.run(|api| local_size(api, intra.function)).unwrap();
+        assert!(needed > 0);
+        assert_eq!(stack(&gpu), needed);
+        // The smoke kernel needs none, which leaves the stack as it is.
+        let _smoke = gpu.load(&smoke::KERNEL).unwrap();
+        assert_eq!(stack(&gpu), needed);
+    }
 }

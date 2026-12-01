@@ -14,10 +14,19 @@ use crate::library::{Library, entry_points};
 pub mod extra {
     use core::ffi::{c_int, c_uint, c_void};
 
-    use crate::ffi::windows::cuda::{CUdeviceptr, CUevent, CUresult, CUstream};
+    use crate::ffi::windows::cuda::{
+        CUdeviceptr, CUevent, CUfunction, CUlimit, CUresult, CUstream,
+    };
 
     /// `cuMemHostAlloc`: pinned host memory the device can map.
     pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
+    /// `cuFuncGetAttribute`: the local memory each thread of a function uses, in bytes.
+    pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
+
+    pub type tcuCtxGetLimit =
+        Option<unsafe extern "C" fn(pvalue: *mut usize, limit: CUlimit) -> CUresult>;
+    pub type tcuFuncGetAttribute =
+        Option<unsafe extern "C" fn(pi: *mut c_int, attrib: c_int, hfunc: CUfunction) -> CUresult>;
 
     pub type tcuStreamCreateWithPriority = Option<
         unsafe extern "C" fn(phStream: *mut CUstream, flags: c_uint, priority: c_int) -> CUresult,
@@ -66,6 +75,8 @@ entry_points! {
         ctx_pop_current: tcuCtxPopCurrent_v2 = c"cuCtxPopCurrent_v2",
         ctx_get_stream_priority_range: tcuCtxGetStreamPriorityRange =
             c"cuCtxGetStreamPriorityRange",
+        ctx_set_limit: tcuCtxSetLimit = c"cuCtxSetLimit",
+        ctx_get_limit: tcuCtxGetLimit = c"cuCtxGetLimit",
         mem_alloc: tcuMemAlloc_v2 = c"cuMemAlloc_v2",
         mem_free: tcuMemFree_v2 = c"cuMemFree_v2",
         mem_host_alloc: tcuMemHostAlloc = c"cuMemHostAlloc",
@@ -77,6 +88,7 @@ entry_points! {
         module_load_data: tcuModuleLoadData = c"cuModuleLoadData",
         module_unload: tcuModuleUnload = c"cuModuleUnload",
         module_get_function: tcuModuleGetFunction = c"cuModuleGetFunction",
+        func_get_attribute: tcuFuncGetAttribute = c"cuFuncGetAttribute",
         launch_kernel: tcuLaunchKernel = c"cuLaunchKernel",
         stream_create_with_priority: tcuStreamCreateWithPriority = c"cuStreamCreateWithPriority",
         stream_destroy: tcuStreamDestroy_v2 = c"cuStreamDestroy_v2",

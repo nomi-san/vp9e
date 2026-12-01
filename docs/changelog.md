@@ -2,6 +2,16 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M2.5: the CUDA context reserves only the stack its kernels need
+
+- `vp9e-gpu`: the CUDA driver reserves each thread's stack for every thread the device can hold
+  at once, 1 KiB a thread by default, for as long as the context lives. The context now starts
+  with none and grows it as kernels load, to the most local memory any of them uses, so no
+  launch has to grow it. On an RTX 5060, a 1080p key-frame encoder drops from 128 MiB of video
+  memory to 102 MiB, and its CUDA context from 100 MiB to 56 MiB.
+- Tests on CUDA: a new context has no stack, and loading kernels gives each thread what the
+  hungriest of them needs.
+
 ## 2026-12-01 - M2.4: entropy coding on the GPU
 
 - `vp9e-kernels`: `tile_entropy` codes a key frame's tiles, one thread per tile, into slots of
