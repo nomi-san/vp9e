@@ -28,5 +28,12 @@ their table initializers.
 - `crates/vp9e-core/src/tables/*.rs`: the default probabilities, the token model, the scans and
   their neighbors, and the quantizer steps, generated from `source/` by
   `scripts/gen-vp9-tables.py`.
+- `crates/vp9e-core/src/block.rs`: the subsize and partition-context lookups of
+  `vp9/common/vp9_common_data.c`.
+- `crates/vp9e-core/src/modes.rs`: the intra mode and partition trees of
+  `vp9/common/vp9_entropymode.c`.
+- `crates/vp9e-core/src/tile.rs`: the partition walk and the key-frame block syntax follow
+  `write_modes`, `write_modes_sb`, `write_partition` and `write_mb_modes_kf` in
+  `vp9/encoder/vp9_bitstream.c`.
 
 Each ported file says so at its top, naming the upstream files it follows.

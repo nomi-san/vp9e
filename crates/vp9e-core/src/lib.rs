@@ -23,7 +23,8 @@
         clippy::unwrap_used,
         clippy::expect_used,
         clippy::indexing_slicing,
-        clippy::panic
+        clippy::panic,
+        clippy::cast_possible_truncation
     )
 )]
 
@@ -31,12 +32,16 @@
 extern crate std;
 
 pub mod bits;
+pub mod block;
 pub mod bool_coder;
 pub mod compressed;
+pub mod frame;
 pub mod header;
 pub mod ivf;
+pub mod modes;
 pub mod probs;
 pub mod tables;
+mod tile;
 
 use core::fmt;
 
@@ -51,6 +56,43 @@ impl fmt::Display for Overflow {
 }
 
 impl core::error::Error for Overflow {}
+
+/// Something that cannot be written as given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteError {
+    /// A value is outside the range its syntax element can carry.
+    OutOfRange(&'static str),
+    /// Values contradict each other, or the bitstream has no way to say them.
+    Inconsistent(&'static str),
+    /// A feature not implemented yet.
+    Unsupported(&'static str),
+    /// The output buffer is too small.
+    Overflow,
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfRange(field) => write!(f, "out of range: {field}"),
+            Self::Inconsistent(what) => write!(f, "inconsistent: {what}"),
+            Self::Unsupported(what) => write!(f, "not supported yet: {what}"),
+            Self::Overflow => f.write_str("output buffer too small"),
+        }
+    }
+}
+
+impl core::error::Error for WriteError {}
+
+/// `Ok` when `ok` holds, otherwise `error`.
+pub(crate) fn check(ok: bool, error: WriteError) -> Result<(), WriteError> {
+    if ok { Ok(()) } else { Err(error) }
+}
+
+impl From<Overflow> for WriteError {
+    fn from(Overflow: Overflow) -> Self {
+        Self::Overflow
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod test_rng {

@@ -1,0 +1,174 @@
+//! Prediction modes, references, each block's decisions, and tree coding.
+//!
+//! The trees are the specification's (and libvpx's `vp9_*_tree`): pairs of entries, where a
+//! positive entry is the index of the next pair and zero or a negative entry is a leaf, the
+//! negated symbol.
+
+use crate::block::BlockSize;
+use crate::bool_coder::{BoolWriter, Prob};
+
+/// Intra prediction modes, in libvpx's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntraMode {
+    Dc,
+    V,
+    H,
+    D45,
+    D135,
+    D117,
+    D153,
+    D207,
+    D63,
+    Tm,
+}
+
+/// Inter prediction modes, in libvpx's order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InterMode {
+    Nearest,
+    Near,
+    Zero,
+    New,
+}
+
+/// What a block predicts from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefFrame {
+    Intra,
+    Last,
+    Golden,
+    AltRef,
+}
+
+/// How a block is predicted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prediction {
+    Intra {
+        y: IntraMode,
+        uv: IntraMode,
+    },
+    Inter {
+        reference: RefFrame,
+        mode: InterMode,
+    },
+}
+
+/// One block's decisions. The mode-info grid holds a copy in every 8x8 cell the block covers,
+/// as libvpx's does, because neighbors read their contexts from the cell beside them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockInfo {
+    pub size: BlockSize,
+    /// The block carries no residual.
+    pub skip: bool,
+    pub segment_id: u8,
+    pub prediction: Prediction,
+}
+
+impl BlockInfo {
+    /// The luma mode neighbors see for context: inter blocks look like DC.
+    pub(crate) fn context_mode(&self) -> IntraMode {
+        match self.prediction {
+            Prediction::Intra { y, .. } => y,
+            Prediction::Inter { .. } => IntraMode::Dc,
+        }
+    }
+}
+
+/// The intra mode tree.
+pub(crate) const INTRA_MODE_TREE: [i8; 18] = [
+    -(IntraMode::Dc as i8),
+    2,
+    -(IntraMode::Tm as i8),
+    4,
+    -(IntraMode::V as i8),
+    6,
+    8,
+    12,
+    -(IntraMode::H as i8),
+    10,
+    -(IntraMode::D135 as i8),
+    -(IntraMode::D117 as i8),
+    -(IntraMode::D45 as i8),
+    14,
+    -(IntraMode::D63 as i8),
+    16,
+    -(IntraMode::D153 as i8),
+    -(IntraMode::D207 as i8),
+];
+
+/// The partition tree: NONE, HORZ, VERT, SPLIT.
+pub(crate) const PARTITION_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+
+/// Codes `leaf` with `tree` and the probabilities of its nodes (`probs[node / 2]`).
+pub(crate) fn write_tree(w: &mut BoolWriter<'_>, tree: &[i8], probs: &[Prob], leaf: u8) {
+    let mut path = [false; 16];
+    let Some(len) = find(tree, 0, -i16::from(leaf), &mut path, 0) else {
+        debug_assert!(false, "leaf {leaf} is not in the tree");
+        return;
+    };
+    let mut node = 0usize;
+    for &bit in path.iter().take(len) {
+        let prob = probs.get(node / 2).copied().unwrap_or(128);
+        w.write(bit, prob);
+        node = tree
+            .get(node + usize::from(bit))
+            .map_or(0, |&n| usize::from(n.unsigned_abs()));
+    }
+}
+
+/// The branch bits from `node` to `leaf` (stored negated), and their count.
+fn find(tree: &[i8], node: usize, leaf: i16, path: &mut [bool; 16], depth: usize) -> Option<usize> {
+    for bit in [false, true] {
+        let next = i16::from(*tree.get(node + usize::from(bit))?);
+        *path.get_mut(depth)? = bit;
+        if next <= 0 {
+            if next == leaf {
+                return Some(depth + 1);
+            }
+        } else if let Some(len) = find(
+            tree,
+            usize::from(next.unsigned_abs()),
+            leaf,
+            path,
+            depth + 1,
+        ) {
+            return Some(len);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bool_coder::tests::SpecDecoder;
+
+    /// libvpx's `vpx_read_tree`.
+    fn read_tree(d: &mut SpecDecoder<'_>, tree: &[i8], probs: &[Prob]) -> u8 {
+        let mut i = 0i16;
+        loop {
+            let bit = d.read(probs[usize::try_from(i).unwrap() / 2]);
+            i = i16::from(tree[usize::try_from(i).unwrap() + usize::from(bit)]);
+            if i <= 0 {
+                return u8::try_from(-i).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn every_leaf_of_every_tree_round_trips() {
+        let probs: [Prob; 9] = [200, 30, 128, 1, 255, 77, 140, 9, 250];
+        for (tree, leaves) in [(&INTRA_MODE_TREE[..], 10u8), (&PARTITION_TREE[..], 4)] {
+            let mut buf = [0u8; 128];
+            let mut w = BoolWriter::new(&mut buf);
+            for leaf in 0..leaves {
+                write_tree(&mut w, tree, &probs, leaf);
+            }
+            let len = w.finish().unwrap();
+            let mut d = SpecDecoder::new(&buf[..len]);
+            for leaf in 0..leaves {
+                assert_eq!(read_tree(&mut d, tree, &probs), leaf);
+            }
+        }
+    }
+}

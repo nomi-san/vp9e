@@ -6,9 +6,8 @@
 //! vp9/encoder/vp9_bitstream.c). Deciding the values -- which slots to refresh, which loop filter
 //! deltas changed since the previous frame -- belongs to the frame planner above.
 
-use core::fmt;
-
 use crate::bits::BitWriter;
+use crate::{WriteError, check};
 
 /// Reference slots the decoder keeps.
 pub const NUM_REF_FRAMES: usize = 8;
@@ -238,33 +237,6 @@ pub struct FrameHeader {
     pub tiles: TileLayout,
 }
 
-/// A header that cannot be written as given.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HeaderError {
-    /// A field is outside the range its syntax element can carry.
-    OutOfRange(&'static str),
-    /// Fields contradict each other.
-    Inconsistent(&'static str),
-    /// The output buffer is too small.
-    Overflow,
-}
-
-impl fmt::Display for HeaderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::OutOfRange(field) => write!(f, "header field out of range: {field}"),
-            Self::Inconsistent(what) => write!(f, "inconsistent header: {what}"),
-            Self::Overflow => f.write_str("output buffer too small"),
-        }
-    }
-}
-
-impl core::error::Error for HeaderError {}
-
-fn check(ok: bool, error: HeaderError) -> Result<(), HeaderError> {
-    if ok { Ok(()) } else { Err(error) }
-}
-
 fn write_profile(w: &mut BitWriter<'_>, profile: Profile) {
     // profile_low_bit, then profile_high_bit: profile 2 is the literal 1.
     w.write_literal(
@@ -281,10 +253,10 @@ pub fn write_show_existing(
     w: &mut BitWriter<'_>,
     profile: Profile,
     slot: u8,
-) -> Result<(), HeaderError> {
+) -> Result<(), WriteError> {
     check(
         usize::from(slot) < NUM_REF_FRAMES,
-        HeaderError::OutOfRange("frame_to_show"),
+        WriteError::OutOfRange("frame_to_show"),
     )?;
     w.write_literal(FRAME_MARKER, 2);
     write_profile(w, profile);
@@ -300,7 +272,7 @@ impl FrameHeader {
         &self,
         w: &mut BitWriter<'_>,
         compressed_header_size: u16,
-    ) -> Result<(), HeaderError> {
+    ) -> Result<(), WriteError> {
         self.validate()?;
         w.write_literal(FRAME_MARKER, 2);
         write_profile(w, self.profile);
@@ -358,8 +330,8 @@ impl FrameHeader {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), HeaderError> {
-        use HeaderError::{Inconsistent, OutOfRange};
+    fn validate(&self) -> Result<(), WriteError> {
+        use WriteError::{Inconsistent, OutOfRange};
         check((1..=65536).contains(&self.width), OutOfRange("width"))?;
         check((1..=65536).contains(&self.height), OutOfRange("height"))?;
         if let Some((w, h)) = self.render_size {
@@ -814,10 +786,10 @@ mod tests {
         header.error_resilient = true;
         let mut buf = [0u8; 64];
         let err = header.write(&mut BitWriter::new(&mut buf), 0).unwrap_err();
-        assert!(matches!(err, HeaderError::Inconsistent(_)), "{err:?}");
+        assert!(matches!(err, WriteError::Inconsistent(_)), "{err:?}");
         let mut header = key(1920, 1080);
         header.tiles.log2_cols = 3;
         let err = header.write(&mut BitWriter::new(&mut buf), 0).unwrap_err();
-        assert_eq!(err, HeaderError::OutOfRange("tile_cols_log2"));
+        assert_eq!(err, WriteError::OutOfRange("tile_cols_log2"));
     }
 }

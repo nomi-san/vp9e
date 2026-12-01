@@ -7,8 +7,8 @@
 //! the GPU entropy pass.
 
 use crate::Overflow;
+use crate::WriteError;
 use crate::bool_coder::{BoolWriter, Prob};
-use crate::header::HeaderError;
 
 /// The probability of the flag that says one probability is updated.
 const DIFF_UPDATE_PROB: Prob = 252;
@@ -74,9 +74,9 @@ fn unchanged(w: &mut BoolWriter<'_>, count: usize) {
 
 impl CompressedHeader {
     /// Writes the header, with every probability unchanged, into `buf` and returns its size.
-    pub fn write(&self, buf: &mut [u8]) -> Result<usize, HeaderError> {
+    pub fn write(&self, buf: &mut [u8]) -> Result<usize, WriteError> {
         if self.lossless && self.tx_mode != TxMode::Only4x4 {
-            return Err(HeaderError::Inconsistent(
+            return Err(WriteError::Inconsistent(
                 "lossless frames use 4x4 transforms only",
             ));
         }
@@ -84,7 +84,7 @@ impl CompressedHeader {
             && !inter.compound_allowed
             && inter.reference_mode != ReferenceMode::Single
         {
-            return Err(HeaderError::Inconsistent(
+            return Err(WriteError::Inconsistent(
                 "compound prediction needs differing sign biases",
             ));
         }
@@ -138,7 +138,7 @@ impl CompressedHeader {
                 unchanged(&mut w, 2 * 2);
             }
         }
-        w.finish().map_err(|Overflow| HeaderError::Overflow)
+        w.finish().map_err(|Overflow| WriteError::Overflow)
     }
 }
 
@@ -181,7 +181,7 @@ mod tests {
         };
         assert!(matches!(
             lossy_4x4_only.write(&mut buf),
-            Err(HeaderError::Inconsistent(_))
+            Err(WriteError::Inconsistent(_))
         ));
         let compound = CompressedHeader {
             tx_mode: TxMode::Allow32x32,
@@ -195,7 +195,7 @@ mod tests {
         };
         assert!(matches!(
             compound.write(&mut buf),
-            Err(HeaderError::Inconsistent(_))
+            Err(WriteError::Inconsistent(_))
         ));
     }
 }

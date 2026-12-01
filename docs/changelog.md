@@ -2,6 +2,36 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M1.4: block syntax and frame assembly
+
+- `vp9e-core`: `Frame::write` assembles a complete frame: the uncompressed header, the
+  compressed header (whose size the uncompressed header ends with), then the tiles in raster
+  order, each but the last preceded by its 4-byte size.
+- `vp9e-core`: the tile writer codes each superblock's partition tree and each block's mode info
+  from a mode-info grid that holds every block's decisions in each 8x8 cell it covers:
+  - partitions, with the frame-edge rules: half-outside squares code one bit or none;
+  - key frames: skip, then the luma and chroma intra modes with their neighbor contexts;
+  - inter frames: blocks whose segment implies all of their syntax (skip plus a reference,
+    which predicts with ZEROMV).
+
+  Partition contexts are read from the grid rather than kept in arrays: the block above gives
+  its width class, the block to the left its height class. This matches libvpx, which clears the
+  above context once per frame, so tile rows read across their top edge.
+- The writer refuses what it cannot code yet instead of writing a wrong stream: residual,
+  blocks under 8x8, per-block transform sizes, segment map updates, switchable filters and
+  backward adaptation. It also refuses a grid that contradicts its partitions or the frame edges.
+- `block` and `modes`: block sizes and partitions, intra and inter modes, references, per-block
+  decisions, and tree coding.
+- `HeaderError` becomes the crate-wide `WriteError`, with an `Unsupported` variant for syntax not
+  implemented yet.
+- Tests decode with rusty_vp9 at eleven sizes from 1x1 to 1100x40 with random tile layouts,
+  including tile rows that hold no superblock row:
+  - key frames with random partitions and modes;
+  - P frames that copy their reference bit for bit.
+
+  The streams were also checked by hand with FFmpeg's native decoder, libvpx, and hardware
+  decoders on NVIDIA, AMD and Intel GPUs. All of them decode every stream bit-exactly.
+
 ## 2026-12-01 - M1.3: tables, frame context and compressed header
 
 - `scripts/gen-vp9-tables.py` transcribes VP9's tables from five libvpx v1.17.0 sources, vendored
