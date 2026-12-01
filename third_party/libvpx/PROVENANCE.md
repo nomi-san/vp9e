@@ -15,9 +15,18 @@ upstream sources that the table generator reads.
 present, are too, at their upstream paths. Do not edit them; to move the pin, replace them from
 upstream and regenerate what derives from them.
 
+## Vendored sources
+
+`source/vp9/common/` holds `vp9_entropy.c`, `vp9_entropymode.c`, `vp9_entropymv.c`, `vp9_scan.c`
+and `vp9_quant_common.c`, unmodified. Nothing compiles them: `scripts/gen-vp9-tables.py` reads
+their table initializers.
+
 ## What derives from this
 
 - `crates/vp9e-core/src/bool_coder.rs`: the bool encoder, ported from `vpx_dsp/bitwriter.h` and
   `vpx_dsp/bitwriter.c`.
+- `crates/vp9e-core/src/tables/*.rs`: the default probabilities, the token model, the scans and
+  their neighbors, and the quantizer steps, generated from `source/` by
+  `scripts/gen-vp9-tables.py`.
 
 Each ported file says so at its top, naming the upstream files it follows.

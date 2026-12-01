@@ -2,6 +2,22 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M1.3: tables, frame context and compressed header
+
+- `scripts/gen-vp9-tables.py` transcribes VP9's tables from five libvpx v1.17.0 sources, vendored
+  unmodified in `third_party/libvpx/source`, into `vp9e-core::tables`:
+  - the default probabilities and the token model (extra-bit probabilities, the Pareto table,
+    bands, energy classes);
+  - every scan order with its context neighbors;
+  - the quantizer steps at 8, 10 and 12 bits.
+
+  The generator pads initializers that C zero-fills to their declared shapes and fails on any
+  shape mismatch or missing table.
+- `vp9e-core`: `FrameContext`, every probability a frame codes with, with libvpx's defaults.
+- `vp9e-core`: the compressed header writer: transform mode, then every probability-update flag in
+  the decoder's order, for key and inter frames (reference mode, switchable filters, high-precision
+  motion vectors). No probability is updated yet.
+
 ## 2026-12-01 - M1.2: uncompressed header and IVF
 
 - `vp9e-core`: `FrameHeader`, an explicit model of the uncompressed header for profiles 0 and 2:

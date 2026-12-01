@@ -32,8 +32,11 @@ extern crate std;
 
 pub mod bits;
 pub mod bool_coder;
+pub mod compressed;
 pub mod header;
 pub mod ivf;
+pub mod probs;
+pub mod tables;
 
 use core::fmt;
 
