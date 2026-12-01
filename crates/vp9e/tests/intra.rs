@@ -5,8 +5,9 @@
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
-use vp9e::entropy::{EntropyCoder, EntropyOutput};
-use vp9e::intra::{IntraCoder, IntraFrameParams, IntraOutput, IntraPolicy, block_info};
+use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
+use vp9e::frame::{FrameOutput, block_info};
+use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
@@ -61,7 +62,7 @@ fn code_on_gpu<G: Gpu>(
 ) -> Coded {
     let (width, height) = (source.width, source.height);
     let gpu_source = GpuPicture::new(gpu, width, height).unwrap();
-    let out = IntraOutput::new(gpu, width, height).unwrap();
+    let out = FrameOutput::new(gpu, width, height).unwrap();
     let tiles = 1 << (params.tiles.log2_cols + params.tiles.log2_rows);
     // Any tile fits in the frame's size at 16 bytes a pixel.
     let entropy_out = EntropyOutput::new(gpu, tiles, 4096 + 16 * width * height).unwrap();
@@ -77,9 +78,16 @@ fn code_on_gpu<G: Gpu>(
         .intra
         .record(gpu, &mut batch, &gpu_source, &out, params)
         .unwrap();
+    let header = key_header(width, height, params.tiles, params.quantization.base_q_idx);
+    let entropy = EntropyFrame {
+        header: &header,
+        tx_mode: params.policy.tx_mode,
+        blocks: &out,
+        prev: None,
+    };
     coders
         .entropy
-        .record(gpu, &mut batch, &out, params, &entropy_out)
+        .record(gpu, &mut batch, &entropy, &entropy_out)
         .unwrap();
     let mut read = |buffer: &G::Buffer| {
         let host = gpu.alloc(buffer.size(), Memory::Host).unwrap();
@@ -90,13 +98,13 @@ fn code_on_gpu<G: Gpu>(
     let recon: Vec<_> = out.recon.planes.iter().map(&mut read).collect();
     let levels: Vec<_> = out.levels.iter().map(&mut read).collect();
     let grid = read(&out.grid);
+    let mvs = read(&out.mvs);
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
 
     let mut picture = Picture::new(width, height, 0);
     for (plane, host) in picture.planes.iter_mut().zip(&recon) {
         host.read(0, plane).unwrap();
     }
-    let header = key_header(width, height, params.tiles, params.quantization.base_q_idx);
     let mut frame = vec![0; 1024];
     let len = write_headers(&header, params.policy.tx_mode, &mut frame).unwrap();
     frame.truncate(len);
@@ -112,7 +120,8 @@ fn code_on_gpu<G: Gpu>(
                 .collect()
         }),
         grid: words(&bytes_of::<G>(&grid))
-            .map(|w| block_info(u32::from_le_bytes(w)).unwrap())
+            .zip(words(&bytes_of::<G>(&mvs)))
+            .map(|(c, v)| block_info(u32::from_le_bytes(c), u32::from_le_bytes(v)).unwrap())
             .collect(),
         frame,
     }

@@ -4,11 +4,11 @@
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::header::{Quantization, TileLayout};
-use vp9e_core::modes::{BlockInfo, IntraMode, Prediction};
 use vp9e_core::quant::{Quantizer, quantizer};
-use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
+use vp9e_gpu::{Error, Gpu, GpuBuffer};
 use vp9e_kernels::{intra_sb, param_bytes};
 
+use crate::frame::FrameOutput;
 use crate::source::GpuPicture;
 
 /// How a key frame is partitioned and transformed.
@@ -70,83 +70,11 @@ pub fn partition(mi_rows: usize, mi_cols: usize, block: BlockSize) -> Vec<BlockS
     sizes
 }
 
-const MODES: [IntraMode; 10] = [
-    IntraMode::Dc,
-    IntraMode::V,
-    IntraMode::H,
-    IntraMode::D45,
-    IntraMode::D135,
-    IntraMode::D117,
-    IntraMode::D153,
-    IntraMode::D207,
-    IntraMode::D63,
-    IntraMode::Tm,
-];
-
-/// A block's decisions from its mode-info cell, as the kernel writes it: block size in bits 0-3,
-/// skip in bit 4, the luma mode in bits 8-11 and the chroma mode in bits 12-15.
-pub fn block_info(cell: u32) -> Option<BlockInfo> {
-    let field = |shift: u32| usize::try_from((cell >> shift) & 0xf).ok();
-    let size_index = field(0)?;
-    Some(BlockInfo {
-        size: *SQUARES.iter().find(|&&s| s as usize == size_index)?,
-        skip: cell & 0x10 != 0,
-        segment_id: 0,
-        prediction: Prediction::Intra {
-            y: *MODES.get(field(8)?)?,
-            uv: *MODES.get(field(12)?)?,
-        },
-    })
-}
-
-/// What the kernel writes for one key frame, in device memory.
-#[derive(Debug)]
-pub struct IntraOutput<B> {
-    pub recon: GpuPicture<B>,
-    /// Each plane's coefficient levels, one 32-bit value per sample position.
-    pub levels: [B; 3],
-    /// Each plane's nonzero map: one 32-bit word per 4x4 unit, set where the transform block
-    /// covering it keeps a nonzero level. The entropy coder reads token contexts from it.
-    pub nonzero: [B; 3],
-    /// The mode-info grid, one 32-bit cell per 8x8 (see [`block_info`]).
-    pub grid: B,
-    /// The kernel's frame parameters.
-    frame: B,
-    /// Where the host writes the frame parameters and the partition before they are copied.
-    staging: B,
-}
-
-impl<B: GpuBuffer> IntraOutput<B> {
-    pub fn new<G: Gpu<Buffer = B>>(gpu: &G, width: usize, height: usize) -> Result<Self, Error> {
-        let recon = GpuPicture::new(gpu, width, height)?;
-        let levels = [
-            gpu.alloc(recon.planes[0].size() * 4, Memory::Device)?,
-            gpu.alloc(recon.planes[1].size() * 4, Memory::Device)?,
-            gpu.alloc(recon.planes[2].size() * 4, Memory::Device)?,
-        ];
-        // One 4-byte word per 16 samples.
-        let nonzero = [
-            gpu.alloc(recon.planes[0].size() / 4, Memory::Device)?,
-            gpu.alloc(recon.planes[1].size() / 4, Memory::Device)?,
-            gpu.alloc(recon.planes[2].size() / 4, Memory::Device)?,
-        ];
-        let cells = width.div_ceil(8) * height.div_ceil(8);
-        Ok(Self {
-            recon,
-            levels,
-            nonzero,
-            grid: gpu.alloc(cells * 4, Memory::Device)?,
-            frame: gpu.alloc(size_of::<intra_sb::Frame>(), Memory::Device)?,
-            staging: gpu.alloc(size_of::<intra_sb::Frame>() + cells * 4, Memory::Host)?,
-        })
-    }
-}
-
-fn word(value: usize) -> Result<u32, Error> {
+pub(crate) fn word(value: usize) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| Error::OutOfBounds)
 }
 
-fn kernel_quantizer(q: Quantizer) -> intra_sb::Quantizer {
+pub(crate) fn kernel_quantizer(q: Quantizer) -> intra_sb::Quantizer {
     intra_sb::Quantizer {
         dequant: q.dequant,
         round: q.round,
@@ -167,7 +95,8 @@ impl<K> IntraCoder<K> {
         })
     }
 
-    /// Records the coding of `source` as a key frame into `out`.
+    /// Records the coding of `source` as a key frame into `out`. Every motion vector of `out` is
+    /// zero, as the next frame reads them.
     ///
     /// The host writes the frame's parameters into `out`'s staging memory now, so no earlier
     /// recording into the same `out` may still be in flight.
@@ -176,7 +105,7 @@ impl<K> IntraCoder<K> {
         gpu: &G,
         batch: &mut G::Batch,
         source: &GpuPicture<G::Buffer>,
-        out: &IntraOutput<G::Buffer>,
+        out: &FrameOutput<G::Buffer>,
         params: &IntraFrameParams,
     ) -> Result<(), Error> {
         let IntraFrameParams {
@@ -235,6 +164,7 @@ impl<K> IntraCoder<K> {
             .iter()
             .chain(&out.levels)
             .chain(&out.nonzero)
+            .chain([&out.mvs])
         {
             gpu.fill(batch, plane, 0, plane.size(), 0)?;
         }
@@ -275,21 +205,5 @@ mod tests {
         let sizes = partition(5, 13, BlockSize::B16x16);
         assert!(sizes[..12].iter().all(|&s| s == BlockSize::B16x16));
         assert_eq!(sizes[12], BlockSize::B8x8);
-    }
-
-    #[test]
-    fn cells_round_trip() {
-        let cell = BlockSize::B32x32 as u32 | 0x10 | (2 << 8) | (9 << 12);
-        let info = block_info(cell).unwrap();
-        assert_eq!(info.size, BlockSize::B32x32);
-        assert!(info.skip);
-        assert_eq!(
-            info.prediction,
-            Prediction::Intra {
-                y: IntraMode::H,
-                uv: IntraMode::Tm
-            }
-        );
-        assert_eq!(block_info(5), None);
     }
 }

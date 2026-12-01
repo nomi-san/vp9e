@@ -2,6 +2,52 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M4.3: inter frames on the GPU, for given decisions
+
+- The GPU codes inter frames. The host gives each block's decisions; motion search and mode
+  decision on the GPU come next (M4.2). The new kernel, `inter_sb`, works through the frame in the
+  same superblock wavefront as the key-frame kernel. For each block it:
+  - settles the motion vector the decoder will derive;
+  - predicts an inter block with any of the four interpolation filters;
+  - codes the residual of inter and intra blocks.
+- Given the same decisions, its motion vectors, skip flags, levels and reconstruction equal
+  `encode_inter_frame`'s, on CUDA and on Vulkan on all three GPUs.
+- Each frame's reconstruction and motion vectors stay on the GPU, as the next frame's reference
+  and previous-frame vectors (`FrameOutput`).
+- The tile kernel codes inter frames: the intra-or-inter flag, the reference, the inter mode, the
+  motion vector difference, and the tokens of inter blocks. Its bytes equal the CPU writer's,
+  including on CPU-coded frames with rectangular blocks and directional intra modes.
+- The tile kernel's parameters outgrew push constants and moved into a buffer. AMD's Vulkan driver
+  lost stores through pointers taken from a copy of that struct, so the kernel reads the struct
+  through its pointer.
+- `vp9e-cli oracle --gpu` codes the P frames on the GPU too, on random decisions.
+- Checked:
+  - On CUDA and on Vulkan on all three GPUs, the oracle's 44 GPU streams (key frame and two P
+    frames on the GPU, the repeat P frame on the CPU) pass rusty_vp9, FFmpeg's VP9 decoder and
+    libvpx, and come out byte-identical from every runtime.
+  - In the hardware decoders, every picture returned matched. QSV and Intel's D3D11VA decoded
+    all 44 streams. The refusals are the known ones: NVIDIA's decoders take nothing below
+    128x128, and D3D11VA on NVIDIA and AMD refused a 1080p q 1 key frame larger than the raw
+    picture.
+  - 28 deliberate errors in the new kernel code each make the GPU tests fail.
+- A limit of the one-thread-per-tile entropy coder: a single-tile 1080p frame of the oracle's
+  noisy pictures takes one thread 2.3 to 2.4 s, past Windows' two-second GPU watchdog. NVIDIA's
+  Vulkan driver then sometimes loses the device. The previous coder was as slow. On the GPU the
+  oracle now gives frames of a megapixel or more at least four tiles, until the parallel bool
+  coder planned for M6 lifts the limit.
+- Measured at 1080p, q 100, 4x4 tiles, median per frame, on random square blocks and on 16x16
+  NEWMV blocks:
+
+  | GPU and runtime | Inter, random | Inter, 16x16 | Entropy |
+  |---|---|---|---|
+  | RTX 5060, CUDA | 44 ms | 36 ms | 210 ms |
+  | RTX 5060, Vulkan | 36 ms | 31 ms | 204 ms |
+  | Radeon iGPU, Vulkan | 201 ms | 292 ms | 403 ms |
+  | Arc A380, Vulkan | 171 ms | 138 ms | 461 ms |
+
+  This first inter kernel favours being right over being fast. It recomputes the filter's first
+  pass for every sample, and predicts in the wavefront, which inter prediction does not need.
+
 ## 2026-12-01 - M4.1: inter frames on the CPU
 
 - `vp9e-core` codes inter frames with real decisions. Inter blocks predict from LAST with

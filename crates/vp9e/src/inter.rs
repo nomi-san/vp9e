@@ -1,0 +1,192 @@
+//! Inter frames on the GPU, for decisions the host makes: the kernel settles each block's motion
+//! vector as the decoder will derive it, predicts the block from LAST and codes its residual, one
+//! anti-diagonal of superblocks at a time.
+
+use vp9e_core::compressed::TxMode;
+use vp9e_core::header::{InterpFilter, Quantization, TileLayout};
+use vp9e_core::modes::BlockInfo;
+use vp9e_core::quant::quantizer;
+use vp9e_core::tables::filter::SUBPEL_FILTERS;
+use vp9e_core::tables::mvref::{COUNTER_TO_CONTEXT, MODE_2_COUNTER, MV_REF_BLOCKS};
+use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
+use vp9e_kernels::{KernelParams, inter_sb, mvref, param_bytes};
+
+use crate::frame::{FrameOutput, cell_words};
+use crate::intra::{kernel_quantizer, word};
+use crate::source::GpuPicture;
+
+/// What one inter frame is coded from and with.
+#[derive(Debug)]
+pub struct InterFrameParams<'a, B> {
+    /// Every block's decisions, one per 8x8 cell in raster order: square blocks of 8x8 and
+    /// larger; intra blocks with the modes DC, V, H or TM; inter blocks predicting from LAST, with
+    /// NEWMV's vector. The kernel settles the vectors of the other inter modes.
+    pub decisions: &'a [BlockInfo],
+    /// LAST's picture, of the frame's size.
+    pub last: &'a GpuPicture<B>,
+    /// The previous frame's blocks, where the specification's `UsePrevFrameMvs` holds: the
+    /// previous frame had this frame's size and was shown, and this frame is not error resilient.
+    pub prev: Option<&'a FrameOutput<B>>,
+    pub tiles: TileLayout,
+    pub tx_mode: TxMode,
+    pub quantization: Quantization,
+    /// The frame's interpolation filter, not `Switchable`.
+    pub filter: InterpFilter,
+    pub allow_high_precision_mv: bool,
+}
+
+/// VP9's motion vector prediction tables, as the kernels read them.
+pub(crate) fn mvref_tables() -> mvref::Tables {
+    mvref::Tables {
+        search: MV_REF_BLOCKS.map(|size| size.map(|at| at.map(i32::from))),
+        mode_2_counter: MODE_2_COUNTER.map(u32::from),
+        counter_to_context: COUNTER_TO_CONTEXT.map(u32::from),
+    }
+}
+
+/// Uploads `tables` into a device buffer of their own, waiting for the copy.
+pub(crate) fn upload<G: Gpu, T: KernelParams>(gpu: &G, tables: &T) -> Result<G::Buffer, Error> {
+    let bytes = param_bytes(tables);
+    let staging = gpu.alloc(bytes.len(), Memory::Host)?;
+    staging.write(0, bytes)?;
+    let buffer = gpu.alloc(bytes.len(), Memory::Device)?;
+    let mut batch = gpu.batch()?;
+    gpu.copy(&mut batch, &staging, 0, &buffer, 0, bytes.len())?;
+    gpu.wait(&gpu.submit(batch)?)?;
+    Ok(buffer)
+}
+
+/// The inter coding kernel, loaded, and the tables it reads, in device memory.
+#[derive(Debug)]
+pub struct InterCoder<K, B> {
+    kernel: K,
+    mvref: B,
+    filters: B,
+}
+
+impl<K, B: GpuBuffer> InterCoder<K, B> {
+    /// Loads the kernel and uploads its tables, waiting for the upload.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
+        let filters = inter_sb::Filters {
+            taps: SUBPEL_FILTERS.map(|filter| filter.map(|phase| phase.map(i32::from))),
+        };
+        Ok(Self {
+            kernel: gpu.load(&inter_sb::KERNEL)?,
+            mvref: upload(gpu, &mvref_tables())?,
+            filters: upload(gpu, &filters)?,
+        })
+    }
+
+    /// Records the coding of `source` as an inter frame into `out`, which must not be the output
+    /// that holds `params.last` or `params.prev`: the kernel reads those while it writes `out`.
+    ///
+    /// The host writes the frame's parameters and the decisions into `out`'s staging memory now,
+    /// so no earlier recording into the same `out` may still be in flight.
+    pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+        source: &GpuPicture<B>,
+        params: &InterFrameParams<'_, B>,
+        out: &FrameOutput<B>,
+    ) -> Result<(), Error> {
+        let (width, height) = (source.width, source.height);
+        let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
+        let (sb_rows, sb_cols) = (mi_rows.div_ceil(8), mi_cols.div_ceil(8));
+        let same = |p: &GpuPicture<B>| (p.width, p.height) == (width, height);
+        if !same(&out.recon)
+            || !same(params.last)
+            || params.prev.is_some_and(|prev| !same(&prev.recon))
+            || params.decisions.len() != mi_rows * mi_cols
+        {
+            return Err(Error::OutOfBounds);
+        }
+        let prev = params.prev.unwrap_or(out);
+        let frame = inter_sb::Frame {
+            source_y: source.planes[0].address(),
+            source_u: source.planes[1].address(),
+            source_v: source.planes[2].address(),
+            recon_y: out.recon.planes[0].address(),
+            recon_u: out.recon.planes[1].address(),
+            recon_v: out.recon.planes[2].address(),
+            last_y: params.last.planes[0].address(),
+            last_u: params.last.planes[1].address(),
+            last_v: params.last.planes[2].address(),
+            levels_y: out.levels[0].address(),
+            levels_u: out.levels[1].address(),
+            levels_v: out.levels[2].address(),
+            nonzero_y: out.nonzero[0].address(),
+            nonzero_u: out.nonzero[1].address(),
+            nonzero_v: out.nonzero[2].address(),
+            grid: out.grid.address(),
+            mvs: out.mvs.address(),
+            prev_grid: prev.grid.address(),
+            prev_mvs: prev.mvs.address(),
+            mvref: self.mvref.address(),
+            filters: self.filters.address(),
+            stride_y: word(source.strides()[0])?,
+            mi_rows: word(mi_rows)?,
+            mi_cols: word(mi_cols)?,
+            sb_cols: word(sb_cols)?,
+            tile_cols_log2: u32::from(params.tiles.log2_cols),
+            tx_mode: (params.tx_mode.largest() as u32).min(3),
+            width: word(width)?,
+            height: word(height)?,
+            filter: params.filter as u32,
+            allow_hp: u32::from(params.allow_high_precision_mv),
+            use_prev: u32::from(params.prev.is_some()),
+            pad: 0,
+            quant_y: kernel_quantizer(quantizer(&params.quantization, 0)),
+            quant_uv: kernel_quantizer(quantizer(&params.quantization, 1)),
+        };
+        let frame_bytes = param_bytes(&frame);
+        let words: Vec<[u32; 2]> = params.decisions.iter().map(cell_words).collect();
+        let cells: Vec<u8> = words.iter().flat_map(|w| w[0].to_le_bytes()).collect();
+        let mvs: Vec<u8> = words.iter().flat_map(|w| w[1].to_le_bytes()).collect();
+        out.staging.write(0, frame_bytes)?;
+        out.staging.write(frame_bytes.len(), &cells)?;
+        out.staging.write(frame_bytes.len() + cells.len(), &mvs)?;
+        gpu.copy(batch, &out.staging, 0, &out.frame, 0, frame_bytes.len())?;
+        gpu.copy(
+            batch,
+            &out.staging,
+            frame_bytes.len(),
+            &out.grid,
+            0,
+            cells.len(),
+        )?;
+        gpu.copy(
+            batch,
+            &out.staging,
+            frame_bytes.len() + cells.len(),
+            &out.mvs,
+            0,
+            mvs.len(),
+        )?;
+        for plane in out
+            .recon
+            .planes
+            .iter()
+            .chain(&out.levels)
+            .chain(&out.nonzero)
+        {
+            gpu.fill(batch, plane, 0, plane.size(), 0)?;
+        }
+        for diagonal in 0..sb_rows + sb_cols - 1 {
+            let first = diagonal.saturating_sub(sb_cols - 1);
+            let last = diagonal.min(sb_rows - 1);
+            let params = inter_sb::Params {
+                frame: out.frame.address(),
+                diagonal: word(diagonal)?,
+                pad: 0,
+            };
+            gpu.dispatch(
+                batch,
+                &self.kernel,
+                [word(last - first + 1)?, 1, 1],
+                &params,
+            )?;
+        }
+        Ok(())
+    }
+}

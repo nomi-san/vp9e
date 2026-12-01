@@ -249,7 +249,118 @@ pub mod intra_sb {
     const _: () = assert!(size_of::<Frame>() == 176);
 }
 
-/// `kernels/tile_entropy.slang`: each tile of a key frame bool-coded by one thread into its slot.
+/// `MvRefTables` in `kernels/lib/mvref.slang`: VP9's motion vector prediction tables, read from a
+/// buffer.
+pub mod mvref {
+    use super::KernelParams;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Tables {
+        /// Per block size, the (row, column) offsets of the eight candidate positions.
+        pub search: [[[i32; 2]; 8]; 13],
+        /// Each y_mode's weight in the inter mode's context.
+        pub mode_2_counter: [u32; 14],
+        pub counter_to_context: [u32; 19],
+    }
+
+    // SAFETY: repr(C), arrays of 32-bit words only, no padding, the order of the Slang struct.
+    unsafe impl KernelParams for Tables {}
+    const _: () = assert!(size_of::<Tables>() == (208 + 14 + 19) * 4);
+}
+
+/// `kernels/inter_sb.slang`: inter frame coding for the host's decisions, one superblock per
+/// workgroup, one anti-diagonal of superblocks per dispatch.
+pub mod inter_sb {
+    use super::intra_sb::Quantizer;
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("inter_sb", group = [32, 1, 1]);
+
+    /// `InterParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`Frame`].
+        pub frame: u64,
+        /// Superblock row plus column of every superblock this dispatch codes.
+        pub diagonal: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), an 8-byte address then two 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 16);
+
+    /// The interpolation filters, `[filter][sixteenth of a sample][tap]`, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Filters {
+        pub taps: [[[i32; 8]; 16]; 4],
+    }
+
+    // SAFETY: repr(C), an array of 32-bit words, no padding.
+    unsafe impl KernelParams for Filters {}
+    const _: () = assert!(size_of::<Filters>() == 512 * 4);
+
+    /// `InterFrame`, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Frame {
+        pub source_y: u64,
+        pub source_u: u64,
+        pub source_v: u64,
+        pub recon_y: u64,
+        pub recon_u: u64,
+        pub recon_v: u64,
+        /// LAST's picture.
+        pub last_y: u64,
+        pub last_u: u64,
+        pub last_v: u64,
+        pub levels_y: u64,
+        pub levels_u: u64,
+        pub levels_v: u64,
+        pub nonzero_y: u64,
+        pub nonzero_u: u64,
+        pub nonzero_v: u64,
+        /// One cell and one motion vector per 8x8: the host's decisions, then the coded blocks.
+        pub grid: u64,
+        pub mvs: u64,
+        /// The previous frame's cells and vectors, read when `use_prev` is set.
+        pub prev_grid: u64,
+        pub prev_mvs: u64,
+        /// Device address of a [`super::mvref::Tables`].
+        pub mvref: u64,
+        /// Device address of a [`Filters`].
+        pub filters: u64,
+        /// Samples per luma row, a multiple of 64.
+        pub stride_y: u32,
+        pub mi_rows: u32,
+        pub mi_cols: u32,
+        pub sb_cols: u32,
+        pub tile_cols_log2: u32,
+        /// ONLY_4X4 0 to ALLOW_32X32 3.
+        pub tx_mode: u32,
+        /// The visible size.
+        pub width: u32,
+        pub height: u32,
+        /// Regular 0, smooth 1, sharp 2, bilinear 3.
+        pub filter: u32,
+        pub allow_hp: u32,
+        pub use_prev: u32,
+        pub pad: u32,
+        pub quant_y: Quantizer,
+        pub quant_uv: Quantizer,
+    }
+
+    // SAFETY: repr(C), twenty-one 8-byte addresses, twelve 4-byte words and two structs of six
+    // 4-byte words, no padding, the order of the Slang struct.
+    unsafe impl KernelParams for Frame {}
+    const _: () = assert!(size_of::<Frame>() == 264);
+}
+
+/// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot.
 pub mod tile_entropy {
     use super::{CStr, Kernel, KernelParams};
 
@@ -259,7 +370,24 @@ pub mod tile_entropy {
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
+        /// Device address of the frame's [`Frame`].
+        pub frame: u64,
+    }
+
+    // SAFETY: repr(C), one 8-byte address, the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 8);
+
+    /// `EntropyFrame`, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Frame {
         pub grid: u64,
+        /// Each cell's motion vector, and the previous frame's cells and vectors, read when
+        /// `use_prev` is set.
+        pub mvs: u64,
+        pub prev_grid: u64,
+        pub prev_mvs: u64,
         pub levels_y: u64,
         pub levels_u: u64,
         pub levels_v: u64,
@@ -270,6 +398,8 @@ pub mod tile_entropy {
         pub tables: u64,
         /// Device address of a [`Probs`].
         pub probs: u64,
+        /// Device address of a [`super::mvref::Tables`].
+        pub mvref: u64,
         /// `capacity` bytes per tile, tile after tile in raster order.
         pub output: u64,
         /// Each tile's size in bytes, or `u32::MAX` where its slot overflowed.
@@ -284,13 +414,16 @@ pub mod tile_entropy {
         pub tx_mode: u32,
         /// A multiple of 4.
         pub capacity: u32,
-        pub pad: u32,
+        /// Nonzero for an inter frame, and its motion vector precision.
+        pub inter: u32,
+        pub allow_hp: u32,
+        pub use_prev: u32,
     }
 
-    // SAFETY: repr(C), eleven 8-byte addresses then eight 4-byte words, no padding, the order of
+    // SAFETY: repr(C), fifteen 8-byte addresses then ten 4-byte words, no padding, the order of
     // the Slang struct.
-    unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 120);
+    unsafe impl KernelParams for Frame {}
+    const _: () = assert!(size_of::<Frame>() == 160);
 
     /// `EntropyTables`: VP9's static tables, every entry a 32-bit word.
     #[repr(C)]
@@ -331,11 +464,29 @@ pub mod tile_entropy {
         pub coef: [CoefProbs; 4],
         pub skip: [u32; 3],
         pub pad: u32,
+        /// Inter frames only, from here on.
+        pub partition: [[u32; 3]; 16],
+        /// Intra luma modes by block size group, chroma modes by luma mode.
+        pub y_mode: [[u32; 9]; 4],
+        pub uv_mode: [[u32; 9]; 10],
+        pub is_inter: [u32; 4],
+        pub single_ref: [[u32; 2]; 5],
+        pub inter_mode: [[u32; 3]; 7],
+        /// Motion vectors: the joint, then each component's, vertical first.
+        pub mv_joints: [u32; 3],
+        pub mv_sign: [u32; 2],
+        pub mv_classes: [[u32; 10]; 2],
+        pub mv_class0: [u32; 2],
+        pub mv_bits: [[u32; 10]; 2],
+        pub mv_class0_fp: [[[u32; 3]; 2]; 2],
+        pub mv_fp: [[u32; 3]; 2],
+        pub mv_class0_hp: [u32; 2],
+        pub mv_hp: [u32; 2],
     }
 
     // SAFETY: repr(C), arrays of 32-bit words only, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Probs {}
-    const _: () = assert!(size_of::<Probs>() == (1728 + 4) * 4);
+    const _: () = assert!(size_of::<Probs>() == 2010 * 4);
 }
 
 /// `kernels/gather_tiles.slang`: the coded tiles, from their slots into one buffer as the frame

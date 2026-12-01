@@ -1,14 +1,17 @@
-//! Entropy coding of key frames on the GPU. Each tile is bool-coded by a thread of its own into a
-//! slot of device memory, then the tiles are gathered into host memory as the frame carries them.
-//! The host writes the frame's headers ([`vp9e_core::frame::write_headers`]) and appends the
-//! tiles after them.
+//! Entropy coding of frames on the GPU. Each tile is bool-coded by a thread of its own into a slot
+//! of device memory, then the tiles are gathered into host memory as the frame carries them. The
+//! host writes the frame's headers ([`vp9e_core::frame::write_headers`]) and appends the tiles
+//! after them.
 
+use vp9e_core::compressed::TxMode;
+use vp9e_core::header::{FrameHeader, FrameType};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::tables::{mode, scan, token};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{gather_tiles, param_bytes, tile_entropy};
 
-use crate::intra::{IntraFrameParams, IntraOutput};
+use crate::frame::FrameOutput;
+use crate::inter::{mvref_tables, upload};
 
 /// Workgroups of the gather, 64 threads each. The host cannot size the dispatch to the coded
 /// length, so this many threads share the words of any length.
@@ -80,13 +83,40 @@ fn tables() -> Box<tile_entropy::Tables> {
 
 /// The probabilities of `context` that the tile kernel codes with.
 fn probs(context: &FrameContext) -> tile_entropy::Probs {
+    let [vertical, horizontal] = context.mv.comps;
     tile_entropy::Probs {
         coef: context.coef.map(|size| {
             size.map(|plane| plane.map(|inter| inter.map(|band| band.map(|c| widen(&c)))))
         }),
         skip: widen(&context.skip),
         pad: 0,
+        partition: context.partition.map(|row| widen(&row)),
+        y_mode: context.y_mode.map(|row| widen(&row)),
+        uv_mode: context.uv_mode.map(|row| widen(&row)),
+        is_inter: widen(&context.is_inter),
+        single_ref: context.single_ref.map(|row| widen(&row)),
+        inter_mode: context.inter_mode.map(|row| widen(&row)),
+        mv_joints: widen(&context.mv.joints),
+        mv_sign: [vertical.sign, horizontal.sign].map(u32::from),
+        mv_classes: [widen(&vertical.classes), widen(&horizontal.classes)],
+        mv_class0: [vertical.class0[0], horizontal.class0[0]].map(u32::from),
+        mv_bits: [widen(&vertical.bits), widen(&horizontal.bits)],
+        mv_class0_fp: [vertical.class0_fp, horizontal.class0_fp].map(|fp| fp.map(|r| widen(&r))),
+        mv_fp: [widen(&vertical.fp), widen(&horizontal.fp)],
+        mv_class0_hp: [vertical.class0_hp, horizontal.class0_hp].map(u32::from),
+        mv_hp: [vertical.hp, horizontal.hp].map(u32::from),
     }
+}
+
+/// A frame for the entropy coder: the header the host writes and the transform mode, which the
+/// tiles must agree with, the frame's coded blocks, and the previous frame's blocks where motion
+/// vector prediction reads them (see [`crate::inter::InterFrameParams::prev`]).
+#[derive(Debug)]
+pub struct EntropyFrame<'a, B> {
+    pub header: &'a FrameHeader,
+    pub tx_mode: TxMode,
+    pub blocks: &'a FrameOutput<B>,
+    pub prev: Option<&'a FrameOutput<B>>,
 }
 
 /// Where one frame's tiles are coded, and gathered for the host.
@@ -98,6 +128,9 @@ pub struct EntropyOutput<B> {
     sizes: B,
     /// In host memory: the gathered length in the first word, then the tiles.
     gathered: B,
+    /// The tile kernel's frame parameters, and where the host writes them first.
+    frame: B,
+    staging: B,
     tiles: usize,
     capacity: usize,
 }
@@ -110,6 +143,8 @@ impl<B: GpuBuffer> EntropyOutput<B> {
             slots: gpu.alloc(tiles * capacity, Memory::Device)?,
             sizes: gpu.alloc(tiles * 4, Memory::Device)?,
             gathered: gpu.alloc(4 + tiles * (capacity + 4), Memory::Host)?,
+            frame: gpu.alloc(size_of::<tile_entropy::Frame>(), Memory::Device)?,
+            staging: gpu.alloc(size_of::<tile_entropy::Frame>(), Memory::Host)?,
             tiles,
             capacity,
         })
@@ -139,8 +174,10 @@ pub struct EntropyCoder<K, B> {
     tile: K,
     gather: K,
     tables: B,
-    /// The default probabilities, which every key frame codes with.
+    /// The default probabilities, which every frame codes with: key frames reset them, and no
+    /// frame refreshes them.
     probs: B,
+    mvref: B,
 }
 
 impl<K, B: GpuBuffer> EntropyCoder<K, B> {
@@ -157,6 +194,7 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             gather: gpu.load(&gather_tiles::KERNEL)?,
             tables: gpu.alloc(tables.len(), Memory::Device)?,
             probs: gpu.alloc(probs.len(), Memory::Device)?,
+            mvref: upload(gpu, &mvref_tables())?,
         };
         let mut batch = gpu.batch()?;
         gpu.copy(&mut batch, &staging, 0, &coder.tables, 0, tables.len())?;
@@ -172,42 +210,61 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         Ok(coder)
     }
 
-    /// Records the coding of the tiles of the key frame in `intra`, which was coded under
-    /// `params`, and their gathering into `out`.
+    /// Records the coding of `frame`'s tiles, and their gathering into `out`.
+    ///
+    /// The host writes the tile kernel's parameters into `out`'s staging memory now, so no
+    /// earlier recording into the same `out` may still be in flight.
     pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
         batch: &mut G::Batch,
-        intra: &IntraOutput<B>,
-        params: &IntraFrameParams,
+        frame: &EntropyFrame<'_, B>,
         out: &EntropyOutput<B>,
     ) -> Result<(), Error> {
-        let tiles = params.tiles;
+        let tiles = frame.header.tiles;
         let count = 1usize << (tiles.log2_cols + tiles.log2_rows);
         if count != out.tiles {
             return Err(Error::OutOfBounds);
         }
         let (count, capacity) = (word(count)?, word(out.capacity)?);
-        let tile = tile_entropy::Params {
-            grid: intra.grid.address(),
-            levels_y: intra.levels[0].address(),
-            levels_u: intra.levels[1].address(),
-            levels_v: intra.levels[2].address(),
-            nonzero_y: intra.nonzero[0].address(),
-            nonzero_u: intra.nonzero[1].address(),
-            nonzero_v: intra.nonzero[2].address(),
+        let blocks = frame.blocks;
+        let prev = frame.prev.unwrap_or(blocks);
+        let allow_hp = match frame.header.frame_type {
+            FrameType::Key => None,
+            FrameType::Inter(p) => Some(p.allow_high_precision_mv),
+        };
+        let params = tile_entropy::Frame {
+            grid: blocks.grid.address(),
+            mvs: blocks.mvs.address(),
+            prev_grid: prev.grid.address(),
+            prev_mvs: prev.mvs.address(),
+            levels_y: blocks.levels[0].address(),
+            levels_u: blocks.levels[1].address(),
+            levels_v: blocks.levels[2].address(),
+            nonzero_y: blocks.nonzero[0].address(),
+            nonzero_u: blocks.nonzero[1].address(),
+            nonzero_v: blocks.nonzero[2].address(),
             tables: self.tables.address(),
             probs: self.probs.address(),
+            mvref: self.mvref.address(),
             output: out.slots.address(),
             sizes: out.sizes.address(),
-            stride_y: word(intra.recon.strides()[0])?,
-            mi_rows: word(intra.recon.height.div_ceil(8))?,
-            mi_cols: word(intra.recon.width.div_ceil(8))?,
+            stride_y: word(blocks.recon.strides()[0])?,
+            mi_rows: word(blocks.recon.height.div_ceil(8))?,
+            mi_cols: word(blocks.recon.width.div_ceil(8))?,
             tile_cols_log2: u32::from(tiles.log2_cols),
             tile_rows_log2: u32::from(tiles.log2_rows),
-            tx_mode: (params.policy.tx_mode.largest() as u32).min(3),
+            tx_mode: (frame.tx_mode.largest() as u32).min(3),
             capacity,
-            pad: 0,
+            inter: u32::from(allow_hp.is_some()),
+            allow_hp: u32::from(allow_hp == Some(true)),
+            use_prev: u32::from(frame.prev.is_some()),
+        };
+        let bytes = param_bytes(&params);
+        out.staging.write(0, bytes)?;
+        gpu.copy(batch, &out.staging, 0, &out.frame, 0, bytes.len())?;
+        let tile = tile_entropy::Params {
+            frame: out.frame.address(),
         };
         gpu.dispatch(batch, &self.tile, [count, 1, 1], &tile)?;
         let gather = gather_tiles::Params {

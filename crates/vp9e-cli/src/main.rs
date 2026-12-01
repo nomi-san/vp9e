@@ -1,6 +1,6 @@
 //! `vp9e-cli`, the encoder's command-line tool. For now it runs the decoder oracles: it codes test
-//! streams with the CPU reference encoder, or their key frames on the GPU, and checks that every
-//! available decoder outputs exactly the reference reconstruction, frame by frame.
+//! streams with the CPU reference encoder or on the GPU, and checks that every available decoder
+//! outputs exactly the reference reconstruction, frame by frame.
 
 #[cfg(windows)]
 mod gpu;
@@ -30,10 +30,11 @@ options:
                    missing, unless named)
   --ffmpeg PATH    the FFmpeg executable (default: $VP9E_FFMPEG, then ffmpeg on PATH)
   --seeds N        streams per size and quantizer (default 1)
-  --gpu RUNTIME    code the key frames on the GPU, on `cuda` or on `vulkan:N`, the Vulkan
-                   loader's Nth device, each checked against the CPU reference encoder given the
-                   GPU's decisions; the P frames stay on the CPU, and lossless streams are left
-                   out
+  --gpu RUNTIME    code the streams on the GPU, on `cuda` or on `vulkan:N`, the Vulkan loader's
+                   Nth device: the key frames on the GPU's decisions, the P frames on random
+                   ones, each frame checked against the CPU reference encoder given the same
+                   decisions; the repeat P frame stays on the CPU, lossless streams are left
+                   out, and frames of a megapixel or more get at least four tiles
   --keep DIR       write the streams there as IVF files instead of a temporary directory, each
                    with a .md5 file beside it: the MD5 of each reconstructed frame's visible Y, U
                    and V samples, one line a frame";
@@ -60,6 +61,10 @@ const GPU_BLOCKS: [BlockSize; 4] = [
 ];
 const QUANTIZERS: [u8; 5] = [0, 1, 40, 120, 255];
 const INTER_FRAMES: usize = 3;
+/// On the GPU, frames of at least this many pixels get four tiles or more. One GPU thread codes
+/// each tile, and a whole 1080p frame of these noisy pictures takes it over two seconds, past
+/// Windows' GPU watchdog. A parallel bool coder will lift this.
+const GPU_SPLIT_PIXELS: usize = 1 << 20;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -175,7 +180,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
     let gpu = options.gpu.as_deref().map(gpu::coder).transpose()?;
     #[cfg(windows)]
     if let Some((_, name)) = &gpu {
-        println!("key frames coded on {name}");
+        println!("coded on {name}");
     }
     #[cfg(not(windows))]
     if options.gpu.is_some() {
@@ -193,19 +198,24 @@ fn oracle(options: &Options) -> Result<bool, String> {
             for _ in 0..options.seeds {
                 // Every tile-column count the width allows, in turn; the rest at random.
                 let (min, max) = tile_cols_log2_range(u32::try_from(width).unwrap_or(u32::MAX));
+                let tx_mode = if base_q_idx == 0 {
+                    TxMode::Only4x4
+                } else {
+                    rng.pick(&TX_MODES)
+                };
+                let mut tiles = TileLayout {
+                    log2_cols: min + u8::try_from(i).unwrap_or(0) % (max - min + 1),
+                    log2_rows: rng.pick(&[0, 1, 2]),
+                };
+                if options.gpu.is_some() && width * height >= GPU_SPLIT_PIXELS {
+                    tiles.log2_rows = tiles.log2_rows.max(2u8.saturating_sub(tiles.log2_cols));
+                }
                 let config = StreamConfig {
                     width,
                     height,
                     base_q_idx,
-                    tx_mode: if base_q_idx == 0 {
-                        TxMode::Only4x4
-                    } else {
-                        rng.pick(&TX_MODES)
-                    },
-                    tiles: TileLayout {
-                        log2_cols: min + u8::try_from(i).unwrap_or(0) % (max - min + 1),
-                        log2_rows: rng.pick(&[0, 1, 2]),
-                    },
+                    tx_mode,
+                    tiles,
                     inter_frames: INTER_FRAMES,
                     seed: rng.next_u64(),
                 };
@@ -262,8 +272,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
     }
     let names: Vec<_> = decoders.iter().map(|d| d.name()).collect();
     println!(
-        "{streams} streams, {} frames each, key frames coded on the {}, decoders {}: {failures} \
-         failures",
+        "{streams} streams, {} frames each, coded on the {}, decoders {}: {failures} failures",
         1 + INTER_FRAMES,
         if options.gpu.is_some() { "GPU" } else { "CPU" },
         names.join(",")

@@ -581,9 +581,14 @@ mod tests {
         let intra = gpu.load(&intra_sb::KERNEL).unwrap();
         let needed = gpu.cx.run(|api| local_size(api, intra.function)).unwrap();
         assert!(needed > 0);
-        assert_eq!(stack(&gpu), needed);
+        // The driver may round the limit up, at most to a multiple of 16 bytes.
+        let reserved = stack(&gpu);
+        assert!(
+            (needed..=needed.next_multiple_of(16)).contains(&reserved),
+            "{reserved} bytes reserved for {needed}"
+        );
         // The smoke kernel needs none, which leaves the stack as it is.
         let _smoke = gpu.load(&smoke::KERNEL).unwrap();
-        assert_eq!(stack(&gpu), needed);
+        assert_eq!(stack(&gpu), reserved);
     }
 }

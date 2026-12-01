@@ -8,9 +8,10 @@ desktop and game streaming.
 Pre-alpha. The bitstream writer and a CPU reference encoder produce key frames and inter frames
 (every inter mode, motion vectors, residual) that rusty_vp9, FFmpeg's VP9 decoder, libvpx and
 the hardware decoders of all three vendors decode bit-exactly. The GPU codes key frames end to
-end (colour conversion, intra coding and entropy coding) on CUDA and on Vulkan, across NVIDIA,
-AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as the CPU
-reference given the same decisions. Motion search and inter coding on the GPU are next.
+end (colour conversion, intra coding and entropy coding), and inter frames for decisions it is
+given (inter prediction with every filter, residual and entropy coding), on CUDA and on Vulkan,
+across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as
+the CPU reference given the same decisions. Motion search and mode decision on the GPU are next.
 
 ## Requirements
 

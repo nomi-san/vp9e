@@ -63,6 +63,10 @@ pub const TX_MODES: [TxMode; 4] = [
     TxMode::Allow32x32,
 ];
 
+/// The intra modes the GPU's coders predict with.
+pub const GPU_INTRA_MODES: [IntraMode; 4] =
+    [IntraMode::Dc, IntraMode::V, IntraMode::H, IntraMode::Tm];
+
 const INTER_MODES: [InterMode; 4] = [
     InterMode::Nearest,
     InterMode::Near,
@@ -78,10 +82,11 @@ const INTERP_FILTERS: [InterpFilter; 4] = [
 ];
 
 /// Partitions every superblock at random, as far as the frame edges allow, into blocks of 8x8
-/// and larger whose decisions `block` makes from their size.
+/// and larger, `squares` only or of any shape, whose decisions `block` makes from their size.
 pub fn random_partition(
     layout: &Layout,
     rng: &mut Rng,
+    squares: bool,
     block: &mut dyn FnMut(&mut Rng, BlockSize) -> BlockInfo,
 ) -> Vec<BlockInfo> {
     let unset = BlockInfo {
@@ -96,12 +101,13 @@ pub fn random_partition(
     let mut grid = std::vec![unset; layout.mi_rows * layout.mi_cols];
     for row in (0..layout.mi_rows).step_by(8) {
         for col in (0..layout.mi_cols).step_by(8) {
-            split(&mut grid, layout, rng, row, col, 3, block);
+            split(&mut grid, layout, rng, row, col, 3, squares, block);
         }
     }
     grid
 }
 
+#[expect(clippy::too_many_arguments, reason = "the square, and how to fill it")]
 fn split(
     grid: &mut [BlockInfo],
     layout: &Layout,
@@ -109,6 +115,7 @@ fn split(
     row: usize,
     col: usize,
     level: u8,
+    squares: bool,
     block: &mut dyn FnMut(&mut Rng, BlockSize) -> BlockInfo,
 ) {
     use Partition::*;
@@ -122,6 +129,8 @@ fn split(
         col + half < layout.mi_cols,
     ) {
         (0, ..) => &[None],
+        (_, true, true) if squares => &[None, Split],
+        (_, _, _) if squares => &[Split],
         (_, true, true) => &[None, Horz, Vert, Split],
         (_, false, true) => &[Horz, Split],
         (_, true, false) => &[Vert, Split],
@@ -139,7 +148,7 @@ fn split(
                 (row + half, col),
                 (row + half, col + half),
             ] {
-                split(grid, layout, rng, r, c, level - 1, block);
+                split(grid, layout, rng, r, c, level - 1, squares, block);
             }
             return;
         }
@@ -158,7 +167,7 @@ fn split(
 
 /// Random partitions with random intra modes.
 pub fn random_intra_grid(layout: &Layout, rng: &mut Rng, skip: bool) -> Vec<BlockInfo> {
-    random_partition(layout, rng, &mut |rng, size| BlockInfo {
+    random_partition(layout, rng, false, &mut |rng, size| BlockInfo {
         size,
         skip,
         segment_id: 0,
@@ -174,19 +183,34 @@ pub fn random_intra_grid(layout: &Layout, rng: &mut Rng, skip: bool) -> Vec<Bloc
 /// encoder replaces it with what the other modes imply. Vectors are mostly a few samples long,
 /// some reach far past small frames.
 pub fn random_inter_grid(layout: &Layout, rng: &mut Rng) -> Vec<BlockInfo> {
-    random_partition(layout, rng, &mut |rng, size| BlockInfo {
+    random_partition(layout, rng, false, &mut |rng, size| {
+        random_inter_block(rng, size, &INTRA_MODES)
+    })
+}
+
+/// [`random_inter_grid`] as the GPU's inter coder takes it: square blocks, and intra blocks with
+/// the modes of [`GPU_INTRA_MODES`].
+pub fn random_gpu_inter_grid(layout: &Layout, rng: &mut Rng) -> Vec<BlockInfo> {
+    random_partition(layout, rng, true, &mut |rng, size| {
+        random_inter_block(rng, size, &GPU_INTRA_MODES)
+    })
+}
+
+fn random_inter_block(rng: &mut Rng, size: BlockSize, intra_modes: &[IntraMode]) -> BlockInfo {
+    BlockInfo {
         size,
         skip: false,
         segment_id: 0,
         prediction: if rng.below(5) == 0 {
             Prediction::Intra {
-                y: rng.pick(&INTRA_MODES),
-                uv: rng.pick(&INTRA_MODES),
+                y: rng.pick(intra_modes),
+                uv: rng.pick(intra_modes),
             }
         } else {
             let mode = rng.pick(&INTER_MODES);
-            // In eighths of a sample.
-            let reach: u16 = rng.pick(&[16, 64, 512, 4096]);
+            // In eighths of a sample. The longest differences from a candidate take the
+            // largest magnitude class.
+            let reach: u16 = rng.pick(&[16, 64, 512, 4096, 8191]);
             let mut component = || {
                 i16::try_from(rng.below(2 * u64::from(reach) + 1)).unwrap_or(0)
                     - reach.cast_signed()
@@ -200,7 +224,7 @@ pub fn random_inter_grid(layout: &Layout, rng: &mut Rng) -> Vec<BlockInfo> {
                 },
             }
         },
-    })
+    }
 }
 
 /// A tile layout allowed for `width`, at random.
@@ -296,6 +320,22 @@ fn last_only(interp_filter: InterpFilter, allow_high_precision_mv: bool) -> Inte
         allow_high_precision_mv,
         interp_filter,
     }
+}
+
+/// [`last_only`] with a random interpolation filter and motion vector precision.
+pub fn random_inter_params(rng: &mut Rng) -> InterParams {
+    last_only(rng.pick(&INTERP_FILTERS), rng.below(2) == 0)
+}
+
+/// The header of a P frame coded with `params`, without loop filtering or segmentation.
+pub fn inter_header(
+    width: usize,
+    height: usize,
+    tiles: TileLayout,
+    base_q_idx: u8,
+    params: InterParams,
+) -> FrameHeader {
+    header(width, height, FrameType::Inter(params), tiles, base_q_idx)
 }
 
 /// The header of a P frame that repeats LAST: segment 0, every block's segment, implies skip and
@@ -397,6 +437,43 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
     Ok(stream)
 }
 
+/// A test stream's last P frame, which repeats its reference ([`copy_header`]) over a random
+/// partition, after a frame whose grid is `prev`; with its grid.
+pub fn copy_frame(
+    config: &StreamConfig,
+    rng: &mut Rng,
+    prev: &[BlockInfo],
+) -> Result<(Vec<u8>, Vec<BlockInfo>), WriteError> {
+    let StreamConfig {
+        width,
+        height,
+        base_q_idx,
+        tx_mode,
+        tiles,
+        ..
+    } = *config;
+    let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
+    let grid = random_partition(&layout, rng, false, &mut |_, size| BlockInfo {
+        size,
+        skip: true,
+        segment_id: 0,
+        prediction: Prediction::Inter {
+            reference: RefFrame::Last,
+            mode: InterMode::Zero,
+            mv: Mv::ZERO,
+        },
+    });
+    let frame = write(&Frame {
+        header: copy_header(width, height, tiles, base_q_idx),
+        tx_mode,
+        probs: &FrameContext::DEFAULT,
+        blocks: &grid,
+        levels: None,
+        prev_blocks: Some(prev),
+    })?;
+    Ok((frame, grid))
+}
+
 /// Appends the P frames of `config` to `stream`, whose last frame has the grid `prev`. Each but
 /// the last codes a new synthetic picture or its reference's picture again over a random inter
 /// grid ([`random_inter_grid`]), with a random interpolation filter and motion vector precision;
@@ -421,24 +498,7 @@ pub fn append_inter_frames(
     for i in 0..inter_frames {
         let last = &stream.pictures[stream.pictures.len() - 1];
         let (frame, picture, grid) = if i + 1 == inter_frames {
-            let grid = random_partition(&layout, rng, &mut |_, size| BlockInfo {
-                size,
-                skip: true,
-                segment_id: 0,
-                prediction: Prediction::Inter {
-                    reference: RefFrame::Last,
-                    mode: InterMode::Zero,
-                    mv: Mv::ZERO,
-                },
-            });
-            let frame = write(&Frame {
-                header: copy_header(width, height, tiles, base_q_idx),
-                tx_mode,
-                probs: &FrameContext::DEFAULT,
-                blocks: &grid,
-                levels: None,
-                prev_blocks: Some(&prev),
-            })?;
+            let (frame, grid) = copy_frame(config, rng, &prev)?;
             (frame, last.clone(), grid)
         } else {
             // A new picture, or LAST's again: then every block predicting with a zero vector is
@@ -449,8 +509,8 @@ pub fn append_inter_frames(
                 last.clone()
             };
             let mut grid = random_inter_grid(&layout, rng);
-            let params = last_only(rng.pick(&INTERP_FILTERS), rng.below(2) == 0);
-            let header = header(width, height, FrameType::Inter(params), tiles, base_q_idx);
+            let params = random_inter_params(rng);
+            let header = inter_header(width, height, tiles, base_q_idx, params);
             let coded = encode_inter_frame(
                 &source,
                 &mut grid,

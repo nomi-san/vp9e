@@ -1,0 +1,179 @@
+//! A frame's coded blocks in device memory: what the frame coding kernels write, what the entropy
+//! coder reads, and what the next frame predicts from.
+
+use vp9e_core::block::BlockSize;
+use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
+use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
+use vp9e_kernels::{inter_sb, intra_sb};
+
+use crate::source::GpuPicture;
+
+/// A frame's coded blocks, in device memory.
+#[derive(Debug)]
+pub struct FrameOutput<B> {
+    pub recon: GpuPicture<B>,
+    /// Each plane's coefficient levels, one 32-bit value per sample position.
+    pub levels: [B; 3],
+    /// Each plane's nonzero map: one 32-bit word per 4x4 unit, set where the transform block
+    /// covering it keeps a nonzero level. The entropy coder reads token contexts from it.
+    pub nonzero: [B; 3],
+    /// The mode-info grid, one 32-bit cell per 8x8, and each cell's motion vector (see
+    /// [`block_info`]).
+    pub grid: B,
+    pub mvs: B,
+    /// The coding kernel's frame parameters.
+    pub(crate) frame: B,
+    /// Where the host writes the frame parameters, and any decisions, before they are copied.
+    pub(crate) staging: B,
+}
+
+impl<B: GpuBuffer> FrameOutput<B> {
+    pub fn new<G: Gpu<Buffer = B>>(gpu: &G, width: usize, height: usize) -> Result<Self, Error> {
+        let recon = GpuPicture::new(gpu, width, height)?;
+        let levels = [
+            gpu.alloc(recon.planes[0].size() * 4, Memory::Device)?,
+            gpu.alloc(recon.planes[1].size() * 4, Memory::Device)?,
+            gpu.alloc(recon.planes[2].size() * 4, Memory::Device)?,
+        ];
+        // One 4-byte word per 16 samples.
+        let nonzero = [
+            gpu.alloc(recon.planes[0].size() / 4, Memory::Device)?,
+            gpu.alloc(recon.planes[1].size() / 4, Memory::Device)?,
+            gpu.alloc(recon.planes[2].size() / 4, Memory::Device)?,
+        ];
+        let cells = width.div_ceil(8) * height.div_ceil(8);
+        let params = size_of::<intra_sb::Frame>().max(size_of::<inter_sb::Frame>());
+        Ok(Self {
+            recon,
+            levels,
+            nonzero,
+            grid: gpu.alloc(cells * 4, Memory::Device)?,
+            mvs: gpu.alloc(cells * 4, Memory::Device)?,
+            frame: gpu.alloc(params, Memory::Device)?,
+            // The parameters, then a cell and a vector per 8x8.
+            staging: gpu.alloc(params + cells * 8, Memory::Host)?,
+        })
+    }
+}
+
+/// Every block size, in the order the cells number them.
+const SIZES: [BlockSize; 13] = [
+    BlockSize::B4x4,
+    BlockSize::B4x8,
+    BlockSize::B8x4,
+    BlockSize::B8x8,
+    BlockSize::B8x16,
+    BlockSize::B16x8,
+    BlockSize::B16x16,
+    BlockSize::B16x32,
+    BlockSize::B32x16,
+    BlockSize::B32x32,
+    BlockSize::B32x64,
+    BlockSize::B64x32,
+    BlockSize::B64x64,
+];
+
+const INTRA_MODES: [IntraMode; 10] = [
+    IntraMode::Dc,
+    IntraMode::V,
+    IntraMode::H,
+    IntraMode::D45,
+    IntraMode::D135,
+    IntraMode::D117,
+    IntraMode::D153,
+    IntraMode::D207,
+    IntraMode::D63,
+    IntraMode::Tm,
+];
+
+const INTER_MODES: [InterMode; 4] = [
+    InterMode::Nearest,
+    InterMode::Near,
+    InterMode::Zero,
+    InterMode::New,
+];
+
+/// A block's decisions from its mode-info cell and its motion vector word, as the kernels read
+/// and write them. The cell holds the block size in bits 0-3, skip in bit 4, the luma mode in bits
+/// 8-11, numbered as the specification's `y_mode` (the intra modes, then NEARESTMV 10, NEARMV 11,
+/// ZEROMV 12 and NEWMV 13), and an intra block's chroma mode in bits 12-15. The word holds the
+/// vector's row in its low 16 bits and its column in the high 16. Inter blocks predict from LAST.
+pub fn block_info(cell: u32, mv: u32) -> Option<BlockInfo> {
+    let field = |shift: u32| usize::try_from((cell >> shift) & 0xf).ok();
+    let y_mode = field(8)?;
+    let prediction = match y_mode.checked_sub(10) {
+        None => Prediction::Intra {
+            y: *INTRA_MODES.get(y_mode)?,
+            uv: *INTRA_MODES.get(field(12)?)?,
+        },
+        Some(mode) => {
+            let [r0, r1, c0, c1] = mv.to_le_bytes();
+            Prediction::Inter {
+                reference: RefFrame::Last,
+                mode: *INTER_MODES.get(mode)?,
+                mv: Mv {
+                    row: i16::from_le_bytes([r0, r1]),
+                    col: i16::from_le_bytes([c0, c1]),
+                },
+            }
+        }
+    };
+    Some(BlockInfo {
+        size: *SIZES.get(field(0)?)?,
+        skip: cell & 0x10 != 0,
+        segment_id: 0,
+        prediction,
+    })
+}
+
+/// A block's cell and motion vector word (see [`block_info`]). The reference is not stored: inter
+/// blocks predict from LAST.
+pub fn cell_words(block: &BlockInfo) -> [u32; 2] {
+    let (y, uv) = match block.prediction {
+        Prediction::Intra { y, uv } => (y as u32, uv as u32),
+        Prediction::Inter { mode, .. } => (10 + mode as u32, 0),
+    };
+    let mv = block.mv();
+    let ([r0, r1], [c0, c1]) = (mv.row.to_le_bytes(), mv.col.to_le_bytes());
+    [
+        block.size as u32 | u32::from(block.skip) << 4 | y << 8 | uv << 12,
+        u32::from_le_bytes([r0, r1, c0, c1]),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_round_trip() {
+        let cell = BlockSize::B32x32 as u32 | 0x10 | (2 << 8) | (9 << 12);
+        let info = block_info(cell, 0).unwrap();
+        assert_eq!(info.size, BlockSize::B32x32);
+        assert!(info.skip);
+        assert_eq!(
+            info.prediction,
+            Prediction::Intra {
+                y: IntraMode::H,
+                uv: IntraMode::Tm
+            }
+        );
+        assert_eq!(cell_words(&info), [cell, 0]);
+        let inter = BlockInfo {
+            size: BlockSize::B16x16,
+            skip: false,
+            segment_id: 0,
+            prediction: Prediction::Inter {
+                reference: RefFrame::Last,
+                mode: InterMode::New,
+                mv: Mv { row: -3, col: 1000 },
+            },
+        };
+        let [cell, mv] = cell_words(&inter);
+        assert_eq!((cell >> 8) & 0xf, 13);
+        assert_eq!(block_info(cell, mv), Some(inter));
+        // The mode field takes 0 to 13 only.
+        assert_eq!(block_info(BlockSize::B8x8 as u32 | 14 << 8, 0), None);
+        assert_eq!(block_info(13, 0), None);
+    }
+}

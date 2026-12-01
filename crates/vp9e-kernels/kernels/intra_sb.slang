@@ -5,10 +5,8 @@
 // The partition is the host's: each block's size is in the mode-info grid. For each block the
 // kernel picks the luma mode and the chroma mode among DC, V, H and TM by the sum of absolute
 // differences of predicting the whole block from its edges, then codes every transform block in
-// the residual syntax's order: the specification's intra prediction (8.5.1), libvpx's forward
-// transform and realtime quantizer, the specification's reconstruction, with levels that would
-// break its 16-bit range halved until they conform. vp9e-ref's encode_key_frame, given the modes
-// chosen here, computes exactly the same levels and reconstruction.
+// the residual syntax's order (lib/tx_block). vp9e-ref's encode_key_frame, given the modes chosen
+// here, computes exactly the same levels and reconstruction.
 //
 // Samples are 8-bit, four to a 32-bit word. Mode-info cells are 32-bit words: block size in bits
 // 0-3 (the host's), skip in bit 4, the luma mode in bits 8-11 and the chroma mode in bits 12-15.
@@ -18,6 +16,7 @@
 // a transform block's token context reads, so the coder needs no context state of its own.
 
 import transform;
+import tx_block;
 
 struct IntraFrame
 {
@@ -58,101 +57,33 @@ struct IntraParams
     uint pad;
 };
 
-static const uint DC_PRED = 0;
-static const uint V_PRED = 1;
-static const uint H_PRED = 2;
-static const uint TM_PRED = 9;
-
-static groupshared int g_pred[32 * 32];
-// The edges of the block being predicted: above[-1] at index 0, then up to 64 samples.
-static groupshared int g_above[65];
-static groupshared int g_left[64];
 static groupshared uint g_cost[8];
 
-uint* source_plane(IntraFrame f, uint plane)
+uint* source_plane(IntraFrame* f, uint plane)
 {
     return plane == 0 ? f.source_y : (plane == 1 ? f.source_u : f.source_v);
 }
 
-uint* recon_plane(IntraFrame f, uint plane)
+uint* recon_plane(IntraFrame* f, uint plane)
 {
     return plane == 0 ? f.recon_y : (plane == 1 ? f.recon_u : f.recon_v);
 }
 
-int* levels_plane(IntraFrame f, uint plane)
+int* levels_plane(IntraFrame* f, uint plane)
 {
     return plane == 0 ? f.levels_y : (plane == 1 ? f.levels_u : f.levels_v);
 }
 
-uint* nonzero_plane(IntraFrame f, uint plane)
+uint* nonzero_plane(IntraFrame* f, uint plane)
 {
     return plane == 0 ? f.nonzero_y : (plane == 1 ? f.nonzero_u : f.nonzero_v);
-}
-
-// The 8-bit sample at (x, y) of a plane with `stride` samples per row.
-int sample(uint* plane, uint stride, uint x, uint y)
-{
-    return int((plane[y * (stride / 4) + x / 4] >> ((x % 4) * 8)) & 0xff);
-}
-
-// Loads the edges of a size x size square at (x, y) of a plane into g_above and g_left, by the
-// specification's rules: 127 above and 129 to the left where there is nothing, positions past
-// the mode-info-aligned frame clamped to its last column and row.
-void load_edges(uint* recon, uint stride, uint x, uint y, uint size, bool have_above, bool have_left,
-                uint max_x, uint max_y, uint t)
-{
-    for (uint i = t; i < size; i += 32)
-    {
-        g_above[1 + i] = have_above ? sample(recon, stride, min(max_x, x + i), y - 1) : 127;
-        g_left[i] = have_left ? sample(recon, stride, x - 1, min(max_y, y + i)) : 129;
-    }
-    if (t == 0)
-    {
-        if (have_above && have_left)
-            g_above[0] = sample(recon, stride, min(max_x, x - 1), y - 1);
-        else
-            g_above[0] = have_above ? 129 : 127;
-    }
-    GroupMemoryBarrierWithGroupSync();
-}
-
-// The DC value of a size x size square from the loaded edges (8.5.1).
-int dc_value(uint size, bool have_above, bool have_left)
-{
-    uint log2 = firstbithigh(size);
-    int above = 0;
-    int left = 0;
-    for (uint i = 0; i < size; i++)
-    {
-        above += g_above[1 + i];
-        left += g_left[i];
-    }
-    if (have_above && have_left)
-        return (above + left + int(size)) >> (log2 + 1);
-    if (have_left)
-        return (left + (1 << (log2 - 1))) >> log2;
-    if (have_above)
-        return (above + (1 << (log2 - 1))) >> log2;
-    return 128;
-}
-
-// The prediction of sample (i, j), row i, of a square from the loaded edges.
-int predict(uint mode, uint i, uint j, int dc)
-{
-    if (mode == V_PRED)
-        return g_above[1 + j];
-    if (mode == H_PRED)
-        return g_left[i];
-    if (mode == TM_PRED)
-        return clamp(g_above[1 + j] + g_left[i] - g_above[0], 0, 255);
-    return dc;
 }
 
 static const uint MODES[4] = { DC_PRED, V_PRED, H_PRED, TM_PRED };
 
 // Adds to g_cost[m] the sum of absolute differences between the source square at (x, y) and its
 // prediction by MODES[m], for each m.
-void add_costs(IntraFrame f, uint plane, uint x, uint y, uint size, bool have_above, bool have_left,
+void add_costs(IntraFrame* f, uint plane, uint x, uint y, uint size, bool have_above, bool have_left,
                uint max_x, uint max_y, uint t)
 {
     uint stride = plane == 0 ? f.stride_y : f.stride_y / 2;
@@ -191,84 +122,19 @@ void clear_costs(uint t)
     GroupMemoryBarrierWithGroupSync();
 }
 
-uint tx_type_of(uint plane, uint tx_log2, uint mode)
-{
-    if (plane > 0 || tx_log2 == 5)
-        return DCT_DCT;
-    if (mode == V_PRED)
-        return ADST_DCT;
-    if (mode == H_PRED)
-        return DCT_ADST;
-    if (mode == TM_PRED)
-        return ADST_ADST;
-    return DCT_DCT;
-}
-
-// Codes one transform block: prediction, residual, transform, quantization and reconstruction.
-// Returns whether it keeps a nonzero level.
-bool code_tx_block(IntraFrame f, uint plane, uint x, uint y, uint tx_log2, uint mode, bool have_above,
+// Codes one transform block: intra prediction, then its residual. Returns whether it keeps a
+// nonzero level.
+bool code_tx_block(IntraFrame* f, uint plane, uint x, uint y, uint tx_log2, uint mode, bool have_above,
                    bool have_left, uint max_x, uint max_y, uint t)
 {
     uint size = 1u << tx_log2;
     uint stride = plane == 0 ? f.stride_y : f.stride_y / 2;
     uint* recon = recon_plane(f, plane);
-    uint* source = source_plane(f, plane);
-    Quantizer q = plane == 0 ? f.quant_y : f.quant_uv;
-    bool is32 = tx_log2 == 5;
-    uint tx_type = tx_type_of(plane, tx_log2, mode);
-
     load_edges(recon, stride, x, y, size, have_above, have_left, max_x, max_y, t);
-    int dc = dc_value(size, have_above, have_left);
-    for (uint k = t; k < size * size; k += 32)
-    {
-        uint i = k / size;
-        uint j = k % size;
-        int p = predict(mode, i, j, dc);
-        g_pred[k] = p;
-        g_block[k] = sample(source, stride, x + j, y + i) - p;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    forward_2d(t, size, tx_type);
-    for (uint k = t; k < size * size; k += 32)
-        g_levels[k] = quantize(g_block[k], is32, q, k == 0 ? 0 : 1);
-    GroupMemoryBarrierWithGroupSync();
-
-    bool any = any_level(t, size);
-    if (any)
-    {
-        reconstruct_levels(t, int(tx_log2), tx_type, q);
-        any = any_level(t, size);
-    }
-
-    int* levels = levels_plane(f, plane);
-    for (uint k = t; k < size * size; k += 32)
-    {
-        uint i = k / size;
-        uint j = k % size;
-        levels[(y + i) * stride + x + j] = any ? g_levels[k] : 0;
-    }
-    uint* nonzero = nonzero_plane(f, plane);
-    uint units = size / 4;
-    for (uint k = t; k < units * units; k += 32)
-        nonzero[(y / 4 + k / units) * (stride / 4) + x / 4 + k % units] = any ? 1 : 0;
-    // Rows of 4-aligned transform blocks are whole words of the reconstruction.
-    uint words = size / 4;
-    for (uint k = t; k < size * words; k += 32)
-    {
-        uint i = k / words;
-        uint w = k % words;
-        uint packed = 0;
-        for (uint b = 0; b < 4; b++)
-        {
-            uint at = i * size + w * 4 + b;
-            int value = g_pred[at] + (any ? g_block[at] : 0);
-            packed |= uint(clamp(value, 0, 255)) << (b * 8);
-        }
-        recon[(y + i) * (stride / 4) + x / 4 + w] = packed;
-    }
-    AllMemoryBarrierWithGroupSync();
-    return any;
+    predict_intra(mode, size, dc_value(size, have_above, have_left), t);
+    return code_residual(source_plane(f, plane), recon, levels_plane(f, plane),
+                         nonzero_plane(f, plane), stride, plane == 0 ? f.quant_y : f.quant_uv, x, y,
+                         tx_log2, tx_type_of(plane, tx_log2, mode), t);
 }
 
 // The size of a block from its mode-info cell, in 8x8 units, and its largest transform as a
@@ -279,7 +145,7 @@ uint square_mi(uint size)
     return 1u << ((size - 3) / 3);
 }
 
-void code_block(IntraFrame f, uint mi_row, uint mi_col, uint mi_size, uint tile_start, uint t)
+void code_block(IntraFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start, uint t)
 {
     uint size = mi_size * 8;
     bool have_above = mi_row > 0;
@@ -348,7 +214,8 @@ void code_block(IntraFrame f, uint mi_row, uint mi_col, uint mi_size, uint tile_
 [numthreads(32, 1, 1)]
 void intra_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform IntraParams p)
 {
-    IntraFrame f = p.frame[0];
+    // Read through the pointer at every use (see tile_entropy).
+    IntraFrame* f = p.frame;
     uint t = local.x;
     uint first_row = p.diagonal >= f.sb_cols ? p.diagonal - (f.sb_cols - 1) : 0;
     uint sb_row = first_row + group.x;
