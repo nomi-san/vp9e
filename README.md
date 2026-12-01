@@ -5,9 +5,17 @@ desktop and game streaming.
 
 ## Status
 
-Pre-alpha. The workspace, the driver bindings, the kernel toolchain and both GPU runtimes are in
-place, and a smoke kernel runs identically on CUDA and on Vulkan across NVIDIA, AMD and Intel
-GPUs. No frame is encoded yet.
+Pre-alpha. The bitstream writer and a CPU reference encoder produce key frames that rusty_vp9,
+FFmpeg's VP9 decoder and libvpx decode bit-exactly. The GPU runtimes are in place: a smoke kernel
+runs identically on CUDA and on Vulkan across NVIDIA, AMD and Intel GPUs. The GPU encoding path is
+next.
+
+## Requirements
+
+- Windows x64.
+- NVIDIA: driver R525 (528.xx) or later for the CUDA backend, on Maxwell (GTX 900-series) GPUs and
+  later. Other NVIDIA setups use the Vulkan backend.
+- AMD and Intel: a Vulkan 1.3 driver.
 
 ## Goals
 
@@ -56,7 +64,7 @@ Regenerating the committed artifacts:
 
 | Artifact | Command | Needs |
 |---|---|---|
-| Kernels | `bash scripts/build-kernels.sh` | `CUDA_PATH` (a CUDA toolkit) and the Vulkan SDK; fetches the pinned Slang |
+| Kernels | `bash scripts/build-kernels.sh` | the Vulkan SDK; fetches the pinned Slang and NVRTC |
 | Bindings | `pwsh -File scripts/gen-bindings.ps1` | Visual Studio, LLVM, bindgen-cli 0.72.1, Git Bash |
 | C header | `VP9E_BLESS=1 cargo test -p vp9e-sdk --test abi` | |
 

@@ -6,6 +6,48 @@ use crate::LoadError;
 use crate::ffi::windows::cuda::*;
 use crate::library::{Library, entry_points};
 
+/// Driver entry points that nv-codec-headers' `dynlink_cuda.h` does not declare, transcribed from
+/// CUDA 12.0's `cuda.h` in the shape bindgen gives the others. Every driver from the R525 line on
+/// exports them.
+// The names are cuda.h's.
+#[allow(non_camel_case_types, non_snake_case)]
+pub mod extra {
+    use core::ffi::{c_int, c_uint, c_void};
+
+    use crate::ffi::windows::cuda::{CUdeviceptr, CUevent, CUresult, CUstream};
+
+    /// `cuMemHostAlloc`: pinned host memory the device can map.
+    pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
+
+    pub type tcuStreamCreateWithPriority = Option<
+        unsafe extern "C" fn(phStream: *mut CUstream, flags: c_uint, priority: c_int) -> CUresult,
+    >;
+    pub type tcuCtxGetStreamPriorityRange = Option<
+        unsafe extern "C" fn(leastPriority: *mut c_int, greatestPriority: *mut c_int) -> CUresult,
+    >;
+    pub type tcuMemHostAlloc = Option<
+        unsafe extern "C" fn(pp: *mut *mut c_void, bytesize: usize, Flags: c_uint) -> CUresult,
+    >;
+    pub type tcuMemFreeHost = Option<unsafe extern "C" fn(p: *mut c_void) -> CUresult>;
+    /// `cuMemHostGetDevicePointer`, which `cuda.h` maps onto the `_v2` export.
+    pub type tcuMemHostGetDevicePointer_v2 = Option<
+        unsafe extern "C" fn(pdptr: *mut CUdeviceptr, p: *mut c_void, Flags: c_uint) -> CUresult,
+    >;
+    pub type tcuMemsetD32Async = Option<
+        unsafe extern "C" fn(
+            dstDevice: CUdeviceptr,
+            ui: c_uint,
+            N: usize,
+            hStream: CUstream,
+        ) -> CUresult,
+    >;
+    pub type tcuEventElapsedTime = Option<
+        unsafe extern "C" fn(pMilliseconds: *mut f32, hStart: CUevent, hEnd: CUevent) -> CUresult,
+    >;
+}
+
+use extra::*;
+
 entry_points! {
     /// The driver entry points vp9e calls. Where `cuda.h` maps a plain name onto a versioned
     /// export (`_v2`), the versioned one is resolved: the plain export keeps an older, narrower
@@ -22,17 +64,28 @@ entry_points! {
         ctx_destroy: tcuCtxDestroy_v2 = c"cuCtxDestroy_v2",
         ctx_push_current: tcuCtxPushCurrent_v2 = c"cuCtxPushCurrent_v2",
         ctx_pop_current: tcuCtxPopCurrent_v2 = c"cuCtxPopCurrent_v2",
+        ctx_get_stream_priority_range: tcuCtxGetStreamPriorityRange =
+            c"cuCtxGetStreamPriorityRange",
         mem_alloc: tcuMemAlloc_v2 = c"cuMemAlloc_v2",
         mem_free: tcuMemFree_v2 = c"cuMemFree_v2",
-        memcpy_htod: tcuMemcpyHtoD_v2 = c"cuMemcpyHtoD_v2",
-        memcpy_dtoh: tcuMemcpyDtoH_v2 = c"cuMemcpyDtoH_v2",
+        mem_host_alloc: tcuMemHostAlloc = c"cuMemHostAlloc",
+        mem_free_host: tcuMemFreeHost = c"cuMemFreeHost",
+        mem_host_get_device_pointer: tcuMemHostGetDevicePointer_v2 =
+            c"cuMemHostGetDevicePointer_v2",
+        memcpy_async: tcuMemcpyAsync = c"cuMemcpyAsync",
+        memset_d32_async: tcuMemsetD32Async = c"cuMemsetD32Async",
         module_load_data: tcuModuleLoadData = c"cuModuleLoadData",
         module_unload: tcuModuleUnload = c"cuModuleUnload",
         module_get_function: tcuModuleGetFunction = c"cuModuleGetFunction",
         launch_kernel: tcuLaunchKernel = c"cuLaunchKernel",
-        stream_create: tcuStreamCreate = c"cuStreamCreate",
+        stream_create_with_priority: tcuStreamCreateWithPriority = c"cuStreamCreateWithPriority",
         stream_destroy: tcuStreamDestroy_v2 = c"cuStreamDestroy_v2",
-        stream_synchronize: tcuStreamSynchronize = c"cuStreamSynchronize",
+        event_create: tcuEventCreate = c"cuEventCreate",
+        event_destroy: tcuEventDestroy_v2 = c"cuEventDestroy_v2",
+        event_record: tcuEventRecord = c"cuEventRecord",
+        event_query: tcuEventQuery = c"cuEventQuery",
+        event_synchronize: tcuEventSynchronize = c"cuEventSynchronize",
+        event_elapsed_time: tcuEventElapsedTime = c"cuEventElapsedTime",
         get_error_name: tcuGetErrorName = c"cuGetErrorName",
     }
 }

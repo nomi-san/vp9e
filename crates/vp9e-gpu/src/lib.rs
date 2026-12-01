@@ -1,9 +1,8 @@
 //! The GPU runtimes: CUDA on NVIDIA and Vulkan everywhere, running the same kernels from
-//! `vp9e-kernels`.
+//! `vp9e-kernels`, behind one trait, [`Gpu`], that the encoder is written against.
 //!
-//! For now each runtime offers what the toolchain smoke test needs: open a device, allocate a
-//! buffer the host can fill and read back, load a kernel, dispatch it and wait. The frame pipeline,
-//! and the trait both runtimes implement, arrive with the first encoder kernels.
+//! The CUDA runtime implements the trait; the Vulkan runtime still offers only what the M0 smoke
+//! test needs, until it implements the trait too.
 
 #[cfg(windows)]
 pub mod cuda;
@@ -11,6 +10,115 @@ pub mod cuda;
 pub mod vulkan;
 
 use core::fmt;
+
+use vp9e_kernels::{Kernel, KernelParams};
+
+/// Where a buffer lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Memory {
+    /// GPU memory. The host reaches it only through copies.
+    Device,
+    /// Pinned host memory: the host reads and writes it directly, and the GPU across the bus,
+    /// with copies or from kernels. Uploads, and results read back without another copy.
+    Host,
+}
+
+/// A GPU the encoder runs on.
+///
+/// Work is recorded into a [`Gpu::Batch`] and runs in the order recorded; batches run in the
+/// order submitted. Each operation sees the complete results of everything before it. Submitting
+/// returns a [`Gpu::Pending`], which the host waits on before it reads results.
+///
+/// Some runtimes start recorded work before the batch is submitted, so dropping a batch does not
+/// cancel it.
+pub trait Gpu {
+    type Buffer: GpuBuffer;
+    type Kernel;
+    type Batch;
+    type Pending;
+
+    /// The device's name, as its driver reports it.
+    fn name(&self) -> &str;
+
+    /// Allocates `bytes` (at least 4) of `memory`.
+    fn alloc(&self, bytes: usize, memory: Memory) -> Result<Self::Buffer, Error>;
+
+    /// Loads a compiled kernel.
+    fn load(&self, kernel: &Kernel) -> Result<Self::Kernel, Error>;
+
+    /// Starts recording work.
+    fn batch(&self) -> Result<Self::Batch, Error>;
+
+    /// Copies `bytes` from `from` at `from_offset` to `to` at `to_offset`. The ranges must not
+    /// overlap.
+    fn copy(
+        &self,
+        batch: &mut Self::Batch,
+        from: &Self::Buffer,
+        from_offset: usize,
+        to: &Self::Buffer,
+        to_offset: usize,
+        bytes: usize,
+    ) -> Result<(), Error>;
+
+    /// Sets each 32-bit word of `bytes` at `offset` to `value`; both are multiples of 4.
+    fn fill(
+        &self,
+        batch: &mut Self::Batch,
+        buffer: &Self::Buffer,
+        offset: usize,
+        bytes: usize,
+        value: u32,
+    ) -> Result<(), Error>;
+
+    /// Runs `groups` workgroups of `kernel` with `params`.
+    fn dispatch<P: KernelParams>(
+        &self,
+        batch: &mut Self::Batch,
+        kernel: &Self::Kernel,
+        groups: [u32; 3],
+        params: &P,
+    ) -> Result<(), Error>;
+
+    /// Records the time at which everything recorded so far has finished.
+    fn timestamp(&self, batch: &mut Self::Batch) -> Result<(), Error>;
+
+    /// Submits the batch.
+    fn submit(&self, batch: Self::Batch) -> Result<Self::Pending, Error>;
+
+    /// Blocks until the submitted work has finished.
+    fn wait(&self, pending: &Self::Pending) -> Result<(), Error>;
+
+    /// Whether the submitted work has finished, without blocking.
+    fn done(&self, pending: &Self::Pending) -> Result<bool, Error>;
+
+    /// The time of each timestamp, in nanoseconds after the first, once the work has finished.
+    fn timestamps(&self, pending: &Self::Pending) -> Result<Vec<u64>, Error>;
+}
+
+/// A buffer of either kind of [`Memory`].
+pub trait GpuBuffer {
+    /// The size in bytes.
+    fn size(&self) -> usize;
+
+    /// The address kernels take for it.
+    fn address(&self) -> u64;
+
+    fn memory(&self) -> Memory;
+
+    /// Copies `data` into a host buffer at `offset`. No GPU work in flight may use the range.
+    fn write(&self, offset: usize, data: &[u8]) -> Result<(), Error>;
+
+    /// Copies a host buffer's bytes at `offset` into `out`. No GPU work in flight may write the
+    /// range.
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error>;
+}
+
+/// Whether `offset + bytes` fits in `size`.
+fn fits(offset: usize, bytes: usize, size: usize) -> bool {
+    offset.checked_add(bytes).is_some_and(|end| end <= size)
+}
 
 /// Why a GPU operation failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +143,10 @@ pub enum Error {
     InvalidKernel,
     /// A copy does not fit the buffer.
     OutOfBounds,
+    /// A range is not a multiple of 4 bytes, or does not start at one.
+    Unaligned,
+    /// The host reads and writes only host memory.
+    NotHostMemory,
 }
 
 impl fmt::Display for Error {
@@ -51,6 +163,8 @@ impl fmt::Display for Error {
             Self::NoMemoryType => f.write_str("no memory type satisfies the allocation"),
             Self::InvalidKernel => f.write_str("malformed kernel"),
             Self::OutOfBounds => f.write_str("copy does not fit the buffer"),
+            Self::Unaligned => f.write_str("range not aligned to 4 bytes"),
+            Self::NotHostMemory => f.write_str("not host memory"),
         }
     }
 }

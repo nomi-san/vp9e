@@ -5,8 +5,10 @@
 #
 #   bash scripts/build-kernels.sh
 #
-# Needs the pinned Slang (fetched on first use by scripts/fetch-slang.sh), spirv-val from the
-# Vulkan SDK, and CUDA_PATH naming a CUDA toolkit: Slang produces PTX through its NVRTC.
+# Needs the pinned Slang and NVRTC, fetched on first use by scripts/fetch-slang.sh and
+# scripts/fetch-nvrtc.sh, and spirv-val from the Vulkan SDK. PTX targets sm_50 with CUDA 12.0's
+# NVRTC, whose PTX ISA 8.0 sets the CUDA backend's driver floor (the R525 line); an installed CUDA
+# toolkit, whatever its version, is not used.
 #
 # **One entry point per file, named after the file**: kernels/smoke.slang defines `smoke`, and
 # both outputs keep that name. Shared code goes in modules under kernels/lib/, which kernels import
@@ -19,7 +21,7 @@ src="$root/crates/vp9e-kernels/kernels"
 out="$root/crates/vp9e-kernels/compiled"
 
 slangc="$(bash "$root/scripts/fetch-slang.sh" | tail -n 1)"
-[ -n "${CUDA_PATH:-}" ] || { echo "build-kernels: CUDA_PATH is not set" >&2; exit 1; }
+nvrtc="$(bash "$root/scripts/fetch-nvrtc.sh" | tail -n 1)"
 if [ -n "${VULKAN_SDK:-}" ]; then
     spirv_val="$(cygpath -u "$VULKAN_SDK")/Bin/spirv-val"
 else
@@ -36,7 +38,7 @@ for kernel in "$src"/*.slang; do
         -o "$out/$name.spv"
     "$spirv_val" --target-env vulkan1.3 "$out/$name.spv"
     "$slangc" "$kernel" -I "$src/lib" -entry "$name" -stage compute -O2 \
-        -target ptx \
+        -target ptx -capability cuda_sm_5_0 -nvrtc-path "$nvrtc" \
         -o "$out/$name.ptx"
     echo "built $name"
 done

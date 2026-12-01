@@ -18,8 +18,9 @@ pub struct Kernel {
     pub spirv: &'static [u8],
     /// PTX for CUDA, NUL-terminated as `cuModuleLoadData` reads it.
     pub ptx: &'static [u8],
-    /// The workgroup width the kernel declares with `[numthreads]`.
-    pub group_size: u32,
+    /// The workgroup shape the kernel declares with `[numthreads]`. CUDA launches take it as the
+    /// block shape, which must match for thread indices to agree with Vulkan's.
+    pub group: [u32; 3],
 }
 
 /// A kernel's parameter struct, passed to the GPU as raw bytes.
@@ -38,7 +39,7 @@ pub fn param_bytes<P: KernelParams>(params: &P) -> &[u8] {
 }
 
 macro_rules! kernel {
-    ($name:literal, group_size = $group:literal) => {
+    ($name:literal, group = $group:expr) => {
         Kernel {
             name: match CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()) {
                 Ok(name) => name,
@@ -46,7 +47,7 @@ macro_rules! kernel {
             },
             spirv: include_bytes!(concat!("../compiled/", $name, ".spv")),
             ptx: concat!(include_str!(concat!("../compiled/", $name, ".ptx")), "\0").as_bytes(),
-            group_size: $group,
+            group: $group,
         }
     };
 }
@@ -55,7 +56,7 @@ macro_rules! kernel {
 pub mod smoke {
     use super::{CStr, Kernel, KernelParams};
 
-    pub const KERNEL: Kernel = kernel!("smoke", group_size = 64);
+    pub const KERNEL: Kernel = kernel!("smoke", group = [64, 1, 1]);
 
     /// `SmokeParams`.
     #[repr(C)]
@@ -70,4 +71,27 @@ pub mod smoke {
     // SAFETY: repr(C), 8 + 4 + 4 bytes with no padding, the order of the Slang struct.
     unsafe impl KernelParams for Params {}
     const _: () = assert!(size_of::<Params>() == 16);
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every committed PTX module keeps the CUDA backend's driver floor: PTX ISA 8.0 (CUDA 12.0's
+    /// NVRTC, run by the R525 driver line and later) for sm_50. A kernel rebuilt with another
+    /// NVRTC would quietly raise it.
+    #[test]
+    fn ptx_keeps_the_driver_floor() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("compiled");
+        let mut modules = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "ptx") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let has = |line: &str| text.lines().any(|l| l.trim() == line);
+                assert!(has(".version 8.0"), "{}: not PTX ISA 8.0", path.display());
+                assert!(has(".target sm_50"), "{}: not sm_50", path.display());
+                modules += 1;
+            }
+        }
+        assert!(modules > 0);
+    }
 }

@@ -221,7 +221,7 @@ impl<'i> VulkanDevice<'i> {
             module: vk::ShaderModule::null(),
             layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
-            group_size: kernel.group_size,
+            group: kernel.group,
         };
         let module = vk::ShaderModuleCreateInfo::default().code(&words);
         // SAFETY: the code is whole SPIR-V words.
@@ -406,22 +406,22 @@ pub struct VulkanKernel<'d> {
     module: vk::ShaderModule,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
-    group_size: u32,
+    group: [u32; 3],
 }
 
 impl fmt::Debug for VulkanKernel<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanKernel")
             .field("pipeline", &self.pipeline)
-            .field("group_size", &self.group_size)
+            .field("group", &self.group)
             .finish_non_exhaustive()
     }
 }
 
 impl VulkanKernel<'_> {
-    /// The workgroup width the kernel declares.
-    pub fn group_size(&self) -> u32 {
-        self.group_size
+    /// The workgroup shape the kernel declares.
+    pub fn group(&self) -> [u32; 3] {
+        self.group
     }
 }
 

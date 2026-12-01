@@ -2,6 +2,25 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M2.1: the GPU trait, the CUDA runtime on it, and the driver floor
+
+- `vp9e-gpu`: the `Gpu` trait the encoder is written against. It covers device and pinned host
+  buffers, kernels, and batches of copies, fills, dispatches and timestamps. Submitting a batch
+  gives a pending result to wait on or poll, with its timestamps once done. Work runs in the order
+  recorded.
+- The CUDA runtime implements it. All work runs on one stream at the highest priority the context
+  allows, and the host thread sleeps rather than spins while it waits. Every object holds the
+  context and makes it current only around its own driver calls, so a device can be used from any
+  thread, beside a host application's own CUDA work. Host buffers are mapped, so kernels can read
+  and write them in place.
+- The CUDA backend's driver floor is now the R525 line (CUDA 12.0), on Maxwell GPUs and later.
+  `scripts/fetch-nvrtc.sh` fetches CUDA 12.0's NVRTC, pinned by version and SHA-256, and
+  `scripts/build-kernels.sh` builds PTX with it for sm_50, so a CUDA toolkit is no longer needed.
+  A test fails if a committed PTX module is anything but PTX ISA 8.0 for sm_50.
+- `vp9e-sys`: seven driver entry points that nv-codec-headers 11.0 lacks (priority streams, pinned
+  host memory, event timing, 32-bit fills), declared by hand from CUDA 12.0's `cuda.h`.
+- Kernels declare their whole workgroup shape, which CUDA launches need.
+
 ## 2026-12-01 - M1.6: the decoder oracles
 
 - `vp9e-cli oracle` codes 50 test streams with the CPU reference encoder: ten sizes from 1x1 to

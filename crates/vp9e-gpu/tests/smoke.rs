@@ -1,14 +1,17 @@
-//! The M0 gate: the smoke kernel, compiled once from Slang, gives the CPU reference's output on
-//! CUDA and on every Vulkan device, so both runtimes agree bit for bit.
+//! The smoke kernel on every runtime and device, against its CPU reference: the outputs must
+//! agree bit for bit, which checks the compiled SPIR-V and PTX, parameter passing, and each
+//! runtime's buffers, copies, fills, dispatch, completion and timestamps.
 
 #![cfg(windows)]
 
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
+use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::smoke;
 
 /// Not a multiple of the group size, so the kernel's bounds check runs.
 const COUNT: u32 = 4099;
+const BYTES: usize = COUNT as usize * 4;
 const SEED: u32 = 0x9e37_79b9;
 
 fn input() -> Vec<u32> {
@@ -50,34 +53,109 @@ fn from_bytes(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-fn groups() -> u32 {
-    COUNT.div_ceil(smoke::KERNEL.group_size)
+fn groups() -> [u32; 3] {
+    [COUNT.div_ceil(smoke::KERNEL.group[0]), 1, 1]
+}
+
+fn params(data: u64) -> smoke::Params {
+    smoke::Params {
+        data,
+        count: COUNT,
+        seed: SEED,
+    }
+}
+
+/// Uploads the input through host memory, hashes it in device memory and reads it back, with
+/// timestamps around the work.
+fn round_trip<G: Gpu>(gpu: &G) -> Vec<u32> {
+    let host = gpu.alloc(BYTES, Memory::Host).unwrap();
+    let device = gpu.alloc(BYTES, Memory::Device).unwrap();
+    assert_eq!(
+        (host.memory(), device.memory()),
+        (Memory::Host, Memory::Device)
+    );
+    host.write(0, &to_bytes(&input())).unwrap();
+    let kernel = gpu.load(&smoke::KERNEL).unwrap();
+
+    let mut batch = gpu.batch().unwrap();
+    gpu.timestamp(&mut batch).unwrap();
+    gpu.copy(&mut batch, &host, 0, &device, 0, BYTES).unwrap();
+    gpu.dispatch(&mut batch, &kernel, groups(), &params(device.address()))
+        .unwrap();
+    gpu.copy(&mut batch, &device, 0, &host, 0, BYTES).unwrap();
+    gpu.timestamp(&mut batch).unwrap();
+    let pending = gpu.submit(batch).unwrap();
+    gpu.wait(&pending).unwrap();
+    assert!(gpu.done(&pending).unwrap());
+
+    let times = gpu.timestamps(&pending).unwrap();
+    assert_eq!(times.len(), 2);
+    assert_eq!(times[0], 0);
+    assert!((1..1_000_000_000).contains(&times[1]), "{times:?}");
+    let mut out = vec![0; BYTES];
+    host.read(0, &mut out).unwrap();
+    from_bytes(&out)
+}
+
+/// A kernel works on host memory in place, a fill sets device memory, and misuse is refused.
+fn host_memory_fills_and_errors<G: Gpu>(gpu: &G) {
+    let host = gpu.alloc(BYTES, Memory::Host).unwrap();
+    host.write(0, &to_bytes(&input())).unwrap();
+    let kernel = gpu.load(&smoke::KERNEL).unwrap();
+    let mut batch = gpu.batch().unwrap();
+    gpu.dispatch(&mut batch, &kernel, groups(), &params(host.address()))
+        .unwrap();
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+    let mut out = vec![0; BYTES];
+    host.read(0, &mut out).unwrap();
+    assert_eq!(
+        from_bytes(&out),
+        reference(&input()),
+        "kernel on host memory"
+    );
+
+    let device = gpu.alloc(BYTES, Memory::Device).unwrap();
+    let mut batch = gpu.batch().unwrap();
+    gpu.fill(&mut batch, &device, 0, BYTES, 0xdead_beef)
+        .unwrap();
+    gpu.fill(&mut batch, &device, 8, 4, 7).unwrap();
+    gpu.copy(&mut batch, &device, 0, &host, 0, BYTES).unwrap();
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+    host.read(0, &mut out).unwrap();
+    let words = from_bytes(&out);
+    assert_eq!(words[..3], [0xdead_beef, 0xdead_beef, 7]);
+    assert!(words[3..].iter().all(|&w| w == 0xdead_beef));
+
+    let mut batch = gpu.batch().unwrap();
+    assert_eq!(
+        gpu.copy(&mut batch, &host, 4, &device, 0, BYTES),
+        Err(Error::OutOfBounds)
+    );
+    assert_eq!(
+        gpu.fill(&mut batch, &device, 2, 4, 0),
+        Err(Error::Unaligned)
+    );
+    assert_eq!(device.write(0, &[0]), Err(Error::NotHostMemory));
+    assert_eq!(host.read(BYTES - 1, &mut [0, 0]), Err(Error::OutOfBounds));
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
 }
 
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_matches_the_reference() {
-    let input = input();
-    let device = CudaDevice::open(0).unwrap();
-    let buffer = device.alloc(input.len() * 4).unwrap();
-    buffer.upload(&to_bytes(&input)).unwrap();
-    let kernel = device.load(&smoke::KERNEL).unwrap();
-    let params = smoke::Params {
-        data: buffer.address(),
-        count: COUNT,
-        seed: SEED,
-    };
-    device.dispatch(&kernel, groups(), &params).unwrap();
-    device.synchronize().unwrap();
-    let mut output = vec![0u8; input.len() * 4];
-    buffer.download(&mut output).unwrap();
+    let gpu = CudaDevice::open(0).unwrap();
     assert_eq!(
-        from_bytes(&output),
-        reference(&input),
+        round_trip(&gpu),
+        reference(&input()),
         "CUDA on {}",
-        device.name()
+        gpu.name()
     );
-    eprintln!("cuda: {} matches", device.name());
+    host_memory_fills_and_errors(&gpu);
+    // The device is usable from any thread: each call makes its context current around itself.
+    std::thread::scope(|s| {
+        s.spawn(|| assert_eq!(round_trip(&gpu), reference(&input())));
+    });
+    eprintln!("cuda: {} matches", gpu.name());
 }
 
 #[test]
@@ -90,16 +168,13 @@ fn every_vulkan_device_matches_the_reference() {
     assert!(!physical.is_empty());
     for device in physical {
         let device = instance.open(device).unwrap();
-        let buffer = device.alloc_host_visible(input.len() as u64 * 4).unwrap();
+        let buffer = device.alloc_host_visible(BYTES as u64).unwrap();
         buffer.upload(&to_bytes(&input)).unwrap();
         let kernel = device.load::<smoke::Params>(&smoke::KERNEL).unwrap();
-        let params = smoke::Params {
-            data: buffer.address(),
-            count: COUNT,
-            seed: SEED,
-        };
-        device.dispatch(&kernel, groups(), &params).unwrap();
-        let mut output = vec![0u8; input.len() * 4];
+        device
+            .dispatch(&kernel, groups()[0], &params(buffer.address()))
+            .unwrap();
+        let mut output = vec![0u8; BYTES];
         buffer.download(&mut output).unwrap();
         assert_eq!(from_bytes(&output), expected, "Vulkan on {}", device.name());
         eprintln!("vulkan: {} matches", device.name());
