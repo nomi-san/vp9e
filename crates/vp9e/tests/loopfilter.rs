@@ -1,0 +1,149 @@
+//! The GPU's loop filter against vp9e-ref's: on random pictures and random grids of blocks of
+//! every shape, intra and inter, skipped or not, in every transform mode, with random levels,
+//! sharpness and adjustments, both must filter every sample alike, on every runtime.
+
+#![cfg(windows)]
+
+use vp9e::frame::{FrameOutput, cell_words};
+use vp9e::loopfilter::{FilterParams, FrameFilter};
+use vp9e_core::header::LoopFilter;
+use vp9e_core::modes::BlockInfo;
+use vp9e_gpu::cuda::CudaDevice;
+use vp9e_gpu::vulkan::VulkanInstance;
+use vp9e_gpu::{Gpu, GpuBuffer, Memory};
+use vp9e_ref::encoder::{Layout, Picture, blocks_in_order};
+use vp9e_ref::loopfilter::{Deltas, levels, loop_filter};
+use vp9e_ref::streams::{Rng, TX_MODES, random_inter_grid, random_loop_filter, synthetic_picture};
+
+/// Small and odd sizes, with right and bottom edges inside superblocks and across chroma's last
+/// column and row, and wide frames of many superblocks.
+const SIZES: [(usize, usize); 11] = [
+    (8, 8),
+    (17, 9),
+    (64, 64),
+    (65, 33),
+    (130, 70),
+    (352, 288),
+    (520, 72),
+    (1100, 40),
+    (136, 264),
+    (520, 264),
+    (1100, 200),
+];
+
+/// `picture` filtered on the GPU, by `grid`'s blocks.
+fn filter_on_gpu<G: Gpu>(
+    gpu: &G,
+    filter: &FrameFilter<G::Kernel>,
+    picture: &Picture,
+    grid: &[BlockInfo],
+    params: &FilterParams,
+) -> Picture {
+    let out = FrameOutput::new(gpu, picture.width, picture.height).unwrap();
+    let mut batch = gpu.batch().unwrap();
+    let mut keep = Vec::new();
+    let cells: Vec<u8> = grid
+        .iter()
+        .flat_map(|b| cell_words(b)[0].to_le_bytes())
+        .collect();
+    for (data, dst) in picture
+        .planes
+        .iter()
+        .map(Vec::as_slice)
+        .zip(&out.recon.planes)
+        .chain([(cells.as_slice(), &out.grid)])
+    {
+        let host = gpu.alloc(data.len(), Memory::Host).unwrap();
+        host.write(0, data).unwrap();
+        gpu.copy(&mut batch, &host, 0, dst, 0, data.len()).unwrap();
+        keep.push(host);
+    }
+    filter.record(gpu, &mut batch, &out, params).unwrap();
+    let back: Vec<_> = out
+        .recon
+        .planes
+        .iter()
+        .map(|plane| {
+            let host = gpu.alloc(plane.size(), Memory::Host).unwrap();
+            gpu.copy(&mut batch, plane, 0, &host, 0, plane.size())
+                .unwrap();
+            host
+        })
+        .collect();
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+    let mut filtered = Picture::new(picture.width, picture.height, 0);
+    for (plane, host) in filtered.planes.iter_mut().zip(&back) {
+        host.read(0, plane).unwrap();
+    }
+    filtered
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_filters_as_the_reference() {
+    filters_as_the_reference(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_filters_as_the_reference() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        filters_as_the_reference(&instance.open(device).unwrap());
+    }
+}
+
+fn filters_as_the_reference<G: Gpu>(gpu: &G) {
+    let filter = FrameFilter::new(gpu).unwrap();
+    let mut rng = Rng::new(0x6c6f_6f70);
+    for (width, height) in SIZES {
+        for tx_mode in TX_MODES {
+            let layout = Layout::new(width, height, 0, tx_mode);
+            let picture = synthetic_picture(width, height, &mut rng);
+            let mut grid = random_inter_grid(&layout, &mut rng);
+            // A third of the blocks skipped, every cell of a block alike.
+            for at in blocks_in_order(&grid, &layout) {
+                let first = at.mi_row * layout.mi_cols + at.mi_col;
+                let mut block = grid[first];
+                block.skip = rng.below(3) == 0;
+                let (w, h) = block.size.mi_dimensions();
+                for r in at.mi_row..(at.mi_row + h as usize).min(layout.mi_rows) {
+                    for c in at.mi_col..(at.mi_col + w as usize).min(layout.mi_cols) {
+                        grid[r * layout.mi_cols + c] = block;
+                    }
+                }
+            }
+            // Every sharpness, each with a random level and adjustments.
+            for sharpness in 0..8 {
+                let lf = LoopFilter {
+                    sharpness,
+                    ..random_loop_filter(&mut rng, 100)
+                };
+                let mut deltas = Deltas::DEFAULT;
+                deltas.update(&lf);
+                let levels = levels(&lf, &deltas, None);
+                let mut expected = picture.clone();
+                loop_filter(&mut expected, &grid, &layout, &levels, lf.sharpness);
+                let params = FilterParams {
+                    levels,
+                    sharpness,
+                    tx_mode,
+                };
+                let got = filter_on_gpu(gpu, &filter, &picture, &grid, &params);
+                for p in 0..3 {
+                    let stride = got.strides[p];
+                    let first = got.planes[p]
+                        .iter()
+                        .zip(&expected.planes[p])
+                        .position(|(a, b)| a != b);
+                    assert!(
+                        first.is_none(),
+                        "{width}x{height} {tx_mode:?} {lf:?} on {}: plane {p} differs first at {:?}",
+                        gpu.name(),
+                        first.map(|i| (i % stride, i / stride)),
+                    );
+                }
+            }
+        }
+    }
+}

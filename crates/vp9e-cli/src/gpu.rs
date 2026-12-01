@@ -1,6 +1,7 @@
 //! Frames coded on the GPU, on CUDA or Vulkan, each checkable against the CPU reference encoder
-//! given the same decisions: the same motion vectors, skip flags, levels and reconstruction, and
-//! the same bytes. Each P frame predicts from the frame before it, which stays on the GPU.
+//! given the same decisions: the same motion vectors, skip flags, levels and loop filtered
+//! reconstruction, and the same bytes. Each P frame predicts from the frame before it, which stays
+//! on the GPU.
 //!
 //! - Test streams: the key frame on decisions of the GPU's own, the P frames on random decisions
 //!   of the host's; the last P frame, which repeats its reference, is the CPU's.
@@ -11,6 +12,7 @@ use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
 use vp9e::frame::{FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
 use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
+use vp9e::loopfilter::{FilterParams, FrameFilter};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
@@ -25,10 +27,10 @@ use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, encode_inter_frame, encode_key_frame};
-use vp9e_ref::loopfilter::Deltas;
+use vp9e_ref::loopfilter::{Deltas, levels, loop_filter};
 use vp9e_ref::streams::{
     Rng, StreamConfig, TestStream, copy_frame, inter_header, key_header, last_only,
-    random_gpu_inter_grid, random_inter_params, synthetic_picture,
+    random_gpu_inter_grid, random_inter_params, random_loop_filter, synthetic_picture,
 };
 
 /// What the GPU made of a frame, read back.
@@ -96,6 +98,7 @@ struct Coders<G: Gpu> {
     intra: IntraCoder<G::Kernel>,
     inter: InterCoder<G::Kernel, G::Buffer>,
     motion: MotionSearch<G::Kernel, G::Buffer>,
+    filter: FrameFilter<G::Kernel>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
 }
 
@@ -107,6 +110,23 @@ enum Kind<'a, B> {
 
 fn gpu_error(e: Error) -> String {
     format!("GPU: {e:?}")
+}
+
+/// How `header`'s frame is loop filtered, with `deltas` the adjustments in force before it, which
+/// it updates. The GPU's frames have no segments.
+fn filter_params(header: &FrameHeader, deltas: &mut Deltas, tx_mode: TxMode) -> FilterParams {
+    let lf = &header.loop_filter;
+    deltas.update(lf);
+    FilterParams {
+        levels: levels(lf, deltas, None),
+        sharpness: lf.sharpness,
+        tx_mode,
+    }
+}
+
+/// `recon`, a frame of `grid`'s blocks, loop filtered on the CPU as `filter` says.
+fn cpu_filter(recon: &mut Picture, grid: &[BlockInfo], layout: &Layout, filter: &FilterParams) {
+    loop_filter(recon, grid, layout, &filter.levels, filter.sharpness);
 }
 
 /// The bytes the CPU writer makes of a coded frame.
@@ -142,6 +162,7 @@ impl<G: Gpu> Coders<G> {
             intra: IntraCoder::new(&gpu).map_err(gpu_error)?,
             inter: InterCoder::new(&gpu).map_err(gpu_error)?,
             motion: MotionSearch::new(&gpu).map_err(gpu_error)?,
+            filter: FrameFilter::new(&gpu).map_err(gpu_error)?,
             entropy: EntropyCoder::new(&gpu).map_err(gpu_error)?,
             gpu,
         })
@@ -162,16 +183,22 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         ];
 
         let source = synthetic_picture(width, height, &mut rng);
-        let header = key_header(width, height, config.tiles, config.base_q_idx);
+        let mut header = key_header(width, height, config.tiles, config.base_q_idx);
+        header.loop_filter = random_loop_filter(&mut rng, config.base_q_idx);
+        // A key frame resets the loop filter's adjustments.
+        let mut deltas = Deltas::DEFAULT;
+        let filter = filter_params(&header, &mut deltas, tx_mode);
         let quantization = header.quantization;
         let params = IntraFrameParams {
             policy: IntraPolicy { block, tx_mode },
             tiles: config.tiles,
             quantization,
         };
-        let coded = self.code(&source, &header, tx_mode, &Kind::Key(params), &outputs[0])?;
+        let kind = Kind::Key(params);
+        let coded = self.code(&source, &header, tx_mode, &kind, &filter, &outputs[0])?;
         let mut grid = coded.grid.clone();
-        let cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
+        let mut cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
+        cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
         if grid != coded.grid || cpu.levels != coded.levels || cpu.recon != coded.recon {
             return Err("the GPU's key frame differs from the CPU reference encoder's".into());
         }
@@ -186,9 +213,6 @@ impl<G: Gpu> GpuCoders for Coders<G> {
 
         for i in 0..config.inter_frames {
             if i + 1 == config.inter_frames {
-                // The GPU's frames leave the loop filter off, so the adjustments are a key
-                // frame's.
-                let mut deltas = Deltas::DEFAULT;
                 let (frame, _, picture) =
                     copy_frame(config, &mut rng, &prev.grid, &prev.recon, &mut deltas)
                         .map_err(|e| format!("{e:?}"))?;
@@ -205,7 +229,9 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             };
             let decisions = random_gpu_inter_grid(&layout, &mut rng);
             let inter = random_inter_params(&mut rng);
-            let header = inter_header(width, height, config.tiles, config.base_q_idx, inter);
+            let mut header = inter_header(width, height, config.tiles, config.base_q_idx, inter);
+            header.loop_filter = random_loop_filter(&mut rng, config.base_q_idx);
+            let filter = filter_params(&header, &mut deltas, tx_mode);
             let (last, out) = (&outputs[i % 2], &outputs[(i + 1) % 2]);
             let params = InterFrameParams {
                 decisions: &decisions,
@@ -218,9 +244,10 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
             };
-            let coded = self.code(&source, &header, tx_mode, &Kind::Inter(params), out)?;
+            let kind = Kind::Inter(params);
+            let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;
             let mut grid = decisions;
-            let cpu = encode_inter_frame(
+            let mut cpu = encode_inter_frame(
                 &source,
                 &mut grid,
                 &layout,
@@ -229,6 +256,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 &prev.recon,
                 Some(&prev.grid),
             );
+            cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
             if grid != coded.grid || cpu.levels != coded.levels || cpu.recon != coded.recon {
                 return Err(
                     "the GPU's inter frame differs from the CPU reference encoder's".into(),
@@ -290,6 +318,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
         ];
         let motion = MotionOutput::new(&self.gpu, width, height).map_err(gpu_error)?;
+        // The loop filter's adjustments: the key frame, first, starts from the defaults.
+        let mut deltas = Deltas::DEFAULT;
         let mut frames = Vec::new();
         let mut prev: Option<Coded> = None;
         for (n, source) in sources.enumerate() {
@@ -300,6 +330,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             let coded = match &prev {
                 None => {
                     let header = key_header(width, height, tiles, base_q_idx);
+                    let filter = filter_params(&header, &mut deltas, tx_mode);
                     let params = IntraFrameParams {
                         policy: IntraPolicy {
                             block: BlockSize::B16x16,
@@ -308,11 +339,13 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                         tiles,
                         quantization,
                     };
+                    let kind = Kind::Key(params);
                     let coded =
-                        self.code(&source, &header, tx_mode, &Kind::Key(params), &outputs[0])?;
+                        self.code(&source, &header, tx_mode, &kind, &filter, &outputs[0])?;
                     if check {
                         let mut grid = coded.grid.clone();
-                        let cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
+                        let mut cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
+                        cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
                         if grid != coded.grid
                             || cpu.levels != coded.levels
                             || cpu.recon != coded.recon
@@ -325,6 +358,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 }
                 Some(prev) => {
                     let header = inter_header(width, height, tiles, base_q_idx, inter);
+                    let filter = filter_params(&header, &mut deltas, tx_mode);
                     let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
                     let params = InterFrameParams {
                         decisions: &blocks,
@@ -337,11 +371,12 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                         filter: inter.interp_filter,
                         allow_high_precision_mv: inter.allow_high_precision_mv,
                     };
-                    let coded = self.code(&source, &header, tx_mode, &Kind::Inter(params), out)?;
+                    let kind = Kind::Inter(params);
+                    let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;
                     if check {
                         // The GPU's decisions, which the CPU must code to the same frame.
                         let mut grid = coded.grid.clone();
-                        let cpu = encode_inter_frame(
+                        let mut cpu = encode_inter_frame(
                             &source,
                             &mut grid,
                             &layout,
@@ -350,6 +385,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                             &prev.recon,
                             Some(&prev.grid),
                         );
+                        cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
                         if grid != coded.grid
                             || cpu.levels != coded.levels
                             || cpu.recon != coded.recon
@@ -369,13 +405,15 @@ impl<G: Gpu> GpuCoders for Coders<G> {
 }
 
 impl<G: Gpu> Coders<G> {
-    /// Uploads `source`, codes it into `out`, and reads everything back.
+    /// Uploads `source`, codes it into `out`, loop filters it as `filter` says, and reads
+    /// everything back.
     fn code(
         &self,
         source: &Picture,
         header: &FrameHeader,
         tx_mode: TxMode,
         kind: &Kind<'_, G::Buffer>,
+        filter: &FilterParams,
         out: &FrameOutput<G::Buffer>,
     ) -> Result<Coded, String> {
         let gpu = &self.gpu;
@@ -417,6 +455,9 @@ impl<G: Gpu> Coders<G> {
                 params.prev
             }
         };
+        self.filter
+            .record(gpu, &mut batch, out, filter)
+            .map_err(gpu_error)?;
         let entropy = EntropyFrame {
             header,
             tx_mode,

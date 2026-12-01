@@ -399,6 +399,66 @@ pub mod inter_sb {
     const _: () = assert!(size_of::<ModeCosts>() == 293 * 4);
 }
 
+/// `kernels/loop_filter.slang`: the loop filter of a coded frame, in place, one workgroup per
+/// superblock and a dispatch per diagonal of 2 row + column.
+pub mod loop_filter {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("loop_filter", group = [64, 1, 1]);
+
+    /// `FilterParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`Frame`].
+        pub frame: u64,
+        /// Twice the superblock row plus the column, of every superblock this dispatch filters.
+        pub diagonal: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), an 8-byte address then two 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 16);
+
+    /// `FilterFrame`, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Frame {
+        pub recon_y: u64,
+        pub recon_u: u64,
+        pub recon_v: u64,
+        pub grid: u64,
+        /// Device address of the frame's [`Levels`].
+        pub levels: u64,
+        /// Samples per luma row, a multiple of 64.
+        pub stride_y: u32,
+        pub mi_rows: u32,
+        pub mi_cols: u32,
+        pub sb_cols: u32,
+        /// ONLY_4X4 0 to ALLOW_32X32 3.
+        pub tx_mode: u32,
+        pub sharpness: u32,
+    }
+
+    // SAFETY: repr(C), five 8-byte addresses then six 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Frame {}
+    const _: () = assert!(size_of::<Frame>() == 64);
+
+    /// `FilterLevels`: the filter level by segment, reference and mode type.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Levels {
+        pub lvl: [[[u32; 2]; 4]; 8],
+    }
+
+    // SAFETY: repr(C), an array of 32-bit words, no padding.
+    unsafe impl KernelParams for Levels {}
+    const _: () = assert!(size_of::<Levels>() == 256);
+}
+
 /// `kernels/downsample.slang`: a plane at half size, each sample the rounded mean of a 2x2 square.
 /// One thread per output word.
 pub mod downsample {

@@ -2,6 +2,36 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M4.4, step 2: the loop filter on the GPU
+
+- A new kernel, `loop_filter`, filters a coded frame's reconstruction in place, as `vp9e-ref`'s
+  filter does.
+  - Superblocks go on diagonals of twice the row plus the column, one workgroup each. A
+    superblock's filters reach 8 samples into its left and upper neighbours. The corner of the
+    upper neighbour that it filters is also filtered by the upper-right superblock. So each
+    superblock follows its left and upper-right neighbours, as raster order requires.
+  - Per plane, a superblock and the 8 rows and columns beyond its upper and left edges are
+    staged in shared memory. Each thread filters one row across the vertical edges, then one
+    column across the horizontal edges, in the specification's order.
+- `vp9e::loopfilter::FrameFilter` records it after a frame's coding. The level table, by segment,
+  reference and mode type, comes from the host. `vp9e-cli oracle --gpu` gives its GPU frames
+  random levels, sharpness and adjustments, and each frame predicts from the filtered one before
+  it.
+- Slang 2026.23 fails an internal assertion when a kernel reads an array member of a parameter
+  struct that also holds pointers. The level table has a struct of its own, behind a pointer.
+- Checked:
+  - On random pictures and grids of every block shape, intra and inter, skipped or not, in every
+    transform mode, the kernel filters every sample as `vp9e-ref` does, on CUDA and on Vulkan on
+    all three GPUs.
+  - The GPU oracle's 44 filtered streams pass rusty_vp9, FFmpeg's decoder and libvpx, and come
+    out byte-identical from every runtime.
+  - The hardware decoders return every picture they decode as the encoder filtered it. Their
+    refusals are the known ones: NVIDIA's decoders take nothing below 128x128, and AMD's D3D11VA
+    refused a 1080p q 1 frame larger than the raw picture.
+  - 29 deliberate errors in the kernel, from the schedule to the wide filter's last tap, each make
+    the GPU test fail. One survived a first round, sharpness 4 filtering as 5 does: the test now
+    filters every frame at every sharpness.
+
 ## 2026-12-01 - M4.4, step 1: the loop filter on the CPU
 
 - `vp9e-ref` has the loop filter (`loopfilter`), written from the specification's process:

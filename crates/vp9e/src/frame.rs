@@ -4,7 +4,7 @@
 use vp9e_core::block::BlockSize;
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{inter_sb, intra_sb};
+use vp9e_kernels::{inter_sb, intra_sb, loop_filter};
 
 use crate::source::GpuPicture;
 
@@ -25,6 +25,9 @@ pub struct FrameOutput<B> {
     pub(crate) frame: B,
     /// Where the host writes the frame parameters, and any decisions, before they are copied.
     pub(crate) staging: B,
+    /// The loop filter's parameters, and where the host writes them first.
+    pub(crate) filter: B,
+    pub(crate) filter_staging: B,
 }
 
 impl<B: GpuBuffer> FrameOutput<B> {
@@ -43,6 +46,7 @@ impl<B: GpuBuffer> FrameOutput<B> {
         ];
         let cells = width.div_ceil(8) * height.div_ceil(8);
         let params = size_of::<intra_sb::Frame>().max(size_of::<inter_sb::Frame>());
+        let filter = size_of::<loop_filter::Frame>() + size_of::<loop_filter::Levels>();
         Ok(Self {
             recon,
             levels,
@@ -52,6 +56,8 @@ impl<B: GpuBuffer> FrameOutput<B> {
             frame: gpu.alloc(params, Memory::Device)?,
             // The parameters, then a cell and a vector per 8x8.
             staging: gpu.alloc(params + cells * 8, Memory::Host)?,
+            filter: gpu.alloc(filter, Memory::Device)?,
+            filter_staging: gpu.alloc(filter, Memory::Host)?,
         })
     }
 }

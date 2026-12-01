@@ -12,8 +12,8 @@ end to end (colour conversion, intra coding and entropy coding), and inter frame
 is given (inter prediction with every filter, residual and entropy coding), on CUDA and on Vulkan,
 across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as the
 CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to an
-eighth of a sample and decides each block's mode and skip itself. The loop filter runs on the CPU;
-the GPU's is next.
+eighth of a sample and decides each block's mode and skip itself, and runs the loop filter. Picking
+the filter's level from the quantizer is next.
 
 ## Requirements
 
