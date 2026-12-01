@@ -1,8 +1,5 @@
 //! The GPU runtimes: CUDA on NVIDIA and Vulkan everywhere, running the same kernels from
 //! `vp9e-kernels`, behind one trait, [`Gpu`], that the encoder is written against.
-//!
-//! The CUDA runtime implements the trait; the Vulkan runtime still offers only what the M0 smoke
-//! test needs, until it implements the trait too.
 
 #[cfg(windows)]
 pub mod cuda;

@@ -1,12 +1,23 @@
-//! The Vulkan runtime: one compute queue on one physical device.
+//! The Vulkan runtime: one compute queue on one physical device, at the highest global priority
+//! the driver permits (D10), and on NVIDIA at a raised occupancy priority within our own work.
+//!
+//! Every object holds the device. A batch records into a command buffer of its own, with a full
+//! memory barrier between consecutive operations, so each sees the complete results of the ones
+//! before it, as on the CUDA stream. Submitting signals the device's timeline semaphore, which
+//! waiting and polling read.
+//!
+//! Vulkan forbids destroying what in-flight work uses, so dropping a buffer, a kernel or a
+//! pending result first waits for the work submitted so far.
 
+use core::ffi::{c_char, c_void};
 use core::fmt;
 use std::io::Cursor;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ash::vk;
 use vp9e_kernels::{Kernel, KernelParams, param_bytes};
 
-use crate::Error;
+use crate::{Error, Gpu, GpuBuffer, Memory, fits};
 
 impl From<vk::Result> for Error {
     fn from(result: vk::Result) -> Self {
@@ -14,17 +25,61 @@ impl From<vk::Result> for Error {
     }
 }
 
-/// The Vulkan loader and an instance on it.
-pub struct VulkanInstance {
+/// The push-constant bytes every pipeline takes: the least every device offers, and more than
+/// any kernel's parameters need.
+const PUSH_CONSTANTS: u32 = 128;
+/// Timestamps one batch can record.
+const MAX_TIMESTAMPS: u32 = 64;
+
+/// `VK_NV_compute_occupancy_priority`, which ash does not declare yet.
+const OCCUPANCY_EXTENSION: &core::ffi::CStr = c"VK_NV_compute_occupancy_priority";
+const OCCUPANCY_PARAMETERS: vk::StructureType = vk::StructureType::from_raw(1_000_645_000);
+const OCCUPANCY_FEATURES: vk::StructureType = vk::StructureType::from_raw(1_000_645_001);
+/// `VK_COMPUTE_OCCUPANCY_PRIORITY_HIGH_NV`.
+const OCCUPANCY_HIGH: f32 = 0.75;
+
+#[repr(C)]
+struct OccupancyFeatures {
+    s_type: vk::StructureType,
+    p_next: *mut c_void,
+    compute_occupancy_priority: vk::Bool32,
+}
+
+#[repr(C)]
+struct OccupancyParameters {
+    s_type: vk::StructureType,
+    p_next: *const c_void,
+    occupancy_priority: f32,
+    occupancy_throttling: f32,
+}
+
+type SetOccupancyPriority =
+    unsafe extern "system" fn(vk::CommandBuffer, *const OccupancyParameters);
+
+/// The Vulkan loader and an instance on it, destroyed once no device needs it.
+struct Instance {
     // Keeps the loader library open for as long as the instance lives.
     _entry: ash::Entry,
     instance: ash::Instance,
 }
 
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // SAFETY: every device holds the instance, so all are gone by now.
+        unsafe { self.instance.destroy_instance(None) };
+    }
+}
+
+/// The Vulkan loader and an instance on it.
+#[derive(Clone)]
+pub struct VulkanInstance {
+    instance: Arc<Instance>,
+}
+
 impl fmt::Debug for VulkanInstance {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanInstance")
-            .field("handle", &self.instance.handle())
+            .field("handle", &self.instance.instance.handle())
             .finish()
     }
 }
@@ -42,52 +97,82 @@ impl VulkanInstance {
         // SAFETY: the create info and everything it points to outlive the call.
         let instance = unsafe { entry.create_instance(&info, None) }?;
         Ok(Self {
-            _entry: entry,
-            instance,
+            instance: Arc::new(Instance {
+                _entry: entry,
+                instance,
+            }),
         })
     }
 
     /// Every physical device the loader reports, in its order.
     pub fn physical_devices(&self) -> Result<Vec<vk::PhysicalDevice>, Error> {
         // SAFETY: the instance is live.
-        Ok(unsafe { self.instance.enumerate_physical_devices() }?)
+        Ok(unsafe { self.instance.instance.enumerate_physical_devices() }?)
     }
 
     /// Opens `physical` with one compute queue: a compute-only family where the device has one,
     /// which runs beside graphics work, and any compute family otherwise.
-    pub fn open(&self, physical: vk::PhysicalDevice) -> Result<VulkanDevice<'_>, Error> {
-        VulkanDevice::open(self, physical)
+    pub fn open(&self, physical: vk::PhysicalDevice) -> Result<VulkanDevice, Error> {
+        Device::open(&self.instance, physical).map(|device| VulkanDevice {
+            device: Arc::new(device),
+        })
     }
 }
 
-impl Drop for VulkanInstance {
-    fn drop(&mut self) {
-        // SAFETY: every device borrows the instance, so all are gone by now.
-        unsafe { self.instance.destroy_instance(None) };
-    }
-}
-
-/// A logical device with one compute queue.
-pub struct VulkanDevice<'i> {
-    // The device must not outlive the instance it was created on.
-    _instance: core::marker::PhantomData<&'i VulkanInstance>,
-    device: ash::Device,
+/// The queue, used by one thread at a time, and the timeline value of the last submission.
+#[derive(Debug)]
+struct Queue {
     queue: vk::Queue,
-    pool: vk::CommandPool,
+    submitted: u64,
+}
+
+/// A logical device with one compute queue, destroyed once nothing holds it.
+struct Device {
+    /// Destroyed after the device.
+    _instance: Arc<Instance>,
+    device: ash::Device,
+    family: u32,
+    queue: Mutex<Queue>,
+    /// Counts submissions: each signals the next value.
+    timeline: vk::Semaphore,
     memory: vk::PhysicalDeviceMemoryProperties,
+    /// Nanoseconds per timestamp tick, and the bits of a timestamp that count: none if the
+    /// queue has no timestamps.
+    tick_ns: f64,
+    timestamp_mask: u64,
+    occupancy: Option<SetOccupancyPriority>,
+    priority: vk::QueueGlobalPriorityKHR,
     name: String,
 }
 
-impl fmt::Debug for VulkanDevice<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanDevice")
-            .field("name", &self.name)
-            .finish_non_exhaustive()
+// SAFETY: the handles may be used from any thread; the queue, which may not be used by two at
+// once, is behind a mutex, and command pools belong to one batch each.
+unsafe impl Send for Device {}
+// SAFETY: as above.
+unsafe impl Sync for Device {}
+
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: every buffer, kernel, batch and pending result holds the device, so none is
+        // left, and no work is pending once the device is idle.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.device.destroy_semaphore(self.timeline, None);
+            self.device.destroy_device(None);
+        }
     }
 }
 
-impl<'i> VulkanDevice<'i> {
-    fn open(instance: &'i VulkanInstance, physical: vk::PhysicalDevice) -> Result<Self, Error> {
+/// Global priorities from highest to lowest, as `VK_KHR_global_priority` numbers them.
+const PRIORITIES: [vk::QueueGlobalPriorityKHR; 4] = [
+    vk::QueueGlobalPriorityKHR::REALTIME,
+    vk::QueueGlobalPriorityKHR::HIGH,
+    vk::QueueGlobalPriorityKHR::MEDIUM,
+    vk::QueueGlobalPriorityKHR::LOW,
+];
+
+impl Device {
+    fn open(instance: &Arc<Instance>, physical: vk::PhysicalDevice) -> Result<Self, Error> {
         let vk = &instance.instance;
         // SAFETY: `physical` came from this instance.
         let properties = unsafe { vk.get_physical_device_properties(physical) };
@@ -98,318 +183,380 @@ impl<'i> VulkanDevice<'i> {
         if properties.api_version < vk::API_VERSION_1_3 {
             return Err(Error::NoDevice);
         }
-
         // SAFETY: as above.
-        let families = unsafe { vk.get_physical_device_queue_family_properties(physical) };
-        let compute_only = |f: &vk::QueueFamilyProperties| {
-            f.queue_flags.contains(vk::QueueFlags::COMPUTE)
-                && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS)
+        let extensions = unsafe { vk.enumerate_device_extension_properties(physical) }?;
+        let has = |wanted: &core::ffi::CStr| {
+            extensions
+                .iter()
+                .any(|e| e.extension_name_as_c_str() == Ok(wanted))
         };
-        let compute =
-            |f: &vk::QueueFamilyProperties| f.queue_flags.contains(vk::QueueFlags::COMPUTE);
-        let family = families
+        let global_priority = [
+            ash::khr::global_priority::NAME,
+            ash::ext::global_priority::NAME,
+        ]
+        .into_iter()
+        .find(|&name| has(name));
+
+        // The queue family, and the global priorities it lists.
+        // SAFETY: as above.
+        let count = unsafe { vk.get_physical_device_queue_family_properties2_len(physical) };
+        let mut listed = vec![vk::QueueFamilyGlobalPriorityPropertiesKHR::default(); count];
+        let mut families: Vec<_> = listed
+            .iter_mut()
+            .map(|p| {
+                let family = vk::QueueFamilyProperties2::default();
+                if global_priority.is_some() {
+                    family.push_next(p)
+                } else {
+                    family
+                }
+            })
+            .collect();
+        // SAFETY: as above; the slice has the length the driver reported.
+        unsafe { vk.get_physical_device_queue_family_properties2(physical, &mut families) };
+        let flags: Vec<_> = families
+            .iter()
+            .map(|f| {
+                (
+                    f.queue_family_properties.queue_flags,
+                    f.queue_family_properties.timestamp_valid_bits,
+                )
+            })
+            .collect();
+        drop(families);
+        let compute_only = |(f, _): &(vk::QueueFlags, u32)| {
+            f.contains(vk::QueueFlags::COMPUTE) && !f.contains(vk::QueueFlags::GRAPHICS)
+        };
+        let compute = |(f, _): &(vk::QueueFlags, u32)| f.contains(vk::QueueFlags::COMPUTE);
+        let index = flags
             .iter()
             .position(compute_only)
-            .or_else(|| families.iter().position(compute))
-            .and_then(|index| u32::try_from(index).ok())
+            .or_else(|| flags.iter().position(compute))
             .ok_or(Error::NoDevice)?;
+        let family = u32::try_from(index).map_err(|_| Error::NoDevice)?;
+        let timestamp_bits = flags[index].1;
+        // The highest priority the family lists first, down to the default; MEDIUM is the
+        // default, which needs no request. A level the family lists may still be refused to an
+        // unprivileged process (NVIDIA refuses HIGH and REALTIME), so each is tried in turn.
+        let mut tries: Vec<Option<vk::QueueGlobalPriorityKHR>> = match global_priority {
+            Some(_) => {
+                let listed = &listed[index];
+                let count = usize::try_from(listed.priority_count).unwrap_or(0);
+                let listed = listed.priorities.get(..count).unwrap_or(&[]);
+                PRIORITIES
+                    .into_iter()
+                    .filter(|p| listed.contains(p) && *p > vk::QueueGlobalPriorityKHR::MEDIUM)
+                    .map(Some)
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        tries.push(None);
 
-        let priorities = [1.0_f32];
-        let queue = vk::DeviceQueueCreateInfo::default()
-            .queue_family_index(family)
-            .queue_priorities(&priorities);
-        let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
-        let mut features12 =
-            vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
-        let info = vk::DeviceCreateInfo::default()
-            .queue_create_infos(core::slice::from_ref(&queue))
-            .enabled_features(&features)
-            .push_next(&mut features12);
-        // SAFETY: the create info and its chain outlive the call.
-        let device = unsafe { vk.create_device(physical, &info, None) }?;
+        // NVIDIA's occupancy priority, if the driver offers it.
+        let mut occupancy_features = OccupancyFeatures {
+            s_type: OCCUPANCY_FEATURES,
+            p_next: core::ptr::null_mut(),
+            compute_occupancy_priority: vk::FALSE,
+        };
+        if has(OCCUPANCY_EXTENSION) {
+            let mut features = vk::PhysicalDeviceFeatures2 {
+                p_next: (&raw mut occupancy_features).cast(),
+                ..Default::default()
+            };
+            // SAFETY: the chain holds one structure of an extension the device supports.
+            unsafe { vk.get_physical_device_features2(physical, &mut features) };
+        }
+        let occupancy = occupancy_features.compute_occupancy_priority == vk::TRUE;
 
-        let pool_info = vk::CommandPoolCreateInfo::default().queue_family_index(family);
-        // SAFETY: the device is live.
-        let pool = match unsafe { device.create_command_pool(&pool_info, None) } {
-            Ok(pool) => pool,
+        let mut device = None;
+        for priority in tries {
+            match Self::create(vk, physical, family, global_priority, priority, occupancy) {
+                Ok(created) => {
+                    device = Some((created, priority));
+                    break;
+                }
+                Err(
+                    vk::Result::ERROR_NOT_PERMITTED_KHR | vk::Result::ERROR_INITIALIZATION_FAILED,
+                ) if priority.is_some() => {}
+                Err(result) => return Err(result.into()),
+            }
+        }
+        let (device, priority) = device.ok_or(Error::NoDevice)?;
+
+        let mut kind = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        // SAFETY: the device is live and the create info outlives the call.
+        let timeline = match unsafe { device.create_semaphore(&info, None) } {
+            Ok(timeline) => timeline,
             Err(result) => {
                 // SAFETY: nothing else was created on the device.
                 unsafe { device.destroy_device(None) };
                 return Err(result.into());
             }
         };
-        // SAFETY: queue 0 of `family` was requested above.
+        // SAFETY: queue 0 of `family` was requested.
         let queue = unsafe { device.get_device_queue(family, 0) };
         // SAFETY: `physical` came from this instance.
         let memory = unsafe { vk.get_physical_device_memory_properties(physical) };
+        let occupancy = if occupancy {
+            // SAFETY: the extension is enabled; the pointer is the command's, cast to its type.
+            unsafe {
+                vk.get_device_proc_addr(
+                    device.handle(),
+                    c"vkCmdSetComputeOccupancyPriorityNV".as_ptr(),
+                )
+                .map(|f| {
+                    core::mem::transmute::<unsafe extern "system" fn(), SetOccupancyPriority>(f)
+                })
+            }
+        } else {
+            None
+        };
         Ok(Self {
-            _instance: core::marker::PhantomData,
+            _instance: Arc::clone(instance),
             device,
-            queue,
-            pool,
+            family,
+            queue: Mutex::new(Queue {
+                queue,
+                submitted: 0,
+            }),
+            timeline,
             memory,
+            tick_ns: f64::from(properties.limits.timestamp_period),
+            timestamp_mask: u64::MAX >> (64 - timestamp_bits.min(64)),
+            occupancy,
+            priority: priority.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM),
             name,
         })
     }
 
-    /// The device's name, as the driver reports it.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// Allocates `bytes` of host-visible, coherent memory with a device address: the host writes
-    /// and reads it directly, and kernels reach it through its address.
-    pub fn alloc_host_visible(&self, bytes: u64) -> Result<VulkanBuffer<'_>, Error> {
-        let info = vk::BufferCreateInfo::default()
-            .size(bytes)
-            .usage(
-                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS,
-            )
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: the device is live.
-        let buffer = unsafe { self.device.create_buffer(&info, None) }?;
-        let mut owned = VulkanBuffer {
-            device: &self.device,
-            buffer,
-            memory: vk::DeviceMemory::null(),
-            mapped: core::ptr::null_mut(),
-            bytes,
-            address: 0,
-        };
-
-        // SAFETY: the buffer is live.
-        let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
-        let wanted = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let index = (0..self.memory.memory_type_count)
-            .find(|&i| {
-                requirements.memory_type_bits & (1 << i) != 0
-                    && self
-                        .memory
-                        .memory_types
-                        .get(i as usize)
-                        .is_some_and(|t| t.property_flags.contains(wanted))
-            })
-            .ok_or(Error::NoMemoryType)?;
-        let mut flags =
-            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(index)
-            .push_next(&mut flags);
-        // SAFETY: the allocate info and its chain outlive the call.
-        owned.memory = unsafe { self.device.allocate_memory(&allocate, None) }?;
-        // SAFETY: the memory satisfies the buffer's requirements.
-        unsafe { self.device.bind_buffer_memory(buffer, owned.memory, 0) }?;
-        // SAFETY: the memory is host-visible and not yet mapped.
-        owned.mapped = unsafe {
-            self.device
-                .map_memory(owned.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
-        }?
-        .cast();
-        let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
-        // SAFETY: the buffer is bound and was created for device addresses.
-        owned.address = unsafe { self.device.get_buffer_device_address(&address) };
-        Ok(owned)
-    }
-
-    /// Builds a compute pipeline for `kernel`, taking `P` as its push constants.
-    pub fn load<P: KernelParams>(&self, kernel: &Kernel) -> Result<VulkanKernel<'_>, Error> {
-        let words = ash::util::read_spv(&mut Cursor::new(kernel.spirv))
-            .map_err(|_| Error::InvalidKernel)?;
-        let mut owned = VulkanKernel {
-            device: &self.device,
-            module: vk::ShaderModule::null(),
-            layout: vk::PipelineLayout::null(),
-            pipeline: vk::Pipeline::null(),
-            group: kernel.group,
-        };
-        let module = vk::ShaderModuleCreateInfo::default().code(&words);
-        // SAFETY: the code is whole SPIR-V words.
-        owned.module = unsafe { self.device.create_shader_module(&module, None) }?;
-
-        let size = u32::try_from(size_of::<P>()).map_err(|_| Error::InvalidKernel)?;
-        let range = vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-            .offset(0)
-            .size(size);
-        let layout = vk::PipelineLayoutCreateInfo::default()
-            .push_constant_ranges(core::slice::from_ref(&range));
-        // SAFETY: the create info outlives the call.
-        owned.layout = unsafe { self.device.create_pipeline_layout(&layout, None) }?;
-
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(owned.module)
-            .name(kernel.name);
-        let info = vk::ComputePipelineCreateInfo::default()
-            .stage(stage)
-            .layout(owned.layout);
-        // SAFETY: the create info outlives the call.
-        let pipelines = unsafe {
-            self.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &[info], None)
+    /// Creates the device with the features the kernels and this runtime use, its compute queue
+    /// at `priority` if one is asked for.
+    fn create(
+        vk: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        family: u32,
+        global_priority: Option<&core::ffi::CStr>,
+        priority: Option<vk::QueueGlobalPriorityKHR>,
+        occupancy: bool,
+    ) -> Result<ash::Device, vk::Result> {
+        let priorities = [1.0_f32];
+        let mut global = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
+            .global_priority(priority.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM));
+        let mut queue = vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&priorities);
+        if priority.is_some() {
+            queue = queue.push_next(&mut global);
         }
-        .map_err(|(_, result)| result)?;
-        owned.pipeline = pipelines.first().copied().ok_or(Error::InvalidKernel)?;
-        Ok(owned)
+        let mut extensions: Vec<*const c_char> = Vec::new();
+        if let (Some(name), Some(_)) = (global_priority, priority) {
+            extensions.push(name.as_ptr());
+        }
+        let mut occupancy_features = OccupancyFeatures {
+            s_type: OCCUPANCY_FEATURES,
+            p_next: core::ptr::null_mut(),
+            compute_occupancy_priority: vk::TRUE,
+        };
+        if occupancy {
+            extensions.push(OCCUPANCY_EXTENSION.as_ptr());
+        }
+        let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
+        let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
+            .buffer_device_address(true)
+            .timeline_semaphore(true);
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        if occupancy {
+            features13.p_next = (&raw mut occupancy_features).cast();
+        }
+        let info = vk::DeviceCreateInfo::default()
+            .queue_create_infos(core::slice::from_ref(&queue))
+            .enabled_extension_names(&extensions)
+            .enabled_features(&features)
+            .push_next(&mut features12)
+            .push_next(&mut features13);
+        // SAFETY: the create info and its chain outlive the call.
+        unsafe { vk.create_device(physical, &info, None) }
     }
 
-    /// Runs `groups` workgroups of `kernel` and waits for them; the host then sees every write.
-    pub fn dispatch<P: KernelParams>(
+    /// Waits for everything submitted so far.
+    fn wait_submitted(&self) -> Result<(), vk::Result> {
+        let value = self
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .submitted;
+        self.wait_for(value)
+    }
+
+    fn wait_for(&self, value: u64) -> Result<(), vk::Result> {
+        let semaphores = [self.timeline];
+        let values = [value];
+        let info = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        // SAFETY: the semaphore is this device's.
+        unsafe { self.device.wait_semaphores(&info, u64::MAX) }
+    }
+
+    /// Picks a memory type for `requirements`: one with all of `required`, preferring one with
+    /// all of `preferred` and none of `avoided`.
+    fn memory_type(
         &self,
-        kernel: &VulkanKernel<'_>,
-        groups: u32,
-        params: &P,
-    ) -> Result<(), Error> {
-        let allocate = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: the pool is live and used from one thread.
-        let buffers = unsafe { self.device.allocate_command_buffers(&allocate) }?;
-        let result = self.record_and_run(&buffers, kernel, groups, param_bytes(params));
-        // SAFETY: the work has finished or never started; the buffers came from this pool.
-        unsafe { self.device.free_command_buffers(self.pool, &buffers) };
-        result
-    }
-
-    fn record_and_run(
-        &self,
-        buffers: &[vk::CommandBuffer],
-        kernel: &VulkanKernel<'_>,
-        groups: u32,
-        params: &[u8],
-    ) -> Result<(), Error> {
-        let &[cb] = buffers else {
-            return Err(Error::InvalidKernel);
+        requirements: &vk::MemoryRequirements,
+        required: vk::MemoryPropertyFlags,
+        preferred: vk::MemoryPropertyFlags,
+        avoided: vk::MemoryPropertyFlags,
+    ) -> Option<u32> {
+        let count = usize::try_from(self.memory.memory_type_count).unwrap_or(0);
+        let types = self.memory.memory_types.get(..count).unwrap_or(&[]);
+        let fits = |i: usize, t: &vk::MemoryType| {
+            requirements.memory_type_bits & (1 << i) != 0 && t.property_flags.contains(required)
         };
-        let begin = vk::CommandBufferBeginInfo::default()
-            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: `cb` is a fresh primary command buffer from this device's pool, recorded here
-        // and submitted once; every handle it names is live until the fence below signals.
-        unsafe {
-            self.device.begin_command_buffer(cb, &begin)?;
-            self.device
-                .cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
-            self.device.cmd_push_constants(
-                cb,
-                kernel.layout,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                params,
-            );
-            self.device.cmd_dispatch(cb, groups, 1, 1);
-            // The shader's writes must reach the host before it reads the mapped memory.
-            let barrier = vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
-                .dst_access_mask(vk::AccessFlags::HOST_READ);
-            self.device.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
-                vk::PipelineStageFlags::HOST,
-                vk::DependencyFlags::empty(),
-                &[barrier],
-                &[],
-                &[],
-            );
-            self.device.end_command_buffer(cb)?;
-        }
-        // SAFETY: the device is live.
-        let fence = unsafe {
-            self.device
-                .create_fence(&vk::FenceCreateInfo::default(), None)
-        }?;
-        let submit = vk::SubmitInfo::default().command_buffers(buffers);
-        // SAFETY: the queue is used from one thread; the fence is fresh and unsignaled.
-        let result = unsafe { self.device.queue_submit(self.queue, &[submit], fence) }
-            // SAFETY: the fence belongs to this submission.
-            .and_then(|()| unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) });
-        // SAFETY: the fence has signaled, or the submission failed and it never will be used.
-        unsafe { self.device.destroy_fence(fence, None) };
-        Ok(result?)
+        let score = |t: &vk::MemoryType| {
+            u8::from(t.property_flags.contains(preferred))
+                + u8::from(!t.property_flags.intersects(avoided))
+        };
+        types
+            .iter()
+            .enumerate()
+            .filter(|&(i, t)| fits(i, t))
+            .max_by_key(|&(i, t)| (score(t), core::cmp::Reverse(i)))
+            .and_then(|(i, _)| u32::try_from(i).ok())
     }
 }
 
-impl Drop for VulkanDevice<'_> {
-    fn drop(&mut self) {
-        // SAFETY: every buffer and kernel borrows this device, so all are gone, and no work is
-        // pending once the device is idle.
-        unsafe {
-            let _ = self.device.device_wait_idle();
-            self.device.destroy_command_pool(self.pool, None);
-            self.device.destroy_device(None);
-        }
-    }
+/// A Vulkan device, ready to run vp9e's kernels.
+#[derive(Clone)]
+pub struct VulkanDevice {
+    device: Arc<Device>,
 }
 
-/// A buffer in host-visible memory, mapped for its whole life.
-pub struct VulkanBuffer<'d> {
-    device: &'d ash::Device,
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    mapped: *mut u8,
-    bytes: u64,
-    address: u64,
-}
-
-impl fmt::Debug for VulkanBuffer<'_> {
+impl fmt::Debug for VulkanDevice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VulkanBuffer")
-            .field("buffer", &self.buffer)
-            .field("bytes", &self.bytes)
-            .field("address", &self.address)
+        f.debug_struct("VulkanDevice")
+            .field("name", &self.device.name)
+            .field("priority", &self.device.priority)
             .finish_non_exhaustive()
     }
 }
 
-impl VulkanBuffer<'_> {
-    /// The device address kernels take.
-    pub fn address(&self) -> u64 {
+impl VulkanDevice {
+    /// The global priority its queue got: the highest the driver permits.
+    pub fn priority(&self) -> &'static str {
+        match self.device.priority {
+            vk::QueueGlobalPriorityKHR::REALTIME => "realtime",
+            vk::QueueGlobalPriorityKHR::HIGH => "high",
+            vk::QueueGlobalPriorityKHR::LOW => "low",
+            _ => "medium",
+        }
+    }
+
+    /// Whether its batches run at NVIDIA's raised occupancy priority.
+    pub fn occupancy_priority(&self) -> bool {
+        self.device.occupancy.is_some()
+    }
+}
+
+/// Device memory or host memory, freed on drop.
+pub struct VulkanBuffer {
+    device: Arc<Device>,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    /// The host mapping of host memory; null for device memory.
+    mapped: *mut u8,
+    size: usize,
+    address: u64,
+}
+
+// SAFETY: the buffer owns its allocation; the mapping is used only for copies the caller
+// sequences against GPU work, as `GpuBuffer` requires.
+unsafe impl Send for VulkanBuffer {}
+// SAFETY: as above; `&self` methods only copy through the pointer.
+unsafe impl Sync for VulkanBuffer {}
+
+impl fmt::Debug for VulkanBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanBuffer")
+            .field("buffer", &self.buffer)
+            .field("size", &self.size)
+            .field("memory", &self.memory())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuBuffer for VulkanBuffer {
+    fn size(&self) -> usize {
+        self.size
+    }
+
+    fn address(&self) -> u64 {
         self.address
     }
 
-    /// Copies `data` to the start of the buffer.
-    pub fn upload(&self, data: &[u8]) -> Result<(), Error> {
-        if data.len() as u64 > self.bytes {
+    fn memory(&self) -> Memory {
+        if self.mapped.is_null() {
+            Memory::Device
+        } else {
+            Memory::Host
+        }
+    }
+
+    fn write(&self, offset: usize, data: &[u8]) -> Result<(), Error> {
+        if self.mapped.is_null() {
+            return Err(Error::NotHostMemory);
+        }
+        if !fits(offset, data.len(), self.size) {
             return Err(Error::OutOfBounds);
         }
-        // SAFETY: the mapping covers `bytes`, the copy fits it, and no kernel is running on it.
-        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped, data.len()) };
+        // SAFETY: the range lies inside the mapping (checked above), which is coherent and not
+        // used by GPU work in flight (the trait's contract).
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), self.mapped.add(offset), data.len());
+        };
         Ok(())
     }
 
-    /// Copies the start of the buffer into `data`.
-    pub fn download(&self, data: &mut [u8]) -> Result<(), Error> {
-        if data.len() as u64 > self.bytes {
+    fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error> {
+        if self.mapped.is_null() {
+            return Err(Error::NotHostMemory);
+        }
+        if !fits(offset, out.len(), self.size) {
             return Err(Error::OutOfBounds);
         }
-        // SAFETY: as above, in the other direction.
-        unsafe { core::ptr::copy_nonoverlapping(self.mapped, data.as_mut_ptr(), data.len()) };
+        // SAFETY: as in `write`, in the other direction.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.mapped.add(offset), out.as_mut_ptr(), out.len());
+        };
         Ok(())
     }
 }
 
-impl Drop for VulkanBuffer<'_> {
+impl Drop for VulkanBuffer {
     fn drop(&mut self) {
-        // SAFETY: the handles came from `alloc_host_visible`, are destroyed once, and no work on
-        // them is pending (dispatch waits). Null handles are ignored.
+        let _ = self.device.wait_submitted();
+        // SAFETY: the handles came from `alloc` and are destroyed once, after the work that may
+        // use them; null handles are ignored, and freeing the memory unmaps it.
         unsafe {
-            self.device.destroy_buffer(self.buffer, None);
-            self.device.free_memory(self.memory, None);
+            self.device.device.destroy_buffer(self.buffer, None);
+            self.device.device.free_memory(self.memory, None);
         }
     }
 }
 
 /// A compute pipeline for one kernel.
-pub struct VulkanKernel<'d> {
-    device: &'d ash::Device,
+pub struct VulkanKernel {
+    device: Arc<Device>,
     module: vk::ShaderModule,
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     group: [u32; 3],
 }
 
-impl fmt::Debug for VulkanKernel<'_> {
+impl fmt::Debug for VulkanKernel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VulkanKernel")
             .field("pipeline", &self.pipeline)
@@ -418,20 +565,451 @@ impl fmt::Debug for VulkanKernel<'_> {
     }
 }
 
-impl VulkanKernel<'_> {
-    /// The workgroup shape the kernel declares.
-    pub fn group(&self) -> [u32; 3] {
-        self.group
+impl Drop for VulkanKernel {
+    fn drop(&mut self) {
+        let _ = self.device.wait_submitted();
+        // SAFETY: the handles came from `load` and are destroyed once, after the work that may
+        // use them; null handles are ignored.
+        unsafe {
+            let device = &self.device.device;
+            device.destroy_pipeline(self.pipeline, None);
+            device.destroy_pipeline_layout(self.layout, None);
+            device.destroy_shader_module(self.module, None);
+        }
     }
 }
 
-impl Drop for VulkanKernel<'_> {
+/// A command pool, a command buffer from it, and the timestamp queries it records into.
+#[derive(Debug)]
+struct Commands {
+    device: Arc<Device>,
+    pool: vk::CommandPool,
+    buffer: vk::CommandBuffer,
+    /// Null until the first timestamp.
+    queries: vk::QueryPool,
+    timestamps: u32,
+    /// Operations recorded, so each but the first waits behind a barrier.
+    operations: u32,
+}
+
+impl Drop for Commands {
     fn drop(&mut self) {
-        // SAFETY: the handles came from `load` and are destroyed once; null handles are ignored.
+        // SAFETY: the pool and queries belong to one batch, and the work that used them is done
+        // (`VulkanPending` waits before dropping them); destroying the pool frees its buffer.
         unsafe {
-            self.device.destroy_pipeline(self.pipeline, None);
-            self.device.destroy_pipeline_layout(self.layout, None);
-            self.device.destroy_shader_module(self.module, None);
+            self.device.device.destroy_query_pool(self.queries, None);
+            self.device.device.destroy_command_pool(self.pool, None);
         }
     }
+}
+
+impl fmt::Debug for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Device")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Work being recorded. Nothing runs until it is submitted.
+#[derive(Debug)]
+pub struct VulkanBatch {
+    commands: Commands,
+}
+
+/// Submitted work, done once the timeline reaches its value.
+#[derive(Debug)]
+pub struct VulkanPending {
+    commands: Commands,
+    value: u64,
+}
+
+impl Drop for VulkanPending {
+    fn drop(&mut self) {
+        // The command buffer and its queries may be destroyed only once the work is done.
+        let _ = self.commands.device.wait_for(self.value);
+    }
+}
+
+impl VulkanDevice {
+    /// Every operation but the first waits for all writes of the ones before it.
+    fn barrier(&self, commands: &mut Commands) {
+        if commands.operations > 0 {
+            let barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+            let barriers = [barrier];
+            let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
+            // SAFETY: the command buffer is recording, on this device.
+            unsafe {
+                self.device
+                    .device
+                    .cmd_pipeline_barrier2(commands.buffer, &dependency);
+            };
+        }
+        commands.operations += 1;
+    }
+}
+
+impl Gpu for VulkanDevice {
+    type Buffer = VulkanBuffer;
+    type Kernel = VulkanKernel;
+    type Batch = VulkanBatch;
+    type Pending = VulkanPending;
+
+    fn name(&self) -> &str {
+        &self.device.name
+    }
+
+    /// Device memory is device-local, out of the host's reach where the GPU has memory of its
+    /// own. Host memory is host-visible and coherent, preferably cached for the host's reads and
+    /// in system memory, as pinned memory is under CUDA.
+    fn alloc(&self, bytes: usize, memory: Memory) -> Result<VulkanBuffer, Error> {
+        let size = bytes.max(4);
+        let device = &self.device.device;
+        let info = vk::BufferCreateInfo::default()
+            .size(size as u64)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: the device is live.
+        let buffer = unsafe { device.create_buffer(&info, None) }?;
+        let mut owned = VulkanBuffer {
+            device: Arc::clone(&self.device),
+            buffer,
+            memory: vk::DeviceMemory::null(),
+            mapped: core::ptr::null_mut(),
+            size,
+            address: 0,
+        };
+        // SAFETY: the buffer is live.
+        let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+        use vk::MemoryPropertyFlags as F;
+        let index = match memory {
+            Memory::Device => {
+                self.device
+                    .memory_type(&requirements, F::DEVICE_LOCAL, F::empty(), F::HOST_VISIBLE)
+            }
+            Memory::Host => self.device.memory_type(
+                &requirements,
+                F::HOST_VISIBLE | F::HOST_COHERENT,
+                F::HOST_CACHED,
+                F::DEVICE_LOCAL,
+            ),
+        }
+        .ok_or(Error::NoMemoryType)?;
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(index)
+            .push_next(&mut flags);
+        // SAFETY: the allocate info and its chain outlive the call.
+        owned.memory = unsafe { device.allocate_memory(&allocate, None) }?;
+        // SAFETY: the memory satisfies the buffer's requirements.
+        unsafe { device.bind_buffer_memory(buffer, owned.memory, 0) }?;
+        if memory == Memory::Host {
+            // SAFETY: the memory is host-visible and not yet mapped.
+            owned.mapped = unsafe {
+                device.map_memory(owned.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+            }?
+            .cast();
+        }
+        let address = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        // SAFETY: the buffer is bound and was created for device addresses.
+        owned.address = unsafe { device.get_buffer_device_address(&address) };
+        Ok(owned)
+    }
+
+    fn load(&self, kernel: &Kernel) -> Result<VulkanKernel, Error> {
+        let device = &self.device.device;
+        let words = ash::util::read_spv(&mut Cursor::new(kernel.spirv))
+            .map_err(|_| Error::InvalidKernel)?;
+        let mut owned = VulkanKernel {
+            device: Arc::clone(&self.device),
+            module: vk::ShaderModule::null(),
+            layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            group: kernel.group,
+        };
+        let module = vk::ShaderModuleCreateInfo::default().code(&words);
+        // SAFETY: the code is whole SPIR-V words.
+        owned.module = unsafe { device.create_shader_module(&module, None) }?;
+        let range = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(PUSH_CONSTANTS);
+        let layout = vk::PipelineLayoutCreateInfo::default()
+            .push_constant_ranges(core::slice::from_ref(&range));
+        // SAFETY: the create info outlives the call.
+        owned.layout = unsafe { device.create_pipeline_layout(&layout, None) }?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(owned.module)
+            .name(kernel.name);
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(owned.layout);
+        // SAFETY: the create info outlives the call.
+        let pipelines =
+            unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[info], None) }
+                .map_err(|(_, result)| result)?;
+        owned.pipeline = pipelines.first().copied().ok_or(Error::InvalidKernel)?;
+        Ok(owned)
+    }
+
+    fn batch(&self) -> Result<VulkanBatch, Error> {
+        let device = &self.device.device;
+        let info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(self.device.family);
+        // SAFETY: the device is live.
+        let pool = unsafe { device.create_command_pool(&info, None) }?;
+        let mut commands = Commands {
+            device: Arc::clone(&self.device),
+            pool,
+            buffer: vk::CommandBuffer::null(),
+            queries: vk::QueryPool::null(),
+            timestamps: 0,
+            operations: 0,
+        };
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: the pool is this batch's alone.
+        commands.buffer = unsafe { device.allocate_command_buffers(&allocate) }?
+            .first()
+            .copied()
+            .ok_or(Error::NoDevice)?;
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: a fresh command buffer, recorded by this batch alone.
+        unsafe { device.begin_command_buffer(commands.buffer, &begin) }?;
+        if let Some(set_occupancy) = self.device.occupancy {
+            let parameters = OccupancyParameters {
+                s_type: OCCUPANCY_PARAMETERS,
+                p_next: core::ptr::null(),
+                occupancy_priority: OCCUPANCY_HIGH,
+                occupancy_throttling: 0.0,
+            };
+            // SAFETY: the extension and its feature are enabled; the command buffer is
+            // recording on a compute queue.
+            unsafe { set_occupancy(commands.buffer, &parameters) };
+        }
+        Ok(VulkanBatch { commands })
+    }
+
+    fn copy(
+        &self,
+        batch: &mut VulkanBatch,
+        from: &VulkanBuffer,
+        from_offset: usize,
+        to: &VulkanBuffer,
+        to_offset: usize,
+        bytes: usize,
+    ) -> Result<(), Error> {
+        if !fits(from_offset, bytes, from.size) || !fits(to_offset, bytes, to.size) {
+            return Err(Error::OutOfBounds);
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.barrier(&mut batch.commands);
+        let region = vk::BufferCopy::default()
+            .src_offset(from_offset as u64)
+            .dst_offset(to_offset as u64)
+            .size(bytes as u64);
+        // SAFETY: both ranges lie inside their buffers (checked above), and the command buffer
+        // is recording.
+        unsafe {
+            self.device.device.cmd_copy_buffer(
+                batch.commands.buffer,
+                from.buffer,
+                to.buffer,
+                &[region],
+            );
+        };
+        Ok(())
+    }
+
+    fn fill(
+        &self,
+        batch: &mut VulkanBatch,
+        buffer: &VulkanBuffer,
+        offset: usize,
+        bytes: usize,
+        value: u32,
+    ) -> Result<(), Error> {
+        if !offset.is_multiple_of(4) || !bytes.is_multiple_of(4) {
+            return Err(Error::Unaligned);
+        }
+        if !fits(offset, bytes, buffer.size) {
+            return Err(Error::OutOfBounds);
+        }
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.barrier(&mut batch.commands);
+        // SAFETY: the range lies inside the buffer and is word-aligned (checked above), and the
+        // command buffer is recording.
+        unsafe {
+            self.device.device.cmd_fill_buffer(
+                batch.commands.buffer,
+                buffer.buffer,
+                offset as u64,
+                bytes as u64,
+                value,
+            );
+        };
+        Ok(())
+    }
+
+    fn dispatch<P: KernelParams>(
+        &self,
+        batch: &mut VulkanBatch,
+        kernel: &VulkanKernel,
+        groups: [u32; 3],
+        params: &P,
+    ) -> Result<(), Error> {
+        let bytes = param_bytes(params);
+        if bytes.len() > PUSH_CONSTANTS as usize {
+            return Err(Error::InvalidKernel);
+        }
+        self.barrier(&mut batch.commands);
+        let device = &self.device.device;
+        let cb = batch.commands.buffer;
+        // SAFETY: the pipeline takes up to `PUSH_CONSTANTS` bytes of push constants (checked
+        // above), and the command buffer is recording.
+        unsafe {
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, kernel.pipeline);
+            device.cmd_push_constants(cb, kernel.layout, vk::ShaderStageFlags::COMPUTE, 0, bytes);
+            device.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
+        };
+        Ok(())
+    }
+
+    fn timestamp(&self, batch: &mut VulkanBatch) -> Result<(), Error> {
+        let commands = &mut batch.commands;
+        let device = &self.device.device;
+        if self.device.timestamp_mask == 0 {
+            return Err(Error::NoDevice);
+        }
+        if commands.queries == vk::QueryPool::null() {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(MAX_TIMESTAMPS);
+            // SAFETY: the device is live.
+            commands.queries = unsafe { device.create_query_pool(&info, None) }?;
+            // SAFETY: the command buffer is recording; the reset precedes every write.
+            unsafe {
+                device.cmd_reset_query_pool(commands.buffer, commands.queries, 0, MAX_TIMESTAMPS)
+            };
+        }
+        if commands.timestamps == MAX_TIMESTAMPS {
+            return Err(Error::OutOfBounds);
+        }
+        // SAFETY: the query was reset above and is written once; the write waits for every
+        // command before it to finish.
+        unsafe {
+            device.cmd_write_timestamp2(
+                commands.buffer,
+                vk::PipelineStageFlags2::ALL_COMMANDS,
+                commands.queries,
+                commands.timestamps,
+            );
+        };
+        commands.timestamps += 1;
+        Ok(())
+    }
+
+    fn submit(&self, batch: VulkanBatch) -> Result<VulkanPending, Error> {
+        let VulkanBatch { commands } = batch;
+        let device = &self.device.device;
+        // The host must see every write once the work is done.
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+            .dst_access_mask(vk::AccessFlags2::HOST_READ);
+        let barriers = [barrier];
+        let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
+        // SAFETY: the command buffer is recording, and ends here.
+        unsafe {
+            device.cmd_pipeline_barrier2(commands.buffer, &dependency);
+            device.end_command_buffer(commands.buffer)?;
+        }
+        let buffers = [vk::CommandBufferSubmitInfo::default().command_buffer(commands.buffer)];
+        let mut queue = self
+            .device
+            .queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let value = queue.submitted + 1;
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.device.timeline)
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(&buffers)
+            .signal_semaphore_infos(&signals);
+        // SAFETY: the queue is held by this thread alone; the command buffer is complete and
+        // outlives the work (`VulkanPending` waits before freeing it).
+        unsafe { device.queue_submit2(queue.queue, &[submit], vk::Fence::null()) }?;
+        queue.submitted = value;
+        Ok(VulkanPending { commands, value })
+    }
+
+    fn wait(&self, pending: &VulkanPending) -> Result<(), Error> {
+        Ok(self.device.wait_for(pending.value)?)
+    }
+
+    fn done(&self, pending: &VulkanPending) -> Result<bool, Error> {
+        // SAFETY: the semaphore is this device's.
+        let value = unsafe {
+            self.device
+                .device
+                .get_semaphore_counter_value(self.device.timeline)
+        }?;
+        Ok(value >= pending.value)
+    }
+
+    fn timestamps(&self, pending: &VulkanPending) -> Result<Vec<u64>, Error> {
+        let commands = &pending.commands;
+        let count = usize::try_from(commands.timestamps).unwrap_or(0);
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut ticks = vec![0u64; count];
+        // SAFETY: the queries were written by the submitted work; the call waits for them.
+        unsafe {
+            self.device.device.get_query_pool_results(
+                commands.queries,
+                0,
+                &mut ticks,
+                vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+            )
+        }?;
+        let mask = self.device.timestamp_mask;
+        let first = ticks[0] & mask;
+        Ok(ticks
+            .iter()
+            .map(|&t| ticks_to_ns((t & mask).wrapping_sub(first) & mask, self.device.tick_ns))
+            .collect())
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a nonnegative duration far below 2^53 ns"
+)]
+fn ticks_to_ns(ticks: u64, tick_ns: f64) -> u64 {
+    (ticks as f64 * tick_ns).round().max(0.0) as u64
 }

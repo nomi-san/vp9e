@@ -2,6 +2,25 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M3.1: the Vulkan runtime of the GPU trait
+
+- `vp9e-gpu`: the Vulkan runtime implements the `Gpu` trait, so the encoder runs on Vulkan
+  unchanged.
+  - One compute queue, at the highest global priority the driver permits, found through
+    `VK_KHR_global_priority`'s query. That is realtime on an Arc A380 and high on a Radeon iGPU.
+    An RTX 5060 stays at the default: its driver refuses more to an unprivileged process.
+  - On NVIDIA, each batch runs at a raised occupancy priority (`VK_NV_compute_occupancy_priority`).
+    That ranks our work against the process's other compute work, not against other processes.
+  - Each batch records into a command buffer of its own, with a memory barrier between
+    operations, so work runs in the order recorded, as on CUDA.
+  - A timeline semaphore marks completion, and timestamps come from a query pool.
+  - Device memory is device-local. Host memory is host-visible and coherent, cached where
+    possible, and in system memory where the GPU has its own, like CUDA's pinned memory.
+  - Dropping a buffer, a kernel or a pending result waits for the work submitted before it.
+- Tests: on all three GPUs, the smoke kernel's round trip, fills, kernels on host memory, error
+  cases and use from a second thread match the reference. Under the Vulkan validation layer, with
+  synchronization validation, nothing is reported; with a barrier removed, the hazards are.
+
 ## 2026-12-01 - M2.5: `vp9e-play`, and the first GPU path through hardware decoders
 
 - `vp9e-play` decodes VP9 IVF streams with the machine's FFmpeg, in software or on a GPU's

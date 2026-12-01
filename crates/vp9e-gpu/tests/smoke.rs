@@ -161,22 +161,32 @@ fn cuda_matches_the_reference() {
 #[test]
 #[ignore = "needs a GPU"]
 fn every_vulkan_device_matches_the_reference() {
-    let input = input();
-    let expected = reference(&input);
     let instance = VulkanInstance::new().unwrap();
     let physical = instance.physical_devices().unwrap();
     assert!(!physical.is_empty());
     for device in physical {
-        let device = instance.open(device).unwrap();
-        let buffer = device.alloc_host_visible(BYTES as u64).unwrap();
-        buffer.upload(&to_bytes(&input)).unwrap();
-        let kernel = device.load::<smoke::Params>(&smoke::KERNEL).unwrap();
-        device
-            .dispatch(&kernel, groups()[0], &params(buffer.address()))
-            .unwrap();
-        let mut output = vec![0u8; BYTES];
-        buffer.download(&mut output).unwrap();
-        assert_eq!(from_bytes(&output), expected, "Vulkan on {}", device.name());
-        eprintln!("vulkan: {} matches", device.name());
+        let gpu = instance.open(device).unwrap();
+        assert_eq!(
+            round_trip(&gpu),
+            reference(&input()),
+            "Vulkan on {}",
+            gpu.name()
+        );
+        host_memory_fills_and_errors(&gpu);
+        // The device is usable from any thread: the queue is behind a lock, and each batch has
+        // its own command pool.
+        std::thread::scope(|s| {
+            s.spawn(|| assert_eq!(round_trip(&gpu), reference(&input())));
+        });
+        eprintln!(
+            "vulkan: {} matches, queue priority {}, occupancy priority {}",
+            gpu.name(),
+            gpu.priority(),
+            if gpu.occupancy_priority() {
+                "high"
+            } else {
+                "unavailable"
+            }
+        );
     }
 }
