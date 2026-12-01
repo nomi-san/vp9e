@@ -50,8 +50,8 @@ pub struct MotionOutput<B> {
     pyramid: [B; 4],
     frame: B,
     staging: B,
-    width: usize,
-    height: usize,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
 }
 
 impl<B: GpuBuffer> MotionOutput<B> {

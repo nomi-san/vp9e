@@ -196,6 +196,21 @@ pub(crate) const MV_FR_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
 
 /// Codes `leaf` with `tree` and the probabilities of its nodes (`probs[node / 2]`).
 pub(crate) fn write_tree(w: &mut BoolWriter<'_>, tree: &[i8], probs: &[Prob], leaf: u8) {
+    walk_tree(tree, probs, leaf, |bit, prob| w.write(bit, prob));
+}
+
+/// What coding `leaf` as [`write_tree`] does costs ([`crate::cost`]).
+pub(crate) fn tree_cost(tree: &[i8], probs: &[Prob], leaf: u8) -> u32 {
+    let mut cost = 0;
+    walk_tree(tree, probs, leaf, |bit, prob| {
+        cost += crate::cost::bit(prob, bit)
+    });
+    cost
+}
+
+/// Calls `each` with every bit on the path from the root of `tree` to `leaf`, and the probability
+/// the bit is coded with.
+fn walk_tree(tree: &[i8], probs: &[Prob], leaf: u8, mut each: impl FnMut(bool, Prob)) {
     let mut path = [false; 16];
     let Some(len) = find(tree, 0, -i16::from(leaf), &mut path, 0) else {
         debug_assert!(false, "leaf {leaf} is not in the tree");
@@ -203,8 +218,7 @@ pub(crate) fn write_tree(w: &mut BoolWriter<'_>, tree: &[i8], probs: &[Prob], le
     };
     let mut node = 0usize;
     for &bit in path.iter().take(len) {
-        let prob = probs.get(node / 2).copied().unwrap_or(128);
-        w.write(bit, prob);
+        each(bit, probs.get(node / 2).copied().unwrap_or(128));
         node = tree
             .get(node + usize::from(bit))
             .map_or(0, |&n| usize::from(n.unsigned_abs()));

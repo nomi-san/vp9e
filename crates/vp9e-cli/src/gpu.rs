@@ -4,13 +4,14 @@
 //!
 //! - Test streams: the key frame on decisions of the GPU's own, the P frames on random decisions
 //!   of the host's; the last P frame, which repeats its reference, is the CPU's.
-//! - Sequences: raw pictures, the key frame in 16x16 blocks, the P frames on the decisions asked
-//!   for.
+//! - Sequences: raw pictures, the key frame in 16x16 blocks, the P frames in 16x16 blocks whose
+//!   modes the GPU decides from its motion search.
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
 use vp9e::frame::{FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
 use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
+use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
@@ -48,18 +49,21 @@ pub(crate) struct EncodeSettings {
     pub check: bool,
 }
 
+/// A frame's bytes, and the MD5 of its reconstruction's visible samples.
+pub(crate) type Encoded = (Vec<u8>, [u8; 16]);
+
 /// The GPU's coders on one device.
 pub(crate) trait GpuCoders {
     /// The test stream of `config`, its key frame in squares of `block`.
     fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<TestStream, String>;
 
     /// Codes `sources`, the first as a key frame in 16x16 blocks, the others as P frames whose
-    /// blocks, 16x16 too, all predict with ZEROMV; returns each frame's bytes.
+    /// blocks, 16x16 too, the GPU decides from its motion search.
     fn encode(
         &self,
         settings: &EncodeSettings,
         sources: &mut dyn Iterator<Item = Result<Picture, String>>,
-    ) -> Result<Vec<Vec<u8>>, String>;
+    ) -> Result<Vec<Encoded>, String>;
 }
 
 /// The coders on `runtime`, `cuda` or `vulkan:N` for the loader's Nth Vulkan device, and the
@@ -90,6 +94,7 @@ struct Coders<G: Gpu> {
     gpu: G,
     intra: IntraCoder<G::Kernel>,
     inter: InterCoder<G::Kernel, G::Buffer>,
+    motion: MotionSearch<G::Kernel, G::Buffer>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
 }
 
@@ -135,6 +140,7 @@ impl<G: Gpu> Coders<G> {
         Ok(Self {
             intra: IntraCoder::new(&gpu).map_err(gpu_error)?,
             inter: InterCoder::new(&gpu).map_err(gpu_error)?,
+            motion: MotionSearch::new(&gpu).map_err(gpu_error)?,
             entropy: EntropyCoder::new(&gpu).map_err(gpu_error)?,
             gpu,
         })
@@ -198,6 +204,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             let (last, out) = (&outputs[i % 2], &outputs[(i + 1) % 2]);
             let params = InterFrameParams {
                 decisions: &decisions,
+                motion: None,
                 last: &last.recon,
                 prev: Some(last),
                 tiles: config.tiles,
@@ -236,7 +243,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         &self,
         settings: &EncodeSettings,
         sources: &mut dyn Iterator<Item = Result<Picture, String>>,
-    ) -> Result<Vec<Vec<u8>>, String> {
+    ) -> Result<Vec<Encoded>, String> {
         let &EncodeSettings {
             width,
             height,
@@ -258,7 +265,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             delta_q_uv_dc: 0,
             delta_q_uv_ac: 0,
         };
-        let zero: Vec<BlockInfo> = partition(layout.mi_rows, layout.mi_cols, BlockSize::B16x16)
+        // The partition: the kernel decides each block's modes and skip.
+        let blocks: Vec<BlockInfo> = partition(layout.mi_rows, layout.mi_cols, BlockSize::B16x16)
             .into_iter()
             .map(|size| BlockInfo {
                 size,
@@ -276,7 +284,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
             FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
         ];
-        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let motion = MotionOutput::new(&self.gpu, width, height).map_err(gpu_error)?;
+        let mut frames = Vec::new();
         let mut prev: Option<Coded> = None;
         for (n, source) in sources.enumerate() {
             let source = source?;
@@ -313,7 +322,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                     let header = inter_header(width, height, tiles, base_q_idx, inter);
                     let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
                     let params = InterFrameParams {
-                        decisions: &zero,
+                        decisions: &blocks,
+                        motion: Some(&motion),
                         last: &last.recon,
                         prev: Some(last),
                         tiles,
@@ -324,7 +334,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                     };
                     let coded = self.code(&source, &header, tx_mode, &Kind::Inter(params), out)?;
                     if check {
-                        let mut grid = zero.clone();
+                        // The GPU's decisions, which the CPU must code to the same frame.
+                        let mut grid = coded.grid.clone();
                         let cpu = encode_inter_frame(
                             &source,
                             &mut grid,
@@ -345,7 +356,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                     coded
                 }
             };
-            frames.push(coded.frame.clone());
+            frames.push((coded.frame.clone(), coded.recon.md5()));
             prev = Some(coded);
         }
         Ok(frames)
@@ -386,6 +397,15 @@ impl<G: Gpu> Coders<G> {
                 None
             }
             Kind::Inter(params) => {
+                if let Some(motion) = params.motion {
+                    let search = MotionParams {
+                        filter: params.filter,
+                        allow_high_precision_mv: params.allow_high_precision_mv,
+                    };
+                    self.motion
+                        .record(gpu, &mut batch, &gpu_source, params.last, &search, motion)
+                        .map_err(gpu_error)?;
+                }
                 self.inter
                     .record(gpu, &mut batch, &gpu_source, params, out)
                     .map_err(gpu_error)?;

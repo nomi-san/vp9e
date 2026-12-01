@@ -334,6 +334,10 @@ pub mod inter_sb {
         pub mvref: u64,
         /// Device address of a [`Filters`].
         pub filters: u64,
+        /// With `decide`: device addresses of a [`ModeCosts`], and of the motion search's vector
+        /// for each 16x16 block in raster order.
+        pub costs: u64,
+        pub searched: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -349,15 +353,50 @@ pub mod inter_sb {
         pub filter: u32,
         pub allow_hp: u32,
         pub use_prev: u32,
-        pub pad: u32,
+        /// Whether the kernel decides each block's modes and skip itself.
+        pub decide: u32,
+        /// The rate's weight: libvpx's `sad_per_bit` and `rdmult`.
+        pub sad_per_bit: u32,
+        pub rdmult: u32,
         pub quant_y: Quantizer,
         pub quant_uv: Quantizer,
     }
 
-    // SAFETY: repr(C), twenty-one 8-byte addresses, twelve 4-byte words and two structs of six
+    // SAFETY: repr(C), twenty-three 8-byte addresses, fourteen 4-byte words and two structs of six
     // 4-byte words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 264);
+    const _: () = assert!(size_of::<Frame>() == 288);
+
+    /// `ModeCosts`, read from a buffer: in 1/512 bits, the cost of every choice the mode decision
+    /// weighs.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct ModeCosts {
+        /// `[context][flag]`.
+        pub skip: [[u32; 2]; 3],
+        pub is_inter: [[u32; 2]; 4],
+        /// Predicting from LAST, by `single_ref_p1`'s context.
+        pub last: [u32; 5],
+        /// `[context][NEARESTMV, NEARMV, ZEROMV, NEWMV]`.
+        pub inter_mode: [[u32; 4]; 7],
+        /// Intra luma modes by block size group, chroma modes by luma mode.
+        pub y_mode: [[u32; 10]; 4],
+        pub uv_mode: [[u32; 10]; 10],
+        /// Motion vector differences: the joint, then each component's, vertical first.
+        pub mv_joint: [u32; 4],
+        pub mv_sign: [[u32; 2]; 2],
+        pub mv_class: [[u32; 11]; 2],
+        pub mv_class0: [[u32; 2]; 2],
+        pub mv_bits: [[[u32; 2]; 10]; 2],
+        pub mv_class0_fp: [[[u32; 4]; 2]; 2],
+        pub mv_fp: [[u32; 4]; 2],
+        pub mv_class0_hp: [[u32; 2]; 2],
+        pub mv_hp: [[u32; 2]; 2],
+    }
+
+    // SAFETY: repr(C), arrays of 32-bit words, no padding, the order of the Slang struct.
+    unsafe impl KernelParams for ModeCosts {}
+    const _: () = assert!(size_of::<ModeCosts>() == 293 * 4);
 }
 
 /// `kernels/downsample.slang`: a plane at half size, each sample the rounded mean of a 2x2 square.

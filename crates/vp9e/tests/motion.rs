@@ -2,7 +2,6 @@
 //! must find its vector exactly, and every runtime must find the same vectors.
 
 #![cfg(windows)]
-#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
@@ -13,44 +12,7 @@ use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::Picture;
 use vp9e_ref::inter::translate;
-use vp9e_ref::streams::{Rng, synthetic_picture};
-
-/// Random texture at every scale, as real content has and a pyramid search needs: random values
-/// on grids 16, 4 and 1 samples apart, the coarser two interpolated bilinearly, summed. Every block
-/// matches in one place only, at every level of the pyramid.
-fn noise(width: usize, height: usize, rng: &mut Rng) -> Picture {
-    let mut picture = Picture::new(width, height, 0);
-    let mut grid = |spacing: usize, amplitude: f64| -> Vec<f64> {
-        let (gw, gh) = (width / spacing + 2, height / spacing + 2);
-        let values: Vec<f64> = (0..gw * gh)
-            .map(|_| (rng.below(1 << 16) as f64 / 65536.0 - 0.5) * amplitude)
-            .collect();
-        let mut out = vec![0.0; width * height];
-        for y in 0..height {
-            for x in 0..width {
-                let (fx, fy) = (x as f64 / spacing as f64, y as f64 / spacing as f64);
-                let (x0, y0) = (fx as usize, fy as usize);
-                let (ax, ay) = (fx - x0 as f64, fy - y0 as f64);
-                let v = |i: usize, j: usize| values[j * gw + i];
-                out[y * width + x] = (v(x0, y0) * (1.0 - ax) + v(x0 + 1, y0) * ax) * (1.0 - ay)
-                    + (v(x0, y0 + 1) * (1.0 - ax) + v(x0 + 1, y0 + 1) * ax) * ay;
-            }
-        }
-        out
-    };
-    let layers = [grid(16, 200.0), grid(4, 90.0), grid(1, 40.0)];
-    for p in 0..3 {
-        let (w, h) = picture.plane_size(p);
-        for y in 0..h {
-            for x in 0..w {
-                let value: f64 = 128.0 + layers.iter().map(|l| l[y * width + x]).sum::<f64>();
-                picture.planes[p][y * picture.strides[p] + x] = value.clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    picture.extend_edges();
-    picture
-}
+use vp9e_ref::streams::{Rng, synthetic_picture, textured_picture};
 
 /// Uploads `source` and `last`, searches every 16x16 block of `source` in `last`, and reads the
 /// vectors back.
@@ -142,7 +104,7 @@ fn known_vectors_are_found<G: Gpu>(gpu: &G) {
     let searcher = MotionSearch::new(gpu).unwrap();
     let mut rng = Rng::new(0x6d6f_7469_6f6e);
     let (width, height) = (352, 288);
-    let last = noise(width, height, &mut rng);
+    let last = textured_picture(width, height, &mut rng);
     for filter in [InterpFilter::Regular, InterpFilter::Sharp] {
         for mv in VECTORS {
             let source = translate(&last, mv, filter);

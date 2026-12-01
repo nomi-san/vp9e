@@ -2,6 +2,75 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M4.2, step 3: mode decision on the GPU
+
+- The GPU decides each block of a P frame itself, on a partition the host gives: 16x16 blocks
+  for `vp9e-cli encode`. It decides in the wavefront that codes the frame, so every candidate is
+  exact. For each block:
+  - the candidates are ZEROMV; NEARESTMV and NEARMV with the vectors the decoder will derive;
+    NEWMV with the motion search's vector; and intra DC, V, H and TM;
+  - each is scored by its luma prediction's sum of absolute differences, plus the bits its
+    choice costs weighed by libvpx's `sad_per_bit` for the quantizer;
+  - an inter block's residual is then dropped, and the block skipped, when the squared error it
+    removes is not worth its estimated bits weighed by libvpx's `rdmult`. This is libvpx's
+    realtime rule (`vp9_pickmode.c`), measured on the real transform and quantizer.
+- Bit costs come from the frame's probabilities: `vp9e_core::cost` holds libvpx's table of
+  costs in 1/512 bits, the cost of each leaf of a tree, and libvpx's two weights for a quantizer.
+- Skip is a decision. A block marked skipped keeps its prediction, in the GPU's coder and in
+  `encode_inter_frame`, so the CPU reference reproduces a frame from the GPU's own decisions.
+- `vp9e-cli encode` searches and decides every P frame on the GPU. Beside the IVF file it writes
+  each reconstruction's MD5, which `vp9e-play` checks decoders against.
+- Checked:
+  - Given the GPU's decisions, the CPU reference codes the same frames, byte for byte. This
+    holds on CUDA and on Vulkan on all three GPUs, at 11 sizes, in every transform mode, from
+    random partitions, and over the 240 frames of a desktop capture.
+  - CUDA and every Vulkan device decide alike.
+  - Blocks moved by a known vector take that vector exactly and are skipped. Flat grey after
+    texture is coded intra. New texture is coded as well as the key frame.
+  - Every frame of the capture decodes to the encoder's reconstruction in FFmpeg's decoder,
+    libvpx, and the hardware decoders of all three GPUs (D3D11VA, NVDEC, Vulkan video, QSV).
+  - 16 of 17 deliberate errors in the new code make the tests fail. The one left weighs the
+    rate 64 times too heavily, which changes how many bits are spent, not what decoders see; the
+    weights themselves are unit-tested.
+- The decision's sums and the coder's prediction come from one function, so they cannot drift
+  apart. It passes whole-sample positions through without filtering, which every filter's
+  phase 0 does anyway.
+- Compared at q 100 with libvpx's realtime mode (speed 8, same quantizer, no adaptive
+  quantization), on a 1080p desktop capture and on three moves of one of its frames, the last by a
+  fraction of a sample with VP9's own filter:
+
+  | Sequence | vp9e P frame, mean | libvpx P frame, mean | vp9e PSNR Y | libvpx PSNR Y |
+  |---|---|---|---|---|
+  | Capture, 240 frames | 28.8 KB | 21.4 KB | 38.9 dB | 40.8 dB |
+  | Scroll, 4 rows a frame | 6.4 KB | 4.9 KB | 40.4 dB | 42.4 dB |
+  | Pan, 6 samples a frame | 8.3 KB | 14.4 KB | 40.6 dB | 42.9 dB |
+  | Pan, 0.75 rows and 1.25 samples a frame | 95 KB | 61 KB | 39.0 dB | 40.4 dB |
+
+  - Before mode decision, every block ZEROMV, the capture took 265 KB per P frame at 37.0 dB.
+  - A frame where nothing changed costs 5.1 KB, the mode info of 8160 skipped blocks at the
+    default probabilities. The static segment (M4.5) and larger blocks (M6) remove most of it.
+  - P frames code above their key frame, as libvpx's do. libvpx's key frame is 2.5 dB better,
+    with a loop filter and better partitions and intra modes, and the PSNR gap follows it. Those
+    are M4.4 and M6.
+  - The fractional pan is the weak case: every fourth frame returns to a whole-sample offset,
+    where the sharp picture must be rebuilt from filtered predictions.
+  - PSNR compares both inputs with the same colour tags. Left to itself, FFmpeg converts an
+    untagged raw input to the colour space a stream signals, BT.709 for vp9e and none for libvpx,
+    and understates vp9e by up to 4 dB a frame.
+- Measured at 1080p on the capture, median per P frame, coding each frame of 30 against the one
+  before it:
+
+  | GPU and runtime | Search | Decide and code | Code all ZEROMV | Entropy |
+  |---|---|---|---|---|
+  | RTX 5060, CUDA | 6.2 ms | 43 ms | 26 ms | 75 ms |
+  | RTX 5060, Vulkan | 7.3 ms | 46 ms | 25 ms | 93 ms |
+  | Arc A380, Vulkan | 39 ms | 182 ms | 76 ms | 174 ms |
+  | Radeon iGPU, Vulkan | 179 ms | 266 ms | 151 ms | 158 ms |
+
+  The decision costs the RTX 5060 about 17 ms a frame, the other two GPUs over 100 ms. Like the
+  rest of the inter path it favours being right over being fast; speed is M6's work, toward the
+  latency target.
+
 ## 2026-12-01 - M4.2, steps 1 and 2: coding sequences, and motion search on the GPU
 
 - `vp9e-cli encode` codes a raw I420 sequence on the GPU into an IVF file and reports its size

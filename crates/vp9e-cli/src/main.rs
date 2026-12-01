@@ -41,10 +41,11 @@ options:
                    and V samples, one line a frame
 
 `encode` codes raw I420 frames (Windows only) on `cuda` or `vulkan:N`: the first as a key frame in
-16x16 blocks, the others as P frames whose 16x16 blocks all predict with ZEROMV from the frame
-before. --q sets the quantizer index (default 100), --frames codes at most N frames, and --check
-checks every frame against the CPU reference encoder given the same decisions. The IVF file says
-60 frames a second.";
+16x16 blocks, the others as P frames of 16x16 blocks predicting from the frame before, their modes
+decided on the GPU from its motion search. --q sets the quantizer index (default 100), --frames
+codes at most N frames, and --check checks every frame against the CPU reference encoder given the
+same decisions. The IVF file says 60 frames a second; a .md5 file beside it holds each
+reconstruction's MD5, as oracle --keep writes them.";
 
 const SIZES: [(usize, usize); 11] = [
     (1, 1),
@@ -242,7 +243,8 @@ fn oracle(options: &Options) -> Result<bool, String> {
                 ));
                 write_ivf(&path, &stream.frames, width, height, 30)?;
                 if options.keep.is_some() {
-                    write_md5(&path.with_extension("md5"), &stream)?;
+                    let md5s = stream.pictures.iter().map(Picture::md5);
+                    write_md5(&path.with_extension("md5"), md5s)?;
                 }
                 let mut line = format!(
                     "{width}x{height} q {base_q_idx} {:?} tiles {}x{}{}:",
@@ -371,8 +373,10 @@ fn encode(args: &[String]) -> Result<bool, String> {
             base_q_idx,
             check,
         };
-        let frames = coders.encode(&settings, &mut sources)?;
+        let (frames, md5s): (Vec<_>, Vec<_>) =
+            coders.encode(&settings, &mut sources)?.into_iter().unzip();
         write_ivf(output, &frames, width, height, 60)?;
+        write_md5(&output.with_extension("md5"), md5s.into_iter())?;
         let bytes: usize = frames.iter().map(Vec::len).sum();
         println!(
             "{} frames coded on {name} at q {base_q_idx}: {bytes} bytes{}",
@@ -416,12 +420,8 @@ fn write_ivf(
 }
 
 /// One line a frame: the MD5 of its reconstruction's visible samples, as `vp9e-play` checks.
-fn write_md5(path: &Path, stream: &TestStream) -> Result<(), String> {
-    let lines: String = stream
-        .pictures
-        .iter()
-        .map(|picture| hex(&picture.md5()) + "\n")
-        .collect();
+fn write_md5(path: &Path, md5s: impl Iterator<Item = [u8; 16]>) -> Result<(), String> {
+    let lines: String = md5s.map(|md5| hex(&md5) + "\n").collect();
     std::fs::write(path, lines).map_err(|e| format!("{}: {e}", path.display()))
 }
 

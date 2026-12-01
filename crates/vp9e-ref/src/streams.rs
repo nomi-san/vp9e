@@ -263,6 +263,46 @@ pub fn synthetic_picture(width: usize, height: usize, rng: &mut Rng) -> Picture 
     picture
 }
 
+/// Random texture at every scale, as real content has and a motion search's pyramid needs: random
+/// values on grids 16, 4 and 1 samples apart, the coarser two interpolated bilinearly, summed
+/// around mid-grey. Every block matches in one place only, at every level of a pyramid, which
+/// pure noise does not: shifted by a fraction of a sample, its 4x4 averages no longer correlate.
+pub fn textured_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
+    // Sixteenths of a sample's value, 16 fractional bits.
+    let mut sum = std::vec![0i64; width * height];
+    for (spacing, amplitude) in [(16usize, 200i64), (4, 90), (1, 40)] {
+        let (gw, gh) = (width / spacing + 2, height / spacing + 2);
+        let values: Vec<i64> = (0..gw * gh)
+            .map(|_| (i64::try_from(rng.below(1 << 16)).unwrap_or(0) - (1 << 15)) * amplitude)
+            .collect();
+        let s = i64::try_from(spacing).unwrap_or(1);
+        let v = |i: usize, j: usize| values[j * gw + i];
+        for y in 0..height {
+            for x in 0..width {
+                let (x0, y0) = (x / spacing, y / spacing);
+                let ax = i64::try_from(x % spacing).unwrap_or(0);
+                let ay = i64::try_from(y % spacing).unwrap_or(0);
+                let top = v(x0, y0) * (s - ax) + v(x0 + 1, y0) * ax;
+                let bottom = v(x0, y0 + 1) * (s - ax) + v(x0 + 1, y0 + 1) * ax;
+                sum[y * width + x] += (top * (s - ay) + bottom * ay) / (s * s);
+            }
+        }
+    }
+    let mut picture = Picture::new(width, height, 0);
+    for p in 0..3 {
+        let (w, h) = picture.plane_size(p);
+        let stride = picture.strides[p];
+        for y in 0..h {
+            for x in 0..w {
+                let value = (128 + (sum[y * width + x] >> 16)).clamp(0, 255);
+                picture.planes[p][y * stride + x] = u8::try_from(value).unwrap_or(u8::MAX);
+            }
+        }
+    }
+    picture.extend_edges();
+    picture
+}
+
 fn header(
     width: usize,
     height: usize,

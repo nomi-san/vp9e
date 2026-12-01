@@ -311,7 +311,7 @@ pub fn encode_key_frame(
     let mut coder = Coder::new(source, layout, quantization);
     for at in blocks_in_order(grid, layout) {
         let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
-        block.skip = !coder.residual(&at, &block);
+        block.skip = !coder.residual(&at, &block, true);
         fill(grid, layout, &at, block);
     }
     coder.finish()
@@ -325,8 +325,8 @@ pub fn encode_key_frame(
 /// vector prediction ([`find_mv_refs`]) derives from the blocks coded before: NEARESTMV and
 /// NEARMV take the candidates and ZEROMV zero, and NEWMV keeps the grid's vector, its
 /// eighth-sample bit dropped toward zero where the candidates rule high precision out. The whole
-/// block is predicted with it before its residual is coded. The settled vectors and the skip
-/// flags are written into `grid`.
+/// block is predicted with it before its residual is coded. A block `grid` marks skipped keeps its
+/// prediction, without residual. The settled vectors and the skip flags are written into `grid`.
 ///
 /// `prev_blocks` is the previous frame's grid where the specification's `UsePrevFrameMvs` holds.
 pub fn encode_inter_frame(
@@ -385,7 +385,7 @@ pub fn encode_inter_frame(
                 params.interp_filter,
             );
         }
-        block.skip = !coder.residual(&at, &block);
+        block.skip = !coder.residual(&at, &block, !block.skip);
         fill(grid, layout, &at, block);
     }
     coder.finish()
@@ -423,10 +423,11 @@ impl<'a> Coder<'a> {
         }
     }
 
-    /// Codes the residual of each transform block of `block` against its prediction: an intra
-    /// block's is made transform block by transform block, as the decoder does, an inter block's
-    /// is in place already. Returns whether any level is nonzero.
-    fn residual(&mut self, at: &BlockAt, block: &BlockInfo) -> bool {
+    /// Codes the residual of each transform block of `block` against its prediction, or with
+    /// `code` false leaves the prediction alone: an intra block's is made transform block by
+    /// transform block, as the decoder does, an inter block's is in place already. Returns whether
+    /// any level is nonzero.
+    fn residual(&mut self, at: &BlockAt, block: &BlockInfo, code: bool) -> bool {
         let source = self.source;
         let mut nonzero = false;
         for tx in tx_blocks(self.layout, at.mi_row, at.mi_col, at.tile_start, block) {
@@ -442,6 +443,9 @@ impl<'a> Coder<'a> {
                     tx.size,
                     mode,
                 );
+            }
+            if !code {
+                continue;
             }
             let mut residual = [0i32; 32 * 32];
             for r in 0..n {

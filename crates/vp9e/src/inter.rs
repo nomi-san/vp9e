@@ -1,10 +1,13 @@
-//! Inter frames on the GPU, for decisions the host makes: the kernel settles each block's motion
-//! vector as the decoder will derive it, predicts the block from LAST and codes its residual, one
-//! anti-diagonal of superblocks at a time.
+//! Inter frames on the GPU, for decisions the host makes or that the kernel makes from the motion
+//! search: the kernel settles each block's motion vector as the decoder will derive it, predicts
+//! the block from LAST and codes its residual, one anti-diagonal of superblocks at a time.
 
+use vp9e_core::bool_coder::Prob;
 use vp9e_core::compressed::TxMode;
+use vp9e_core::cost;
 use vp9e_core::header::{InterpFilter, Quantization, TileLayout};
 use vp9e_core::modes::BlockInfo;
+use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
 use vp9e_core::tables::mvref::{COUNTER_TO_CONTEXT, MODE_2_COUNTER, MV_REF_BLOCKS};
@@ -13,6 +16,7 @@ use vp9e_kernels::{KernelParams, inter_sb, mvref, param_bytes};
 
 use crate::frame::{FrameOutput, cell_words};
 use crate::intra::{kernel_quantizer, word};
+use crate::motion::MotionOutput;
 use crate::source::GpuPicture;
 
 /// What one inter frame is coded from and with.
@@ -20,8 +24,13 @@ use crate::source::GpuPicture;
 pub struct InterFrameParams<'a, B> {
     /// Every block's decisions, one per 8x8 cell in raster order: square blocks of 8x8 and
     /// larger; intra blocks with the modes DC, V, H or TM; inter blocks predicting from LAST, with
-    /// NEWMV's vector. The kernel settles the vectors of the other inter modes.
+    /// NEWMV's vector. The kernel settles the vectors of the other inter modes. A block marked
+    /// skipped keeps its prediction, without residual.
     pub decisions: &'a [BlockInfo],
+    /// The motion search of this frame's source in LAST. When given, the kernel decides every
+    /// block's modes, NEWMV's vector and skip itself, and keeps only the blocks' sizes from
+    /// `decisions`.
+    pub motion: Option<&'a MotionOutput<B>>,
     /// LAST's picture, of the frame's size.
     pub last: &'a GpuPicture<B>,
     /// The previous frame's blocks, where the specification's `UsePrevFrameMvs` holds: the
@@ -44,6 +53,29 @@ pub(crate) fn mvref_tables() -> mvref::Tables {
     }
 }
 
+/// What the mode decision counts bits with: the costs of `context`'s probabilities.
+fn mode_costs(context: &FrameContext) -> inter_sb::ModeCosts {
+    let pair = |p: Prob| [cost::bit(p, false), cost::bit(p, true)];
+    let comps = context.mv.comps;
+    inter_sb::ModeCosts {
+        skip: context.skip.map(pair),
+        is_inter: context.is_inter.map(pair),
+        last: context.single_ref.map(|p| cost::bit(p[0], false)),
+        inter_mode: context.inter_mode.map(|p| cost::inter_modes(&p)),
+        y_mode: context.y_mode.map(|p| cost::intra_modes(&p)),
+        uv_mode: context.uv_mode.map(|p| cost::intra_modes(&p)),
+        mv_joint: cost::mv_joints(&context.mv.joints),
+        mv_sign: comps.map(|c| pair(c.sign)),
+        mv_class: comps.map(|c| cost::mv_classes(&c.classes)),
+        mv_class0: comps.map(|c| pair(c.class0[0])),
+        mv_bits: comps.map(|c| c.bits.map(pair)),
+        mv_class0_fp: comps.map(|c| c.class0_fp.map(|p| cost::mv_fractions(&p))),
+        mv_fp: comps.map(|c| cost::mv_fractions(&c.fp)),
+        mv_class0_hp: comps.map(|c| pair(c.class0_hp)),
+        mv_hp: comps.map(|c| pair(c.hp)),
+    }
+}
+
 /// Uploads `tables` into a device buffer of their own, waiting for the copy.
 pub(crate) fn upload<G: Gpu, T: KernelParams>(gpu: &G, tables: &T) -> Result<G::Buffer, Error> {
     let bytes = param_bytes(tables);
@@ -62,6 +94,9 @@ pub struct InterCoder<K, B> {
     kernel: K,
     mvref: B,
     filters: B,
+    /// The mode decision's costs, of the default probabilities, which every frame codes with (see
+    /// [`crate::entropy::EntropyCoder`]).
+    costs: B,
 }
 
 impl<K, B: GpuBuffer> InterCoder<K, B> {
@@ -74,6 +109,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             kernel: gpu.load(&inter_sb::KERNEL)?,
             mvref: upload(gpu, &mvref_tables())?,
             filters: upload(gpu, &filters)?,
+            costs: upload(gpu, &mode_costs(&FrameContext::DEFAULT))?,
         })
     }
 
@@ -97,6 +133,9 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         if !same(&out.recon)
             || !same(params.last)
             || params.prev.is_some_and(|prev| !same(&prev.recon))
+            || params
+                .motion
+                .is_some_and(|m| (m.width, m.height) != (width, height))
             || params.decisions.len() != mi_rows * mi_cols
         {
             return Err(Error::OutOfBounds);
@@ -124,6 +163,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             prev_mvs: prev.mvs.address(),
             mvref: self.mvref.address(),
             filters: self.filters.address(),
+            costs: self.costs.address(),
+            searched: params.motion.map_or(0, |m| m.vectors.address()),
             stride_y: word(source.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,
@@ -135,7 +176,9 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             filter: params.filter as u32,
             allow_hp: u32::from(params.allow_high_precision_mv),
             use_prev: u32::from(params.prev.is_some()),
-            pad: 0,
+            decide: u32::from(params.motion.is_some()),
+            sad_per_bit: cost::sad_per_bit(params.quantization.base_q_idx),
+            rdmult: cost::rdmult(params.quantization.base_q_idx),
             quant_y: kernel_quantizer(quantizer(&params.quantization, 0)),
             quant_uv: kernel_quantizer(quantizer(&params.quantization, 1)),
         };

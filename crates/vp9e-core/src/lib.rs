@@ -35,6 +35,7 @@ pub mod bits;
 pub mod block;
 pub mod bool_coder;
 pub mod compressed;
+pub mod cost;
 pub mod frame;
 pub mod header;
 pub mod ivf;

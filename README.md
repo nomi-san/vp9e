@@ -11,8 +11,8 @@ the hardware decoders of all three vendors decode bit-exactly. The GPU codes key
 end (colour conversion, intra coding and entropy coding), and inter frames for decisions it is
 given (inter prediction with every filter, residual and entropy coding), on CUDA and on Vulkan,
 across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as
-the CPU reference given the same decisions. The GPU's motion search finds each 16x16 block's
-vector to an eighth of a sample; mode decision, which puts the vectors to use, is next.
+the CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to
+an eighth of a sample and decides each block's mode and skip itself; the loop filter is next.
 
 ## Requirements
 
