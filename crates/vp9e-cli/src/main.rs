@@ -1,0 +1,330 @@
+//! `vp9e-cli`, the encoder's command-line tool. For now it runs the decoder oracles: it codes test
+//! streams with the CPU reference encoder and checks that every available decoder outputs
+//! exactly the reference reconstruction, frame by frame.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+use vp9e_core::compressed::TxMode;
+use vp9e_core::header::{TileLayout, tile_cols_log2_range};
+use vp9e_core::ivf;
+use vp9e_ref::encoder::Picture;
+use vp9e_ref::streams::{Rng, StreamConfig, TX_MODES, TestStream, test_stream};
+
+const USAGE: &str = "\
+usage: vp9e-cli oracle [options]
+
+Codes test streams (a key frame with residual, then P frames that repeat it) at sizes from 1x1
+to 1100x40 and quantizers from lossless to 255, and checks every decoder's output against the
+reference reconstruction.
+
+options:
+  --decoders LIST  any of rusty,vp9,libvpx (default: all; FFmpeg's are skipped when FFmpeg is
+                   missing, unless named)
+  --ffmpeg PATH    the FFmpeg executable (default: $VP9E_FFMPEG, then ffmpeg on PATH)
+  --seeds N        streams per size and quantizer (default 1)
+  --keep DIR       write the streams there as IVF files instead of a temporary directory";
+
+const SIZES: [(usize, usize); 10] = [
+    (1, 1),
+    (8, 8),
+    (17, 9),
+    (64, 64),
+    (65, 33),
+    (130, 70),
+    (64, 200),
+    (352, 288),
+    (520, 72),
+    (1100, 40),
+];
+const QUANTIZERS: [u8; 5] = [0, 1, 40, 120, 255];
+const INTER_FRAMES: usize = 3;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let result = match args.first().map(String::as_str) {
+        Some("oracle") => Options::parse(&args[1..]).and_then(|o| oracle(&o)),
+        _ => Err(USAGE.to_owned()),
+    };
+    match result {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(message) => {
+            eprintln!("{message}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decoder {
+    /// rusty_vp9, in process.
+    Rusty,
+    /// FFmpeg's native decoder.
+    FfmpegVp9,
+    /// libvpx, through FFmpeg.
+    Libvpx,
+}
+
+impl Decoder {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Rusty => "rusty",
+            Self::FfmpegVp9 => "vp9",
+            Self::Libvpx => "libvpx",
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Options {
+    decoders: Vec<Decoder>,
+    /// The decoders were named, so a missing FFmpeg is an error rather than a skip.
+    named: bool,
+    ffmpeg: PathBuf,
+    seeds: usize,
+    keep: Option<PathBuf>,
+}
+
+impl Options {
+    fn parse(args: &[String]) -> Result<Self, String> {
+        let mut options = Self {
+            decoders: vec![Decoder::Rusty, Decoder::FfmpegVp9, Decoder::Libvpx],
+            named: false,
+            ffmpeg: std::env::var_os("VP9E_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
+            seeds: 1,
+            keep: None,
+        };
+        let mut args = args.iter();
+        while let Some(flag) = args.next() {
+            let mut value = || {
+                args.next()
+                    .ok_or(format!("{flag} needs a value\n\n{USAGE}"))
+            };
+            match flag.as_str() {
+                "--decoders" => {
+                    options.named = true;
+                    options.decoders = value()?
+                        .split(',')
+                        .map(|name| match name {
+                            "rusty" => Ok(Decoder::Rusty),
+                            "vp9" => Ok(Decoder::FfmpegVp9),
+                            "libvpx" => Ok(Decoder::Libvpx),
+                            _ => Err(format!("unknown decoder {name}\n\n{USAGE}")),
+                        })
+                        .collect::<Result<_, _>>()?;
+                }
+                "--ffmpeg" => options.ffmpeg = value()?.into(),
+                "--seeds" => {
+                    options.seeds = value()?
+                        .parse()
+                        .map_err(|_| format!("--seeds needs a count\n\n{USAGE}"))?;
+                }
+                "--keep" => options.keep = Some(value()?.into()),
+                _ => return Err(format!("unknown option {flag}\n\n{USAGE}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+/// Runs every stream through every decoder; returns whether all matched.
+fn oracle(options: &Options) -> Result<bool, String> {
+    let mut decoders = options.decoders.clone();
+    let ffmpeg_wanted = decoders.iter().any(|&d| d != Decoder::Rusty);
+    if ffmpeg_wanted && !ffmpeg_works(&options.ffmpeg) {
+        if options.named {
+            return Err(format!("FFmpeg not found at {}", options.ffmpeg.display()));
+        }
+        println!(
+            "FFmpeg not found at {}: checking rusty_vp9 only",
+            options.ffmpeg.display()
+        );
+        decoders.retain(|&d| d == Decoder::Rusty);
+    }
+    let dir = match &options.keep {
+        Some(dir) => dir.clone(),
+        None => std::env::temp_dir().join(format!("vp9e-oracle-{}", std::process::id())),
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+
+    let mut rng = Rng::new(0x6f72_6163_6c65);
+    let (mut streams, mut failures) = (0, 0);
+    for (width, height) in SIZES {
+        for (i, base_q_idx) in QUANTIZERS.into_iter().enumerate() {
+            for _ in 0..options.seeds {
+                // Every tile-column count the width allows, in turn; the rest at random.
+                let (min, max) = tile_cols_log2_range(u32::try_from(width).unwrap_or(u32::MAX));
+                let config = StreamConfig {
+                    width,
+                    height,
+                    base_q_idx,
+                    tx_mode: if base_q_idx == 0 {
+                        TxMode::Only4x4
+                    } else {
+                        rng.pick(&TX_MODES)
+                    },
+                    tiles: TileLayout {
+                        log2_cols: min + u8::try_from(i).unwrap_or(0) % (max - min + 1),
+                        log2_rows: rng.pick(&[0, 1, 2]),
+                    },
+                    inter_frames: INTER_FRAMES,
+                    seed: rng.next_u64(),
+                };
+                let stream = test_stream(&config).map_err(|e| format!("{config:?}: {e:?}"))?;
+                let path = dir.join(format!(
+                    "{width}x{height}_q{base_q_idx}_{:016x}.ivf",
+                    config.seed
+                ));
+                write_ivf(&path, &stream, width, height)?;
+                let mut line = format!(
+                    "{width}x{height} q {base_q_idx} {:?} tiles {}x{}:",
+                    config.tx_mode,
+                    1 << config.tiles.log2_cols,
+                    1 << config.tiles.log2_rows
+                );
+                for &decoder in &decoders {
+                    let verdict = match run(decoder, &options.ffmpeg, &path, &stream) {
+                        Ok(decoded) => compare(&decoded, &stream.pictures),
+                        Err(e) => Err(e),
+                    };
+                    match verdict {
+                        Ok(()) => write!(line, " {} ok", decoder.name()),
+                        Err(e) => {
+                            failures += 1;
+                            write!(line, " {} FAILED ({e})", decoder.name())
+                        }
+                    }
+                    .map_err(|e| e.to_string())?;
+                }
+                println!("{line}");
+                streams += 1;
+            }
+        }
+    }
+    if options.keep.is_none() {
+        // Best effort: a leftover temporary directory is harmless.
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let names: Vec<_> = decoders.iter().map(|d| d.name()).collect();
+    println!(
+        "{streams} streams, {} frames each, decoders {}: {failures} failures",
+        1 + INTER_FRAMES,
+        names.join(",")
+    );
+    Ok(failures == 0)
+}
+
+fn ffmpeg_works(ffmpeg: &Path) -> bool {
+    Command::new(ffmpeg)
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn write_ivf(path: &Path, stream: &TestStream, width: usize, height: usize) -> Result<(), String> {
+    let dimension = |v: usize| u16::try_from(v).map_err(|_| format!("{v} does not fit IVF"));
+    let count = u32::try_from(stream.frames.len()).map_err(|e| e.to_string())?;
+    let mut bytes = ivf::file_header(dimension(width)?, dimension(height)?, 30, 1, count).to_vec();
+    for (pts, frame) in (0u64..).zip(&stream.frames) {
+        let size = u32::try_from(frame.len()).map_err(|e| e.to_string())?;
+        bytes.extend(ivf::frame_header(size, pts));
+        bytes.extend(frame);
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Each decoded frame's visible Y, U and V samples, one after the other.
+fn run(
+    decoder: Decoder,
+    ffmpeg: &Path,
+    path: &Path,
+    stream: &TestStream,
+) -> Result<Vec<Vec<u8>>, String> {
+    match decoder {
+        Decoder::Rusty => {
+            let mut d = rusty_vp9::Vp9Decoder::new();
+            stream
+                .frames
+                .iter()
+                .map(|data| {
+                    d.push(data, None).map_err(|e| e.to_string())?;
+                    let frame = d.next_frame().map_err(|e| e.to_string())?;
+                    let (w, h) = (frame.width as usize, frame.height as usize);
+                    let chroma = (w.div_ceil(2), h.div_ceil(2));
+                    let mut samples = Vec::new();
+                    for (p, (pw, ph)) in [(w, h), chroma, chroma].into_iter().enumerate() {
+                        let (plane, stride) = (&frame.planes[p], frame.strides[p]);
+                        for row in 0..ph {
+                            samples.extend(&plane[row * stride..row * stride + pw]);
+                        }
+                    }
+                    Ok(samples)
+                })
+                .collect()
+        }
+        Decoder::FfmpegVp9 | Decoder::Libvpx => {
+            let codec = if decoder == Decoder::Libvpx {
+                "libvpx-vp9"
+            } else {
+                "vp9"
+            };
+            let output = Command::new(ffmpeg)
+                .args(["-v", "error", "-c:v", codec, "-i"])
+                .arg(path)
+                .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !output.status.success() {
+                let message = String::from_utf8_lossy(&output.stderr);
+                return Err(message.lines().next().unwrap_or("failed").to_owned());
+            }
+            let size = frame_size(&stream.pictures[0]);
+            if output.stdout.len() != size * stream.frames.len() {
+                return Err(format!(
+                    "{} bytes of output for {} frames",
+                    output.stdout.len(),
+                    stream.frames.len()
+                ));
+            }
+            Ok(output.stdout.chunks(size).map(<[u8]>::to_vec).collect())
+        }
+    }
+}
+
+fn frame_size(picture: &Picture) -> usize {
+    (0..3)
+        .map(|p| {
+            let (w, h) = picture.plane_size(p);
+            w * h
+        })
+        .sum()
+}
+
+/// Where the first decoded frame differs from what the reference reconstructed.
+fn compare(decoded: &[Vec<u8>], pictures: &[Picture]) -> Result<(), String> {
+    if decoded.len() != pictures.len() {
+        return Err(format!("{} frames for {}", decoded.len(), pictures.len()));
+    }
+    for (f, (samples, picture)) in decoded.iter().zip(pictures).enumerate() {
+        let mut offset = 0;
+        for p in 0..3 {
+            let expected = picture.visible(p);
+            let got = samples
+                .get(offset..offset + expected.len())
+                .unwrap_or_default();
+            if let Some(i) = expected.iter().zip(got).position(|(a, b)| a != b) {
+                let w = picture.plane_size(p).0;
+                return Err(format!("frame {f} plane {p} at ({}, {})", i % w, i / w));
+            }
+            if got.len() != expected.len() {
+                return Err(format!("frame {f} plane {p} is short"));
+            }
+            offset += expected.len();
+        }
+    }
+    Ok(())
+}

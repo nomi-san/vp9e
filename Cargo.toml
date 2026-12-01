@@ -8,6 +8,7 @@ members = [
     "crates/vp9e-gpu",
     "crates/vp9e",
     "crates/vp9e-sdk",
+    "crates/vp9e-cli",
 ]
 
 [workspace.package]

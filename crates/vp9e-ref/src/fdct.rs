@@ -1079,7 +1079,7 @@ fn fdct32(input: &[i64], output: &mut [i64], round: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_rng::Rng;
+    use crate::streams::Rng;
     use crate::transform::inverse_transform_2d;
 
     const TYPES: [TxType; 4] = [

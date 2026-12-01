@@ -27,6 +27,8 @@ jobs:
       - run: python3 scripts/check-ascii.py
       - run: cargo clippy -p vp9e-core -p vp9e-ref --lib --tests -- -D warnings
       - run: cargo test -p vp9e-core -p vp9e-ref
+      # Test streams against the in-process decoder; hosted runners have no pinned FFmpeg.
+      - run: cargo run --release -p vp9e-cli -- oracle --decoders rusty
 
   # The minimum supported version is the one in Cargo.toml, checked on exactly that version.
   msrv:

@@ -31,6 +31,7 @@ GPUs. No frame is encoded yet.
 | `crates/vp9e-gpu` | the CUDA and Vulkan runtimes |
 | `crates/vp9e` | the safe Rust API |
 | `crates/vp9e-sdk` | the C ABI: `vp9e.dll` and `include/vp9e.h` |
+| `crates/vp9e-cli` | the command-line tool: test streams checked against every available decoder |
 | `third_party/` | vendored headers, each with a `PROVENANCE.md` |
 | `scripts/` | binding, kernel and header generation |
 
@@ -44,7 +45,12 @@ without a given GPU vendor's driver simply lacks that backend.
 ```
 cargo test --workspace                         # CPU tests
 cargo test --workspace -- --include-ignored    # also the tests that need a GPU
+cargo run --release -p vp9e-cli -- oracle      # test streams through every available decoder
 ```
+
+The oracle checks that rusty_vp9 (in process), FFmpeg's native VP9 decoder and libvpx (through
+FFmpeg, found on `PATH` or through `VP9E_FFMPEG`) all output exactly the encoder's
+reconstruction, frame by frame.
 
 Regenerating the committed artifacts:
 

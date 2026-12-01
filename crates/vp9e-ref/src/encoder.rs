@@ -359,181 +359,40 @@ pub fn encode_key_frame(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::test_rng::Rng;
-    use vp9e_core::frame::Frame;
-    use vp9e_core::header::{
-        ColorConfig, ColorSpace, FrameHeader, FrameType, LoopFilter, Profile, Quantization,
-        Segmentation, TileLayout, tile_cols_log2_range,
+    use crate::streams::{
+        Rng, StreamConfig, TX_MODES, key_header, random_intra_grid, random_tiles, test_stream,
     };
-    use vp9e_core::modes::IntraMode;
+    use vp9e_core::frame::Frame;
+    use vp9e_core::header::{TileLayout, tile_cols_log2_range};
     use vp9e_core::probs::FrameContext;
 
-    pub(crate) const MODES: [IntraMode; 10] = [
-        IntraMode::Dc,
-        IntraMode::V,
-        IntraMode::H,
-        IntraMode::D45,
-        IntraMode::D135,
-        IntraMode::D117,
-        IntraMode::D153,
-        IntraMode::D207,
-        IntraMode::D63,
-        IntraMode::Tm,
-    ];
-
-    /// A grid partitioned at random into blocks of 8x8 and up, with random modes.
-    pub(crate) fn random_grid(layout: &Layout, rng: &mut Rng, skip: bool) -> Vec<BlockInfo> {
-        let unset = BlockInfo {
-            size: BlockSize::B4x4,
-            skip,
-            segment_id: 0,
-            prediction: Prediction::Intra {
-                y: IntraMode::Dc,
-                uv: IntraMode::Dc,
-            },
-        };
-        let mut grid = std::vec![unset; layout.mi_rows * layout.mi_cols];
-        for row in (0..layout.mi_rows).step_by(8) {
-            for col in (0..layout.mi_cols).step_by(8) {
-                split(&mut grid, layout, rng, row, col, 3, skip);
-            }
-        }
-        grid
-    }
-
-    fn split(
-        grid: &mut [BlockInfo],
-        layout: &Layout,
-        rng: &mut Rng,
-        row: usize,
-        col: usize,
-        level: u8,
-        skip: bool,
-    ) {
-        use Partition::*;
-        if row >= layout.mi_rows || col >= layout.mi_cols {
-            return;
-        }
-        let half = (1usize << level) >> 1;
-        let allowed: &[Partition] = match (
-            level,
-            row + half < layout.mi_rows,
-            col + half < layout.mi_cols,
-        ) {
-            (0, ..) => &[None],
-            (_, true, true) => &[None, Horz, Vert, Split],
-            (_, false, true) => &[Horz, Split],
-            (_, true, false) => &[Vert, Split],
-            (_, false, false) => &[Split],
-        };
-        let partition = allowed[rng.below(allowed.len() as u64) as usize];
-        let origins = match partition {
-            None => std::vec![(row, col)],
-            Horz => std::vec![(row, col), (row + half, col)],
-            Vert => std::vec![(row, col), (row, col + half)],
-            Split => {
-                for (r, c) in [
-                    (row, col),
-                    (row, col + half),
-                    (row + half, col),
-                    (row + half, col + half),
-                ] {
-                    split(grid, layout, rng, r, c, level - 1, skip);
-                }
-                return;
-            }
-        };
-        let size = BlockSize::part(level, partition);
-        let (w, h) = size.mi_dimensions();
-        for (row, col) in origins {
-            let info = BlockInfo {
-                size,
-                skip,
-                segment_id: 0,
-                prediction: Prediction::Intra {
-                    y: MODES[rng.below(10) as usize],
-                    uv: MODES[rng.below(10) as usize],
-                },
-            };
-            for r in row..(row + h as usize).min(layout.mi_rows) {
-                for c in col..(col + w as usize).min(layout.mi_cols) {
-                    grid[r * layout.mi_cols + c] = info;
-                }
-            }
-        }
-    }
-
-    pub(crate) fn key_header(
-        width: usize,
-        height: usize,
-        tiles: TileLayout,
-        base_q_idx: u8,
-    ) -> FrameHeader {
-        FrameHeader {
-            profile: Profile::Zero,
-            frame_type: FrameType::Key,
-            show_frame: true,
-            error_resilient: false,
-            color: ColorConfig {
-                space: ColorSpace::Bt709,
-                full_range: false,
-            },
-            width: width as u32,
-            height: height as u32,
-            render_size: None,
-            reset_frame_context: 0,
-            refresh_frame_context: false,
-            frame_parallel_decoding: true,
-            frame_context_idx: 0,
-            loop_filter: LoopFilter {
-                level: 0,
-                sharpness: 0,
-                deltas: None,
-            },
-            quantization: Quantization {
-                base_q_idx,
-                delta_q_y_dc: 0,
-                delta_q_uv_dc: 0,
-                delta_q_uv_ac: 0,
-            },
-            segmentation: Segmentation::default(),
-            tiles,
-        }
-    }
-
-    pub(crate) fn random_tiles(width: usize, rng: &mut Rng) -> TileLayout {
-        let (min, max) = tile_cols_log2_range(width as u32);
-        TileLayout {
-            log2_cols: min + rng.below(u64::from(max - min) + 1) as u8,
-            log2_rows: rng.below(3) as u8,
-        }
-    }
-
-    /// Decodes one key frame with rusty_vp9 and returns its visible planes.
-    pub(crate) fn decode(data: &[u8]) -> [Vec<u8>; 3] {
+    /// Decodes a stream with rusty_vp9 and returns each frame's visible planes.
+    fn decode(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {
         let mut decoder = rusty_vp9::Vp9Decoder::new();
-        decoder.push(data, None).unwrap();
-        let frame = decoder.next_frame().unwrap();
-        let (w, h) = (frame.width as usize, frame.height as usize);
-        let sizes = [
-            (w, h),
-            (w.div_ceil(2), h.div_ceil(2)),
-            (w.div_ceil(2), h.div_ceil(2)),
-        ];
-        std::array::from_fn(|p| {
-            let (pw, ph) = sizes[p];
-            (0..ph)
-                .flat_map(|row| {
-                    let start = row * frame.strides[p];
-                    frame.planes[p][start..start + pw].iter().copied()
+        frames
+            .iter()
+            .map(|data| {
+                decoder.push(data, None).unwrap();
+                let frame = decoder.next_frame().unwrap();
+                let (w, h) = (frame.width as usize, frame.height as usize);
+                let chroma = (w.div_ceil(2), h.div_ceil(2));
+                let sizes = [(w, h), chroma, chroma];
+                std::array::from_fn(|p| {
+                    let (pw, ph) = sizes[p];
+                    (0..ph)
+                        .flat_map(|row| {
+                            let start = row * frame.strides[p];
+                            frame.planes[p][start..start + pw].iter().copied()
+                        })
+                        .collect()
                 })
-                .collect()
-        })
+            })
+            .collect()
     }
 
-    pub(crate) const SIZES: [(usize, usize); 10] = [
+    const SIZES: [(usize, usize); 10] = [
         (1, 1),
         (8, 8),
         (17, 9),
@@ -550,15 +409,10 @@ pub(crate) mod tests {
     fn skipped_key_frames_predict_what_the_decoder_outputs() {
         let mut rng = Rng::new(0x7072_6564);
         for (width, height) in SIZES {
-            for tx_mode in [
-                TxMode::Only4x4,
-                TxMode::Allow8x8,
-                TxMode::Allow16x16,
-                TxMode::Allow32x32,
-            ] {
+            for tx_mode in TX_MODES {
                 let tiles = random_tiles(width, &mut rng);
                 let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
-                let grid = random_grid(&layout, &mut rng, true);
+                let grid = random_intra_grid(&layout, &mut rng, true);
                 let mut out = std::vec![0; 1 << 16];
                 let len = Frame {
                     header: key_header(width, height, tiles, 60),
@@ -569,9 +423,9 @@ pub(crate) mod tests {
                 }
                 .write(&mut out)
                 .unwrap();
-                let decoded = decode(&out[..len]);
+                let decoded = decode(&[out[..len].to_vec()]);
                 let recon = predict_skipped_key_frame(&grid, &layout, width, height);
-                for (p, plane) in decoded.iter().enumerate() {
+                for (p, plane) in decoded[0].iter().enumerate() {
                     assert!(
                         recon.visible(p) == *plane,
                         "{width}x{height} {tx_mode:?} {tiles:?}: plane {p} differs"
@@ -581,88 +435,62 @@ pub(crate) mod tests {
         }
     }
 
-    /// A picture with what a codec finds hard and easy side by side: gradients, a sharp
-    /// two-level pattern like text, and noise, in 16x16 patches.
-    pub(crate) fn source(width: usize, height: usize, rng: &mut Rng) -> Picture {
-        let mut picture = Picture::new(width, height, 0);
-        for p in 0..3 {
-            let (w, h) = picture.plane_size(p);
-            let stride = picture.strides[p];
-            for y in 0..h {
-                for x in 0..w {
-                    picture.planes[p][y * stride + x] = match (x / 16 + y / 16 + p) % 3 {
-                        0 => (x * 255 / w) as u8,
-                        1 => {
-                            if (x / 2 + y / 3) % 2 == 0 {
-                                30
-                            } else {
-                                220
-                            }
-                        }
-                        _ => rng.below(256) as u8,
-                    };
-                }
-            }
-        }
-        picture.extend_edges();
-        picture
-    }
-
     #[test]
-    fn key_frames_with_residual_decode_to_the_reconstruction() {
+    fn streams_with_residual_decode_to_the_reconstruction() {
         let mut rng = Rng::new(0x7265_7369);
         for (width, height) in SIZES {
             for (i, base_q_idx) in [0u8, 1, 40, 120, 255].into_iter().enumerate() {
-                let tx_mode = if base_q_idx == 0 {
-                    TxMode::Only4x4
-                } else {
-                    [
-                        TxMode::Only4x4,
-                        TxMode::Allow8x8,
-                        TxMode::Allow16x16,
-                        TxMode::Allow32x32,
-                    ][rng.below(4) as usize]
-                };
-                // Every tile-column count the width allows, in turn; tile rows at random.
+                // Every tile-column count the width allows, in turn; the rest at random.
                 let (min, max) = tile_cols_log2_range(width as u32);
-                let tiles = TileLayout {
-                    log2_cols: min + (i as u8) % (max - min + 1),
-                    log2_rows: rng.below(3) as u8,
+                let config = StreamConfig {
+                    width,
+                    height,
+                    base_q_idx,
+                    tx_mode: if base_q_idx == 0 {
+                        TxMode::Only4x4
+                    } else {
+                        rng.pick(&TX_MODES)
+                    },
+                    tiles: TileLayout {
+                        log2_cols: min + (i as u8) % (max - min + 1),
+                        log2_rows: rng.pick(&[0, 1, 2]),
+                    },
+                    inter_frames: 2,
+                    seed: rng.next_u64(),
                 };
-                let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
-                let mut grid = random_grid(&layout, &mut rng, false);
-                let header = key_header(width, height, tiles, base_q_idx);
-                let src = source(width, height, &mut rng);
-                let coded =
-                    encode_key_frame(&src, &mut grid, &layout, &header.quantization).unwrap();
-                let levels = [0, 1, 2].map(|p| vp9e_core::frame::Levels {
-                    levels: &coded.levels[p],
-                    stride: src.strides[p],
-                });
-                let mut out = std::vec![0; (1 << 16) + 16 * width * height];
-                let len = Frame {
-                    header,
-                    tx_mode,
-                    probs: &FrameContext::DEFAULT,
-                    blocks: &grid,
-                    levels: Some(levels),
-                }
-                .write(&mut out)
-                .unwrap();
-                let decoded = decode(&out[..len]);
-                let what = std::format!("{width}x{height} q {base_q_idx} {tx_mode:?} {tiles:?}");
-                for (p, plane) in decoded.iter().enumerate() {
-                    assert!(
-                        coded.recon.visible(p) == *plane,
-                        "{what}: plane {p} differs"
-                    );
-                    if base_q_idx == 0 {
+                let stream = test_stream(&config).unwrap();
+                for (f, (decoded, picture)) in decode(&stream.frames)
+                    .iter()
+                    .zip(&stream.pictures)
+                    .enumerate()
+                {
+                    for (p, plane) in decoded.iter().enumerate() {
                         assert!(
-                            src.visible(p) == *plane,
-                            "{what}: lossless plane {p} differs"
+                            picture.visible(p) == *plane,
+                            "{config:?}: frame {f} plane {p} differs"
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn lossless_key_frames_reproduce_the_source() {
+        let mut rng = Rng::new(0x6c6f_7373);
+        for (width, height) in SIZES {
+            let tiles = random_tiles(width, &mut rng);
+            let layout = Layout::new(width, height, tiles.log2_cols, TxMode::Only4x4);
+            let source = crate::streams::synthetic_picture(width, height, &mut rng);
+            let mut grid = random_intra_grid(&layout, &mut rng, false);
+            let header = key_header(width, height, tiles, 0);
+            let coded =
+                encode_key_frame(&source, &mut grid, &layout, &header.quantization).unwrap();
+            for p in 0..3 {
+                assert!(
+                    coded.recon.visible(p) == source.visible(p),
+                    "{width}x{height} plane {p}"
+                );
             }
         }
     }

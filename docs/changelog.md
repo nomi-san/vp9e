@@ -2,6 +2,19 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M1.6: the decoder oracles
+
+- `vp9e-cli oracle` codes 50 test streams with the CPU reference encoder: ten sizes from 1x1 to
+  1100x40, quantizers from lossless to 255, every tile-column count each width allows. Each
+  stream is a key frame with residual, then three P frames that repeat it. Every frame must
+  decode to exactly the reference reconstruction in each available decoder: rusty_vp9 in
+  process, FFmpeg's native decoder, and libvpx through FFmpeg. A mismatch is reported by frame,
+  plane and position, and fails the run.
+- `vp9e-ref::streams`: the test-stream generator (synthetic pictures, random partitions, modes
+  and tile layouts, key and repeat-frame headers), shared by the tests and the tool.
+- CI runs the oracle against rusty_vp9 on Linux.
+- M1 is complete: with FFmpeg 9.0.1, all 200 frames match in all three decoders.
+
 ## 2026-12-01 - M1.5: tokens, transforms, prediction and a CPU key-frame encoder
 
 - `vp9e-core`: coefficient tokens. Each transform block's levels are coded in scan order with

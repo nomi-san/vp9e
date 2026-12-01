@@ -448,7 +448,7 @@ pub fn reconstruct(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_rng::Rng;
+    use crate::streams::Rng;
     use std::f64::consts::PI;
 
     /// Runs one 1D inverse transform of length `1 << n` on `input`.

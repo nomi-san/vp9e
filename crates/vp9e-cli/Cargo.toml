@@ -1,0 +1,18 @@
+[package]
+name = "vp9e-cli"
+description = "The vp9e command-line tool: test streams checked against every available VP9 decoder."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+vp9e-core = { path = "../vp9e-core" }
+vp9e-ref = { path = "../vp9e-ref" }
+# The in-process decoder oracle. A testing tool's dependency: nothing the SDK ships links it.
+rusty_vp9.workspace = true
+
+[lints]
+workspace = true

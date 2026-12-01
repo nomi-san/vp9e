@@ -344,6 +344,15 @@ name = "vp9e"
 version = "0.0.0"
 
 [[package]]
+name = "vp9e-cli"
+version = "0.0.0"
+dependencies = [
+ "rusty_vp9",
+ "vp9e-core",
+ "vp9e-ref",
+]
+
+[[package]]
 name = "vp9e-core"
 version = "0.0.0"
 dependencies = [
