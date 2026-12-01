@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M2.3: intra key frames on the GPU
+
+- `vp9e-kernels`: `intra_sb` codes a key frame one superblock per workgroup, one anti-diagonal of
+  superblocks per dispatch, so every block's upper and left neighbours are reconstructed before
+  it. For each block it picks the luma and chroma modes among DC, V, H and TM by the sum of
+  absolute differences of predicting the whole block. Then it codes every transform block,
+  4x4 to 32x32, in the residual syntax's order: the specification's intra prediction, the forward
+  transform, quantization and the specification's reconstruction.
+- `kernels/lib/transform.slang`: libvpx's forward transforms, translated line by line from its C;
+  the specification's inverse transforms; and libvpx's realtime quantizer.
+- Coarse quantization of sharp, high-contrast edges can overshoot so far that the inverse
+  transform leaves the 16-bit range the specification requires, and decoders then disagree. Both
+  encoders now halve such a block's levels until it conforms. `vp9e-ref::transform::reconstruct`
+  refuses such levels without touching the picture.
+- `vp9e`: the `intra` stage. A fixed partition policy uses squares of one size, split where the
+  frame's edges force it, with the largest transform the block and the transform mode allow.
+- The quantizer's parameters move to `vp9e-core::quant`, so the encoder no longer needs the
+  reference crate.
+- Tests on CUDA:
+  - The transform module matches vp9e-ref on random blocks of every size and type, including
+    the halving of overshooting levels.
+  - 112 key frames (seven sizes, every block size and transform mode, random quantizers and
+    tiles) match the CPU reference encoder: given the GPU's modes, the reference computes the
+    same skip flags, levels and reconstruction, and rusty_vp9 decodes the frames to it.
+  - Mutating an edge rule, a transform type, the skip flag, the tile edge or the halving makes
+    them fail.
+- Measured at 1080p on an RTX 5060, before any optimization: 11 ms per key frame with 64x64
+  blocks, 27 ms with 16x16 and 83 ms with 8x8 blocks and 4x4 transforms.
+
 ## 2026-12-01 - M2.2: colour conversion on the GPU
 
 - `vp9e-kernels`: `convert_bgra` and `convert_nv12` turn BGRA8 or NV12 input into the encoder's

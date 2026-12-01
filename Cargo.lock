@@ -343,6 +343,8 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 name = "vp9e"
 version = "0.0.0"
 dependencies = [
+ "rusty_vp9",
+ "vp9e-core",
  "vp9e-gpu",
  "vp9e-kernels",
  "vp9e-ref",

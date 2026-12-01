@@ -15,7 +15,6 @@ use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 
 use crate::encoder::{Layout, Picture, encode_key_frame};
-use crate::transform::NonConformant;
 
 /// A small deterministic generator: xorshift64*.
 #[derive(Debug, Clone)]
@@ -294,26 +293,6 @@ pub struct TestStream {
     pub pictures: Vec<Picture>,
 }
 
-/// Why a test stream could not be made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamError {
-    /// The key frame's coefficients broke the specification's range requirements.
-    NonConformant,
-    Write(WriteError),
-}
-
-impl From<NonConformant> for StreamError {
-    fn from(NonConformant: NonConformant) -> Self {
-        Self::NonConformant
-    }
-}
-
-impl From<WriteError> for StreamError {
-    fn from(e: WriteError) -> Self {
-        Self::Write(e)
-    }
-}
-
 fn write(frame: &Frame<'_>) -> Result<Vec<u8>, WriteError> {
     let (w, h) = (frame.header.width as usize, frame.header.height as usize);
     let mut out = std::vec![0; (1 << 16) + 16 * w * h];
@@ -324,7 +303,7 @@ fn write(frame: &Frame<'_>) -> Result<Vec<u8>, WriteError> {
 
 /// Codes a key frame of a synthetic picture with random partitions and intra modes, then
 /// `inter_frames` P frames that repeat it, each with its own random partition.
-pub fn test_stream(config: &StreamConfig) -> Result<TestStream, StreamError> {
+pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
     let StreamConfig {
         width,
         height,
@@ -339,7 +318,7 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, StreamError> {
     let source = synthetic_picture(width, height, &mut rng);
     let mut grid = random_intra_grid(&layout, &mut rng, false);
     let header = key_header(width, height, tiles, base_q_idx);
-    let coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization)?;
+    let coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
     let levels = [0, 1, 2].map(|p| Levels {
         levels: &coded.levels[p],
         stride: source.strides[p],

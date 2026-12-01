@@ -1,48 +1,9 @@
 //! Quantization, ported from libvpx v1.17.0's realtime quantizer (`vp9_quantize_fp_c` and
-//! `vp9_quantize_fp_32x32_c` in `vp9/encoder/vp9_quantize.c`, with the rounding and reciprocal
-//! tables of `vp9_init_quantizer`; BSD licence, see `THIRD_PARTY_NOTICES`).
+//! `vp9_quantize_fp_32x32_c` in `vp9/encoder/vp9_quantize.c`; BSD licence, see
+//! `THIRD_PARTY_NOTICES`). Its parameters come from `vp9e_core::quant`.
 
 use vp9e_core::block::TxSize;
-use vp9e_core::header::Quantization;
-use vp9e_core::tables::quant::{AC_QLOOKUP, DC_QLOOKUP};
-
-/// One plane's quantizer: the step sizes the decoder dequantizes with, and the encoder's rounding
-/// offsets and reciprocals, each for DC then AC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Quantizer {
-    pub dequant: [i32; 2],
-    round: [i32; 2],
-    quant: [i32; 2],
-}
-
-/// The quantizer of a plane at 8 bits, without segment adjustments.
-pub fn quantizer(q: &Quantization, plane: usize) -> Quantizer {
-    let index = |delta: i8| {
-        usize::from(q.base_q_idx)
-            .saturating_add_signed(isize::from(delta))
-            .min(255)
-    };
-    let (dc_delta, ac_delta) = if plane == 0 {
-        (q.delta_q_y_dc, 0)
-    } else {
-        (q.delta_q_uv_dc, q.delta_q_uv_ac)
-    };
-    let dequant = [
-        i32::from(DC_QLOOKUP[index(dc_delta)]),
-        i32::from(AC_QLOOKUP[index(ac_delta)]),
-    ];
-    // qrounding_factor_fp: 48 for DC and 42 for AC, 64 at index 0.
-    let factor = |i: usize| match (q.base_q_idx, i) {
-        (0, _) => 64,
-        (_, 0) => 48,
-        _ => 42,
-    };
-    Quantizer {
-        dequant,
-        round: [0, 1].map(|i| (factor(i) * dequant[i]) >> 7),
-        quant: [0, 1].map(|i| (1 << 16) / dequant[i]),
-    }
-}
+pub use vp9e_core::quant::{Quantizer, quantizer};
 
 /// Quantizes the `n0 * n0` coefficients of a transform block (raster order) into levels.
 ///
@@ -72,6 +33,7 @@ pub fn quantize(coefficients: &[i32], size: TxSize, q: &Quantizer, levels: &mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vp9e_core::header::Quantization;
 
     #[test]
     fn dequantized_levels_stay_within_16_bits_at_every_quantizer() {

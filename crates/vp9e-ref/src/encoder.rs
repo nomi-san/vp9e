@@ -1,7 +1,7 @@
 //! A minimal CPU encoder for tests: it codes key frames whose partitions and modes the caller
 //! decided, and reconstructs them exactly as a decoder does.
 
-use vp9e_core::block::{BlockSize, Partition, TxSize};
+use vp9e_core::block::{BlockSize, Partition, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::tile_offset;
 use vp9e_core::header::Quantization;
@@ -10,7 +10,7 @@ use vp9e_core::modes::{BlockInfo, Prediction};
 use crate::fdct::forward_transform;
 use crate::intra::{Edges, PlaneMut, predict};
 use crate::quant;
-use crate::transform::{NonConformant, reconstruct};
+use crate::transform::reconstruct;
 
 /// A 4:2:0 picture. Its planes extend to the frame size rounded up to 64 luma samples, so that
 /// every transform block that starts inside the frame fits.
@@ -287,7 +287,7 @@ pub fn encode_key_frame(
     grid: &mut [BlockInfo],
     layout: &Layout,
     quantization: &Quantization,
-) -> Result<KeyFrame, NonConformant> {
+) -> KeyFrame {
     let lossless = quantization.lossless();
     let quantizers = [0, 1, 2].map(|plane| quant::quantizer(quantization, plane));
     let mut recon = Picture::new(source.width, source.height, 0);
@@ -322,13 +322,27 @@ pub fn encode_key_frame(
             let mut coefficients = [0i32; 32 * 32];
             forward_transform(&residual, n, tx.size, tx_type, lossless, &mut coefficients);
             let mut block_levels = [0i32; 32 * 32];
+            let block_levels = &mut block_levels[..n * n];
             quant::quantize(
                 &coefficients[..n * n],
                 tx.size,
                 &quantizers[tx.plane],
-                &mut block_levels[..n * n],
+                block_levels,
             );
-            if block_levels[..n * n].iter().all(|&l| l == 0) {
+            if block_levels.iter().all(|&l| l == 0) {
+                continue;
+            }
+            let start = tx.y * stride + tx.x;
+            reconstruct_conforming(
+                block_levels,
+                tx.size,
+                tx_type,
+                lossless,
+                &quantizers[tx.plane],
+                &mut recon.planes[tx.plane][start..],
+                stride,
+            );
+            if block_levels.iter().all(|&l| l == 0) {
                 continue;
             }
             nonzero = true;
@@ -336,17 +350,6 @@ pub fn encode_key_frame(
                 let at = (tx.y + r) * stride + tx.x;
                 levels[tx.plane][at..at + n].copy_from_slice(&block_levels[r * n..(r + 1) * n]);
             }
-            let start = tx.y * stride + tx.x;
-            reconstruct(
-                &block_levels[..n * n],
-                tx.size,
-                tx_type,
-                lossless,
-                quantizers[tx.plane].dequant[0],
-                quantizers[tx.plane].dequant[1],
-                &mut recon.planes[tx.plane][start..],
-                stride,
-            )?;
         }
         let (w, h) = block.size.mi_dimensions();
         for r in at.mi_row..(at.mi_row + h as usize).min(layout.mi_rows) {
@@ -355,7 +358,33 @@ pub fn encode_key_frame(
             }
         }
     }
-    Ok(KeyFrame { recon, levels })
+    KeyFrame { recon, levels }
+}
+
+/// Adds a transform block's residual, reconstructed from `levels`, to its prediction in `dst`.
+///
+/// On sharp, high-contrast edges, coarse quantization can overshoot so far that the inverse
+/// transform leaves the 16-bit range the specification requires, and decoders then disagree. The
+/// levels are halved toward zero until they conform; all-zero levels always do. Returns the
+/// number of halvings. The GPU encoder applies the same rule.
+pub fn reconstruct_conforming(
+    levels: &mut [i32],
+    size: TxSize,
+    tx_type: TxType,
+    lossless: bool,
+    quantizer: &quant::Quantizer,
+    dst: &mut [u8],
+    stride: usize,
+) -> u32 {
+    let [dc_q, ac_q] = quantizer.dequant;
+    let mut halvings = 0;
+    while reconstruct(levels, size, tx_type, lossless, dc_q, ac_q, dst, stride).is_err() {
+        for level in levels.iter_mut() {
+            *level /= 2;
+        }
+        halvings += 1;
+    }
+    halvings
 }
 
 #[cfg(test)]
@@ -484,8 +513,7 @@ mod tests {
             let source = crate::streams::synthetic_picture(width, height, &mut rng);
             let mut grid = random_intra_grid(&layout, &mut rng, false);
             let header = key_header(width, height, tiles, 0);
-            let coded =
-                encode_key_frame(&source, &mut grid, &layout, &header.quantization).unwrap();
+            let coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
             for p in 0..3 {
                 assert!(
                     coded.recon.visible(p) == source.visible(p),
@@ -493,5 +521,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn levels_that_break_the_range_are_halved_until_they_conform() {
+        use crate::fdct::forward_transform;
+        use crate::quant::{quantize, quantizer};
+        use vp9e_core::header::Quantization;
+        // A full-scale vertical step through a 16x16 block at quantizer 100: the coarse levels
+        // overshoot past 16 bits inside the inverse transform.
+        let n = 16;
+        let residual: Vec<i32> = (0..n * n)
+            .map(|i| if i % n < n / 2 { 255 } else { -255 })
+            .collect();
+        let mut coefficients = std::vec![0i32; n * n];
+        forward_transform(
+            &residual,
+            n,
+            TxSize::Tx16x16,
+            TxType::DctDct,
+            false,
+            &mut coefficients,
+        );
+        let q = quantizer(
+            &Quantization {
+                base_q_idx: 100,
+                delta_q_y_dc: 0,
+                delta_q_uv_dc: 0,
+                delta_q_uv_ac: 0,
+            },
+            0,
+        );
+        let mut levels = std::vec![0i32; n * n];
+        quantize(&coefficients, TxSize::Tx16x16, &q, &mut levels);
+        let mut dst = std::vec![128u8; n * n];
+        let [dc_q, ac_q] = q.dequant;
+        assert!(
+            reconstruct(
+                &levels,
+                TxSize::Tx16x16,
+                TxType::DctDct,
+                false,
+                dc_q,
+                ac_q,
+                &mut dst,
+                n
+            )
+            .is_err()
+        );
+        assert!(
+            dst.iter().all(|&p| p == 128),
+            "a refused block leaves the picture alone"
+        );
+        let halvings = reconstruct_conforming(
+            &mut levels,
+            TxSize::Tx16x16,
+            TxType::DctDct,
+            false,
+            &q,
+            &mut dst,
+            n,
+        );
+        assert!(halvings >= 1);
+        assert!(levels.iter().any(|&l| l != 0));
+        let mut again = std::vec![128u8; n * n];
+        assert!(
+            reconstruct(
+                &levels,
+                TxSize::Tx16x16,
+                TxType::DctDct,
+                false,
+                dc_q,
+                ac_q,
+                &mut again,
+                n
+            )
+            .is_ok()
+        );
+        assert!(again == dst);
     }
 }

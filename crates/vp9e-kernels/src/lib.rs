@@ -23,7 +23,8 @@ pub struct Kernel {
     pub group: [u32; 3],
 }
 
-/// A kernel's parameter struct, passed to the GPU as raw bytes.
+/// A kernel's parameter struct, or a struct a kernel reads from a buffer, passed to the GPU as raw
+/// bytes.
 ///
 /// # Safety
 ///
@@ -135,6 +136,103 @@ pub mod convert_nv12 {
     // the Slang struct.
     unsafe impl KernelParams for Params {}
     const _: () = assert!(size_of::<Params>() == 72);
+}
+
+/// `kernels/test_transform.slang`: the transform module on one block per workgroup, forward from
+/// residuals or back from levels with `reconstruct_levels`, for property tests against vp9e-ref.
+pub mod test_transform {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("test_transform", group = [32, 1, 1]);
+
+    /// `TestTransformParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// `n * n` 32-bit values per block, block after block. The inverse overwrites the
+        /// levels with the final ones.
+        pub input: u64,
+        pub output: u64,
+        /// One 32-bit word per block: how many times the inverse halved its levels.
+        pub halvings: u64,
+        /// 2 for 4x4 up to 5 for 32x32.
+        pub n_log2: u32,
+        /// DCT_DCT 0, ADST_DCT 1, DCT_ADST 2, ADST_ADST 3.
+        pub tx_type: u32,
+        /// Nonzero: reconstruct the residual of the input levels.
+        pub inverse: u32,
+        pub pad: u32,
+        pub quantizer: super::intra_sb::Quantizer,
+    }
+
+    // SAFETY: repr(C), three 8-byte addresses, four 4-byte words and six more in the quantizer,
+    // no padding, the order of the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 64);
+}
+
+/// `kernels/intra_sb.slang`: intra coding of a key frame, one superblock per workgroup, one
+/// anti-diagonal of superblocks per dispatch.
+pub mod intra_sb {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("intra_sb", group = [32, 1, 1]);
+
+    /// `IntraParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`Frame`].
+        pub frame: u64,
+        /// Superblock row plus column of every superblock this dispatch codes.
+        pub diagonal: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), an 8-byte address then two 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 16);
+
+    /// `Quantizer` in `kernels/lib/transform.slang`: DC then AC of each.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Quantizer {
+        pub dequant: [i32; 2],
+        pub round: [i32; 2],
+        pub quant: [i32; 2],
+    }
+
+    /// `IntraFrame`, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Frame {
+        pub source_y: u64,
+        pub source_u: u64,
+        pub source_v: u64,
+        pub recon_y: u64,
+        pub recon_u: u64,
+        pub recon_v: u64,
+        pub levels_y: u64,
+        pub levels_u: u64,
+        pub levels_v: u64,
+        pub grid: u64,
+        /// Samples per luma row, a multiple of 64.
+        pub stride_y: u32,
+        pub mi_rows: u32,
+        pub mi_cols: u32,
+        pub sb_cols: u32,
+        pub tile_cols_log2: u32,
+        /// ONLY_4X4 0 to ALLOW_32X32 3.
+        pub tx_mode: u32,
+        pub quant_y: Quantizer,
+        pub quant_uv: Quantizer,
+    }
+
+    // SAFETY: repr(C), ten 8-byte addresses, six 4-byte words and two structs of six 4-byte
+    // words, no padding, the order of the Slang struct.
+    unsafe impl KernelParams for Frame {}
+    const _: () = assert!(size_of::<Frame>() == 152);
 }
 
 #[cfg(test)]

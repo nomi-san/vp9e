@@ -9,10 +9,12 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+vp9e-core = { path = "../vp9e-core" }
 vp9e-gpu = { path = "../vp9e-gpu" }
 vp9e-kernels.workspace = true
 
 [dev-dependencies]
+rusty_vp9.workspace = true
 vp9e-ref = { path = "../vp9e-ref" }
 
 [lints]

@@ -40,7 +40,11 @@ their table initializers.
   (`vp9/encoder/vp9_tokenize.c`) and `pack_mb_tokens` (`vp9/encoder/vp9_bitstream.c`).
 - `crates/vp9e-ref/src/fdct.rs`: the forward transforms, ported from `vp9/encoder/vp9_dct.c` and
   `vpx_dsp/fwd_txfm.c`.
-- `crates/vp9e-ref/src/quant.rs`: the quantizer's rounding, from `vp9_init_quantizer` and
-  `vp9_quantize_fp` (`vp9/encoder/vp9_quantize.c`, `vpx_dsp/quantize.c`).
+- `crates/vp9e-core/src/quant.rs`: the quantizer's rounding factors, from `vp9_init_quantizer`
+  (`vp9/encoder/vp9_quantize.c`).
+- `crates/vp9e-ref/src/quant.rs`: the realtime quantizer, ported from `vp9_quantize_fp_c` and
+  `vp9_quantize_fp_32x32_c` (`vp9/encoder/vp9_quantize.c`).
+- `crates/vp9e-kernels/kernels/lib/transform.slang`: the forward transforms, ported from
+  `vp9/encoder/vp9_dct.c` and `vpx_dsp/fwd_txfm.c`, and the realtime quantizer.
 
 Each ported file says so at its top, naming the upstream files it follows.

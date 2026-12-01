@@ -404,7 +404,8 @@ pub fn inverse_transform_2d(
 
 /// The 8.6.2 reconstruct process: dequantizes `levels` (the `n0 * n0` coefficient levels of one
 /// transform block in raster order) with `dc_q` and `ac_q`, inverse transforms them, and adds the
-/// residual to the prediction in `dst`, rows `stride` apart, clipping to 8 bits.
+/// residual to the prediction in `dst`, rows `stride` apart, clipping to 8 bits. Levels that
+/// break the specification's range requirements leave `dst` unchanged.
 #[expect(
     clippy::too_many_arguments,
     reason = "the specification's inputs, one to one"
@@ -431,6 +432,9 @@ pub fn reconstruct(
         *d = i64::from(level) * i64::from(q) / denominator;
         conformant &= (-max - 1..=max).contains(d);
     }
+    if !conformant {
+        return Err(NonConformant);
+    }
     inverse_transform_2d(block, size, tx_type, lossless, 8)?;
     for i in 0..n0 {
         for j in 0..n0 {
@@ -438,11 +442,7 @@ pub fn reconstruct(
             *p = clip_pixel(i64::from(*p) + block[i * n0 + j]);
         }
     }
-    if conformant {
-        Ok(())
-    } else {
-        Err(NonConformant)
-    }
+    Ok(())
 }
 
 #[cfg(test)]

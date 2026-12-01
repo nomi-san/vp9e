@@ -40,6 +40,7 @@ pub mod header;
 pub mod ivf;
 pub mod modes;
 pub mod probs;
+pub mod quant;
 pub mod tables;
 mod tile;
 pub mod tokens;
