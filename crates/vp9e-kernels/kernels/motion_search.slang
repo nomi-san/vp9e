@@ -1,0 +1,246 @@
+// Motion search of 16x16 blocks against LAST, one 64-thread workgroup per block:
+// - an exhaustive search over +-16 samples at a quarter of the size, with an 8x8 window around
+//   the block;
+// - refinements over +-2 samples at half size, then at full size, with the zero vector always
+//   among the candidates;
+// - half-, quarter- and, with high precision allowed, eighth-sample refinements with the frame's
+//   interpolation filter.
+// The cost is the sum of absolute differences. Ties go to the shorter vector, then to the earlier
+// candidate, and sums are integers, so every runtime finds the same vector.
+//
+// Planes are 8-bit, four samples to a word. Samples past a plane's visible edges repeat the edge,
+// as the decoder's prediction reads LAST.
+
+import tx_block;
+
+struct SearchFrame
+{
+    // The source and LAST at full, half and quarter size.
+    uint* source0;
+    uint* source1;
+    uint* source2;
+    uint* last0;
+    uint* last1;
+    uint* last2;
+    // The interpolation filters, [filter][sixteenth of a sample][tap].
+    int* filters;
+    // Per block in raster order: its vector, the row in the low 16 bits and the column in the high
+    // 16, in eighths of a sample; and its sum of absolute differences.
+    uint* vectors;
+    uint* costs;
+    // Samples per row, and the visible size, at each level.
+    uint stride0;
+    uint stride1;
+    uint stride2;
+    uint width0;
+    uint height0;
+    uint width1;
+    uint height1;
+    uint width2;
+    uint height2;
+    // 16x16 blocks across and down.
+    uint blocks_wide;
+    uint blocks_high;
+    // Regular 0, smooth 1, sharp 2, bilinear 3.
+    uint filter;
+    uint allow_hp;
+    uint pad;
+};
+
+struct SearchParams
+{
+    SearchFrame* frame;
+};
+
+static groupshared uint g_key[64];
+static groupshared uint g_sad[32];
+
+// The sample at (x, y) of a plane, past its visible edges clamped to them.
+int at(uint* plane, uint stride, int x, int y, uint width, uint height)
+{
+    return sample(plane, stride, uint(clamp(x, 0, int(width) - 1)), uint(clamp(y, 0, int(height) - 1)));
+}
+
+// The least of the workgroup's keys.
+uint least(uint key, uint t)
+{
+    g_key[t] = key;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint half = 32; half > 0; half >>= 1)
+    {
+        if (t < half)
+            g_key[t] = min(g_key[t], g_key[t + half]);
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint result = g_key[0];
+    GroupMemoryBarrierWithGroupSync();
+    return result;
+}
+
+void clear_sads(uint t)
+{
+    if (t < 32)
+        g_sad[t] = 0;
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// Round2(sum, 7), clipped to a sample.
+int filtered(int sum)
+{
+    return clamp((sum + 64) >> 7, 0, 255);
+}
+
+// The prediction of luma sample (x, y) from LAST with `mv` (column, row; eighths of a sample), by
+// the specification's two passes of the 8-tap filter.
+int predict(SearchFrame* f, int x, int y, int2 mv)
+{
+    int start_x = (x << 4) + 2 * mv.x;
+    int start_y = (y << 4) + 2 * mv.y;
+    uint kernel_x = (f.filter * 16 + uint(start_x & 15)) * 8;
+    uint kernel_y = (f.filter * 16 + uint(start_y & 15)) * 8;
+    int col0 = (start_x >> 4) - 3;
+    int row0 = (start_y >> 4) - 3;
+    int sum = 0;
+    for (uint r = 0; r < 8; r++)
+    {
+        int across = 0;
+        for (uint c = 0; c < 8; c++)
+            across += f.filters[kernel_x + c]
+                      * at(f.last0, f.stride0, col0 + int(c), row0 + int(r), f.width0, f.height0);
+        sum += f.filters[kernel_y + r] * filtered(across);
+    }
+    return filtered(sum);
+}
+
+static const int2 RING[8] = { int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0), int2(1, 0),
+                              int2(-1, 1), int2(0, 1), int2(1, 1) };
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform SearchParams p)
+{
+    // Read through the pointer at every use (see tile_entropy).
+    SearchFrame* f = p.frame;
+    uint t = local.x;
+    uint bx = group.x % f.blocks_wide;
+    uint by = group.x / f.blocks_wide;
+
+    // Quarter size: every vector within +-16, an 8x8 window around the block's 4x4.
+    int wx = int(bx) * 4 - 2;
+    int wy = int(by) * 4 - 2;
+    uint best = 0xffffffffu;
+    for (uint i = t; i < 33 * 33; i += 64)
+    {
+        int dx = int(i % 33) - 16;
+        int dy = int(i / 33) - 16;
+        uint sad = 0;
+        for (uint k = 0; k < 64; k++)
+        {
+            int x = wx + int(k % 8);
+            int y = wy + int(k / 8);
+            sad += uint(abs(at(f.source2, f.stride2, x, y, f.width2, f.height2)
+                            - at(f.last2, f.stride2, x + dx, y + dy, f.width2, f.height2)));
+        }
+        uint length = uint(abs(dx) + abs(dy));
+        best = min(best, (sad << 17) | (length << 11) | i);
+    }
+    uint found = least(best, t) & 0x7ff;
+    int2 v = int2(int(found % 33) - 16, int(found / 33) - 16);
+
+    // Half size: +-2 around it, the block's 8x8, one sample a thread.
+    int2 center = v * 2;
+    clear_sads(t);
+    {
+        int x = int(bx) * 8 + int(t % 8);
+        int y = int(by) * 8 + int(t / 8);
+        int s = at(f.source1, f.stride1, x, y, f.width1, f.height1);
+        for (uint c = 0; c < 25; c++)
+        {
+            int2 d = center + int2(int(c % 5) - 2, int(c / 5) - 2);
+            InterlockedAdd(g_sad[c], uint(abs(s - at(f.last1, f.stride1, x + d.x, y + d.y, f.width1, f.height1))));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    best = 0xffffffffu;
+    for (uint c = 0; c < 25; c++)
+    {
+        uint length = uint(abs(int(c % 5) - 2) + abs(int(c / 5) - 2));
+        best = min(best, (g_sad[c] << 8) | (length << 5) | c);
+    }
+    found = best & 0x1f;
+    v = center + int2(int(found % 5) - 2, int(found / 5) - 2);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Full size: +-2 around it, and zero; the block's 16x16, four samples a thread.
+    center = v * 2;
+    clear_sads(t);
+    {
+        uint sums[26];
+        for (uint c = 0; c < 26; c++)
+            sums[c] = 0;
+        for (uint k = t; k < 256; k += 64)
+        {
+            int x = int(bx) * 16 + int(k % 16);
+            int y = int(by) * 16 + int(k / 16);
+            int s = at(f.source0, f.stride0, x, y, f.width0, f.height0);
+            for (uint c = 0; c < 26; c++)
+            {
+                int2 d = c < 25 ? center + int2(int(c % 5) - 2, int(c / 5) - 2) : int2(0, 0);
+                sums[c] += uint(abs(s - at(f.last0, f.stride0, x + d.x, y + d.y, f.width0, f.height0)));
+            }
+        }
+        for (uint c = 0; c < 26; c++)
+            InterlockedAdd(g_sad[c], sums[c]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    best = 0xffffffffu;
+    for (uint c = 0; c < 26; c++)
+    {
+        int2 d = c < 25 ? center + int2(int(c % 5) - 2, int(c / 5) - 2) : int2(0, 0);
+        uint length = min(255u, uint(abs(d.x) + abs(d.y)));
+        best = min(best, (g_sad[c] << 13) | (length << 5) | c);
+    }
+    found = best & 0x1f;
+    uint cost = best >> 13;
+    v = found < 25 ? center + int2(int(found % 5) - 2, int(found / 5) - 2) : int2(0, 0);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Fractions: rings of half, quarter and eighth samples around the best so far, which keeps
+    // a tie.
+    int2 mv = v * 8;
+    for (int step = 4; step >= 1; step /= 2)
+    {
+        if (step == 1 && f.allow_hp == 0)
+            break;
+        clear_sads(t);
+        uint sums[8];
+        for (uint c = 0; c < 8; c++)
+            sums[c] = 0;
+        for (uint k = t; k < 256; k += 64)
+        {
+            int x = int(bx) * 16 + int(k % 16);
+            int y = int(by) * 16 + int(k / 16);
+            int s = at(f.source0, f.stride0, x, y, f.width0, f.height0);
+            for (uint c = 0; c < 8; c++)
+                sums[c] += uint(abs(s - predict(f, x, y, mv + RING[c] * step)));
+        }
+        for (uint c = 0; c < 8; c++)
+            InterlockedAdd(g_sad[c], sums[c]);
+        GroupMemoryBarrierWithGroupSync();
+        best = cost << 4;
+        for (uint c = 0; c < 8; c++)
+            best = min(best, (g_sad[c] << 4) | (c + 1));
+        found = best & 0xf;
+        cost = best >> 4;
+        if (found > 0)
+            mv += RING[found - 1] * step;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (t == 0)
+    {
+        uint block = by * f.blocks_wide + bx;
+        f.vectors[block] = (uint(mv.y) & 0xffffu) | (uint(mv.x) << 16);
+        f.costs[block] = cost;
+    }
+}

@@ -96,6 +96,35 @@ pub fn predict_inter(
     }
 }
 
+/// `picture` moved as a whole by `mv`: every 64x64 block of a new picture predicted from it with
+/// `mv` and `filter`, its padding then edge-extended as a source's is. Content that comes from
+/// inside the frame matches its source exactly, so the motion is known to the eighth of a sample.
+pub fn translate(picture: &Picture, mv: Mv, filter: InterpFilter) -> Picture {
+    let layout = Layout::new(
+        picture.width,
+        picture.height,
+        0,
+        vp9e_core::compressed::TxMode::Allow32x32,
+    );
+    let mut out = Picture::new(picture.width, picture.height, 0);
+    for mi_row in (0..layout.mi_rows).step_by(8) {
+        for mi_col in (0..layout.mi_cols).step_by(8) {
+            predict_inter(
+                &mut out,
+                picture,
+                &layout,
+                mi_row,
+                mi_col,
+                BlockSize::B64x64,
+                mv,
+                filter,
+            );
+        }
+    }
+    out.extend_edges();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

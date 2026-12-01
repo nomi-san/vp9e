@@ -2,6 +2,42 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M4.2, steps 1 and 2: coding sequences, and motion search on the GPU
+
+- `vp9e-cli encode` codes a raw I420 sequence on the GPU into an IVF file and reports its size
+  and quality. The key frame is coded in 16x16 blocks, and each P frame on the decisions the CLI
+  gives it. With `--check`, the CPU reference encoder codes every frame again from the GPU's
+  decisions, and the two must agree. For now every block of a P frame is ZEROMV: the
+  baseline motion search is measured against.
+- Motion search on the GPU (`vp9e::motion`, kernels `downsample` and `motion_search`). For each
+  16x16 block, one workgroup:
+  - tries every vector within 16 samples at a quarter of the size, up to 64 samples at full size;
+  - refines the best by up to 2 samples at half size, then at full size, where the zero vector
+    is always a candidate;
+  - refines it to half, quarter and, where high precision is allowed, eighth samples, predicting
+    with the frame's interpolation filter as the decoder will.
+  Costs are sums of absolute differences. Ties go to the shorter vector, then to the earlier
+  candidate, so every runtime finds the same vectors.
+- `vp9e_ref::inter::translate` moves a picture by a vector with VP9's own filters, which makes
+  content whose motion is known exactly.
+- Checked: on textured pictures moved by whole, half, eighth-sample and 62.5-sample vectors, with
+  the regular and the sharp filter, every block clear of the frame's edges finds its vector
+  exactly, on CUDA and on Vulkan on all three GPUs. On synthetic content full of ties, CUDA and
+  every Vulkan device find the same vectors.
+- Measured at 1080p on a desktop capture, median per frame, refining to quarter and to eighth
+  samples:
+
+  | GPU and runtime | Quarter | Eighth |
+  |---|---|---|
+  | RTX 5060, CUDA | 5.2 ms | 6.5 ms |
+  | RTX 5060, Vulkan | 5.7 ms | 7.7 ms |
+  | Arc A380, Vulkan | 33 ms | 43 ms |
+  | Radeon iGPU, Vulkan | 132 ms | 179 ms |
+
+  The fractional refinements recompute the filter's first pass for every sample, as the first
+  inter kernel does, and take half of the time or more.
+- The encoder does not use the vectors yet. Mode decision, which does, is the next step.
+
 ## 2026-12-01 - M4.3: inter frames on the GPU, for given decisions
 
 - The GPU codes inter frames. The host gives each block's decisions; motion search and mode

@@ -360,6 +360,91 @@ pub mod inter_sb {
     const _: () = assert!(size_of::<Frame>() == 264);
 }
 
+/// `kernels/downsample.slang`: a plane at half size, each sample the rounded mean of a 2x2 square.
+/// One thread per output word.
+pub mod downsample {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("downsample", group = [64, 1, 1]);
+
+    /// `DownsampleParams`. Strides and sizes count samples; strides are multiples of 4.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub input: u64,
+        pub output: u64,
+        pub in_stride: u32,
+        pub in_width: u32,
+        pub in_height: u32,
+        pub out_stride: u32,
+        pub out_width: u32,
+        pub out_height: u32,
+    }
+
+    // SAFETY: repr(C), two 8-byte addresses then six 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 40);
+}
+
+/// `kernels/motion_search.slang`: a motion vector for each 16x16 block, one workgroup per block.
+pub mod motion_search {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("motion_search", group = [64, 1, 1]);
+
+    /// `SearchParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`Frame`].
+        pub frame: u64,
+    }
+
+    // SAFETY: repr(C), one 8-byte address, the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 8);
+
+    /// `SearchFrame`, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Frame {
+        /// The source and LAST at full, half and quarter size.
+        pub source0: u64,
+        pub source1: u64,
+        pub source2: u64,
+        pub last0: u64,
+        pub last1: u64,
+        pub last2: u64,
+        /// Device address of an [`super::inter_sb::Filters`].
+        pub filters: u64,
+        /// Per block in raster order: the vector (row in the low 16 bits, column in the high 16,
+        /// eighths of a sample) and its sum of absolute differences.
+        pub vectors: u64,
+        pub costs: u64,
+        pub stride0: u32,
+        pub stride1: u32,
+        pub stride2: u32,
+        pub width0: u32,
+        pub height0: u32,
+        pub width1: u32,
+        pub height1: u32,
+        pub width2: u32,
+        pub height2: u32,
+        pub blocks_wide: u32,
+        pub blocks_high: u32,
+        /// Regular 0, smooth 1, sharp 2, bilinear 3.
+        pub filter: u32,
+        pub allow_hp: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), nine 8-byte addresses then fourteen 4-byte words, no padding, the order
+    // of the Slang struct.
+    unsafe impl KernelParams for Frame {}
+    const _: () = assert!(size_of::<Frame>() == 128);
+}
+
 /// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot.
 pub mod tile_entropy {
     use super::{CStr, Kernel, KernelParams};

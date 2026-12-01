@@ -8,6 +8,7 @@ pub mod entropy;
 pub mod frame;
 pub mod inter;
 pub mod intra;
+pub mod motion;
 pub mod source;
 
 /// A semantic version.
