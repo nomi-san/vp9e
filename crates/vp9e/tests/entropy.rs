@@ -12,6 +12,7 @@ use vp9e_core::frame::{Frame, Levels, write_headers};
 use vp9e_core::modes::{BlockInfo, Prediction};
 use vp9e_core::probs::FrameContext;
 use vp9e_gpu::cuda::CudaDevice;
+use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, blocks_in_order, encode_key_frame, tx_blocks};
 use vp9e_ref::streams::{
@@ -170,8 +171,20 @@ const SIZES: [(usize, usize); 9] = [
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_tiles_match_the_cpu_writer_on_random_frames() {
-    let gpu = CudaDevice::open(0).unwrap();
-    let coder = EntropyCoder::new(&gpu).unwrap();
+    tiles_match_the_cpu_writer_on_random_frames(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_tiles_match_the_cpu_writer_on_random_frames() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        tiles_match_the_cpu_writer_on_random_frames(&instance.open(device).unwrap());
+    }
+}
+
+fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
+    let coder = EntropyCoder::new(gpu).unwrap();
     let mut rng = Rng::new(0x0065_6e74_726f_7079);
     for (width, height) in SIZES {
         for _ in 0..8 {
@@ -180,12 +193,13 @@ fn cuda_tiles_match_the_cpu_writer_on_random_frames() {
             let frame = random_frame(width, height, q, &mut rng);
             // Any tile fits in the frame's size at 16 bytes a pixel.
             let capacity = 4096 + 16 * width * height;
-            let bytes = code_on_gpu(&gpu, &coder, &frame, capacity);
+            let bytes = code_on_gpu(gpu, &coder, &frame, capacity);
             assert!(
                 bytes.as_ref() == Some(&frame.bytes),
-                "{width}x{height} {:?} {:?} q {q}: the frame's bytes differ",
+                "{width}x{height} {:?} {:?} q {q} on {}: the frame's bytes differ",
                 frame.params.policy.tx_mode,
                 frame.params.tiles,
+                gpu.name(),
             );
         }
     }
@@ -194,15 +208,27 @@ fn cuda_tiles_match_the_cpu_writer_on_random_frames() {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_tiles_that_overflow_their_slots_are_reported() {
-    let gpu = CudaDevice::open(0).unwrap();
-    let coder = EntropyCoder::new(&gpu).unwrap();
+    tiles_that_overflow_their_slots_are_reported(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_tiles_that_overflow_their_slots_are_reported() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        tiles_that_overflow_their_slots_are_reported(&instance.open(device).unwrap());
+    }
+}
+
+fn tiles_that_overflow_their_slots_are_reported<G: Gpu>(gpu: &G) {
+    let coder = EntropyCoder::new(gpu).unwrap();
     let mut rng = Rng::new(0x6f76_6572);
     let mut frame = random_frame(64, 64, 40, &mut rng);
-    assert!(code_on_gpu(&gpu, &coder, &frame, 1 << 16).as_ref() == Some(&frame.bytes));
+    assert!(code_on_gpu(gpu, &coder, &frame, 1 << 16).as_ref() == Some(&frame.bytes));
     for log2_rows in [0, 1] {
         // Of two tile rows, the first holds no superblock row: that empty tile fits in 8 bytes,
         // the other does not.
         frame.params.tiles.log2_rows = log2_rows;
-        assert!(code_on_gpu(&gpu, &coder, &frame, 8).is_none());
+        assert!(code_on_gpu(gpu, &coder, &frame, 8).is_none());
     }
 }

@@ -26,6 +26,10 @@ pub struct Kernel {
 /// A kernel's parameter struct, or a struct a kernel reads from a buffer, passed to the GPU as raw
 /// bytes.
 ///
+/// Parameter structs hold scalars and addresses only. Anything with an array in it goes into a
+/// buffer and is passed by its address: Intel's Vulkan driver reads arrays nested in push
+/// constants from the wrong offsets.
+///
 /// # Safety
 ///
 /// The type is `#[repr(C)]`, has no padding bytes, and matches its Slang struct field for field:
@@ -155,6 +159,8 @@ pub mod test_transform {
         pub output: u64,
         /// One 32-bit word per block: how many times the inverse halved its levels.
         pub halvings: u64,
+        /// An `intra_sb::Quantizer`, read by the inverse.
+        pub quantizer: u64,
         /// 2 for 4x4 up to 5 for 32x32.
         pub n_log2: u32,
         /// DCT_DCT 0, ADST_DCT 1, DCT_ADST 2, ADST_ADST 3.
@@ -162,13 +168,12 @@ pub mod test_transform {
         /// Nonzero: reconstruct the residual of the input levels.
         pub inverse: u32,
         pub pad: u32,
-        pub quantizer: super::intra_sb::Quantizer,
     }
 
-    // SAFETY: repr(C), three 8-byte addresses, four 4-byte words and six more in the quantizer,
-    // no padding, the order of the Slang struct.
+    // SAFETY: repr(C), four 8-byte addresses then four 4-byte words, no padding, the order of
+    // the Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 64);
+    const _: () = assert!(size_of::<Params>() == 48);
 }
 
 /// `kernels/intra_sb.slang`: intra coding of a key frame, one superblock per workgroup, one
@@ -202,6 +207,10 @@ pub mod intra_sb {
         pub round: [i32; 2],
         pub quant: [i32; 2],
     }
+
+    // SAFETY: repr(C), six 4-byte words, no padding, the order of the Slang struct.
+    unsafe impl KernelParams for Quantizer {}
+    const _: () = assert!(size_of::<Quantizer>() == 24);
 
     /// `IntraFrame`, read from a buffer.
     #[repr(C)]

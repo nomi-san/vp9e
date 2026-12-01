@@ -6,11 +6,11 @@ desktop and game streaming.
 ## Status
 
 Pre-alpha. The bitstream writer and a CPU reference encoder produce key frames that rusty_vp9,
-FFmpeg's VP9 decoder and libvpx decode bit-exactly. On CUDA, the GPU codes key frames end to end
-(colour conversion, intra coding and entropy coding) byte-identical to the CPU reference given
-the same decisions, and the hardware decoders of NVIDIA, AMD and Intel GPUs decode them
-bit-exactly. The Vulkan runtime runs a smoke kernel on NVIDIA, AMD and Intel GPUs and does
-not run the encoding kernels yet.
+FFmpeg's VP9 decoder and libvpx decode bit-exactly. The GPU codes key frames end to end (colour
+conversion, intra coding and entropy coding) on CUDA and on Vulkan, across NVIDIA, AMD and Intel
+GPUs. Every runtime and device produces the same bytes, the same as the CPU reference given the
+same decisions, and the hardware decoders of all three vendors decode them bit-exactly. Inter
+frames are next.
 
 ## Requirements
 
@@ -61,14 +61,14 @@ cargo run --release -p vp9e-cli -- oracle      # test streams through every avai
 
 The oracle checks that rusty_vp9 (in process), FFmpeg's native VP9 decoder and libvpx (through
 FFmpeg, found on `PATH` or through `VP9E_FFMPEG`) all output exactly the encoder's
-reconstruction, frame by frame. With `--gpu` the key frames are coded on the GPU, each checked
-against the CPU reference encoder first.
+reconstruction, frame by frame. With `--gpu cuda` or `--gpu vulkan:N` the key frames are coded
+on the GPU, each checked against the CPU reference encoder first.
 
 Hardware decoders are checked with `vp9e-play`, on streams the oracle keeps with the checksum
 of each reconstructed frame beside them:
 
 ```
-cargo run --release -p vp9e-cli -- oracle --gpu --keep streams
+cargo run --release -p vp9e-cli -- oracle --gpu cuda --keep streams
 cargo run --release -p vp9e-play -- --hwaccel d3d11va --device 0 streams/*.ivf
 ```
 

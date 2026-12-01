@@ -15,6 +15,7 @@ use vp9e_core::header::{Quantization, TileLayout, tile_cols_log2_range};
 use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
 use vp9e_gpu::cuda::CudaDevice;
+use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, encode_key_frame};
 use vp9e_ref::streams::{Rng, key_header, synthetic_picture};
@@ -150,8 +151,20 @@ const SIZES: [(usize, usize); 8] = [
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_key_frames_match_the_reference_encoder() {
-    let gpu = CudaDevice::open(0).unwrap();
-    let coders = Coders::new(&gpu);
+    key_frames_match_the_reference_encoder(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_key_frames_match_the_reference_encoder() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        key_frames_match_the_reference_encoder(&instance.open(device).unwrap());
+    }
+}
+
+fn key_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
+    let coders = Coders::new(gpu);
     let mut rng = Rng::new(0x0069_6e74_7261);
     for (width, height) in SIZES {
         for block in [
@@ -185,13 +198,15 @@ fn cuda_key_frames_match_the_reference_encoder() {
                     quantization,
                 };
                 let source = synthetic_picture(width, height, &mut rng);
-                let gpu_coded = code_on_gpu(&gpu, &coders, &source, &params);
+                let gpu_coded = code_on_gpu(gpu, &coders, &source, &params);
 
                 let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
                 let mut grid = gpu_coded.grid.clone();
                 let cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
-                let what =
-                    format!("{width}x{height} {block:?} {tx_mode:?} q {base_q_idx} {tiles:?}");
+                let what = format!(
+                    "{width}x{height} {block:?} {tx_mode:?} q {base_q_idx} {tiles:?} on {}",
+                    gpu.name()
+                );
                 assert!(gpu_coded.grid == grid, "{what}: skip flags differ");
                 assert!(gpu_coded.levels == cpu.levels, "{what}: levels differ");
                 assert!(

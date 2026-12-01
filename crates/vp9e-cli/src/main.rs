@@ -29,8 +29,9 @@ options:
                    missing, unless named)
   --ffmpeg PATH    the FFmpeg executable (default: $VP9E_FFMPEG, then ffmpeg on PATH)
   --seeds N        streams per size and quantizer (default 1)
-  --gpu            code the key frames on the GPU (CUDA), each checked against the CPU reference
-                   encoder given the GPU's decisions; lossless streams are left out
+  --gpu RUNTIME    code the key frames on the GPU, on `cuda` or on `vulkan:N`, the Vulkan
+                   loader's Nth device, each checked against the CPU reference encoder given the
+                   GPU's decisions; lossless streams are left out
   --keep DIR       write the streams there as IVF files instead of a temporary directory, each
                    with a .md5 file beside it: the MD5 of each reconstructed frame's visible Y, U
                    and V samples, one line a frame";
@@ -101,7 +102,7 @@ struct Options {
     named: bool,
     ffmpeg: PathBuf,
     seeds: usize,
-    gpu: bool,
+    gpu: Option<String>,
     keep: Option<PathBuf>,
 }
 
@@ -112,7 +113,7 @@ impl Options {
             named: false,
             ffmpeg: std::env::var_os("VP9E_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
             seeds: 1,
-            gpu: false,
+            gpu: None,
             keep: None,
         };
         let mut args = args.iter();
@@ -140,7 +141,7 @@ impl Options {
                         .parse()
                         .map_err(|_| format!("--seeds needs a count\n\n{USAGE}"))?;
                 }
-                "--gpu" => options.gpu = true,
+                "--gpu" => options.gpu = Some(value()?.clone()),
                 "--keep" => options.keep = Some(value()?.into()),
                 _ => return Err(format!("unknown option {flag}\n\n{USAGE}")),
             }
@@ -169,9 +170,13 @@ fn oracle(options: &Options) -> Result<bool, String> {
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     #[cfg(windows)]
-    let gpu = options.gpu.then(gpu::KeyFrames::new).transpose()?;
+    let gpu = options.gpu.as_deref().map(gpu::coder).transpose()?;
+    #[cfg(windows)]
+    if let Some((_, name)) = &gpu {
+        println!("key frames coded on {name}");
+    }
     #[cfg(not(windows))]
-    if options.gpu {
+    if options.gpu.is_some() {
         return Err("--gpu needs Windows".to_owned());
     }
 
@@ -180,7 +185,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
     for (width, height) in SIZES {
         for (i, base_q_idx) in QUANTIZERS.into_iter().enumerate() {
             // Lossless frames take the Walsh-Hadamard transform, which the GPU does not.
-            if options.gpu && base_q_idx == 0 {
+            if options.gpu.is_some() && base_q_idx == 0 {
                 continue;
             }
             for _ in 0..options.seeds {
@@ -205,7 +210,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
                 let block = GPU_BLOCKS[streams % GPU_BLOCKS.len()];
                 #[cfg(windows)]
                 let stream = match &gpu {
-                    Some(gpu) => gpu.stream(&config, block),
+                    Some((code, _)) => code(&config, block),
                     None => test_stream(&config).map_err(|e| format!("{e:?}")),
                 };
                 #[cfg(not(windows))]
@@ -224,7 +229,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
                     config.tx_mode,
                     1 << config.tiles.log2_cols,
                     1 << config.tiles.log2_rows,
-                    if options.gpu {
+                    if options.gpu.is_some() {
                         format!(" GPU {block:?}")
                     } else {
                         String::new()
@@ -258,7 +263,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
         "{streams} streams, {} frames each, key frames coded on the {}, decoders {}: {failures} \
          failures",
         1 + INTER_FRAMES,
-        if options.gpu { "GPU" } else { "CPU" },
+        if options.gpu.is_some() { "GPU" } else { "CPU" },
         names.join(",")
     );
     Ok(failures == 0)

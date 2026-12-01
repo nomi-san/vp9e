@@ -2,6 +2,9 @@
 // into `output`, forward from residuals, or back from coefficient levels with reconstruct_levels.
 // The inverse also stores the final levels into `input` and the number of halvings into
 // `halvings`.
+//
+// The quantizer comes from a buffer, as intra_sb's does: parameters hold scalars and addresses
+// only (see vp9e-kernels' KernelParams).
 
 import transform;
 
@@ -10,11 +13,11 @@ struct TestTransformParams
     int* input;
     int* output;
     uint* halvings;
+    Quantizer* quantizer;
     uint n_log2;
     uint tx_type;
     uint inverse;
     uint pad;
-    Quantizer quantizer;
 };
 
 [shader("compute")]
@@ -33,7 +36,7 @@ void test_transform(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unif
     GroupMemoryBarrierWithGroupSync();
     if (p.inverse != 0)
     {
-        uint halvings = reconstruct_levels(t, int(p.n_log2), p.tx_type, p.quantizer);
+        uint halvings = reconstruct_levels(t, int(p.n_log2), p.tx_type, *p.quantizer);
         if (t == 0)
             p.halvings[group.x] = halvings;
         for (uint i = t; i < size; i += 32)

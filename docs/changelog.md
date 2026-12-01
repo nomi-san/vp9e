@@ -2,6 +2,31 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M3.2: the encoder's kernels on Vulkan, on all three GPUs
+
+- Every GPU test of the encoder runs on CUDA and on every Vulkan device: colour conversion,
+  transforms, intra key frames and entropy coding. All pass on an RTX 5060, a Radeon iGPU and an
+  Arc A380.
+- `vp9e-cli oracle --gpu` takes a runtime: `cuda`, or `vulkan:N` for the Vulkan loader's Nth
+  device.
+- On all four, the oracle's 44 GPU streams pass every decoder. They come out byte-identical, with
+  identical checksums, from CUDA and from Vulkan on the RTX 5060, the Radeon and the Arc.
+- Kernel parameters now hold scalars and addresses only. Intel's Vulkan driver read the
+  transform test kernel's quantizer, an array nested in its push constants, from the wrong
+  offsets, and the inverse transforms came out zero. The quantizer now comes from a buffer, as
+  the intra kernel's always has.
+- Measured at q 100 with 64x64 blocks and 4x4 tiles, median per frame:
+
+  | GPU and runtime | Intra, 1080p | Entropy, 1080p | Intra, 1580x852 | Entropy, 1580x852 |
+  |---|---|---|---|---|
+  | RTX 5060, CUDA | 11.9 ms | 199 ms | 9.6 ms | 51 ms |
+  | RTX 5060, Vulkan | 10.4 ms | 199 ms | 9.1 ms | 50 ms |
+  | Radeon iGPU, Vulkan | 78.3 ms | 394 ms | 50.5 ms | 98 ms |
+  | Arc A380, Vulkan | 36.8 ms | 504 ms | 29.0 ms | 125 ms |
+
+  The 1080p frame is noisy synthetic content at 6.7 bits a pixel; the 1580x852 frame is a desktop
+  at 0.5. Vulkan is as fast as CUDA on the same GPU.
+
 ## 2026-12-01 - M3.1: the Vulkan runtime of the GPU trait
 
 - `vp9e-gpu`: the Vulkan runtime implements the `Gpu` trait, so the encoder runs on Vulkan

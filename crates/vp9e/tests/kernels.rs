@@ -6,8 +6,9 @@
 use vp9e_core::block::{TxSize, TxType};
 use vp9e_core::header::Quantization;
 use vp9e_gpu::cuda::CudaDevice;
+use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{intra_sb, test_transform};
+use vp9e_kernels::{intra_sb, param_bytes, test_transform};
 use vp9e_ref::encoder::reconstruct_conforming;
 use vp9e_ref::fdct::forward_transform;
 use vp9e_ref::quant::{Quantizer, quantize, quantizer};
@@ -61,19 +62,24 @@ fn run<G: Gpu>(
         round: [0, 0],
         quant: [0, 0],
     });
+    let q = intra_sb::Quantizer {
+        dequant: q.dequant,
+        round: q.round,
+        quant: q.quant,
+    };
+    let host_q = gpu
+        .alloc(size_of::<intra_sb::Quantizer>(), Memory::Host)
+        .unwrap();
+    host_q.write(0, param_bytes(&q)).unwrap();
     let params = test_transform::Params {
         input: host_in.address(),
         output: host_out.address(),
         halvings: halvings.address(),
+        quantizer: host_q.address(),
         n_log2: size.log2(),
         tx_type: tx_type as u32,
         inverse: u32::from(quantizer.is_some()),
         pad: 0,
-        quantizer: intra_sb::Quantizer {
-            dequant: q.dequant,
-            round: q.round,
-            quant: q.quant,
-        },
     };
     let mut batch = gpu.batch().unwrap();
     gpu.dispatch(&mut batch, kernel, [blocks as u32, 1, 1], &params)
@@ -151,7 +157,7 @@ fn check_inverse<G: Gpu>(
         let mut scratch = vec![128u8; n * n];
         let halvings =
             reconstruct_conforming(&mut expected, size, tx_type, false, q, &mut scratch, n);
-        let what = format!("{size:?} {tx_type:?} block {b}");
+        let what = format!("{size:?} {tx_type:?} block {b} on {}", gpu.name());
         assert_eq!(ran.halvings[b], halvings, "{what}: halvings");
         assert!(
             ran.levels[b * n * n..(b + 1) * n * n] == expected,
@@ -169,7 +175,13 @@ fn check_inverse<G: Gpu>(
             .iter()
             .map(|&v| i64::from(v))
             .collect();
-        assert!(got == residual, "{what}: residual");
+        let first = got.iter().zip(&residual).position(|(g, r)| g != r);
+        assert!(
+            got == residual,
+            "{what}: residual, first difference at {first:?}: {:?} for {:?}",
+            first.map(|i| &got[i..(i + 4).min(got.len())]),
+            first.map(|i| &residual[i..(i + 4).min(residual.len())]),
+        );
         total += halvings;
     }
     total
@@ -178,7 +190,19 @@ fn check_inverse<G: Gpu>(
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_transforms_match_the_reference() {
-    let gpu = CudaDevice::open(0).unwrap();
+    transforms_match_the_reference(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_transforms_match_the_reference() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        transforms_match_the_reference(&instance.open(device).unwrap());
+    }
+}
+
+fn transforms_match_the_reference<G: Gpu>(gpu: &G) {
     let kernel = gpu.load(&test_transform::KERNEL).unwrap();
     let mut rng = Rng::new(0x7472_616e_7366);
     let mut halvings = 0;
@@ -196,7 +220,7 @@ fn cuda_transforms_match_the_reference() {
         };
         for &tx_type in types {
             let residual = residuals(n, 96, &mut rng);
-            let coefficients = run(&gpu, &kernel, &residual, size, tx_type, None).output;
+            let coefficients = run(gpu, &kernel, &residual, size, tx_type, None).output;
             let mut expected = vec![0i32; residual.len()];
             for (res, out) in residual
                 .chunks_exact(n * n)
@@ -204,7 +228,11 @@ fn cuda_transforms_match_the_reference() {
             {
                 forward_transform(res, n, size, tx_type, false, out);
             }
-            assert!(coefficients == expected, "forward {size:?} {tx_type:?}");
+            assert!(
+                coefficients == expected,
+                "forward {size:?} {tx_type:?} on {}",
+                gpu.name()
+            );
 
             // Levels from real coefficients at a random quantizer, as an encoder makes them.
             let q = quantizer_at(1 + rng.below(255) as u8);
@@ -215,7 +243,7 @@ fn cuda_transforms_match_the_reference() {
             {
                 quantize(c, size, &q, l);
             }
-            halvings += check_inverse(&gpu, &kernel, &levels, size, tx_type, &q);
+            halvings += check_inverse(gpu, &kernel, &levels, size, tx_type, &q);
 
             // Full-scale steps at quantizer 100, where coarse levels overshoot.
             let q = quantizer_at(100);
@@ -226,7 +254,7 @@ fn cuda_transforms_match_the_reference() {
             forward_transform(&step, n, size, tx_type, false, &mut coefficients);
             let mut levels = vec![0i32; n * n];
             quantize(&coefficients, size, &q, &mut levels);
-            halvings += check_inverse(&gpu, &kernel, &levels, size, tx_type, &q);
+            halvings += check_inverse(gpu, &kernel, &levels, size, tx_type, &q);
         }
     }
     assert!(halvings > 0, "no block needed halving");

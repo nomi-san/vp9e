@@ -177,6 +177,7 @@ impl<K> Converter<K> {
 mod tests {
     use super::*;
     use vp9e_gpu::cuda::CudaDevice;
+    use vp9e_gpu::vulkan::VulkanInstance;
     use vp9e_ref::color::{bgra_to_picture, nv12_to_picture};
     use vp9e_ref::encoder::Picture;
     use vp9e_ref::streams::Rng;
@@ -239,18 +240,31 @@ mod tests {
     #[test]
     #[ignore = "needs an NVIDIA GPU"]
     fn cuda_conversions_match_the_reference() {
-        let gpu = CudaDevice::open(0).unwrap();
-        let converter = Converter::new(&gpu).unwrap();
+        conversions_match_the_reference(&CudaDevice::open(0).unwrap());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn vulkan_conversions_match_the_reference() {
+        let instance = VulkanInstance::new().unwrap();
+        for device in instance.physical_devices().unwrap() {
+            conversions_match_the_reference(&instance.open(device).unwrap());
+        }
+    }
+
+    fn conversions_match_the_reference<G: Gpu>(gpu: &G) {
+        let converter = Converter::new(gpu).unwrap();
         let mut rng = Rng::new(0x636f_6c6f);
         for (width, height) in SIZES {
             let pitch = width * 4 + 4 * rng.below(4) as usize;
             let bgra = random_bytes(pitch * height, &mut rng);
-            let got = convert(&gpu, &bgra, width, height, |gpu, batch, input, picture| {
+            let got = convert(gpu, &bgra, width, height, |gpu, batch, input, picture| {
                 converter.bgra(gpu, batch, input, pitch, picture)
             });
             assert!(
                 got == bgra_to_picture(&bgra, width, height, pitch),
-                "BGRA {width}x{height}"
+                "BGRA {width}x{height} on {}",
+                gpu.name()
             );
 
             let luma_pitch = width.next_multiple_of(4) + 4 * rng.below(3) as usize;
@@ -263,7 +277,7 @@ mod tests {
                 uv_offset,
                 uv_pitch,
             };
-            let got = convert(&gpu, &nv12, width, height, |gpu, batch, input, picture| {
+            let got = convert(gpu, &nv12, width, height, |gpu, batch, input, picture| {
                 converter.nv12(gpu, batch, input, layout, picture)
             });
             let expected = nv12_to_picture(
@@ -274,7 +288,7 @@ mod tests {
                 width,
                 height,
             );
-            assert!(got == expected, "NV12 {width}x{height}");
+            assert!(got == expected, "NV12 {width}x{height} on {}", gpu.name());
         }
     }
 }
