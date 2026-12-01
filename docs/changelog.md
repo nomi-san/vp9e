@@ -2,6 +2,58 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M4.5, step 3: static superblocks
+
+- A new kernel, `static_sb`, compares each 64x64 superblock's source with the previous frame's,
+  sample for sample, in every plane and over the visible frame. A superblock that matches is
+  static.
+- Every P frame now carries segmentation, its map coded against the previous frame's. Static
+  superblocks go into segment 1, as libvpx's active map does with unchanged areas: its blocks skip,
+  predict from LAST with the zero vector, and take a loop filter level 63 below the frame's, which
+  turns the filter off for them.
+  - A static superblock's blocks are the largest squares the frame's edges allow: one 64x64 block
+    each in a 1080p frame.
+  - The motion search leaves their blocks unsearched, and the mode decision skips them.
+  - The map's probabilities are fixed, measured on the desktop capture, a still screen and a
+    scroll. A block whose neighbours above and to the left kept their segments keeps its own all
+    but 0.04% of the time, so a segment that does not change costs next to nothing.
+- `vp9e::statics` holds the change detector, the map of static superblocks and the static
+  segment's settings. `vp9e-cli encode` uses them. `--check` also compares the static superblocks
+  with the CPU reference's comparison of the sources.
+- Checked:
+  - On every runtime, the GPU finds the same static superblocks as the CPU reference. The test
+    pictures change in single samples up to the frame's edges, and past them, at odd and even
+    sizes. The motion search leaves exactly the static superblocks' blocks unsearched.
+  - Frames that keep half of the previous picture's superblocks code those as static blocks. Each
+    frame is the CPU reference's and decodes in rusty_vp9, on every runtime.
+  - Every runtime codes the same bytes for the capture, the still screen, the scroll and the pans.
+    Each frame is the CPU reference's. FFmpeg's decoder, libvpx and the hardware decoders of all
+    three GPUs return every frame as the encoder reconstructed it.
+  - 16 deliberate errors in the change detection, the search's and the coder's static paths, the
+    host's static blocks and the CPU reference each make the tests fail.
+- Compared at q 100 with M4.4's encoder:
+
+  | Sequence | P frame, before | P frame, now | PSNR Y, before | PSNR Y, now |
+  |---|---|---|---|---|
+  | Still screen, 120 frames | 5.2 KB | 131 B | 38.76 dB | 37.84 dB |
+  | Capture, 240 frames | 28.9 KB | 26.2 KB | 39.40 dB | 38.79 dB |
+  | Scroll, 4 rows a frame | 6.8 KB | 6.5 KB | 40.85 dB | 40.84 dB |
+  | Pan, 6 samples a frame | 7.8 KB | 7.7 KB | 41.51 dB | 41.51 dB |
+  | Pan by fractions | 95.0 KB | 94.9 KB | 39.16 dB | 39.15 dB |
+
+  A static superblock keeps the quality its last coded frame gave it. The still screen stays at its
+  key frame's 37.84 dB, where coding it again every frame refined it to 38.77 dB within ten frames
+  at about 4.4 KB a frame. The capture's unchanged areas lose that refinement too.
+- GPU time of a P frame at 1080p, from change detection to entropy coding, median (p99), before and
+  now:
+
+  | GPU and runtime | Still screen | Capture | Scroll |
+  |---|---|---|---|
+  | RTX 5060, CUDA | 34.3 (96.0) to 4.1 (4.8) ms | 63.8 (134.6) to 51.3 (129.1) ms | 40.4 (99.5) to 40.4 (100.6) ms |
+  | RTX 5060, Vulkan | 45.1 (120.6) to 4.1 (4.7) ms | 77.6 (167.9) to 64.6 (153.3) ms | 54.5 (121.1) to 54.6 (124.4) ms |
+  | Arc A380, Vulkan | 144.0 (315.5) to 8.6 (8.6) ms | 252.0 (491.1) to 200.7 (443.9) ms | 202.3 (375.3) to 198.5 (376.8) ms |
+  | Radeon iGPU, Vulkan | 328.1 (536.2) to 17.8 (18.0) ms | 420.8 (635.1) to 263.5 (505.0) ms | 358.3 (565.6) to 335.5 (568.2) ms |
+
 ## 2026-12-02 - M4.5, step 2: segment ids on the GPU
 
 - Mode-info cells carry each block's segment id in bits 16-18. The host packs it with a block's

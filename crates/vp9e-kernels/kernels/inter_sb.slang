@@ -23,6 +23,10 @@
 // the residual's drop in squared error is not worth its estimated rate times rdmult (libvpx's
 // realtime mode decision, vp9_pickmode.c). Its bit costs come from the frame's probabilities.
 //
+// With `use_statics` set, a static superblock's blocks are the largest squares the frame's edges
+// allow, as the host's partitions make them, each with the host's static cell: they skip,
+// predicting from LAST with the zero vector, and are never decided.
+//
 // Mode-info cells are intra_sb's, the luma mode numbered as lib/mvref describes. The kernel writes
 // back every cell a block covers, with its skip flag, and its vector, zero for intra blocks.
 
@@ -88,6 +92,8 @@ struct InterFrame
     // With `decide`: the costs, and the motion search's vector for each 16x16 block in raster order.
     ModeCosts* costs;
     uint* searched;
+    // With `use_statics`: one word per superblock in raster order, 1 where it is static.
+    uint* statics;
     // Samples per luma row, a multiple of 64; chroma rows have half as many.
     uint stride_y;
     uint mi_rows;
@@ -108,6 +114,9 @@ struct InterFrame
     // sad_per_bit) and as libvpx's rdmult.
     uint sad_per_bit;
     uint rdmult;
+    uint use_statics;
+    // A static block's cell without its size: segment, skip and ZEROMV.
+    uint static_cell;
     Quantizer quant_y;
     Quantizer quant_uv;
 };
@@ -262,6 +271,19 @@ uint square_mi(uint size)
 {
     // BLOCK_8X8 3, BLOCK_16X16 6, BLOCK_32X32 9, BLOCK_64X64 12.
     return 1u << ((size - 3) / 3);
+}
+
+// The size of the static block covering cell (r, c): the largest square that the bitstream can
+// code whole there, one whose top-left quarter ends inside the frame.
+uint static_size(InterFrame* f, uint r, uint c)
+{
+    for (uint level = 3; level > 0; level--)
+    {
+        uint size = 1u << level;
+        if (r - r % size + size / 2 < f.mi_rows && c - c % size + size / 2 < f.mi_cols)
+            return 3 + 3 * level;
+    }
+    return 3;
 }
 
 // Block size group by block size (libvpx's size_group_lookup).
@@ -572,9 +594,9 @@ bool worth_coding(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint lu
 }
 
 void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
-                uint tile_end, uint t)
+                uint tile_end, bool decide, uint t)
 {
-    if (f.decide != 0)
+    if (decide)
         decide_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, t);
     uint at = mi_row * f.mi_cols + mi_col;
     uint cell = f.grid[at];
@@ -618,7 +640,7 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
     uint chroma_log2 = min(luma_log2, min(firstbithigh(size / 2), 5u));
     bool have_above = mi_row > 0;
     bool have_left = mi_col > tile_start;
-    if (inter && f.decide != 0)
+    if (inter && decide)
     {
         uint skip_ctx = skip_context(neighbours(f, mi_row, mi_col, tile_start));
         skip = !worth_coding(f, mi_row, mi_col, mi_size, luma_log2, chroma_log2, skip_ctx, t);
@@ -717,6 +739,24 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
         }
     }
 
+    // A static superblock's blocks, into its cells.
+    bool fixed = f.use_statics != 0 && f.statics[sb_row * f.sb_cols + sb_col] != 0;
+    if (fixed)
+    {
+        for (uint k = t; k < 64; k += 32)
+        {
+            uint r = sb_row * 8 + k / 8;
+            uint c = sb_col * 8 + k % 8;
+            if (r < f.mi_rows && c < f.mi_cols)
+            {
+                f.grid[r * f.mi_cols + c] = static_size(f, r, c) | f.static_cell;
+                f.mvs[r * f.mi_cols + c] = 0;
+            }
+        }
+        AllMemoryBarrierWithGroupSync();
+    }
+    bool decide = f.decide != 0 && !fixed;
+
     // The superblock's cells in Z order: a block's first cell comes before every cell of the
     // blocks after it in decoding order.
     for (uint z = 0; z < 64; z++)
@@ -729,6 +769,6 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
             continue;
         uint mi_size = square_mi(f.grid[mi_row * f.mi_cols + mi_col] & 0xf);
         if (mi_row % mi_size == 0 && mi_col % mi_size == 0)
-            code_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, t);
+            code_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, decide, t);
     }
 }

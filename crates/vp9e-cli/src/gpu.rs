@@ -6,7 +6,8 @@
 //! - Test streams: the key frame on decisions of the GPU's own, the P frames on random decisions
 //!   of the host's; the last P frame, which repeats its reference, is the CPU's.
 //! - Sequences: raw pictures, the key frame in 16x16 blocks, the P frames in 16x16 blocks whose
-//!   modes the GPU decides from its motion search.
+//!   modes the GPU decides from its motion search, but for the superblocks whose source has not
+//!   changed: those are static blocks in the static segment.
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
 use vp9e::frame::{FrameOutput, block_info};
@@ -15,6 +16,7 @@ use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
+use vp9e::statics::{ChangeDetector, StaticMap, segmentation, static_block};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost;
@@ -28,7 +30,9 @@ use vp9e_core::probs::FrameContext;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_ref::encoder::{Layout, Picture, encode_inter_frame, encode_key_frame};
+use vp9e_ref::encoder::{
+    Layout, Picture, encode_inter_frame, encode_key_frame, static_superblocks,
+};
 use vp9e_ref::loopfilter::{Deltas, levels, loop_filter};
 use vp9e_ref::streams::{
     DecoderState, GPU_INTRA_MODES, Rng, StreamConfig, TestStream, assign_segments, copy_frame,
@@ -101,14 +105,16 @@ struct Coders<G: Gpu> {
     intra: IntraCoder<G::Kernel>,
     inter: InterCoder<G::Kernel, G::Buffer>,
     motion: MotionSearch<G::Kernel, G::Buffer>,
+    changes: ChangeDetector<G::Kernel>,
     filter: FrameFilter<G::Kernel>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
 }
 
-/// A key frame and its partition policy, or an inter frame and its decisions.
+/// A key frame and its partition policy, or an inter frame, its decisions, and with static
+/// superblocks the previous frame's source, against which they are found.
 enum Kind<'a, B> {
     Key(IntraFrameParams),
-    Inter(InterFrameParams<'a, B>),
+    Inter(InterFrameParams<'a, B>, Option<&'a Picture>),
 }
 
 fn gpu_error(e: Error) -> String {
@@ -181,6 +187,7 @@ impl<G: Gpu> Coders<G> {
             intra: IntraCoder::new(&gpu).map_err(gpu_error)?,
             inter: InterCoder::new(&gpu).map_err(gpu_error)?,
             motion: MotionSearch::new(&gpu).map_err(gpu_error)?,
+            changes: ChangeDetector::new(&gpu).map_err(gpu_error)?,
             filter: FrameFilter::new(&gpu).map_err(gpu_error)?,
             entropy: EntropyCoder::new(&gpu).map_err(gpu_error)?,
             gpu,
@@ -266,6 +273,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             let params = InterFrameParams {
                 decisions: &decisions,
                 motion: None,
+                statics: None,
                 last: &last.recon,
                 prev: Some(last),
                 tiles: config.tiles,
@@ -274,7 +282,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
             };
-            let kind = Kind::Inter(params);
+            let kind = Kind::Inter(params, None);
             let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;
             let mut grid = decisions;
             let mut cpu = encode_inter_frame(
@@ -350,10 +358,13 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
         ];
         let motion = MotionOutput::new(&self.gpu, width, height).map_err(gpu_error)?;
+        let statics = StaticMap::new(&self.gpu, width, height).map_err(gpu_error)?;
+        // The static blocks: the largest squares the frame's edges allow.
+        let largest = partition(layout.mi_rows, layout.mi_cols, BlockSize::B64x64);
         // The loop filter's adjustments: the key frame, first, starts from the defaults.
         let mut deltas = Deltas::DEFAULT;
         let mut frames = Vec::new();
-        let mut prev: Option<Coded> = None;
+        let mut prev: Option<(Coded, Picture)> = None;
         for (n, source) in sources.enumerate() {
             let source = source?;
             if (source.width, source.height) != (width, height) {
@@ -389,14 +400,16 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                     }
                     coded
                 }
-                Some(prev) => {
+                Some((prev, prev_source)) => {
                     let mut header = inter_header(width, height, tiles, base_q_idx, inter);
                     header.loop_filter = loop_filter_of(base_q_idx, false);
+                    header.segmentation = segmentation();
                     let filter = filter_params(&header, &mut deltas, tx_mode);
                     let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
                     let params = InterFrameParams {
                         decisions: &blocks,
                         motion: Some(&motion),
+                        statics: Some(&statics),
                         last: &last.recon,
                         prev: Some(last),
                         tiles,
@@ -405,9 +418,23 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                         filter: inter.interp_filter,
                         allow_high_precision_mv: inter.allow_high_precision_mv,
                     };
-                    let kind = Kind::Inter(params);
+                    let kind = Kind::Inter(params, Some(prev_source));
                     let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;
                     if check {
+                        // Static superblocks hold static blocks, the others the 16x16 blocks.
+                        let found = static_superblocks(&source, prev_source);
+                        let sb_cols = layout.mi_cols.div_ceil(8);
+                        let cells = coded.grid.iter().enumerate().all(|(i, block)| {
+                            let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
+                            if found[r / 8 * sb_cols + c / 8] {
+                                *block == static_block(largest[i])
+                            } else {
+                                block.segment_id == 0 && block.size == blocks[i].size
+                            }
+                        });
+                        if !cells {
+                            return Err(format!("frame {n}'s static superblocks differ"));
+                        }
                         // The GPU's decisions, which the CPU must code to the same frame.
                         let mut grid = coded.grid.clone();
                         let mut cpu = encode_inter_frame(
@@ -420,11 +447,13 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                             Some(&prev.grid),
                         );
                         cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
+                        // Every P frame updates the segment map, the key frame clears it.
+                        let map: Vec<u8> = prev.grid.iter().map(|b| b.segment_id).collect();
                         if grid != coded.grid
                             || cpu.levels != coded.levels
                             || cpu.recon != coded.recon
                             || coded.frame
-                                != cpu_bytes(header, tx_mode, &coded, Some(&prev.grid), None)?
+                                != cpu_bytes(header, tx_mode, &coded, Some(&prev.grid), Some(&map))?
                         {
                             return Err(format!("frame {n} differs from the CPU reference's"));
                         }
@@ -433,7 +462,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 }
             };
             frames.push((coded.frame.clone(), coded.recon.md5()));
-            prev = Some(coded);
+            prev = Some((coded, source));
         }
         Ok(frames)
     }
@@ -460,6 +489,7 @@ impl<G: Gpu> Coders<G> {
         let tile_out = EntropyOutput::new(gpu, tiles, capacity).map_err(gpu_error)?;
         let mut batch = gpu.batch().map_err(gpu_error)?;
         let mut keep = Vec::new();
+        let mut keep_pictures = Vec::new();
         for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
             let host = gpu.alloc(plane.len(), Memory::Host).map_err(gpu_error)?;
             host.write(0, plane).map_err(gpu_error)?;
@@ -474,14 +504,36 @@ impl<G: Gpu> Coders<G> {
                     .map_err(gpu_error)?;
                 None
             }
-            Kind::Inter(params) => {
+            Kind::Inter(params, prev_source) => {
+                if let (Some(statics), Some(prev)) = (params.statics, prev_source) {
+                    let prev_gpu = GpuPicture::new(gpu, width, height).map_err(gpu_error)?;
+                    for (plane, dst) in prev.planes.iter().zip(&prev_gpu.planes) {
+                        let host = gpu.alloc(plane.len(), Memory::Host).map_err(gpu_error)?;
+                        host.write(0, plane).map_err(gpu_error)?;
+                        gpu.copy(&mut batch, &host, 0, dst, 0, plane.len())
+                            .map_err(gpu_error)?;
+                        keep.push(host);
+                    }
+                    self.changes
+                        .record(gpu, &mut batch, &gpu_source, &prev_gpu, statics)
+                        .map_err(gpu_error)?;
+                    keep_pictures.push(prev_gpu);
+                }
                 if let Some(motion) = params.motion {
                     let search = MotionParams {
                         filter: params.filter,
                         allow_high_precision_mv: params.allow_high_precision_mv,
                     };
                     self.motion
-                        .record(gpu, &mut batch, &gpu_source, params.last, &search, motion)
+                        .record(
+                            gpu,
+                            &mut batch,
+                            &gpu_source,
+                            params.last,
+                            &search,
+                            params.statics,
+                            motion,
+                        )
                         .map_err(gpu_error)?;
                 }
                 self.inter

@@ -11,6 +11,7 @@ pub mod intra;
 pub mod loopfilter;
 pub mod motion;
 pub mod source;
+pub mod statics;
 
 /// A semantic version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

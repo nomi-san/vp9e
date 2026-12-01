@@ -9,6 +9,7 @@ use vp9e_kernels::{downsample, inter_sb, motion_search, param_bytes};
 use crate::inter::upload;
 use crate::intra::word;
 use crate::source::GpuPicture;
+use crate::statics::StaticMap;
 
 /// How a frame's vectors are searched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,10 +99,15 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
     }
 
     /// Records the search of every 16x16 block of `source` in `last`, of the same size, into
-    /// `out`.
+    /// `out`; with `statics`, of the blocks of the superblocks that are not static, the others
+    /// getting the zero vector.
     ///
     /// The host writes the search's parameters into `out`'s staging memory now, so no earlier
     /// recording into the same `out` may still be in flight.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two pictures, the static superblocks and the output"
+    )]
     pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
@@ -109,11 +115,13 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
         source: &GpuPicture<B>,
         last: &GpuPicture<B>,
         params: &MotionParams,
+        statics: Option<&StaticMap<B>>,
         out: &MotionOutput<B>,
     ) -> Result<(), Error> {
         let (width, height) = (source.width, source.height);
         if (last.width, last.height) != (width, height)
             || (out.width, out.height) != (width, height)
+            || statics.is_some_and(|s| (s.width, s.height) != (width, height))
         {
             return Err(Error::OutOfBounds);
         }
@@ -159,6 +167,7 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
             filters: self.filters.address(),
             vectors: out.vectors.address(),
             costs: out.costs.address(),
+            statics: statics.map_or(0, |s| s.statics.address()),
             stride0: word(full.stride)?,
             stride1: word(half.stride)?,
             stride2: word(quarter.stride)?,
@@ -172,7 +181,7 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
             blocks_high: word(blocks_high)?,
             filter: params.filter as u32,
             allow_hp: u32::from(params.allow_high_precision_mv),
-            pad: 0,
+            use_statics: u32::from(statics.is_some()),
         };
         let bytes = param_bytes(&frame);
         out.staging.write(0, bytes)?;

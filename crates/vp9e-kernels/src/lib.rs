@@ -338,6 +338,8 @@ pub mod inter_sb {
         /// for each 16x16 block in raster order.
         pub costs: u64,
         pub searched: u64,
+        /// With `use_statics`: one word per superblock in raster order, 1 where it is static.
+        pub statics: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -358,14 +360,18 @@ pub mod inter_sb {
         /// The rate's weight: libvpx's `sad_per_bit` and `rdmult`.
         pub sad_per_bit: u32,
         pub rdmult: u32,
+        /// Whether static superblocks are coded as static blocks: the largest squares the frame's
+        /// edges allow, whose cells are this cell with their size in bits 0-3.
+        pub use_statics: u32,
+        pub static_cell: u32,
         pub quant_y: Quantizer,
         pub quant_uv: Quantizer,
     }
 
-    // SAFETY: repr(C), twenty-three 8-byte addresses, fourteen 4-byte words and two structs of six
+    // SAFETY: repr(C), twenty-four 8-byte addresses, sixteen 4-byte words and two structs of six
     // 4-byte words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 288);
+    const _: () = assert!(size_of::<Frame>() == 304);
 
     /// `ModeCosts`, read from a buffer: in 1/512 bits, the cost of every choice the mode decision
     /// weighs.
@@ -459,6 +465,40 @@ pub mod loop_filter {
     const _: () = assert!(size_of::<Levels>() == 256);
 }
 
+/// `kernels/static_sb.slang`: whether each superblock's source is the previous frame's, sample
+/// for sample. One workgroup per superblock.
+pub mod static_sb {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("static_sb", group = [64, 1, 1]);
+
+    /// `StaticParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub source_y: u64,
+        pub source_u: u64,
+        pub source_v: u64,
+        /// The previous frame's source.
+        pub prev_y: u64,
+        pub prev_u: u64,
+        pub prev_v: u64,
+        /// One word per superblock in raster order: 1 where it is static, 0 where it changed.
+        pub statics: u64,
+        /// Samples per luma row, a multiple of 64.
+        pub stride_y: u32,
+        /// The visible size.
+        pub width: u32,
+        pub height: u32,
+        pub sb_cols: u32,
+    }
+
+    // SAFETY: repr(C), seven 8-byte addresses then four 4-byte words, no padding, the order of
+    // the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 72);
+}
+
 /// `kernels/downsample.slang`: a plane at half size, each sample the rounded mean of a 2x2 square.
 /// One thread per output word.
 pub mod downsample {
@@ -521,6 +561,8 @@ pub mod motion_search {
         /// eighths of a sample) and its sum of absolute differences.
         pub vectors: u64,
         pub costs: u64,
+        /// With `use_statics`: one word per superblock in raster order, 1 where it is static.
+        pub statics: u64,
         pub stride0: u32,
         pub stride1: u32,
         pub stride2: u32,
@@ -535,13 +577,14 @@ pub mod motion_search {
         /// Regular 0, smooth 1, sharp 2, bilinear 3.
         pub filter: u32,
         pub allow_hp: u32,
-        pub pad: u32,
+        /// Whether the blocks of static superblocks are left unsearched.
+        pub use_statics: u32,
     }
 
-    // SAFETY: repr(C), nine 8-byte addresses then fourteen 4-byte words, no padding, the order
+    // SAFETY: repr(C), ten 8-byte addresses then fourteen 4-byte words, no padding, the order
     // of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 128);
+    const _: () = assert!(size_of::<Frame>() == 136);
 }
 
 /// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot.

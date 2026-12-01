@@ -13,7 +13,9 @@ is given (inter prediction with every filter, residual and entropy coding), on C
 across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as the
 CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to an
 eighth of a sample, decides each block's mode and skip itself, and runs the loop filter at libvpx's
-level for the quantizer. Coding unchanged screen content cheaply is next.
+level for the quantizer. Superblocks whose source has not changed skip whole, in a segment of their
+own, without being searched or decided: an unchanged 1080p frame costs about 130 bytes. An encoding
+API with Direct3D 11 input and rate control is next.
 
 ## Requirements
 

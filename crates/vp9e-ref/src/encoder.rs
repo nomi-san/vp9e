@@ -97,6 +97,27 @@ impl Picture {
     }
 }
 
+/// Which 64x64 superblocks of `source` are static, in raster order: those whose visible samples
+/// in every plane are `prev`'s, a picture of the same size.
+pub fn static_superblocks(source: &Picture, prev: &Picture) -> Vec<bool> {
+    let sb_cols = source.width.div_ceil(64);
+    let mut statics = vec![true; sb_cols * source.height.div_ceil(64)];
+    for p in 0..3 {
+        let (w, h) = source.plane_size(p);
+        // Samples of a superblock per row and column of the plane.
+        let span = if p == 0 { 64 } else { 32 };
+        let stride = source.strides[p];
+        for y in 0..h {
+            for x in 0..w {
+                if source.planes[p][y * stride + x] != prev.planes[p][y * stride + x] {
+                    statics[y / span * sb_cols + x / span] = false;
+                }
+            }
+        }
+    }
+    statics
+}
+
 /// What the frame's blocks share.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Layout {

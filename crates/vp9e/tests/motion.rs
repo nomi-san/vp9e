@@ -37,7 +37,15 @@ fn search<G: Gpu>(
         }
     }
     searcher
-        .record(gpu, &mut batch, &pictures[0], &pictures[1], params, &out)
+        .record(
+            gpu,
+            &mut batch,
+            &pictures[0],
+            &pictures[1],
+            params,
+            None,
+            &out,
+        )
         .unwrap();
     let host = gpu.alloc(out.vectors.size(), Memory::Host).unwrap();
     gpu.copy(&mut batch, &out.vectors, 0, &host, 0, out.vectors.size())

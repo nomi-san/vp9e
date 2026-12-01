@@ -3,7 +3,8 @@
 //! compute the same skip flags, levels and reconstruction, the frames' bytes must be the CPU
 //! writer's, and the stream must decode to the reconstructions. Each frame predicts from the one
 //! before it, which stays on the GPU, as in the encoder. The GPU's decisions must follow known
-//! motion, and be the same on every runtime.
+//! motion, and be the same on every runtime. Superblocks whose source has not changed must be
+//! coded as static blocks.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -14,6 +15,7 @@ use vp9e::inter::{InterCoder, InterFrameParams};
 use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
+use vp9e::statics::{ChangeDetector, StaticMap, segmentation, static_block};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_headers};
@@ -26,17 +28,20 @@ use vp9e_core::probs::FrameContext;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
-use vp9e_ref::encoder::{Layout, Picture, encode_inter_frame, encode_key_frame};
+use vp9e_ref::encoder::{
+    Layout, Picture, encode_inter_frame, encode_key_frame, static_superblocks,
+};
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{
     Rng, TX_MODES, inter_header, key_header, last_only, random_gpu_inter_grid, random_inter_params,
-    synthetic_picture, textured_picture,
+    random_tiles, synthetic_picture, textured_picture,
 };
 
 struct Coders<G: Gpu> {
     intra: IntraCoder<G::Kernel>,
     inter: InterCoder<G::Kernel, G::Buffer>,
     motion: MotionSearch<G::Kernel, G::Buffer>,
+    changes: ChangeDetector<G::Kernel>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
 }
 
@@ -46,6 +51,7 @@ impl<G: Gpu> Coders<G> {
             intra: IntraCoder::new(gpu).unwrap(),
             inter: InterCoder::new(gpu).unwrap(),
             motion: MotionSearch::new(gpu).unwrap(),
+            changes: ChangeDetector::new(gpu).unwrap(),
             entropy: EntropyCoder::new(gpu).unwrap(),
         }
     }
@@ -81,11 +87,17 @@ enum Kind<'a, B> {
     Inter(InterFrameParams<'a, B>),
 }
 
-/// Uploads `source`, codes it on the GPU into `out` and reads everything back.
+/// Uploads `source`, codes it on the GPU into `out` and reads everything back. An inter frame
+/// with static superblocks finds them against `prev_source`, the previous frame's source.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the frame's pictures, header, coding and output"
+)]
 fn code_on_gpu<G: Gpu>(
     gpu: &G,
     coders: &Coders<G>,
     source: &Picture,
+    prev_source: Option<&Picture>,
     header: &FrameHeader,
     tx_mode: TxMode,
     kind: &Kind<'_, G::Buffer>,
@@ -98,6 +110,7 @@ fn code_on_gpu<G: Gpu>(
     let entropy_out = EntropyOutput::new(gpu, tiles, 4096 + 16 * width * height).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
+    let prev_gpu = GpuPicture::new(gpu, width, height).unwrap();
     for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
         let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
         host.write(0, plane).unwrap();
@@ -113,6 +126,19 @@ fn code_on_gpu<G: Gpu>(
             None
         }
         Kind::Inter(params) => {
+            if let Some(statics) = params.statics {
+                let prev = prev_source.expect("the previous frame's source");
+                for (plane, dst) in prev.planes.iter().zip(&prev_gpu.planes) {
+                    let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
+                    host.write(0, plane).unwrap();
+                    gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
+                    keep.push(host);
+                }
+                coders
+                    .changes
+                    .record(gpu, &mut batch, &gpu_source, &prev_gpu, statics)
+                    .unwrap();
+            }
             if let Some(motion) = params.motion {
                 let search = MotionParams {
                     filter: params.filter,
@@ -120,7 +146,15 @@ fn code_on_gpu<G: Gpu>(
                 };
                 coders
                     .motion
-                    .record(gpu, &mut batch, &gpu_source, params.last, &search, motion)
+                    .record(
+                        gpu,
+                        &mut batch,
+                        &gpu_source,
+                        params.last,
+                        &search,
+                        params.statics,
+                        motion,
+                    )
                     .unwrap();
             }
             coders
@@ -178,12 +212,14 @@ fn code_on_gpu<G: Gpu>(
     }
 }
 
-/// The bytes the CPU writer makes of a coded frame.
+/// The bytes the CPU writer makes of a coded frame, with `prev_segment_ids` the decoder's segment
+/// map before it.
 fn cpu_bytes(
     header: FrameHeader,
     tx_mode: TxMode,
     coded: &Coded,
     prev: Option<&[BlockInfo]>,
+    prev_segment_ids: Option<&[u8]>,
 ) -> Vec<u8> {
     let levels = [0, 1, 2].map(|p| Levels {
         levels: &coded.levels[p],
@@ -198,7 +234,7 @@ fn cpu_bytes(
         blocks: &coded.grid,
         levels: Some(levels),
         prev_blocks: prev,
-        prev_segment_ids: None,
+        prev_segment_ids,
     }
     .write(&mut out)
     .unwrap();
@@ -306,6 +342,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 gpu,
                 &coders,
                 &source,
+                None,
                 &header,
                 tx_mode,
                 &Kind::Key(params),
@@ -318,7 +355,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 "{what}: the key frame differs"
             );
             assert!(
-                coded.bytes == cpu_bytes(header, tx_mode, &coded, None),
+                coded.bytes == cpu_bytes(header, tx_mode, &coded, None, None),
                 "{what}: the key frame's bytes differ"
             );
             let mut frames = vec![coded.bytes.clone()];
@@ -355,6 +392,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 let params = InterFrameParams {
                     decisions: &decisions,
                     motion: decide.then_some(&motion),
+                    statics: None,
                     last: &last.recon,
                     prev: Some(last),
                     tiles,
@@ -367,6 +405,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     gpu,
                     &coders,
                     &source,
+                    None,
                     &header,
                     tx_mode,
                     &Kind::Inter(params),
@@ -404,7 +443,8 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     unreachable!()
                 };
                 assert!(
-                    gpu_coded.bytes == cpu_bytes(header, tx_mode, &gpu_coded, Some(&coded.grid)),
+                    gpu_coded.bytes
+                        == cpu_bytes(header, tx_mode, &gpu_coded, Some(&coded.grid), None),
                     "{what}: the frame's bytes differ"
                 );
                 frames.push(gpu_coded.bytes.clone());
@@ -474,6 +514,7 @@ fn decided_frames<G: Gpu>(
         gpu,
         &coders,
         key,
+        None,
         &header,
         tx_mode,
         &Kind::Key(params),
@@ -499,6 +540,7 @@ fn decided_frames<G: Gpu>(
         let params = InterFrameParams {
             decisions: &blocks,
             motion: Some(&motion),
+            statics: None,
             last: &outputs[0].recon,
             prev: Some(&outputs[0]),
             tiles,
@@ -512,6 +554,7 @@ fn decided_frames<G: Gpu>(
             gpu,
             &coders,
             &source,
+            None,
             &header,
             tx_mode,
             &kind,
@@ -640,6 +683,191 @@ fn every_runtime_decides_alike() {
                 "frame {n} on {} differs from CUDA",
                 gpu.name()
             );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_static_superblocks_are_coded_static() {
+    static_superblocks_are_coded_static(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_static_superblocks_are_coded_static() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        static_superblocks_are_coded_static(&instance.open(device).unwrap());
+    }
+}
+
+/// `prev` with about half its superblocks taken from `fresh`, a picture of the same size.
+fn mixed(prev: &Picture, fresh: &Picture, rng: &mut Rng) -> Picture {
+    let sb_cols = prev.width.div_ceil(64);
+    let taken: Vec<bool> = (0..sb_cols * prev.height.div_ceil(64))
+        .map(|_| rng.below(2) == 0)
+        .collect();
+    let mut out = prev.clone();
+    for p in 0..3 {
+        let span = if p == 0 { 64 } else { 32 };
+        let stride = prev.strides[p];
+        for (i, sample) in out.planes[p].iter_mut().enumerate() {
+            if taken[i / stride / span * sb_cols + i % stride / span] {
+                *sample = fresh.planes[p][i];
+            }
+        }
+    }
+    out
+}
+
+/// Three P frames after a key frame, each keeping about half of the previous picture's
+/// superblocks and taking the others from a new picture, the GPU deciding their blocks with the
+/// static superblocks found. Those must hold static blocks, the largest squares the edges allow;
+/// the others, the GPU's decisions in segment 0. Every frame must be the CPU reference's, written
+/// as the CPU writer writes it against the previous segment map, and decode to its reconstruction.
+fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
+    let coders = Coders::new(gpu);
+    let mut rng = Rng::new(0x0073_7461_7469_6373);
+    let tx_mode = TxMode::Allow32x32;
+    let quantization = Quantization {
+        base_q_idx: 100,
+        delta_q_y_dc: 0,
+        delta_q_uv_dc: 0,
+        delta_q_uv_ac: 0,
+    };
+    let inter = last_only(InterpFilter::Regular, true);
+    for (width, height) in [
+        (65, 33),
+        (130, 70),
+        (352, 288),
+        (520, 72),
+        (1100, 40),
+        (136, 264),
+    ] {
+        let tiles = random_tiles(width, &mut rng);
+        let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
+        let what = format!("{width}x{height} {tiles:?} on {}", gpu.name());
+        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height).unwrap());
+        let motion = MotionOutput::new(gpu, width, height).unwrap();
+        let statics = StaticMap::new(gpu, width, height).unwrap();
+        let header = key_header(width, height, tiles, quantization.base_q_idx);
+        let params = IntraFrameParams {
+            policy: IntraPolicy {
+                block: BlockSize::B16x16,
+                tx_mode,
+            },
+            tiles,
+            quantization,
+        };
+        let mut source = synthetic_picture(width, height, &mut rng);
+        let mut coded = code_on_gpu(
+            gpu,
+            &coders,
+            &source,
+            None,
+            &header,
+            tx_mode,
+            &Kind::Key(params),
+            &outputs[0],
+        );
+        let mut frames = vec![coded.bytes.clone()];
+        let mut pictures = vec![coded.recon.clone()];
+        // The decoder's segment map, which the key frame cleared.
+        let mut map = vec![0u8; layout.mi_rows * layout.mi_cols];
+        let blocks: Vec<BlockInfo> = partition(layout.mi_rows, layout.mi_cols, BlockSize::B16x16)
+            .into_iter()
+            .map(|size| BlockInfo {
+                size,
+                skip: false,
+                segment_id: 0,
+                prediction: Prediction::Inter {
+                    reference: RefFrame::Last,
+                    mode: InterMode::Zero,
+                    mv: Mv::ZERO,
+                },
+            })
+            .collect();
+        let largest = partition(layout.mi_rows, layout.mi_cols, BlockSize::B64x64);
+        for n in 1..4 {
+            let next = mixed(
+                &source,
+                &synthetic_picture(width, height, &mut rng),
+                &mut rng,
+            );
+            let mut header = inter_header(width, height, tiles, quantization.base_q_idx, inter);
+            header.segmentation = segmentation();
+            let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
+            let params = InterFrameParams {
+                decisions: &blocks,
+                motion: Some(&motion),
+                statics: Some(&statics),
+                last: &last.recon,
+                prev: Some(last),
+                tiles,
+                tx_mode,
+                quantization,
+                filter: inter.interp_filter,
+                allow_high_precision_mv: inter.allow_high_precision_mv,
+            };
+            let gpu_coded = code_on_gpu(
+                gpu,
+                &coders,
+                &next,
+                Some(&source),
+                &header,
+                tx_mode,
+                &Kind::Inter(params),
+                out,
+            );
+            let what = format!("{what}, frame {n}");
+            let found = static_superblocks(&next, &source);
+            let sb_cols = layout.mi_cols.div_ceil(8);
+            for (i, block) in gpu_coded.grid.iter().enumerate() {
+                let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
+                let fixed = found[r / 8 * sb_cols + c / 8];
+                assert!(
+                    if fixed {
+                        *block == static_block(largest[i])
+                    } else {
+                        block.segment_id == 0 && block.size == blocks[i].size
+                    },
+                    "{what}: cell ({r}, {c}) of a {} superblock: {block:?}",
+                    if fixed { "static" } else { "changed" }
+                );
+            }
+            // The CPU reference codes the GPU's decisions to the same frame.
+            let mut grid = gpu_coded.grid.clone();
+            let cpu = encode_inter_frame(
+                &next,
+                &mut grid,
+                &layout,
+                &quantization,
+                &inter,
+                &coded.recon,
+                Some(&coded.grid),
+            );
+            assert!(
+                grid == gpu_coded.grid
+                    && cpu.levels == gpu_coded.levels
+                    && cpu.recon == gpu_coded.recon,
+                "{what}: the frame differs from the CPU reference's"
+            );
+            let bytes = cpu_bytes(header, tx_mode, &gpu_coded, Some(&coded.grid), Some(&map));
+            assert!(gpu_coded.bytes == bytes, "{what}: the frame's bytes differ");
+            map = gpu_coded.grid.iter().map(|b| b.segment_id).collect();
+            frames.push(gpu_coded.bytes.clone());
+            pictures.push(gpu_coded.recon.clone());
+            source = next;
+            coded = gpu_coded;
+        }
+        for (f, (decoded, picture)) in decode(&frames).iter().zip(&pictures).enumerate() {
+            for (p, plane) in decoded.iter().enumerate() {
+                assert!(
+                    picture.visible(p) == *plane,
+                    "{what}: decoded frame {f} plane {p} differs"
+                );
+            }
         }
     }
 }

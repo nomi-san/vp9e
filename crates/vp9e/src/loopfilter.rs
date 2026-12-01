@@ -13,8 +13,8 @@ use crate::intra::word;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterParams {
     /// The filter level by segment, reference (intra, LAST, GOLDEN, ALTREF) and mode type (0 for
-    /// intra modes and ZEROMV, 1 for the other inter modes): the specification's LvlLookup. The
-    /// GPU's blocks are all in segment 0. All 0 leaves the frame as it is.
+    /// intra modes and ZEROMV, 1 for the other inter modes): the specification's LvlLookup. All 0
+    /// leaves the frame as it is.
     pub levels: [[[u8; 2]; 4]; 8],
     pub sharpness: u8,
     /// The frame's transform mode, which gives its blocks' transform sizes; not `Select`.

@@ -18,6 +18,7 @@ use crate::frame::{FrameOutput, cell_words};
 use crate::intra::{kernel_quantizer, word};
 use crate::motion::MotionOutput;
 use crate::source::GpuPicture;
+use crate::statics::{StaticMap, static_cell};
 
 /// What one inter frame is coded from and with.
 #[derive(Debug)]
@@ -28,9 +29,14 @@ pub struct InterFrameParams<'a, B> {
     /// skipped keeps its prediction, without residual.
     pub decisions: &'a [BlockInfo],
     /// The motion search of this frame's source in LAST. When given, the kernel decides every
-    /// block's modes, NEWMV's vector and skip itself, and keeps only the blocks' sizes from
-    /// `decisions`.
+    /// block's modes, NEWMV's vector and skip itself, and keeps only the blocks' sizes and segment
+    /// ids from `decisions`.
     pub motion: Option<&'a MotionOutput<B>>,
+    /// The frame's static superblocks. When given, each static superblock's blocks are the
+    /// largest squares the frame's edges allow, whatever `decisions` says, each a
+    /// [`crate::statics::static_block`]; the frame must carry
+    /// [`crate::statics::segmentation`].
+    pub statics: Option<&'a StaticMap<B>>,
     /// LAST's picture, of the frame's size.
     pub last: &'a GpuPicture<B>,
     /// The previous frame's blocks, where the specification's `UsePrevFrameMvs` holds: the
@@ -136,6 +142,9 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             || params
                 .motion
                 .is_some_and(|m| (m.width, m.height) != (width, height))
+            || params
+                .statics
+                .is_some_and(|s| (s.width, s.height) != (width, height))
             || params.decisions.len() != mi_rows * mi_cols
         {
             return Err(Error::OutOfBounds);
@@ -165,6 +174,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             filters: self.filters.address(),
             costs: self.costs.address(),
             searched: params.motion.map_or(0, |m| m.vectors.address()),
+            statics: params.statics.map_or(0, |s| s.statics.address()),
             stride_y: word(source.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,
@@ -179,6 +189,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             decide: u32::from(params.motion.is_some()),
             sad_per_bit: cost::sad_per_bit(params.quantization.base_q_idx),
             rdmult: cost::rdmult(params.quantization.base_q_idx),
+            use_statics: u32::from(params.statics.is_some()),
+            static_cell: static_cell(),
             quant_y: kernel_quantizer(quantizer(&params.quantization, 0)),
             quant_uv: kernel_quantizer(quantizer(&params.quantization, 1)),
         };

@@ -42,9 +42,10 @@ options:
 
 `encode` codes raw I420 frames (Windows only) on `cuda` or `vulkan:N`: the first as a key frame in
 16x16 blocks, the others as P frames of 16x16 blocks predicting from the frame before, their modes
-decided on the GPU from its motion search. --q sets the quantizer index (default 100), --frames
+decided on the GPU from its motion search, but for the superblocks whose source has not changed,
+which skip whole in a segment of their own. --q sets the quantizer index (default 100), --frames
 codes at most N frames, and --check checks every frame against the CPU reference encoder given the
-same decisions. The IVF file says 60 frames a second; a .md5 file beside it holds each
+same decisions, and its static superblocks against the CPU's comparison of the sources. The IVF file says 60 frames a second; a .md5 file beside it holds each
 reconstruction's MD5, as oracle --keep writes them.";
 
 const SIZES: [(usize, usize); 11] = [
