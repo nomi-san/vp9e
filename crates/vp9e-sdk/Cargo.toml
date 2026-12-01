@@ -1,0 +1,26 @@
+[package]
+name = "vp9e-sdk"
+description = "vp9e's C ABI: vp9e.dll and include/vp9e.h."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# The library is named `vp9e` so that it builds as `vp9e.dll`. It is a cdylib only: an rlib of the
+# same name would collide with the `vp9e` crate's.
+[lib]
+name = "vp9e"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The safe API, under another name: this crate's own library is called `vp9e`.
+api = { package = "vp9e", path = "../vp9e" }
+
+[dev-dependencies]
+cbindgen.workspace = true
+cc.workspace = true
+
+[lints]
+workspace = true

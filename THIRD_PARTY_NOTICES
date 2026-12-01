@@ -1,0 +1,17 @@
+Third-party notices
+===================
+
+vp9e is MIT-licensed (see LICENSE). This repository also contains the third-party material below,
+which keeps its own licence. Code ported from other projects is listed here as it lands, with the
+notice its licence requires.
+
+
+nv-codec-headers
+----------------
+Location:  third_party/nvcodec/
+Upstream:  https://github.com/FFmpeg/nv-codec-headers, tag n11.0.10.3
+Licence:   each header carries its own permission notice (NVIDIA Corporation for nvEncodeAPI.h,
+           dynlink_cuviddec.h and dynlink_nvcuvid.h; the upstream project for dynlink_cuda.h and
+           dynlink_loader.h). The notices are reproduced in the files themselves, unmodified.
+Derived:   crates/vp9e-sys/src/ffi/windows/{cuda,nvenc,nvenc_guids,nvenc_versions}.rs are
+           generated from these headers by scripts/gen-nvidia-bindings.sh.

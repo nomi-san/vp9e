@@ -1,0 +1,19 @@
+[package]
+name = "vp9e-gpu"
+description = "vp9e's GPU runtimes: CUDA on NVIDIA, Vulkan everywhere."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+vp9e-kernels.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ash.workspace = true
+vp9e-sys.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,54 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/vp9e-core",
+    "crates/vp9e-ref",
+    "crates/vp9e-kernels",
+    "crates/vp9e-sys",
+    "crates/vp9e-gpu",
+    "crates/vp9e",
+    "crates/vp9e-sdk",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/nomi-san/vp9e"
+publish = false
+
+[workspace.dependencies]
+vp9e-kernels = { path = "crates/vp9e-kernels" }
+vp9e-sys = { path = "crates/vp9e-sys" }
+
+# Vulkan. The default "loaded" feature opens the Vulkan loader at run time, so a
+# machine without one is a missing backend rather than a failed start.
+ash = "0.38"
+windows-sys = "0.101"
+# Test-only: header generation and the C compile check of the public header.
+cbindgen = { version = "0.29.4", default-features = false }
+cc = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+# Data-path crates additionally deny a stricter set at their crate roots.
+mem_forget = "deny"
+float_cmp = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+# panic stays "unwind": the SDK catches unwinding at every extern "C" entry
+# point, and "abort" would silently disable that.
+
+[profile.bench]
+lto = "fat"
+codegen-units = 1
+debug = true

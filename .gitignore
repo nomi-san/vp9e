@@ -1,0 +1,9 @@
+.local/
+.claude/settings.local.json
+.mcp.json
+
+AGENTS.md
+CLAUDE.md
+
+target/
+node_modules/

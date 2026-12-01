@@ -1,0 +1,60 @@
+# vp9e
+
+An experimental VP9 encoder that runs on GPU compute, for real-time video streaming: remote
+desktop and game streaming.
+
+## Status
+
+Pre-alpha. The workspace, the driver bindings, the kernel toolchain and both GPU runtimes are in
+place, and a smoke kernel runs identically on CUDA and on Vulkan across NVIDIA, AMD and Intel
+GPUs. No frame is encoded yet.
+
+## Goals
+
+- VP9 profile 0, then profile 2 (10-bit), at a few milliseconds of encode latency for 1080p and
+  1440p on current GPUs, including while a game loads the same GPU.
+- One kernel source in Slang, compiled ahead of time to SPIR-V for Vulkan (NVIDIA, AMD, Intel)
+  and to PTX for CUDA (NVIDIA).
+- The whole frame stays on the GPU, entropy coding included; the host writes only the headers.
+- A C ABI in the style of hardware encoder SDKs, with zero-copy Direct3D 11 input.
+- Rate control modes and presets familiar to users of hardware encoders.
+- Streams that decode in browsers and in hardware decoders.
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `crates/vp9e-core` | bitstream and rate control: no GPU, no threads, no clock (`no_std`) |
+| `crates/vp9e-ref` | CPU references for every bit-exact stage, for testing the kernels |
+| `crates/vp9e-kernels` | Slang kernels and their committed SPIR-V and PTX |
+| `crates/vp9e-sys` | generated bindings (CUDA, NVENC, D3D11, DXGI, D3DKMT) and their run-time loaders |
+| `crates/vp9e-gpu` | the CUDA and Vulkan runtimes |
+| `crates/vp9e` | the safe Rust API |
+| `crates/vp9e-sdk` | the C ABI: `vp9e.dll` and `include/vp9e.h` |
+| `third_party/` | vendored headers, each with a `PROVENANCE.md` |
+| `scripts/` | binding, kernel and header generation |
+
+## Building
+
+Rust stable on Windows x64; the minimum version is in `Cargo.toml`. A plain `cargo build` needs
+no shader compiler, CUDA toolkit or C toolchain: the kernels, the bindings and the C header are
+generated ahead of time and committed. Driver libraries are opened at run time, so a machine
+without a given GPU vendor's driver simply lacks that backend.
+
+```
+cargo test --workspace                         # CPU tests
+cargo test --workspace -- --include-ignored    # also the tests that need a GPU
+```
+
+Regenerating the committed artifacts:
+
+| Artifact | Command | Needs |
+|---|---|---|
+| Kernels | `bash scripts/build-kernels.sh` | `CUDA_PATH` (a CUDA toolkit) and the Vulkan SDK; fetches the pinned Slang |
+| Bindings | `pwsh -File scripts/gen-bindings.ps1` | Visual Studio, LLVM, bindgen-cli 0.72.1, Git Bash |
+| C header | `VP9E_BLESS=1 cargo test -p vp9e-sdk --test abi` | |
+
+## License
+
+MIT; see [LICENSE](LICENSE). Third-party material keeps its own licence; see
+[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

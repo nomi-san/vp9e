@@ -1,0 +1,13 @@
+# Shell scripts keep LF everywhere: Git Bash rejects a script with CRLF line endings, and a
+# Windows checkout with core.autocrlf would otherwise convert them.
+*.sh text eol=lf
+
+# Vendored upstream files stay byte-identical to their release: no line-ending conversion.
+third_party/** -text linguist-vendored
+
+# Compiled kernels are generated outputs, committed verbatim.
+crates/vp9e-kernels/compiled/** -text linguist-generated
+
+# Generated bindings and the generated C header.
+crates/vp9e-sys/src/ffi/** linguist-generated
+include/vp9e.h linguist-generated
