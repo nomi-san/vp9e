@@ -1,13 +1,17 @@
-//! A minimal CPU encoder for tests: it codes key frames whose partitions and modes the caller
-//! decided, and reconstructs them exactly as a decoder does.
+//! A minimal CPU encoder for tests: it codes key frames and inter frames whose partitions and
+//! modes the caller decided, and reconstructs them exactly as a decoder does.
+
+use std::ops::Range;
 
 use vp9e_core::block::{BlockSize, Partition, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::tile_offset;
-use vp9e_core::header::Quantization;
-use vp9e_core::modes::{BlockInfo, Prediction};
+use vp9e_core::header::{InterParams, Quantization};
+use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction};
+use vp9e_core::mvref::{MvRefContext, find_mv_refs};
 
 use crate::fdct::forward_transform;
+use crate::inter::predict_inter;
 use crate::intra::{Edges, PlaneMut, predict};
 use crate::quant;
 use crate::transform::reconstruct;
@@ -114,12 +118,13 @@ impl Layout {
     }
 }
 
-/// Where a block starts, and the first mi column of its tile.
+/// Where a block starts, and the mi columns of its tile: from `tile_start` up to `tile_end`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockAt {
     pub mi_row: usize,
     pub mi_col: usize,
     pub tile_start: usize,
+    pub tile_end: usize,
 }
 
 /// The blocks of `grid` in decoding order.
@@ -134,7 +139,7 @@ pub fn blocks_in_order(grid: &[BlockInfo], layout: &Layout) -> Vec<BlockAt> {
             let start = tile_offset(tile, layout.mi_cols, layout.tile_cols_log2);
             let end = tile_offset(tile + 1, layout.mi_cols, layout.tile_cols_log2);
             for sb_col in (start..end).step_by(8) {
-                partition_order(grid, layout, sb_row, sb_col, 3, start, &mut out);
+                partition_order(grid, layout, sb_row, sb_col, 3, start..end, &mut out);
             }
         }
     }
@@ -147,7 +152,7 @@ fn partition_order(
     mi_row: usize,
     mi_col: usize,
     level: u8,
-    tile_start: usize,
+    tile: Range<usize>,
     out: &mut Vec<BlockAt>,
 ) {
     if mi_row >= layout.mi_rows || mi_col >= layout.mi_cols {
@@ -159,7 +164,8 @@ fn partition_order(
         out.push(BlockAt {
             mi_row,
             mi_col,
-            tile_start,
+            tile_start: tile.start,
+            tile_end: tile.end,
         });
     };
     if level == 0 {
@@ -187,7 +193,7 @@ fn partition_order(
                 (mi_row + half, mi_col),
                 (mi_row + half, mi_col + half),
             ] {
-                partition_order(grid, layout, r, c, level - 1, tile_start, out);
+                partition_order(grid, layout, r, c, level - 1, tile.clone(), out);
             }
         }
     }
@@ -284,10 +290,10 @@ pub fn predict_skipped_key_frame(
     recon
 }
 
-/// A coded key frame: what a decoder reconstructs, and the coefficient levels of each plane, laid
-/// out like the reconstruction's samples.
+/// A coded frame: what a decoder reconstructs, and the coefficient levels of each plane, laid out
+/// like the reconstruction's samples.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeyFrame {
+pub struct CodedFrame {
     pub recon: Picture,
     pub levels: [Vec<i32>; 3],
 }
@@ -301,48 +307,165 @@ pub fn encode_key_frame(
     grid: &mut [BlockInfo],
     layout: &Layout,
     quantization: &Quantization,
-) -> KeyFrame {
-    let lossless = quantization.lossless();
-    let quantizers = [0, 1, 2].map(|plane| quant::quantizer(quantization, plane));
-    let mut recon = Picture::new(source.width, source.height, 0);
-    let mut levels = [0, 1, 2].map(|p| std::vec![0i32; source.planes[p].len()]);
+) -> CodedFrame {
+    let mut coder = Coder::new(source, layout, quantization);
     for at in blocks_in_order(grid, layout) {
-        let block = grid[at.mi_row * layout.mi_cols + at.mi_col];
-        let Prediction::Intra { y, uv } = block.prediction else {
-            continue;
-        };
+        let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
+        block.skip = !coder.residual(&at, &block);
+        fill(grid, layout, &at, block);
+    }
+    coder.finish()
+}
+
+/// Codes an inter frame whose partitions, references and modes `grid` holds, with the frame's
+/// `params`. Inter blocks predict from `last`, LAST's picture; intra blocks are coded as in
+/// [`encode_key_frame`].
+///
+/// Each inter block's motion vector is settled in decoding order, from the candidates motion
+/// vector prediction ([`find_mv_refs`]) derives from the blocks coded before: NEARESTMV and
+/// NEARMV take the candidates and ZEROMV zero, and NEWMV keeps the grid's vector, its
+/// eighth-sample bit dropped toward zero where the candidates rule high precision out. The whole
+/// block is predicted with it before its residual is coded. The settled vectors and the skip
+/// flags are written into `grid`.
+///
+/// `prev_blocks` is the previous frame's grid where the specification's `UsePrevFrameMvs` holds.
+pub fn encode_inter_frame(
+    source: &Picture,
+    grid: &mut [BlockInfo],
+    layout: &Layout,
+    quantization: &Quantization,
+    params: &InterParams,
+    last: &Picture,
+    prev_blocks: Option<&[BlockInfo]>,
+) -> CodedFrame {
+    let mut coder = Coder::new(source, layout, quantization);
+    let [last_ref, golden, altref] = params.refs.map(|r| r.sign_bias);
+    for at in blocks_in_order(grid, layout) {
+        let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
+        if let Prediction::Inter {
+            reference,
+            mode,
+            mv,
+        } = block.prediction
+        {
+            let cx = MvRefContext {
+                grid,
+                prev: prev_blocks,
+                mi_rows: layout.mi_rows,
+                mi_cols: layout.mi_cols,
+                tile_cols: at.tile_start..at.tile_end,
+                sign_bias: [false, last_ref, golden, altref],
+                allow_high_precision_mv: params.allow_high_precision_mv,
+            };
+            let refs = find_mv_refs(&cx, at.mi_row, at.mi_col, block.size, reference);
+            let toward_zero = |v: i16| v - v.signum() * (v & 1);
+            let mv = match mode {
+                InterMode::Nearest => refs.nearest,
+                InterMode::Near => refs.near,
+                InterMode::Zero => Mv::ZERO,
+                InterMode::New if refs.use_hp => mv,
+                InterMode::New => Mv {
+                    row: toward_zero(mv.row),
+                    col: toward_zero(mv.col),
+                },
+            };
+            block.prediction = Prediction::Inter {
+                reference,
+                mode,
+                mv,
+            };
+            predict_inter(
+                &mut coder.recon,
+                last,
+                layout,
+                at.mi_row,
+                at.mi_col,
+                block.size,
+                mv,
+                params.interp_filter,
+            );
+        }
+        block.skip = !coder.residual(&at, &block);
+        fill(grid, layout, &at, block);
+    }
+    coder.finish()
+}
+
+/// Stores `block` in every cell of `grid` it covers.
+fn fill(grid: &mut [BlockInfo], layout: &Layout, at: &BlockAt, block: BlockInfo) {
+    let (w, h) = block.size.mi_dimensions();
+    for r in at.mi_row..(at.mi_row + h as usize).min(layout.mi_rows) {
+        for c in at.mi_col..(at.mi_col + w as usize).min(layout.mi_cols) {
+            grid[r * layout.mi_cols + c] = block;
+        }
+    }
+}
+
+/// A frame being coded: its reconstruction so far and its coefficient levels.
+struct Coder<'a> {
+    source: &'a Picture,
+    layout: &'a Layout,
+    lossless: bool,
+    quantizers: [quant::Quantizer; 3],
+    recon: Picture,
+    levels: [Vec<i32>; 3],
+}
+
+impl<'a> Coder<'a> {
+    fn new(source: &'a Picture, layout: &'a Layout, quantization: &Quantization) -> Self {
+        Self {
+            source,
+            layout,
+            lossless: quantization.lossless(),
+            quantizers: [0, 1, 2].map(|plane| quant::quantizer(quantization, plane)),
+            recon: Picture::new(source.width, source.height, 0),
+            levels: [0, 1, 2].map(|p| std::vec![0i32; source.planes[p].len()]),
+        }
+    }
+
+    /// Codes the residual of each transform block of `block` against its prediction: an intra
+    /// block's is made transform block by transform block, as the decoder does, an inter block's
+    /// is in place already. Returns whether any level is nonzero.
+    fn residual(&mut self, at: &BlockAt, block: &BlockInfo) -> bool {
+        let source = self.source;
         let mut nonzero = false;
-        for tx in tx_blocks(layout, at.mi_row, at.mi_col, at.tile_start, &block) {
-            let mode = if tx.plane == 0 { y } else { uv };
+        for tx in tx_blocks(self.layout, at.mi_row, at.mi_col, at.tile_start, block) {
             let stride = source.strides[tx.plane];
             let n = tx.size.width();
-            predict(
-                &mut plane_mut(&mut recon, layout, tx.plane),
-                tx.x,
-                tx.y,
-                tx.edges,
-                tx.size,
-                mode,
-            );
+            if let Prediction::Intra { y, uv } = block.prediction {
+                let mode = if tx.plane == 0 { y } else { uv };
+                predict(
+                    &mut plane_mut(&mut self.recon, self.layout, tx.plane),
+                    tx.x,
+                    tx.y,
+                    tx.edges,
+                    tx.size,
+                    mode,
+                );
+            }
             let mut residual = [0i32; 32 * 32];
             for r in 0..n {
                 for c in 0..n {
                     let at = (tx.y + r) * stride + tx.x + c;
                     residual[r * n + c] = i32::from(source.planes[tx.plane][at])
-                        - i32::from(recon.planes[tx.plane][at]);
+                        - i32::from(self.recon.planes[tx.plane][at]);
                 }
             }
-            let tx_type = vp9e_core::modes::tx_type(tx.plane, tx.size, lossless, block.prediction);
+            let tx_type =
+                vp9e_core::modes::tx_type(tx.plane, tx.size, self.lossless, block.prediction);
             let mut coefficients = [0i32; 32 * 32];
-            forward_transform(&residual, n, tx.size, tx_type, lossless, &mut coefficients);
+            forward_transform(
+                &residual,
+                n,
+                tx.size,
+                tx_type,
+                self.lossless,
+                &mut coefficients,
+            );
             let mut block_levels = [0i32; 32 * 32];
             let block_levels = &mut block_levels[..n * n];
-            quant::quantize(
-                &coefficients[..n * n],
-                tx.size,
-                &quantizers[tx.plane],
-                block_levels,
-            );
+            let quantizer = &self.quantizers[tx.plane];
+            quant::quantize(&coefficients[..n * n], tx.size, quantizer, block_levels);
             if block_levels.iter().all(|&l| l == 0) {
                 continue;
             }
@@ -351,9 +474,9 @@ pub fn encode_key_frame(
                 block_levels,
                 tx.size,
                 tx_type,
-                lossless,
-                &quantizers[tx.plane],
-                &mut recon.planes[tx.plane][start..],
+                self.lossless,
+                quantizer,
+                &mut self.recon.planes[tx.plane][start..],
                 stride,
             );
             if block_levels.iter().all(|&l| l == 0) {
@@ -362,17 +485,19 @@ pub fn encode_key_frame(
             nonzero = true;
             for r in 0..n {
                 let at = (tx.y + r) * stride + tx.x;
-                levels[tx.plane][at..at + n].copy_from_slice(&block_levels[r * n..(r + 1) * n]);
+                self.levels[tx.plane][at..at + n]
+                    .copy_from_slice(&block_levels[r * n..(r + 1) * n]);
             }
         }
-        let (w, h) = block.size.mi_dimensions();
-        for r in at.mi_row..(at.mi_row + h as usize).min(layout.mi_rows) {
-            for c in at.mi_col..(at.mi_col + w as usize).min(layout.mi_cols) {
-                grid[r * layout.mi_cols + c].skip = !nonzero;
-            }
+        nonzero
+    }
+
+    fn finish(self) -> CodedFrame {
+        CodedFrame {
+            recon: self.recon,
+            levels: self.levels,
         }
     }
-    KeyFrame { recon, levels }
 }
 
 /// Adds a transform block's residual, reconstructed from `levels`, to its prediction in `dst`.
@@ -475,6 +600,7 @@ mod tests {
                     probs: &FrameContext::DEFAULT,
                     blocks: &grid,
                     levels: None,
+                    prev_blocks: None,
                 }
                 .write(&mut out)
                 .unwrap();
@@ -510,7 +636,7 @@ mod tests {
                         log2_cols: min + (i as u8) % (max - min + 1),
                         log2_rows: rng.pick(&[0, 1, 2]),
                     },
-                    inter_frames: 2,
+                    inter_frames: 3,
                     seed: rng.next_u64(),
                 };
                 let stream = test_stream(&config).unwrap();

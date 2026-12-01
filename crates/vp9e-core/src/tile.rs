@@ -1,6 +1,8 @@
 //! Tile syntax (specification 6.4): a tile's superblocks in raster order, each superblock's
 //! partition tree, and each block's mode info, bool-coded. Follows libvpx's `write_modes`,
-//! `write_modes_sb` and `write_partition` (vp9/encoder/vp9_bitstream.c).
+//! `write_modes_sb`, `write_partition`, `write_mb_modes_kf`, `pack_inter_mode_mvs` and
+//! `write_ref_frames` (vp9/encoder/vp9_bitstream.c), with the contexts of
+//! vp9/common/vp9_pred_common.h and vp9_pred_common.c.
 //!
 //! Every context is read from the mode-info grid, which holds the decisions of each block in
 //! every 8x8 cell the block covers:
@@ -14,6 +16,9 @@
 //!   have a nonzero level, read from the coefficient levels themselves. Skipped blocks and 4x4
 //!   units past the frame's edge count as zero, which is what the specification's nonzero arrays
 //!   and their masked reads give.
+//! - In inter frames, the skip, intra-or-inter and reference contexts come from the blocks above
+//!   and to the left, and the motion vector candidates and the inter mode's context from motion
+//!   vector prediction ([`crate::mvref`]) over the grid and the previous frame's grid.
 
 use core::ops::Range;
 
@@ -23,9 +28,11 @@ use crate::compressed::TxMode;
 use crate::frame::Levels;
 use crate::header::{MAX_SEGMENTS, SegmentFeatures};
 use crate::modes::{
-    BlockInfo, INTRA_MODE_TREE, InterMode, IntraMode, PARTITION_TREE, Prediction, RefFrame,
-    tx_type, write_tree,
+    BlockInfo, INTER_MODE_TREE, INTRA_MODE_TREE, InterMode, IntraMode, Mv, PARTITION_TREE,
+    Prediction, RefFrame, tx_type, write_tree,
 };
+use crate::mv::write_mv;
+use crate::mvref::{MvRefContext, find_mv_refs};
 use crate::probs::FrameContext;
 use crate::tables::mode::{KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS};
 use crate::tokens::{TokenContext, coef_probs, write_tokens};
@@ -46,6 +53,11 @@ pub(crate) struct TileContext<'a> {
     pub(crate) lossless: bool,
     /// The coefficient levels of each plane, when any block has residual.
     pub(crate) levels: Option<&'a [Levels<'a>; 3]>,
+    /// The previous frame's grid, for motion vector prediction (see [`MvRefContext::prev`]).
+    pub(crate) prev: Option<&'a [BlockInfo]>,
+    /// `ref_frame_sign_bias`, indexed by reference.
+    pub(crate) sign_bias: [bool; 4],
+    pub(crate) allow_high_precision_mv: bool,
 }
 
 /// Writes the tile covering mi rows `rows` and mi columns `cols`.
@@ -59,6 +71,7 @@ pub(crate) fn write_tile(
         w,
         cx,
         col_start: cols.start,
+        col_end: cols.end,
     };
     for mi_row in rows.step_by(8) {
         for mi_col in cols.clone().step_by(8) {
@@ -81,6 +94,7 @@ struct Tile<'a, 'w> {
     w: &'a mut BoolWriter<'w>,
     cx: &'a TileContext<'a>,
     col_start: usize,
+    col_end: usize,
 }
 
 impl Tile<'_, '_> {
@@ -213,7 +227,7 @@ impl Tile<'_, '_> {
         if self.cx.key_frame {
             self.write_intra_frame_block(mi_row, mi_col, &block, &features)
         } else {
-            write_inter_frame_block(&block, &features)
+            self.write_inter_frame_block(mi_row, mi_col, &block, &features)
         }
     }
 
@@ -384,29 +398,163 @@ impl Tile<'_, '_> {
     }
 }
 
-/// A block of an inter frame. Only blocks whose segment implies every syntax element are
-/// supported yet: a skip segment with a reference, which predicts with ZEROMV and codes nothing.
-fn write_inter_frame_block(
-    block: &BlockInfo,
-    features: &SegmentFeatures,
-) -> Result<(), WriteError> {
-    let reference = match features.ref_frame {
-        Some(1) => RefFrame::Last,
-        Some(2) => RefFrame::Golden,
-        Some(3) => RefFrame::AltRef,
-        _ => return Err(WriteError::Unsupported("coded inter-frame block syntax")),
-    };
-    check(
-        features.skip,
-        WriteError::Unsupported("coded inter-frame block syntax"),
-    )?;
-    check(
-        block.skip
-            && block.prediction
-                == (Prediction::Inter {
-                    reference,
-                    mode: InterMode::Zero,
-                }),
-        WriteError::Inconsistent("a block differs from what its segment implies"),
-    )
+/// `is_inter`'s context: how many of the neighbors there are intra.
+fn is_inter_context(above: Option<&BlockInfo>, left: Option<&BlockInfo>) -> usize {
+    let intra = |b: &BlockInfo| b.reference() == RefFrame::Intra;
+    match (above, left) {
+        (Some(a), Some(l)) if intra(a) && intra(l) => 3,
+        (Some(a), Some(l)) => usize::from(intra(a) || intra(l)),
+        (Some(b), None) | (None, Some(b)) => 2 * usize::from(intra(b)),
+        (None, None) => 0,
+    }
+}
+
+/// `single_ref_p1`'s context. The specification's derivation also weighs compound neighbors;
+/// the grid holds single references only, which reduces it to this.
+fn single_ref_p1_context(above: Option<&BlockInfo>, left: Option<&BlockInfo>) -> usize {
+    let intra = |b: &BlockInfo| b.reference() == RefFrame::Intra;
+    let last = |b: &BlockInfo| usize::from(b.reference() == RefFrame::Last);
+    match (above, left) {
+        (Some(a), Some(l)) => match (intra(a), intra(l)) {
+            (true, true) => 2,
+            (false, true) => 4 * last(a),
+            (true, false) => 4 * last(l),
+            (false, false) => 2 * last(a) + 2 * last(l),
+        },
+        (Some(b), None) | (None, Some(b)) if intra(b) => 2,
+        (Some(b), None) | (None, Some(b)) => 4 * last(b),
+        (None, None) => 2,
+    }
+}
+
+impl Tile<'_, '_> {
+    /// A block of an inter frame (libvpx's `pack_inter_mode_mvs`): skip, intra or inter, then
+    /// either the intra modes or the reference, the inter mode and the motion vector, then the
+    /// residual. Segment features imply what they fix and it is not coded. Single references,
+    /// LAST only, and frame-level interpolation filters.
+    fn write_inter_frame_block(
+        &mut self,
+        mi_row: usize,
+        mi_col: usize,
+        block: &BlockInfo,
+        features: &SegmentFeatures,
+    ) -> Result<(), WriteError> {
+        let above = self.above(mi_row, mi_col)?.copied();
+        let left = self.left(mi_row, mi_col)?.copied();
+        if features.skip {
+            check(
+                block.skip,
+                WriteError::Inconsistent("residual in a skip segment"),
+            )?;
+        } else {
+            let ctx = usize::from(above.is_some_and(|b| b.skip))
+                + usize::from(left.is_some_and(|b| b.skip));
+            self.w.write(block.skip, *entry(&self.cx.probs.skip, ctx)?);
+        }
+        let implied_reference = match features.ref_frame {
+            Some(reference) => {
+                check(
+                    block.reference() as u8 == reference,
+                    WriteError::Inconsistent("a block differs from what its segment implies"),
+                )?;
+                true
+            }
+            None => {
+                let ctx = is_inter_context(above.as_ref(), left.as_ref());
+                let inter = block.reference() != RefFrame::Intra;
+                self.w.write(inter, *entry(&self.cx.probs.is_inter, ctx)?);
+                false
+            }
+        };
+        match block.prediction {
+            Prediction::Intra { y, uv } => {
+                let y_probs = entry(&self.cx.probs.y_mode, block.size.size_group())?;
+                write_tree(self.w, &INTRA_MODE_TREE, y_probs, y as u8);
+                let uv_probs = entry(&self.cx.probs.uv_mode, y as usize)?;
+                write_tree(self.w, &INTRA_MODE_TREE, uv_probs, uv as u8);
+            }
+            Prediction::Inter {
+                reference,
+                mode,
+                mv,
+            } => {
+                if !implied_reference {
+                    check(
+                        reference == RefFrame::Last,
+                        WriteError::Unsupported("references other than LAST"),
+                    )?;
+                    let ctx = single_ref_p1_context(above.as_ref(), left.as_ref());
+                    self.w
+                        .write(false, entry(&self.cx.probs.single_ref, ctx)?[0]);
+                }
+                self.write_motion(mi_row, mi_col, block, features, reference, mode, mv)?;
+            }
+        }
+        if !block.skip {
+            self.write_residual(mi_row, mi_col, block)?;
+        }
+        Ok(())
+    }
+
+    /// The inter mode and, for NEWMV, the motion vector. Other modes imply their vectors, which
+    /// the block's must equal.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one block's decisions, spelled out"
+    )]
+    fn write_motion(
+        &mut self,
+        mi_row: usize,
+        mi_col: usize,
+        block: &BlockInfo,
+        features: &SegmentFeatures,
+        reference: RefFrame,
+        mode: InterMode,
+        mv: Mv,
+    ) -> Result<(), WriteError> {
+        let cx = MvRefContext {
+            grid: self.cx.grid,
+            prev: self.cx.prev,
+            mi_rows: self.cx.mi_rows,
+            mi_cols: self.cx.mi_cols,
+            tile_cols: self.col_start..self.col_end,
+            sign_bias: self.cx.sign_bias,
+            allow_high_precision_mv: self.cx.allow_high_precision_mv,
+        };
+        let refs = find_mv_refs(&cx, mi_row, mi_col, block.size, reference);
+        if features.skip {
+            check(
+                mode == InterMode::Zero,
+                WriteError::Inconsistent("a skip segment implies ZEROMV"),
+            )?;
+        } else {
+            let probs = entry(&self.cx.probs.inter_mode, refs.mode_context)?;
+            write_tree(self.w, &INTER_MODE_TREE, probs, mode as u8);
+        }
+        let implied = match mode {
+            InterMode::Nearest => refs.nearest,
+            InterMode::Near => refs.near,
+            InterMode::Zero => Mv::ZERO,
+            InterMode::New => {
+                let limit = (1 << 14) - 1;
+                check(
+                    i32::from(mv.row).abs() <= limit && i32::from(mv.col).abs() <= limit,
+                    WriteError::OutOfRange("motion vector"),
+                )?;
+                let diff = |a: i16, b: i16| {
+                    i16::try_from(i32::from(a) - i32::from(b))
+                        .map_err(|_| WriteError::OutOfRange("motion vector difference"))
+                };
+                let diff = Mv {
+                    row: diff(mv.row, refs.nearest.row)?,
+                    col: diff(mv.col, refs.nearest.col)?,
+                };
+                return write_mv(self.w, diff, &self.cx.probs.mv, refs.use_hp);
+            }
+        };
+        check(
+            mv == implied,
+            WriteError::Inconsistent("a motion vector differs from what its mode implies"),
+        )
+    }
 }

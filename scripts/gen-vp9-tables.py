@@ -49,18 +49,49 @@ def initializer(text, name):
     raise SystemExit("gen-vp9-tables: unbalanced initializer for %s" % name)
 
 
-def parse(init):
-    """Nested lists of ints from a braced initializer."""
+def parse(init, symbols=None):
+    """Nested lists of ints from a braced initializer. With `symbols`, the names it holds stand
+    for their values, and any other name is an error."""
     stack = [[]]
-    for token in re.findall(r"\{|\}|-?\d+", init):
+    for token in re.findall(r"\{|\}|-?\d+|[A-Za-z_]\w*", init):
         if token == "{":
             stack.append([])
         elif token == "}":
             done = stack.pop()
             stack[-1].append(done)
+        elif token[0].isalpha() or token[0] == "_":
+            if symbols is None:
+                continue
+            if token not in symbols:
+                raise SystemExit("gen-vp9-tables: unknown name %s in an initializer" % token)
+            stack[-1].append(symbols[token])
         else:
             stack[-1].append(int(token))
     (value,) = stack[0]
+    return value
+
+
+def symbols(text):
+    """The values of the enumerators and macros that `text` gives explicitly."""
+    found = {}
+    for name, value in re.findall(r"\b([A-Z_][A-Z0-9_]*)\s*=\s*(-?\d+)\s*[,}]", text):
+        found[name] = int(value)
+    for name, value in re.findall(r"#define\s+([A-Z_][A-Z0-9_]*)\s+(-?\d+)\b", text):
+        found[name] = int(value)
+    return found
+
+
+def exact(text, name, dims, names):
+    """A table that must fill `dims` exactly, its names replaced by their values."""
+    value = parse(initializer(text, name), names)
+
+    def check(v, d):
+        if not d:
+            return isinstance(v, int)
+        return isinstance(v, list) and len(v) == d[0] and all(check(x, d[1:]) for x in v)
+
+    if not check(value, dims):
+        raise SystemExit("gen-vp9-tables: %s does not fill %r exactly" % (name, dims))
     return value
 
 
@@ -130,6 +161,8 @@ def main():
     mv = strip_comments((SRC / "vp9_entropymv.c").read_text())
     scan = strip_comments((SRC / "vp9_scan.c").read_text())
     quant = strip_comments((SRC / "vp9_quant_common.c").read_text())
+    filters = strip_comments((SRC / "vp9_filter.c").read_text())
+    mvref = strip_comments((SRC / "vp9_mvref_common.h").read_text())
 
     # Coefficient probabilities: [plane type][reference][band][context][node].
     coef = Out("coef", "Default coefficient probabilities, per transform size.")
@@ -231,6 +264,29 @@ def main():
             q.const("%s_QLOOKUP%s" % (kind.upper(), suffix), "i16", dims, value,
                     "%s step size at %d bits." % (kind.upper(), depth))
     q.write()
+
+    # The interpolation kernels, in the order the frame header numbers the filters.
+    filter_out = Out("filter", "Sub-pixel interpolation filters.")
+    kernels = [exact(filters, name, [16, 8], None)
+               for name in ("sub_pel_filters_8", "sub_pel_filters_8lp", "sub_pel_filters_8s",
+                            "bilinear_filters")]
+    if any(sum(taps) != 128 for kernel in kernels for taps in kernel):
+        raise SystemExit("gen-vp9-tables: a filter's taps do not sum to 128")
+    filter_out.const("SUBPEL_FILTERS", "i16", [4, 16, 8], kernels,
+                     "`[filter][sixteenth of a sample][tap]`: regular, smooth, sharp, then bilinear.")
+    filter_out.write()
+
+    names = symbols(mvref)
+    refs = Out("mvref", "Motion vector prediction: where candidates are looked for, and the inter mode context.")
+    refs.const("MV_REF_BLOCKS", "i8", [13, 8, 2], exact(mvref, "mv_ref_blocks", [13, 8, 2], names),
+               "Candidate positions per block size, `[block size][candidate][row, column]` in 8x8 units.")
+    refs.const("MODE_2_COUNTER", "u8", [14], exact(mvref, "mode_2_counter", [14], names),
+               "Each mode's weight in the inter mode context: the ten intra modes, then NEARESTMV, "
+               "NEARMV, ZEROMV and NEWMV.")
+    refs.const("COUNTER_TO_CONTEXT", "u8", [19], exact(mvref, "counter_to_context", [19], names),
+               "The inter mode context of the summed weights of the two nearest candidates; 9 marks "
+               "sums that cannot occur.")
+    refs.write()
 
     # A sanity check that the parse read real data: every probability is 1..=255.
     for name, values in (("coef", flat([parse(initializer(entropy, "default_coef_probs_4x4"))])),

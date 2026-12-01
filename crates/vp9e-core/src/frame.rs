@@ -32,6 +32,10 @@ pub struct Frame<'a> {
     pub blocks: &'a [BlockInfo],
     /// The coefficient levels of the Y, U and V planes. `None` when every block is skipped.
     pub levels: Option<[Levels<'a>; 3]>,
+    /// The previous frame's mode-info grid, which motion vector prediction reads when the
+    /// specification's `UsePrevFrameMvs` holds: the previous frame had this frame's size and was
+    /// shown, and this is an inter frame without error resilience. `None` otherwise.
+    pub prev_blocks: Option<&'a [BlockInfo]>,
 }
 
 /// The 8x8 mode-info units covering `pixels`.
@@ -123,8 +127,29 @@ impl Frame<'_> {
             self.blocks.len() == mi_rows * mi_cols,
             WriteError::Inconsistent("the mode-info grid does not match the frame size"),
         )?;
+        check(
+            self.prev_blocks
+                .is_none_or(|prev| prev.len() == self.blocks.len()),
+            WriteError::Inconsistent("the previous frame's grid does not match the frame size"),
+        )?;
+        check(
+            self.prev_blocks.is_none() || !h.error_resilient,
+            WriteError::Inconsistent("previous-frame motion vectors with error resilience"),
+        )?;
         let mut len = write_headers(h, self.tx_mode, out)?;
 
+        let (sign_bias, allow_high_precision_mv) = match h.frame_type {
+            FrameType::Key => ([false; 4], false),
+            FrameType::Inter(p) => (
+                [
+                    false,
+                    p.refs[0].sign_bias,
+                    p.refs[1].sign_bias,
+                    p.refs[2].sign_bias,
+                ],
+                p.allow_high_precision_mv,
+            ),
+        };
         let seg = &h.segmentation;
         let cx = TileContext {
             grid: self.blocks,
@@ -141,6 +166,9 @@ impl Frame<'_> {
             tx_mode: self.tx_mode,
             lossless: h.quantization.lossless(),
             levels: self.levels.as_ref(),
+            prev: self.prev_blocks,
+            sign_bias,
+            allow_high_precision_mv,
         };
         let (rows_log2, cols_log2) = (h.tiles.log2_rows, h.tiles.log2_cols);
         let (tile_rows, tile_cols) = (1usize << rows_log2, 1usize << cols_log2);
@@ -178,7 +206,7 @@ mod tests {
         ColorConfig, ColorSpace, InterParams, LoopFilter, Profile, Quantization, RefSlot,
         SegmentData, SegmentFeatures, Segmentation, TileLayout, tile_cols_log2_range,
     };
-    use crate::modes::{InterMode, IntraMode, Prediction, RefFrame};
+    use crate::modes::{InterMode, IntraMode, Mv, Prediction, RefFrame};
     use crate::test_rng::Rng;
     use rusty_vp9::{DecodedFrame, Vp9Decoder};
     use std::vec;
@@ -424,6 +452,7 @@ mod tests {
             probs: &FrameContext::DEFAULT,
             blocks: &grid.cells,
             levels: None,
+            prev_blocks: None,
         };
         let len = frame.write(&mut out).unwrap();
         out.truncate(len);
@@ -489,6 +518,7 @@ mod tests {
                     prediction: Prediction::Inter {
                         reference: RefFrame::Last,
                         mode: InterMode::Zero,
+                        mv: Mv::ZERO,
                     },
                 });
                 let frame = decode(&mut decoder, &encode(h, &grid));
@@ -510,6 +540,7 @@ mod tests {
                 probs: &FrameContext::DEFAULT,
                 blocks,
                 levels: None,
+                prev_blocks: None,
             }
             .write(out)
         };
@@ -536,6 +567,7 @@ mod tests {
         inter[0].prediction = Prediction::Inter {
             reference: RefFrame::Last,
             mode: InterMode::Zero,
+            mv: Mv::ZERO,
         };
         assert!(matches!(
             write(&inter, &mut out),
@@ -545,5 +577,29 @@ mod tests {
             write(&grid.cells, &mut out[..8]),
             Err(WriteError::Overflow)
         ));
+        // Error resilience turns the previous frame's motion vectors off.
+        let resilient = Frame {
+            header: FrameHeader {
+                error_resilient: true,
+                ..h
+            },
+            tx_mode: TxMode::Allow32x32,
+            probs: &FrameContext::DEFAULT,
+            blocks: &grid.cells,
+            levels: None,
+            prev_blocks: Some(&grid.cells),
+        };
+        assert!(matches!(
+            resilient.write(&mut out),
+            Err(WriteError::Inconsistent(_))
+        ));
+        assert!(
+            Frame {
+                prev_blocks: None,
+                ..resilient
+            }
+            .write(&mut out)
+            .is_ok()
+        );
     }
 }

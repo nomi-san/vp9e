@@ -49,6 +49,7 @@ fn random_frame(width: usize, height: usize, base_q_idx: u8, rng: &mut Rng) -> R
         probs: &FrameContext::DEFAULT,
         blocks: &grid,
         levels: Some(levels),
+        prev_blocks: None,
     }
     .write(&mut bytes)
     .unwrap();

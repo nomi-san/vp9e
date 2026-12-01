@@ -11,10 +11,10 @@ use vp9e_core::header::{
     MAX_SEGMENTS, Profile, Quantization, RefSlot, SegmentData, SegmentFeatures, Segmentation,
     TileLayout, tile_cols_log2_range,
 };
-use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Prediction, RefFrame};
+use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 
-use crate::encoder::{Layout, Picture, encode_key_frame};
+use crate::encoder::{CodedFrame, Layout, Picture, encode_inter_frame, encode_key_frame};
 
 /// A small deterministic generator: xorshift64*.
 #[derive(Debug, Clone)]
@@ -61,6 +61,20 @@ pub const TX_MODES: [TxMode; 4] = [
     TxMode::Allow8x8,
     TxMode::Allow16x16,
     TxMode::Allow32x32,
+];
+
+const INTER_MODES: [InterMode; 4] = [
+    InterMode::Nearest,
+    InterMode::Near,
+    InterMode::Zero,
+    InterMode::New,
+];
+
+const INTERP_FILTERS: [InterpFilter; 4] = [
+    InterpFilter::Regular,
+    InterpFilter::Smooth,
+    InterpFilter::Sharp,
+    InterpFilter::Bilinear,
 ];
 
 /// Partitions every superblock at random, as far as the frame edges allow, into blocks of 8x8
@@ -155,6 +169,40 @@ pub fn random_intra_grid(layout: &Layout, rng: &mut Rng, skip: bool) -> Vec<Bloc
     })
 }
 
+/// Random partitions, a fifth of the blocks intra with random modes, the rest predicting from
+/// LAST with a random inter mode and a random vector. The vector counts for NEWMV only: the
+/// encoder replaces it with what the other modes imply. Vectors are mostly a few samples long,
+/// some reach far past small frames.
+pub fn random_inter_grid(layout: &Layout, rng: &mut Rng) -> Vec<BlockInfo> {
+    random_partition(layout, rng, &mut |rng, size| BlockInfo {
+        size,
+        skip: false,
+        segment_id: 0,
+        prediction: if rng.below(5) == 0 {
+            Prediction::Intra {
+                y: rng.pick(&INTRA_MODES),
+                uv: rng.pick(&INTRA_MODES),
+            }
+        } else {
+            let mode = rng.pick(&INTER_MODES);
+            // In eighths of a sample.
+            let reach: u16 = rng.pick(&[16, 64, 512, 4096]);
+            let mut component = || {
+                i16::try_from(rng.below(2 * u64::from(reach) + 1)).unwrap_or(0)
+                    - reach.cast_signed()
+            };
+            Prediction::Inter {
+                reference: RefFrame::Last,
+                mode,
+                mv: Mv {
+                    row: component(),
+                    col: component(),
+                },
+            }
+        },
+    })
+}
+
 /// A tile layout allowed for `width`, at random.
 pub fn random_tiles(width: usize, rng: &mut Rng) -> TileLayout {
     let (min, max) = tile_cols_log2_range(u32::try_from(width).unwrap_or(u32::MAX));
@@ -235,23 +283,28 @@ pub fn key_header(width: usize, height: usize, tiles: TileLayout, base_q_idx: u8
     header(width, height, FrameType::Key, tiles, base_q_idx)
 }
 
+/// What a P frame of a test stream refers to: LAST, GOLDEN and ALTREF in slots 0, 1 and 2,
+/// without sign bias, the frame's size taken from LAST, and the frame stored into slot 0.
+fn last_only(interp_filter: InterpFilter, allow_high_precision_mv: bool) -> InterParams {
+    InterParams {
+        refresh: 1,
+        refs: [0, 1, 2].map(|slot| RefSlot {
+            slot,
+            sign_bias: false,
+        }),
+        size_from_ref: Some(0),
+        allow_high_precision_mv,
+        interp_filter,
+    }
+}
+
 /// The header of a P frame that repeats LAST: segment 0, every block's segment, implies skip and
 /// LAST, which predict with ZEROMV and code nothing. It stores itself into slot 0.
 pub fn copy_header(width: usize, height: usize, tiles: TileLayout, base_q_idx: u8) -> FrameHeader {
-    let refs = [0, 1, 2].map(|slot| RefSlot {
-        slot,
-        sign_bias: false,
-    });
     let mut h = header(
         width,
         height,
-        FrameType::Inter(InterParams {
-            refresh: 1,
-            refs,
-            size_from_ref: Some(0),
-            allow_high_precision_mv: false,
-            interp_filter: InterpFilter::Regular,
-        }),
+        FrameType::Inter(last_only(InterpFilter::Regular, false)),
         tiles,
         base_q_idx,
     );
@@ -281,7 +334,8 @@ pub struct StreamConfig {
     pub base_q_idx: u8,
     pub tx_mode: TxMode,
     pub tiles: TileLayout,
-    /// P frames after the key frame, each repeating it.
+    /// P frames after the key frame, each predicting from the frame before it: all but the last
+    /// code random modes, motion vectors and residual, and the last repeats its reference.
     pub inter_frames: usize,
     pub seed: u64,
 }
@@ -301,8 +355,16 @@ fn write(frame: &Frame<'_>) -> Result<Vec<u8>, WriteError> {
     Ok(out)
 }
 
-/// Codes a key frame of a synthetic picture with random partitions and intra modes, then
-/// `inter_frames` P frames that repeat it, each with its own random partition.
+/// The coefficient levels of a coded frame, as the frame writer reads them.
+fn levels(coded: &CodedFrame) -> [Levels<'_>; 3] {
+    [0, 1, 2].map(|p| Levels {
+        levels: &coded.levels[p],
+        stride: coded.recon.strides[p],
+    })
+}
+
+/// Codes a key frame of a synthetic picture with random partitions and intra modes, then the P
+/// frames [`append_inter_frames`] codes.
 pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
     let StreamConfig {
         width,
@@ -310,8 +372,8 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
         base_q_idx,
         tx_mode,
         tiles,
-        inter_frames,
         seed,
+        ..
     } = *config;
     let mut rng = Rng::new(seed);
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
@@ -319,49 +381,98 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
     let mut grid = random_intra_grid(&layout, &mut rng, false);
     let header = key_header(width, height, tiles, base_q_idx);
     let coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
-    let levels = [0, 1, 2].map(|p| Levels {
-        levels: &coded.levels[p],
-        stride: source.strides[p],
-    });
-    let mut frames = std::vec![write(&Frame {
+    let frame = write(&Frame {
         header,
         tx_mode,
         probs: &FrameContext::DEFAULT,
         blocks: &grid,
-        levels: Some(levels),
-    })?];
-    for _ in 0..inter_frames {
-        frames.push(copy_frame(config, &mut rng)?);
-    }
-    let pictures = std::vec![coded.recon; frames.len()];
-    Ok(TestStream { frames, pictures })
+        levels: Some(levels(&coded)),
+        prev_blocks: None,
+    })?;
+    let mut stream = TestStream {
+        frames: std::vec![frame],
+        pictures: std::vec![coded.recon],
+    };
+    append_inter_frames(config, &mut rng, grid, &mut stream)?;
+    Ok(stream)
 }
 
-/// One of a test stream's P frames: it repeats LAST ([`copy_header`]) over a random partition.
-pub fn copy_frame(config: &StreamConfig, rng: &mut Rng) -> Result<Vec<u8>, WriteError> {
+/// Appends the P frames of `config` to `stream`, whose last frame has the grid `prev`. Each but
+/// the last codes a new synthetic picture or its reference's picture again over a random inter
+/// grid ([`random_inter_grid`]), with a random interpolation filter and motion vector precision;
+/// the last repeats its reference ([`copy_header`]) over a random partition. Every P frame
+/// predicts from the frame before it and reads that frame's motion vectors.
+pub fn append_inter_frames(
+    config: &StreamConfig,
+    rng: &mut Rng,
+    mut prev: Vec<BlockInfo>,
+    stream: &mut TestStream,
+) -> Result<(), WriteError> {
     let StreamConfig {
         width,
         height,
         base_q_idx,
         tx_mode,
         tiles,
+        inter_frames,
         ..
     } = *config;
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
-    let grid = random_partition(&layout, rng, &mut |_, size| BlockInfo {
-        size,
-        skip: true,
-        segment_id: 0,
-        prediction: Prediction::Inter {
-            reference: RefFrame::Last,
-            mode: InterMode::Zero,
-        },
-    });
-    write(&Frame {
-        header: copy_header(width, height, tiles, base_q_idx),
-        tx_mode,
-        probs: &FrameContext::DEFAULT,
-        blocks: &grid,
-        levels: None,
-    })
+    for i in 0..inter_frames {
+        let last = &stream.pictures[stream.pictures.len() - 1];
+        let (frame, picture, grid) = if i + 1 == inter_frames {
+            let grid = random_partition(&layout, rng, &mut |_, size| BlockInfo {
+                size,
+                skip: true,
+                segment_id: 0,
+                prediction: Prediction::Inter {
+                    reference: RefFrame::Last,
+                    mode: InterMode::Zero,
+                    mv: Mv::ZERO,
+                },
+            });
+            let frame = write(&Frame {
+                header: copy_header(width, height, tiles, base_q_idx),
+                tx_mode,
+                probs: &FrameContext::DEFAULT,
+                blocks: &grid,
+                levels: None,
+                prev_blocks: Some(&prev),
+            })?;
+            (frame, last.clone(), grid)
+        } else {
+            // A new picture, or LAST's again: then every block predicting with a zero vector is
+            // left without residual.
+            let source = if rng.below(2) == 0 {
+                synthetic_picture(width, height, rng)
+            } else {
+                last.clone()
+            };
+            let mut grid = random_inter_grid(&layout, rng);
+            let params = last_only(rng.pick(&INTERP_FILTERS), rng.below(2) == 0);
+            let header = header(width, height, FrameType::Inter(params), tiles, base_q_idx);
+            let coded = encode_inter_frame(
+                &source,
+                &mut grid,
+                &layout,
+                &header.quantization,
+                &params,
+                last,
+                Some(&prev),
+            );
+            let frame = write(&Frame {
+                header,
+                tx_mode,
+                probs: &FrameContext::DEFAULT,
+                blocks: &grid,
+                levels: Some(levels(&coded)),
+                prev_blocks: Some(&prev),
+            })?;
+            (frame, coded.recon, grid)
+        };
+        stream.frames.push(frame);
+        stream.pictures.push(picture);
+        prev = grid;
+    }
+    Ok(())
 }

@@ -20,9 +20,10 @@ use vp9e_ref::streams::{Rng, StreamConfig, TX_MODES, TestStream, test_stream};
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
 
-Codes test streams (a key frame with residual, then P frames that repeat it) at sizes from 1x1
-to 1920x1080 and quantizers from lossless to 255, and checks every decoder's output against the
-reference reconstruction.
+Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
+every decoder's output against the reference reconstruction. Each stream is a key frame with
+residual, then P frames with random modes, motion vectors and residual, then a P frame that
+repeats its reference.
 
 options:
   --decoders LIST  any of rusty,vp9,libvpx (default: all; FFmpeg's are skipped when FFmpeg is
@@ -31,7 +32,8 @@ options:
   --seeds N        streams per size and quantizer (default 1)
   --gpu RUNTIME    code the key frames on the GPU, on `cuda` or on `vulkan:N`, the Vulkan
                    loader's Nth device, each checked against the CPU reference encoder given the
-                   GPU's decisions; lossless streams are left out
+                   GPU's decisions; the P frames stay on the CPU, and lossless streams are left
+                   out
   --keep DIR       write the streams there as IVF files instead of a temporary directory, each
                    with a .md5 file beside it: the MD5 of each reconstructed frame's visible Y, U
                    and V samples, one line a frame";

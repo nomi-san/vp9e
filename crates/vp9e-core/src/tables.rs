@@ -4,8 +4,10 @@
 //! never edited by hand.
 
 pub mod coef;
+pub mod filter;
 pub mod mode;
 pub mod mv;
+pub mod mvref;
 pub mod quant;
 pub mod scan;
 pub mod token;

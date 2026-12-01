@@ -2,6 +2,43 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M4.1: inter frames on the CPU
+
+- `vp9e-core` codes inter frames with real decisions. Inter blocks predict from LAST with
+  NEARESTMV, NEARMV, ZEROMV or NEWMV, intra blocks sit among them, and either kind carries
+  residual or is skipped.
+  - Motion vector prediction (`mvref`): the candidate lists and the inter mode's context, from
+    the blocks coded before in the tile and from the previous frame's vectors. A frame carries
+    the previous frame's grid for it (`Frame::prev_blocks`).
+  - Motion vector coding, with and without eighth-sample precision.
+  - The intra-or-inter and reference contexts, and the intra mode probabilities of inter frames.
+- `vp9e-ref`:
+  - Inter prediction with all four interpolation filters, written from the specification.
+  - `encode_inter_frame` codes the frame a grid describes. It settles each block's vector as the
+    decoder will derive it, predicts the block from LAST, and codes its residual as key frames do.
+- Test streams now hold a key frame, then P frames with random partitions, modes, vectors (up to
+  512 samples), filters and precision, then a P frame that repeats its reference. Each coded P
+  frame takes a new picture, or its reference's picture again so that blocks with a zero vector
+  are skipped. With `--gpu`, the oracle codes the key frame on the GPU and the P frames on the
+  CPU.
+- The interpolation filters and the motion vector candidate tables are generated from libvpx's
+  `vp9_filter.c` and `vp9_mvref_common.h`, now vendored.
+- Checked:
+  - The oracle's streams with 4 seeds, 220 streams of 4 frames, decode identically in rusty_vp9,
+    FFmpeg's VP9 decoder and libvpx.
+  - With `--gpu`, on CUDA and on Vulkan on all three GPUs, the 44 streams pass the same decoders
+    and come out byte-identical from every runtime.
+  - In the hardware decoders, through `vp9e-play`, every picture returned matched. QSV decoded
+    every stream. The refusals are the known ones:
+    - NVIDIA's decoders take nothing below 128x128.
+    - D3D11VA on NVIDIA and AMD refused 1080p streams at q 0 and 1, whose frames are larger than
+      the raw picture.
+    - D3D11VA on Intel refused six small streams at q 0 and 1, each with a frame at 1.66 times
+      the raw size or more. It took every frame up to 1.47 times.
+  - 32 deliberate errors in motion vector prediction, motion vector coding, the inter-frame syntax
+    and inter prediction each make the tests fail. One of them codes inter-frame partitions with
+    the key-frame probabilities. The specification's text says to do that, but no decoder does.
+
 ## 2026-12-01 - M3.2: the encoder's kernels on Vulkan, on all three GPUs
 
 - Every GPU test of the encoder runs on CUDA and on every Vulkan device: colour conversion,

@@ -17,25 +17,32 @@ upstream and regenerate what derives from them.
 
 ## Vendored sources
 
-`source/vp9/common/` holds `vp9_entropy.c`, `vp9_entropymode.c`, `vp9_entropymv.c`, `vp9_scan.c`
-and `vp9_quant_common.c`, unmodified. Nothing compiles them: `scripts/gen-vp9-tables.py` reads
-their table initializers.
+`source/vp9/common/` holds `vp9_entropy.c`, `vp9_entropymode.c`, `vp9_entropymv.c`, `vp9_scan.c`,
+`vp9_quant_common.c`, `vp9_filter.c` and `vp9_mvref_common.h`, unmodified. Nothing compiles them:
+`scripts/gen-vp9-tables.py` reads their table initializers.
 
 ## What derives from this
 
 - `crates/vp9e-core/src/bool_coder.rs`: the bool encoder, ported from `vpx_dsp/bitwriter.h` and
   `vpx_dsp/bitwriter.c`.
 - `crates/vp9e-core/src/tables/*.rs`: the default probabilities, the token model, the scans and
-  their neighbors, and the quantizer steps, generated from `source/` by
+  their neighbors, the quantizer steps, the interpolation filters, and the motion vector
+  candidate positions and mode-context maps, generated from `source/` by
   `scripts/gen-vp9-tables.py`.
 - `crates/vp9e-core/src/block.rs`: the subsize, partition-context and largest-transform lookups
   of `vp9/common/vp9_common_data.c`.
-- `crates/vp9e-core/src/modes.rs`: the intra mode and partition trees of
-  `vp9/common/vp9_entropymode.c`, and the mode-to-transform-type map of
-  `vp9/common/vp9_blockd.h`.
-- `crates/vp9e-core/src/tile.rs`: the partition walk and the key-frame block syntax follow
-  `write_modes`, `write_modes_sb`, `write_partition` and `write_mb_modes_kf` in
-  `vp9/encoder/vp9_bitstream.c`.
+- `crates/vp9e-core/src/modes.rs`: the intra mode, inter mode and partition trees of
+  `vp9/common/vp9_entropymode.c`, the motion vector trees of `vp9/common/vp9_entropymv.c`, and
+  the mode-to-transform-type map of `vp9/common/vp9_blockd.h`.
+- `crates/vp9e-core/src/tile.rs`: the partition walk and the block syntax follow `write_modes`,
+  `write_modes_sb`, `write_partition`, `write_mb_modes_kf`, `pack_inter_mode_mvs` and
+  `write_ref_frames` in `vp9/encoder/vp9_bitstream.c`; the intra-or-inter and reference contexts
+  follow `get_intra_inter_context` (`vp9/common/vp9_pred_common.h`) and
+  `vp9_get_pred_context_single_ref_p1` (`vp9/common/vp9_pred_common.c`).
+- `crates/vp9e-core/src/mvref.rs`: motion vector prediction follows `find_mv_refs_idx` and
+  `vp9_find_best_ref_mvs` (`vp9/common/vp9_mvref_common.c` and `vp9_mvref_common.h`).
+- `crates/vp9e-core/src/mv.rs`: motion vector coding follows `vp9_encode_mv` and
+  `encode_mv_component` (`vp9/encoder/vp9_encodemv.c`).
 - `crates/vp9e-core/src/tokens.rs`: token coding follows `tokenize_b`
   (`vp9/encoder/vp9_tokenize.c`) and `pack_mb_tokens` (`vp9/encoder/vp9_bitstream.c`).
 - `crates/vp9e-ref/src/fdct.rs`: the forward transforms, ported from `vp9/encoder/vp9_dct.c` and

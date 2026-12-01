@@ -100,6 +100,17 @@ impl BlockSize {
         (if w < 8 { 1 } else { w / 8 }, if h < 8 { 1 } else { h / 8 })
     }
 
+    /// The group whose probabilities code the luma mode of an intra block in an inter frame
+    /// (the specification's `size_group_lookup`).
+    pub const fn size_group(self) -> usize {
+        match self {
+            Self::B4x4 | Self::B4x8 | Self::B8x4 => 0,
+            Self::B8x8 | Self::B8x16 | Self::B16x8 => 1,
+            Self::B16x16 | Self::B16x32 | Self::B32x16 => 2,
+            Self::B32x32 | Self::B32x64 | Self::B64x32 | Self::B64x64 => 3,
+        }
+    }
+
     /// The largest transform that fits (libvpx's `max_txsize_lookup`).
     pub const fn max_tx_size(self) -> TxSize {
         let (w, h) = self.dimensions();

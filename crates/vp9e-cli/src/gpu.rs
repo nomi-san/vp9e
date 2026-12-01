@@ -1,5 +1,6 @@
 //! Key frames coded on the GPU, on CUDA or Vulkan, each checked against the CPU reference encoder
 //! given the GPU's decisions: the same skip flags, levels and reconstruction, and the same bytes.
+//! The CPU reference encoder codes the P frames after them.
 
 use vp9e::entropy::{EntropyCoder, EntropyOutput};
 use vp9e::intra::{IntraCoder, IntraFrameParams, IntraOutput, IntraPolicy, block_info};
@@ -12,7 +13,9 @@ use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, encode_key_frame};
-use vp9e_ref::streams::{Rng, StreamConfig, TestStream, copy_frame, key_header, synthetic_picture};
+use vp9e_ref::streams::{
+    Rng, StreamConfig, TestStream, append_inter_frames, key_header, synthetic_picture,
+};
 
 /// What the GPU made of a key frame, read back.
 struct Coded {
@@ -74,7 +77,7 @@ impl<G: Gpu> KeyFrames<G> {
     }
 
     /// The test stream of `config`, its key frame coded by the GPU in squares of `block`, then
-    /// P frames that repeat it.
+    /// the P frames of [`append_inter_frames`].
     fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<TestStream, String> {
         let (width, height) = (config.width, config.height);
         let mut rng = Rng::new(config.seed);
@@ -107,6 +110,7 @@ impl<G: Gpu> KeyFrames<G> {
             probs: &FrameContext::DEFAULT,
             blocks: &coded.grid,
             levels: Some(levels),
+            prev_blocks: None,
         }
         .write(&mut bytes)
         .map_err(|e| format!("{e:?}"))?;
@@ -114,14 +118,13 @@ impl<G: Gpu> KeyFrames<G> {
             return Err("the GPU's bytes differ from the CPU writer's".into());
         }
 
-        let mut frames = vec![coded.frame];
-        for _ in 0..config.inter_frames {
-            frames.push(copy_frame(config, &mut rng).map_err(|e| format!("{e:?}"))?);
-        }
-        Ok(TestStream {
-            pictures: vec![coded.recon; frames.len()],
-            frames,
-        })
+        let mut stream = TestStream {
+            frames: vec![coded.frame],
+            pictures: vec![coded.recon],
+        };
+        append_inter_frames(config, &mut rng, coded.grid, &mut stream)
+            .map_err(|e| format!("{e:?}"))?;
+        Ok(stream)
     }
 
     /// Uploads `source`, codes it as a key frame, and reads everything back.

@@ -57,10 +57,24 @@ pub const fn tx_type(
 /// Inter prediction modes, in libvpx's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InterMode {
+    /// The first motion vector candidate.
     Nearest,
+    /// The second.
     Near,
     Zero,
+    /// A coded motion vector, relative to the first candidate.
     New,
+}
+
+/// A motion vector, in eighths of a luma sample: rows down, columns right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Mv {
+    pub row: i16,
+    pub col: i16,
+}
+
+impl Mv {
+    pub const ZERO: Self = Self { row: 0, col: 0 };
 }
 
 /// What a block predicts from.
@@ -82,6 +96,9 @@ pub enum Prediction {
     Inter {
         reference: RefFrame,
         mode: InterMode,
+        /// The motion vector the block predicts with: coded for NEWMV, otherwise the one its
+        /// mode implies.
+        mv: Mv,
     },
 }
 
@@ -102,6 +119,31 @@ impl BlockInfo {
         match self.prediction {
             Prediction::Intra { y, .. } => y,
             Prediction::Inter { .. } => IntraMode::Dc,
+        }
+    }
+
+    /// The block's reference, `Intra` for an intra block.
+    pub fn reference(&self) -> RefFrame {
+        match self.prediction {
+            Prediction::Intra { .. } => RefFrame::Intra,
+            Prediction::Inter { reference, .. } => reference,
+        }
+    }
+
+    /// The block's motion vector; zero for an intra block.
+    pub fn mv(&self) -> Mv {
+        match self.prediction {
+            Prediction::Intra { .. } => Mv::ZERO,
+            Prediction::Inter { mv, .. } => mv,
+        }
+    }
+
+    /// The luma mode as the specification numbers `y_mode`: the ten intra modes, then NEARESTMV,
+    /// NEARMV, ZEROMV and NEWMV.
+    pub(crate) fn y_mode(&self) -> usize {
+        match self.prediction {
+            Prediction::Intra { y, .. } => y as usize,
+            Prediction::Inter { mode, .. } => 10 + mode as usize,
         }
     }
 }
@@ -130,6 +172,27 @@ pub(crate) const INTRA_MODE_TREE: [i8; 18] = [
 
 /// The partition tree: NONE, HORZ, VERT, SPLIT.
 pub(crate) const PARTITION_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+
+/// The inter mode tree, ZEROMV first.
+pub(crate) const INTER_MODE_TREE: [i8; 6] = [
+    -(InterMode::Zero as i8),
+    2,
+    -(InterMode::Nearest as i8),
+    4,
+    -(InterMode::Near as i8),
+    -(InterMode::New as i8),
+];
+
+/// Which motion vector components are nonzero: none, the column, the row, both.
+pub(crate) const MV_JOINT_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+
+/// A motion vector component's magnitude class.
+pub(crate) const MV_CLASS_TREE: [i8; 20] = [
+    0, 2, -1, 4, 6, 8, -2, -3, 10, 12, -4, -5, -6, 14, 16, 18, -7, -8, -9, -10,
+];
+
+/// The two fractional bits of a motion vector component.
+pub(crate) const MV_FR_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
 
 /// Codes `leaf` with `tree` and the probabilities of its nodes (`probs[node / 2]`).
 pub(crate) fn write_tree(w: &mut BoolWriter<'_>, tree: &[i8], probs: &[Prob], leaf: u8) {
@@ -189,8 +252,13 @@ mod tests {
 
     #[test]
     fn every_leaf_of_every_tree_round_trips() {
-        let probs: [Prob; 9] = [200, 30, 128, 1, 255, 77, 140, 9, 250];
-        for (tree, leaves) in [(&INTRA_MODE_TREE[..], 10u8), (&PARTITION_TREE[..], 4)] {
+        let probs: [Prob; 10] = [200, 30, 128, 1, 255, 77, 140, 9, 250, 60];
+        for (tree, leaves) in [
+            (&INTRA_MODE_TREE[..], 10u8),
+            (&PARTITION_TREE[..], 4),
+            (&INTER_MODE_TREE[..], 4),
+            (&MV_CLASS_TREE[..], 11),
+        ] {
             let mut buf = [0u8; 128];
             let mut w = BoolWriter::new(&mut buf);
             for leaf in 0..leaves {

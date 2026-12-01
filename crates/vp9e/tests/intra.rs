@@ -225,6 +225,7 @@ fn key_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     probs: &FrameContext::DEFAULT,
                     blocks: &gpu_coded.grid,
                     levels: Some(levels),
+                    prev_blocks: None,
                 }
                 .write(&mut out)
                 .unwrap();

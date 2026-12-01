@@ -10,6 +10,7 @@
 pub mod color;
 pub mod encoder;
 pub mod fdct;
+pub mod inter;
 pub mod intra;
 pub mod md5;
 pub mod quant;
