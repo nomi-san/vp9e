@@ -73,6 +73,70 @@ pub mod smoke {
     const _: () = assert!(size_of::<Params>() == 16);
 }
 
+/// `kernels/convert_bgra.slang`: BGRA8 to the encoder's planar source picture. One thread per
+/// 8x2 luma samples.
+pub mod convert_bgra {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("convert_bgra", group = [8, 8, 1]);
+
+    /// `ConvertBgraParams`. Pitches and strides count 32-bit words.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub bgra: u64,
+        pub y: u64,
+        pub u: u64,
+        pub v: u64,
+        pub width: u32,
+        pub height: u32,
+        pub pitch: u32,
+        pub y_stride: u32,
+        pub uv_stride: u32,
+        /// Luma rows of the padded planes.
+        pub rows: u32,
+    }
+
+    // SAFETY: repr(C), four 8-byte addresses then six 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 56);
+}
+
+/// `kernels/convert_nv12.slang`: NV12 to the encoder's planar source picture. One thread per
+/// 8x2 luma samples.
+pub mod convert_nv12 {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("convert_nv12", group = [8, 8, 1]);
+
+    /// `ConvertNv12Params`. Pitches and strides count 32-bit words.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub luma: u64,
+        pub uv: u64,
+        pub y: u64,
+        pub u: u64,
+        pub v: u64,
+        pub width: u32,
+        pub height: u32,
+        pub luma_pitch: u32,
+        pub uv_pitch: u32,
+        pub y_stride: u32,
+        pub uv_stride: u32,
+        /// Luma rows of the padded planes.
+        pub rows: u32,
+        /// Keeps the size a multiple of 8 without implicit padding.
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), five 8-byte addresses then eight 4-byte words, no padding, the order of
+    // the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 72);
+}
+
 #[cfg(test)]
 mod tests {
     /// Every committed PTX module keeps the CUDA backend's driver floor: PTX ISA 8.0 (CUDA 12.0's

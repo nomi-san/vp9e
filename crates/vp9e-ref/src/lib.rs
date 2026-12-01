@@ -7,6 +7,7 @@
 
 #![cfg_attr(test, allow(clippy::cast_possible_truncation))]
 
+pub mod color;
 pub mod encoder;
 pub mod fdct;
 pub mod intra;

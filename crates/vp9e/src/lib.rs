@@ -2,6 +2,10 @@
 //!
 //! The C ABI in `vp9e-sdk` is a thin layer over this crate.
 
+#![cfg_attr(test, allow(clippy::cast_possible_truncation))]
+
+pub mod source;
+
 /// A semantic version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {

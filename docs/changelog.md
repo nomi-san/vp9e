@@ -2,6 +2,21 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M2.2: colour conversion on the GPU
+
+- `vp9e-kernels`: `convert_bgra` and `convert_nv12` turn BGRA8 or NV12 input into the encoder's
+  source picture: planar 4:2:0, BT.709 limited range, each plane padded to 64 luma samples by
+  repeating its last visible column and row. Chroma averages the four pixels it covers. The
+  arithmetic is integer fixed point, so every backend gives the same samples, and gray maps to
+  exactly 128.
+- `vp9e-ref::color`: the CPU reference for both conversions.
+- `vp9e`: the first pipeline stage, `source`: the GPU picture and a converter that records
+  either conversion into a batch, from any buffer, host or device, at any 4-byte-aligned pitch.
+- Tests: on CUDA, both conversions equal the reference sample for sample, padding included, at
+  eight sizes from 1x1 to 1920x1080 with random pitches.
+- Measured at 1080p on an RTX 5060: converting BGRA8 straight from pinned host memory takes
+  0.58 ms. Copying it to device memory first takes 0.36 ms, then the conversion 0.07 ms.
+
 ## 2026-12-01 - M2.1: the GPU trait, the CUDA runtime on it, and the driver floor
 
 - `vp9e-gpu`: the `Gpu` trait the encoder is written against. It covers device and pinned host
