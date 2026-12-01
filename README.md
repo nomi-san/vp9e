@@ -62,8 +62,8 @@ cargo run --release -p vp9e-cli -- oracle      # test streams through every avai
 
 The oracle checks that rusty_vp9 (in process), FFmpeg's native VP9 decoder and libvpx (through
 FFmpeg, found on `PATH` or through `VP9E_FFMPEG`) all output exactly the encoder's
-reconstruction, frame by frame. With `--gpu cuda` or `--gpu vulkan:N` the key frames are coded
-on the GPU, each checked against the CPU reference encoder first.
+reconstruction, frame by frame. With `--gpu cuda` or `--gpu vulkan:N` the streams are coded on
+the GPU, each frame checked against the CPU reference encoder first.
 
 Hardware decoders are checked with `vp9e-play`, on streams the oracle keeps with the checksum
 of each reconstructed frame beside them:
@@ -77,6 +77,13 @@ cargo run --release -p vp9e-play -- --hwaccel d3d11va --device 0 streams/*.ivf
 decodes with `d3d11va`, `cuda`, `vulkan`, `qsv` or in software. A picture that comes back
 decoded in software where hardware was asked for counts as a failure, as FFmpeg falls back
 silently when a device cannot decode a stream.
+
+A raw I420 sequence is coded on the GPU with `encode`, which can check every frame against the
+CPU reference encoder:
+
+```
+cargo run --release -p vp9e-cli -- encode --gpu cuda --size 1920x1080 --check input.yuv out.ivf
+```
 
 Regenerating the committed artifacts:
 

@@ -307,9 +307,9 @@ pub fn key_header(width: usize, height: usize, tiles: TileLayout, base_q_idx: u8
     header(width, height, FrameType::Key, tiles, base_q_idx)
 }
 
-/// What a P frame of a test stream refers to: LAST, GOLDEN and ALTREF in slots 0, 1 and 2,
+/// What a P frame predicting from LAST refers to: LAST, GOLDEN and ALTREF in slots 0, 1 and 2,
 /// without sign bias, the frame's size taken from LAST, and the frame stored into slot 0.
-fn last_only(interp_filter: InterpFilter, allow_high_precision_mv: bool) -> InterParams {
+pub fn last_only(interp_filter: InterpFilter, allow_high_precision_mv: bool) -> InterParams {
     InterParams {
         refresh: 1,
         refs: [0, 1, 2].map(|slot| RefSlot {

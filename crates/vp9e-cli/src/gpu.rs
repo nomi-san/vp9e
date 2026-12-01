@@ -1,27 +1,32 @@
-//! Test streams coded on the GPU, on CUDA or Vulkan: the key frame on decisions of the GPU's own,
-//! the P frames on random decisions of the host's, each checked against the CPU reference encoder
+//! Frames coded on the GPU, on CUDA or Vulkan, each checkable against the CPU reference encoder
 //! given the same decisions: the same motion vectors, skip flags, levels and reconstruction, and
-//! the same bytes. Each P frame predicts from the frame before it, which stays on the GPU. The last
-//! P frame, which repeats its reference, is the CPU's.
+//! the same bytes. Each P frame predicts from the frame before it, which stays on the GPU.
+//!
+//! - Test streams: the key frame on decisions of the GPU's own, the P frames on random decisions
+//!   of the host's; the last P frame, which repeats its reference, is the CPU's.
+//! - Sequences: raw pictures, the key frame in 16x16 blocks, the P frames on the decisions asked
+//!   for.
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
 use vp9e::frame::{FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
-use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy};
+use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_headers};
-use vp9e_core::header::FrameHeader;
-use vp9e_core::modes::BlockInfo;
+use vp9e_core::header::{
+    FrameHeader, InterpFilter, Quantization, TileLayout, tile_cols_log2_range,
+};
+use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, encode_inter_frame, encode_key_frame};
 use vp9e_ref::streams::{
-    Rng, StreamConfig, TestStream, copy_frame, inter_header, key_header, random_gpu_inter_grid,
-    random_inter_params, synthetic_picture,
+    Rng, StreamConfig, TestStream, copy_frame, inter_header, key_header, last_only,
+    random_gpu_inter_grid, random_inter_params, synthetic_picture,
 };
 
 /// What the GPU made of a frame, read back.
@@ -33,19 +38,36 @@ struct Coded {
     frame: Vec<u8>,
 }
 
-/// Codes a test stream, the key frame in squares of the block size given.
-pub(crate) type Coder = Box<dyn Fn(&StreamConfig, BlockSize) -> Result<TestStream, String>>;
+/// How `vp9e-cli encode` codes a sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EncodeSettings {
+    pub width: usize,
+    pub height: usize,
+    pub base_q_idx: u8,
+    /// Check every frame against the CPU reference encoder given the same decisions.
+    pub check: bool,
+}
 
-/// The stream coder on `runtime`, `cuda` or `vulkan:N` for the loader's Nth Vulkan device, and the
+/// The GPU's coders on one device.
+pub(crate) trait GpuCoders {
+    /// The test stream of `config`, its key frame in squares of `block`.
+    fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<TestStream, String>;
+
+    /// Codes `sources`, the first as a key frame in 16x16 blocks, the others as P frames whose
+    /// blocks, 16x16 too, all predict with ZEROMV; returns each frame's bytes.
+    fn encode(
+        &self,
+        settings: &EncodeSettings,
+        sources: &mut dyn Iterator<Item = Result<Picture, String>>,
+    ) -> Result<Vec<Vec<u8>>, String>;
+}
+
+/// The coders on `runtime`, `cuda` or `vulkan:N` for the loader's Nth Vulkan device, and the
 /// device's name.
-pub(crate) fn coder(runtime: &str) -> Result<(Coder, String), String> {
-    fn boxed<G: Gpu + 'static>(gpu: G) -> Result<(Coder, String), String> {
+pub(crate) fn coders(runtime: &str) -> Result<(Box<dyn GpuCoders>, String), String> {
+    fn boxed<G: Gpu + 'static>(gpu: G) -> Result<(Box<dyn GpuCoders>, String), String> {
         let name = gpu.name().to_owned();
-        let coders = Coders::new(gpu)?;
-        Ok((
-            Box::new(move |config, block| coders.stream(config, block)),
-            name,
-        ))
+        Ok((Box::new(Coders::new(gpu)?), name))
     }
     match runtime.split_once(':') {
         None if runtime == "cuda" => boxed(CudaDevice::open(0).map_err(gpu_error)?),
@@ -117,7 +139,9 @@ impl<G: Gpu> Coders<G> {
             gpu,
         })
     }
+}
 
+impl<G: Gpu> GpuCoders for Coders<G> {
     /// The test stream of `config`: its key frame coded by the GPU in squares of `block`, its P
     /// frames on the GPU for decisions of [`random_gpu_inter_grid`], each checked against the CPU
     /// reference, then the CPU's repeat P frame.
@@ -208,6 +232,127 @@ impl<G: Gpu> Coders<G> {
         Ok(stream)
     }
 
+    fn encode(
+        &self,
+        settings: &EncodeSettings,
+        sources: &mut dyn Iterator<Item = Result<Picture, String>>,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let &EncodeSettings {
+            width,
+            height,
+            base_q_idx,
+            check,
+        } = settings;
+        let tx_mode = TxMode::Allow32x32;
+        // As many tile columns as the width allows, up to four, and four tile rows from a
+        // megapixel on: one GPU thread codes each tile.
+        let (_, max_cols) = tile_cols_log2_range(u32::try_from(width).unwrap_or(u32::MAX));
+        let tiles = TileLayout {
+            log2_cols: max_cols.min(2),
+            log2_rows: if width * height >= 1 << 20 { 2 } else { 0 },
+        };
+        let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
+        let quantization = Quantization {
+            base_q_idx,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        };
+        let zero: Vec<BlockInfo> = partition(layout.mi_rows, layout.mi_cols, BlockSize::B16x16)
+            .into_iter()
+            .map(|size| BlockInfo {
+                size,
+                skip: false,
+                segment_id: 0,
+                prediction: Prediction::Inter {
+                    reference: RefFrame::Last,
+                    mode: InterMode::Zero,
+                    mv: Mv::ZERO,
+                },
+            })
+            .collect();
+        let inter = last_only(InterpFilter::Regular, true);
+        let outputs = [
+            FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
+            FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
+        ];
+        let mut frames: Vec<Vec<u8>> = Vec::new();
+        let mut prev: Option<Coded> = None;
+        for (n, source) in sources.enumerate() {
+            let source = source?;
+            if (source.width, source.height) != (width, height) {
+                return Err(format!("frame {n} is not {width}x{height}"));
+            }
+            let coded = match &prev {
+                None => {
+                    let header = key_header(width, height, tiles, base_q_idx);
+                    let params = IntraFrameParams {
+                        policy: IntraPolicy {
+                            block: BlockSize::B16x16,
+                            tx_mode,
+                        },
+                        tiles,
+                        quantization,
+                    };
+                    let coded =
+                        self.code(&source, &header, tx_mode, &Kind::Key(params), &outputs[0])?;
+                    if check {
+                        let mut grid = coded.grid.clone();
+                        let cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
+                        if grid != coded.grid
+                            || cpu.levels != coded.levels
+                            || cpu.recon != coded.recon
+                            || coded.frame != cpu_bytes(header, tx_mode, &coded, None)?
+                        {
+                            return Err("frame 0 differs from the CPU reference's".into());
+                        }
+                    }
+                    coded
+                }
+                Some(prev) => {
+                    let header = inter_header(width, height, tiles, base_q_idx, inter);
+                    let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
+                    let params = InterFrameParams {
+                        decisions: &zero,
+                        last: &last.recon,
+                        prev: Some(last),
+                        tiles,
+                        tx_mode,
+                        quantization,
+                        filter: inter.interp_filter,
+                        allow_high_precision_mv: inter.allow_high_precision_mv,
+                    };
+                    let coded = self.code(&source, &header, tx_mode, &Kind::Inter(params), out)?;
+                    if check {
+                        let mut grid = zero.clone();
+                        let cpu = encode_inter_frame(
+                            &source,
+                            &mut grid,
+                            &layout,
+                            &quantization,
+                            &inter,
+                            &prev.recon,
+                            Some(&prev.grid),
+                        );
+                        if grid != coded.grid
+                            || cpu.levels != coded.levels
+                            || cpu.recon != coded.recon
+                            || coded.frame != cpu_bytes(header, tx_mode, &coded, Some(&prev.grid))?
+                        {
+                            return Err(format!("frame {n} differs from the CPU reference's"));
+                        }
+                    }
+                    coded
+                }
+            };
+            frames.push(coded.frame.clone());
+            prev = Some(coded);
+        }
+        Ok(frames)
+    }
+}
+
+impl<G: Gpu> Coders<G> {
     /// Uploads `source`, codes it into `out`, and reads everything back.
     fn code(
         &self,

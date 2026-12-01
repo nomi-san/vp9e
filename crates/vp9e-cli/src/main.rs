@@ -1,6 +1,6 @@
-//! `vp9e-cli`, the encoder's command-line tool. For now it runs the decoder oracles: it codes test
-//! streams with the CPU reference encoder or on the GPU, and checks that every available decoder
-//! outputs exactly the reference reconstruction, frame by frame.
+//! `vp9e-cli`, the encoder's command-line tool. It runs the decoder oracles: it codes test streams
+//! with the CPU reference encoder or on the GPU, and checks that every available decoder outputs
+//! exactly the reference reconstruction, frame by frame. And it codes raw sequences on the GPU.
 
 #[cfg(windows)]
 mod gpu;
@@ -19,6 +19,7 @@ use vp9e_ref::streams::{Rng, StreamConfig, TX_MODES, TestStream, test_stream};
 
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
+       vp9e-cli encode --gpu RUNTIME --size WxH [--q Q] [--frames N] [--check] INPUT OUTPUT.ivf
 
 Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
 every decoder's output against the reference reconstruction. Each stream is a key frame with
@@ -37,7 +38,13 @@ options:
                    out, and frames of a megapixel or more get at least four tiles
   --keep DIR       write the streams there as IVF files instead of a temporary directory, each
                    with a .md5 file beside it: the MD5 of each reconstructed frame's visible Y, U
-                   and V samples, one line a frame";
+                   and V samples, one line a frame
+
+`encode` codes raw I420 frames (Windows only) on `cuda` or `vulkan:N`: the first as a key frame in
+16x16 blocks, the others as P frames whose 16x16 blocks all predict with ZEROMV from the frame
+before. --q sets the quantizer index (default 100), --frames codes at most N frames, and --check
+checks every frame against the CPU reference encoder given the same decisions. The IVF file says
+60 frames a second.";
 
 const SIZES: [(usize, usize); 11] = [
     (1, 1),
@@ -70,6 +77,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let result = match args.first().map(String::as_str) {
         Some("oracle") => Options::parse(&args[1..]).and_then(|o| oracle(&o)),
+        Some("encode") => encode(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -177,7 +185,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     #[cfg(windows)]
-    let gpu = options.gpu.as_deref().map(gpu::coder).transpose()?;
+    let gpu = options.gpu.as_deref().map(gpu::coders).transpose()?;
     #[cfg(windows)]
     if let Some((_, name)) = &gpu {
         println!("coded on {name}");
@@ -222,7 +230,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
                 let block = GPU_BLOCKS[streams % GPU_BLOCKS.len()];
                 #[cfg(windows)]
                 let stream = match &gpu {
-                    Some((code, _)) => code(&config, block),
+                    Some((coders, _)) => coders.stream(&config, block),
                     None => test_stream(&config).map_err(|e| format!("{e:?}")),
                 };
                 #[cfg(not(windows))]
@@ -232,7 +240,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
                     "{width}x{height}_q{base_q_idx}_{:016x}.ivf",
                     config.seed
                 ));
-                write_ivf(&path, &stream, width, height)?;
+                write_ivf(&path, &stream.frames, width, height, 30)?;
                 if options.keep.is_some() {
                     write_md5(&path.with_extension("md5"), &stream)?;
                 }
@@ -280,6 +288,105 @@ fn oracle(options: &Options) -> Result<bool, String> {
     Ok(failures == 0)
 }
 
+/// Reads one raw I420 frame of `width` by `height`; `None` at the end of the input.
+#[cfg(windows)]
+fn read_frame(
+    input: &mut impl std::io::Read,
+    width: usize,
+    height: usize,
+) -> Result<Option<Picture>, String> {
+    let mut picture = Picture::new(width, height, 0);
+    for p in 0..3 {
+        let (w, h) = picture.plane_size(p);
+        for row in 0..h {
+            let start = row * picture.strides[p];
+            let line = &mut picture.planes[p][start..start + w];
+            if let Err(e) = input.read_exact(line) {
+                if p == 0 && row == 0 && e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    return Ok(None);
+                }
+                return Err(format!("reading a frame: {e}"));
+            }
+        }
+    }
+    picture.extend_edges();
+    Ok(Some(picture))
+}
+
+/// `vp9e-cli encode`; returns whether it succeeded.
+fn encode(args: &[String]) -> Result<bool, String> {
+    let (mut runtime, mut base_q_idx, mut limit, mut check) = (None, 100u8, usize::MAX, false);
+    let mut size: Option<(usize, usize)> = None;
+    let mut paths = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || args.next().ok_or(format!("{arg} needs a value\n\n{USAGE}"));
+        match arg.as_str() {
+            "--gpu" => runtime = Some(value()?.clone()),
+            "--size" => {
+                let text = value()?;
+                let parsed = text
+                    .split_once('x')
+                    .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+                size = Some(parsed.ok_or(format!("--size needs WxH, not {text}"))?);
+            }
+            "--q" => {
+                base_q_idx = value()?
+                    .parse()
+                    .map_err(|_| format!("--q needs 0 to 255\n\n{USAGE}"))?;
+            }
+            "--frames" => {
+                limit = value()?
+                    .parse()
+                    .map_err(|_| format!("--frames needs a count\n\n{USAGE}"))?;
+            }
+            "--check" => check = true,
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown option {flag}\n\n{USAGE}"));
+            }
+            path => paths.push(PathBuf::from(path)),
+        }
+    }
+    let (Some(runtime), Some((width, height)), [input, output]) = (runtime, size, &paths[..])
+    else {
+        return Err(USAGE.to_owned());
+    };
+    #[cfg(not(windows))]
+    {
+        let _ = (
+            runtime, width, height, input, output, base_q_idx, limit, check,
+        );
+        Err("encode needs Windows".to_owned())
+    }
+    #[cfg(windows)]
+    {
+        let (coders, name) = gpu::coders(&runtime)?;
+        let file = std::fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
+        let mut reader = std::io::BufReader::new(file);
+        let mut sources =
+            std::iter::from_fn(|| read_frame(&mut reader, width, height).transpose()).take(limit);
+        let settings = gpu::EncodeSettings {
+            width,
+            height,
+            base_q_idx,
+            check,
+        };
+        let frames = coders.encode(&settings, &mut sources)?;
+        write_ivf(output, &frames, width, height, 60)?;
+        let bytes: usize = frames.iter().map(Vec::len).sum();
+        println!(
+            "{} frames coded on {name} at q {base_q_idx}: {bytes} bytes{}",
+            frames.len(),
+            if check {
+                ", each as the CPU reference codes it"
+            } else {
+                ""
+            }
+        );
+        Ok(true)
+    }
+}
+
 fn ffmpeg_works(ffmpeg: &Path) -> bool {
     Command::new(ffmpeg)
         .arg("-version")
@@ -289,11 +396,18 @@ fn ffmpeg_works(ffmpeg: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-fn write_ivf(path: &Path, stream: &TestStream, width: usize, height: usize) -> Result<(), String> {
+fn write_ivf(
+    path: &Path,
+    frames: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    rate: u32,
+) -> Result<(), String> {
     let dimension = |v: usize| u16::try_from(v).map_err(|_| format!("{v} does not fit IVF"));
-    let count = u32::try_from(stream.frames.len()).map_err(|e| e.to_string())?;
-    let mut bytes = ivf::file_header(dimension(width)?, dimension(height)?, 30, 1, count).to_vec();
-    for (pts, frame) in (0u64..).zip(&stream.frames) {
+    let count = u32::try_from(frames.len()).map_err(|e| e.to_string())?;
+    let mut bytes =
+        ivf::file_header(dimension(width)?, dimension(height)?, rate, 1, count).to_vec();
+    for (pts, frame) in (0u64..).zip(frames) {
         let size = u32::try_from(frame.len()).map_err(|e| e.to_string())?;
         bytes.extend(ivf::frame_header(size, pts));
         bytes.extend(frame);
