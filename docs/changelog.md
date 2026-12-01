@@ -2,6 +2,37 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M1.5: tokens, transforms, prediction and a CPU key-frame encoder
+
+- `vp9e-core`: coefficient tokens. Each transform block's levels are coded in scan order with
+  their contexts, extra bits and signs, then an end-of-block flag; the scans and context
+  neighbors are libvpx's, and a test checks every neighbor table against the specification's
+  rule.
+- `vp9e-core`: the tile writer codes residual. `Frame` takes each plane's coefficient levels,
+  laid out like the picture. A transform block's token context is read from the levels
+  themselves: whether the transform blocks above and to the left have a nonzero level, with
+  skipped blocks and units past the frame's edge counting as zero.
+- `vp9e-core`: transform sizes and types: the largest transform of each block size, the chroma
+  transform size, and the transform type of each mode.
+- `vp9e-ref`, the CPU reference implementations:
+  - inverse transforms (DCT 4 to 32, ADST 4 to 16, Walsh-Hadamard) and reconstruction, written
+    from the specification's butterfly processes. They report coefficients that break its 16-bit
+    range requirements, which decoders handle differently;
+  - intra prediction for all ten modes with the specification's edge rules;
+  - forward transforms, ported from libvpx by line-by-line translation;
+  - libvpx's realtime quantizer;
+  - a key-frame encoder for blocks whose partitions and modes are given. It predicts, transforms,
+    quantizes and reconstructs every transform block in decoding order, and skips blocks left
+    without a nonzero level.
+- Tests: rusty_vp9's output equals the reference reconstruction for key frames at ten sizes, from
+  q 0 (lossless, which also equals the source) to q 255, with every transform-size limit and
+  tile layout. Mutating a context, scan, probability, dequantization or rounding rule makes them
+  fail.
+
+  The streams were also checked by hand with FFmpeg's native decoder, libvpx, and hardware
+  decoders on NVIDIA, AMD and Intel GPUs; every decode that completed matched. Intel's D3D11
+  decoder refused one test frame that was larger than its raw picture.
+
 ## 2026-12-01 - M1.4: block syntax and frame assembly
 
 - `vp9e-core`: `Frame::write` assembles a complete frame: the uncompressed header, the

@@ -42,6 +42,7 @@ pub mod modes;
 pub mod probs;
 pub mod tables;
 mod tile;
+pub mod tokens;
 
 use core::fmt;
 

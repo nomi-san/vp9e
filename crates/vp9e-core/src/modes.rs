@@ -4,7 +4,7 @@
 //! positive entry is the index of the next pair and zero or a negative entry is a leaf, the
 //! negated symbol.
 
-use crate::block::BlockSize;
+use crate::block::{BlockSize, TxSize, TxType};
 use crate::bool_coder::{BoolWriter, Prob};
 
 /// Intra prediction modes, in libvpx's order.
@@ -20,6 +20,38 @@ pub enum IntraMode {
     D207,
     D63,
     Tm,
+}
+
+impl IntraMode {
+    /// The transform type the mode implies for luma (the specification's `mode2txfm_map`).
+    pub const fn tx_type(self) -> TxType {
+        match self {
+            Self::Dc | Self::D45 => TxType::DctDct,
+            Self::V | Self::D117 | Self::D63 => TxType::AdstDct,
+            Self::H | Self::D153 | Self::D207 => TxType::DctAdst,
+            Self::D135 | Self::Tm => TxType::AdstAdst,
+        }
+    }
+}
+
+/// The transform type of one transform block (the specification's `get_scan`): chroma, 32x32
+/// and inter blocks use DCT_DCT, as do lossless 4x4 blocks; otherwise the luma mode decides.
+pub const fn tx_type(
+    plane: usize,
+    tx_size: TxSize,
+    lossless: bool,
+    prediction: Prediction,
+) -> TxType {
+    match prediction {
+        Prediction::Intra { y, .. }
+            if plane == 0
+                && !matches!(tx_size, TxSize::Tx32x32)
+                && !(lossless && matches!(tx_size, TxSize::Tx4x4)) =>
+        {
+            y.tx_type()
+        }
+        _ => TxType::DctDct,
+    }
 }
 
 /// Inter prediction modes, in libvpx's order.

@@ -10,3 +10,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+vp9e-core = { path = "../vp9e-core" }
+
+[dev-dependencies]
+rusty_vp9.workspace = true

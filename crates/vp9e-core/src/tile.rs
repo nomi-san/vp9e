@@ -10,18 +10,25 @@
 //!   to the left. That is what libvpx's above and left partition arrays hold at that point: the
 //!   above array is cleared once per frame, the left one at each superblock row of a tile, and
 //!   each coded block overwrites the entries it covers.
+//! - A transform block's token context counts the transform blocks above and to the left that
+//!   have a nonzero level, read from the coefficient levels themselves. Skipped blocks and 4x4
+//!   units past the frame's edge count as zero, which is what the specification's nonzero arrays
+//!   and their masked reads give.
 
 use core::ops::Range;
 
 use crate::block::{BlockSize, Partition};
 use crate::bool_coder::{BoolWriter, Prob};
+use crate::compressed::TxMode;
+use crate::frame::Levels;
 use crate::header::{MAX_SEGMENTS, SegmentFeatures};
 use crate::modes::{
     BlockInfo, INTRA_MODE_TREE, InterMode, IntraMode, PARTITION_TREE, Prediction, RefFrame,
-    write_tree,
+    tx_type, write_tree,
 };
 use crate::probs::FrameContext;
 use crate::tables::mode::{KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS};
+use crate::tokens::{TokenContext, coef_probs, write_tokens};
 use crate::{WriteError, check};
 
 /// What every tile of a frame reads.
@@ -35,6 +42,10 @@ pub(crate) struct TileContext<'a> {
     pub(crate) probs: &'a FrameContext,
     /// Each segment's features, when segmentation is enabled.
     pub(crate) segments: Option<&'a [SegmentFeatures; MAX_SEGMENTS]>,
+    pub(crate) tx_mode: TxMode,
+    pub(crate) lossless: bool,
+    /// The coefficient levels of each plane, when any block has residual.
+    pub(crate) levels: Option<&'a [Levels<'a>; 3]>,
 }
 
 /// Writes the tile covering mi rows `rows` and mi columns `cols`.
@@ -231,7 +242,6 @@ impl Tile<'_, '_> {
                 WriteError::Inconsistent("residual in a skip segment"),
             )?;
         } else {
-            check(block.skip, WriteError::Unsupported("residual"))?;
             let ctx = usize::from(above.is_some_and(|b| b.skip))
                 + usize::from(left.is_some_and(|b| b.skip));
             self.w.write(block.skip, *entry(&self.cx.probs.skip, ctx)?);
@@ -245,7 +255,132 @@ impl Tile<'_, '_> {
         write_tree(self.w, &INTRA_MODE_TREE, y_probs, y as u8);
         let uv_probs = entry(&KF_UV_MODE_PROBS, y as usize)?;
         write_tree(self.w, &INTRA_MODE_TREE, uv_probs, uv as u8);
+        if !block.skip {
+            self.write_residual(mi_row, mi_col, block)?;
+        }
         Ok(())
+    }
+
+    /// The tokens of every transform block of the block that starts inside the frame, plane by
+    /// plane, raster order within each (the specification's `residual`).
+    fn write_residual(
+        &mut self,
+        mi_row: usize,
+        mi_col: usize,
+        block: &BlockInfo,
+    ) -> Result<(), WriteError> {
+        let levels = self.cx.levels.ok_or(WriteError::Inconsistent(
+            "residual without coefficient levels",
+        ))?;
+        let luma_tx = self.cx.tx_mode.tx_size(block.size);
+        let (width, height) = block.size.dimensions();
+        let inter = matches!(block.prediction, Prediction::Inter { .. });
+        for (plane, plane_levels) in levels.iter().enumerate() {
+            let ss = usize::from(plane > 0);
+            let size = if plane == 0 {
+                luma_tx
+            } else {
+                block.size.uv_tx_size(luma_tx)
+            };
+            let n = size.width();
+            let step = n / 4;
+            let (w4, h4) = ((width as usize >> ss) / 4, (height as usize >> ss) / 4);
+            let (base_x4, base_y4) = ((mi_col * 2) >> ss, (mi_row * 2) >> ss);
+            let (max_x4, max_y4) = ((self.cx.mi_cols * 2) >> ss, (self.cx.mi_rows * 2) >> ss);
+            let cx = TokenContext {
+                size,
+                tx_type: tx_type(plane, size, self.cx.lossless, block.prediction),
+                probs: coef_probs(&self.cx.probs.coef, size, ss, inter)?,
+                ctx: 0,
+            };
+            for y in (0..h4).step_by(step) {
+                for x in (0..w4).step_by(step) {
+                    let (x4, y4) = (base_x4 + x, base_y4 + y);
+                    if x4 >= max_x4 || y4 >= max_y4 {
+                        continue;
+                    }
+                    let mut tx_levels = [0i32; 32 * 32];
+                    for (r, row) in tx_levels.chunks_exact_mut(n).take(n).enumerate() {
+                        let start = (y4 * 4 + r) * plane_levels.stride + x4 * 4;
+                        row.copy_from_slice(
+                            plane_levels
+                                .levels
+                                .get(start..start + n)
+                                .ok_or(WriteError::Inconsistent("coefficient levels too small"))?,
+                        );
+                    }
+                    let cx = TokenContext {
+                        ctx: self.nonzero_context(plane, x4, y4, step)?,
+                        ..cx
+                    };
+                    let tx_levels = tx_levels
+                        .get(..n * n)
+                        .ok_or(WriteError::Inconsistent("transform size"))?;
+                    write_tokens(self.w, &cx, tx_levels)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The token context of the transform block at 4x4 unit `(x4, y4)` of `plane`, `step` units
+    /// wide: whether the transform blocks above and to the left have nonzero levels. Units past
+    /// the frame's edge count as zero, as the specification's masked reads do.
+    fn nonzero_context(
+        &self,
+        plane: usize,
+        x4: usize,
+        y4: usize,
+        step: usize,
+    ) -> Result<usize, WriteError> {
+        let ss = usize::from(plane > 0);
+        let (max_x4, max_y4) = ((self.cx.mi_cols * 2) >> ss, (self.cx.mi_rows * 2) >> ss);
+        let tile_start4 = (self.col_start * 2) >> ss;
+        let (mut above, mut left) = (false, false);
+        for i in 0..step {
+            if y4 > 0 && x4 + i < max_x4 {
+                above |= self.nonzero(plane, x4 + i, y4 - 1)?;
+            }
+            if x4 > tile_start4 && y4 + i < max_y4 {
+                left |= self.nonzero(plane, x4 - 1, y4 + i)?;
+            }
+        }
+        Ok(usize::from(above) + usize::from(left))
+    }
+
+    /// Whether the transform block covering 4x4 unit `(x4, y4)` of `plane` has a nonzero level.
+    /// Blocks are aligned to their own size and transform blocks to theirs within the block,
+    /// which locates it from the unit alone.
+    fn nonzero(&self, plane: usize, x4: usize, y4: usize) -> Result<bool, WriteError> {
+        let ss = usize::from(plane > 0);
+        let (mi_row, mi_col) = (y4 >> (1 - ss), x4 >> (1 - ss));
+        let block = self.cell(mi_row, mi_col)?;
+        let Some(levels) = self.cx.levels.filter(|_| !block.skip) else {
+            return Ok(false);
+        };
+        let (bw, bh) = block.size.mi_dimensions();
+        let (row0, col0) = (mi_row - mi_row % bh as usize, mi_col - mi_col % bw as usize);
+        let luma_tx = self.cx.tx_mode.tx_size(block.size);
+        let size = if plane == 0 {
+            luma_tx
+        } else {
+            block.size.uv_tx_size(luma_tx)
+        };
+        let (n, step) = (size.width(), size.width() / 4);
+        let (ox, oy) = ((col0 * 2) >> ss, (row0 * 2) >> ss);
+        let (tx, ty) = (x4 - (x4 - ox) % step, y4 - (y4 - oy) % step);
+        let plane_levels = entry(levels, plane)?;
+        for r in 0..n {
+            let start = (ty * 4 + r) * plane_levels.stride + tx * 4;
+            let row = plane_levels
+                .levels
+                .get(start..start + n)
+                .ok_or(WriteError::Inconsistent("coefficient levels too small"))?;
+            if row.iter().any(|&l| l != 0) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

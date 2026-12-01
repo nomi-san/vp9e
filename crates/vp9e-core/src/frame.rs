@@ -11,6 +11,14 @@ use crate::probs::FrameContext;
 use crate::tile::{TileContext, write_tile};
 use crate::{WriteError, check};
 
+/// One plane's quantized coefficient levels: each transform block's levels in raster order at
+/// its position in the plane, `stride` levels per row.
+#[derive(Debug, Clone, Copy)]
+pub struct Levels<'a> {
+    pub levels: &'a [i32],
+    pub stride: usize,
+}
+
 /// A frame to code: its header and every block's decisions.
 #[derive(Debug, Clone, Copy)]
 pub struct Frame<'a> {
@@ -22,6 +30,8 @@ pub struct Frame<'a> {
     /// The mode-info grid: `height / 8` rows of `width / 8` cells, rounded up, each holding the
     /// decisions of the block that covers it.
     pub blocks: &'a [BlockInfo],
+    /// The coefficient levels of the Y, U and V planes. `None` when every block is skipped.
+    pub levels: Option<[Levels<'a>; 3]>,
 }
 
 /// The 8x8 mode-info units covering `pixels`.
@@ -31,7 +41,7 @@ fn mi_count(pixels: u32) -> usize {
 
 /// The first mi row or column of tile `index` of `1 << log2` (libvpx's `get_tile_offset`):
 /// tiles split the superblocks as evenly as the integer division allows.
-fn tile_offset(index: usize, mi_count: usize, log2: u8) -> usize {
+pub fn tile_offset(index: usize, mi_count: usize, log2: u8) -> usize {
     (((index * mi_count.div_ceil(8)) >> log2) << 3).min(mi_count)
 }
 
@@ -115,6 +125,9 @@ impl Frame<'_> {
             key_frame: matches!(h.frame_type, FrameType::Key),
             probs: self.probs,
             segments,
+            tx_mode: self.tx_mode,
+            lossless: h.quantization.lossless(),
+            levels: self.levels.as_ref(),
         };
         let (rows_log2, cols_log2) = (h.tiles.log2_rows, h.tiles.log2_cols);
         let (tile_rows, tile_cols) = (1usize << rows_log2, 1usize << cols_log2);
@@ -397,6 +410,7 @@ mod tests {
             tx_mode: TxMode::Allow32x32,
             probs: &FrameContext::DEFAULT,
             blocks: &grid.cells,
+            levels: None,
         };
         let len = frame.write(&mut out).unwrap();
         out.truncate(len);
@@ -482,6 +496,7 @@ mod tests {
                 tx_mode: TxMode::Allow32x32,
                 probs: &FrameContext::DEFAULT,
                 blocks,
+                levels: None,
             }
             .write(out)
         };
@@ -497,11 +512,12 @@ mod tests {
             write(&whole, &mut out),
             Err(WriteError::Inconsistent(_))
         ));
+        // Residual needs coefficient levels.
         let mut residual = grid.cells.clone();
         residual[0].skip = false;
         assert!(matches!(
             write(&residual, &mut out),
-            Err(WriteError::Unsupported(_))
+            Err(WriteError::Inconsistent(_))
         ));
         let mut inter = grid.cells.clone();
         inter[0].prediction = Prediction::Inter {

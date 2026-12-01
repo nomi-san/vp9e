@@ -8,6 +8,7 @@
 
 use crate::Overflow;
 use crate::WriteError;
+use crate::block::{BlockSize, TxSize};
 use crate::bool_coder::{BoolWriter, Prob};
 
 /// The probability of the flag that says one probability is updated.
@@ -25,13 +26,24 @@ pub enum TxMode {
 }
 
 impl TxMode {
-    /// The largest transform size, as an index from 4x4 (0) to 32x32 (3).
-    pub const fn largest(self) -> usize {
+    /// The luma transform size of a block of size `block`, for every mode but `Select`, where
+    /// each block codes its own.
+    pub const fn tx_size(self, block: BlockSize) -> TxSize {
+        let (max, largest) = (block.max_tx_size(), self.largest());
+        if (max as u8) < (largest as u8) {
+            max
+        } else {
+            largest
+        }
+    }
+
+    /// The largest transform size.
+    pub const fn largest(self) -> TxSize {
         match self {
-            Self::Only4x4 => 0,
-            Self::Allow8x8 => 1,
-            Self::Allow16x16 => 2,
-            Self::Allow32x32 | Self::Select => 3,
+            Self::Only4x4 => TxSize::Tx4x4,
+            Self::Allow8x8 => TxSize::Tx8x8,
+            Self::Allow16x16 => TxSize::Tx16x16,
+            Self::Allow32x32 | Self::Select => TxSize::Tx32x32,
         }
     }
 }
@@ -101,7 +113,7 @@ impl CompressedHeader {
         }
         // One flag per transform size up to the largest: none of its coefficient probabilities
         // change.
-        for _ in 0..=self.tx_mode.largest() {
+        for _ in 0..=self.tx_mode.largest() as usize {
             w.write_bit(false);
         }
         unchanged(&mut w, 3); // skip

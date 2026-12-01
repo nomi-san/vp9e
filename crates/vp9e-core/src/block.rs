@@ -1,5 +1,5 @@
-//! Block sizes, partitions and the partition context (libvpx's `subsize_lookup` and
-//! `partition_context_lookup`, vp9/common/vp9_common_data.c).
+//! Block and transform sizes, partitions and the partition context (libvpx's `subsize_lookup`,
+//! `partition_context_lookup` and `max_txsize_lookup`, vp9/common/vp9_common_data.c).
 
 /// A block size, in libvpx's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,6 +31,49 @@ pub enum Partition {
     Split,
 }
 
+/// A transform size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TxSize {
+    Tx4x4,
+    Tx8x8,
+    Tx16x16,
+    Tx32x32,
+}
+
+impl TxSize {
+    /// The base-2 logarithm of the width: 2 for 4x4 to 5 for 32x32.
+    pub const fn log2(self) -> u32 {
+        2 + self as u32
+    }
+
+    /// The width in samples.
+    pub const fn width(self) -> usize {
+        1 << self.log2()
+    }
+}
+
+/// The 1D transforms of a transform block: the vertical one, applied to columns, then the
+/// horizontal one, applied to rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TxType {
+    DctDct,
+    AdstDct,
+    DctAdst,
+    AdstAdst,
+}
+
+impl TxType {
+    /// The columns use the ADST.
+    pub const fn adst_columns(self) -> bool {
+        matches!(self, Self::AdstDct | Self::AdstAdst)
+    }
+
+    /// The rows use the ADST.
+    pub const fn adst_rows(self) -> bool {
+        matches!(self, Self::DctAdst | Self::AdstAdst)
+    }
+}
+
 impl BlockSize {
     /// Width and height in pixels.
     pub const fn dimensions(self) -> (u32, u32) {
@@ -57,8 +100,39 @@ impl BlockSize {
         (if w < 8 { 1 } else { w / 8 }, if h < 8 { 1 } else { h / 8 })
     }
 
+    /// The largest transform that fits (libvpx's `max_txsize_lookup`).
+    pub const fn max_tx_size(self) -> TxSize {
+        let (w, h) = self.dimensions();
+        match if w < h { w } else { h } {
+            4 => TxSize::Tx4x4,
+            8 => TxSize::Tx8x8,
+            16 => TxSize::Tx16x16,
+            _ => TxSize::Tx32x32,
+        }
+    }
+
+    /// The transform size of a block of this size with luma transform `tx`, in a 4:2:0 chroma
+    /// plane (the specification's `get_uv_tx_size`).
+    pub const fn uv_tx_size(self, tx: TxSize) -> TxSize {
+        let (w, h) = self.dimensions();
+        if w < 8 || h < 8 {
+            return TxSize::Tx4x4;
+        }
+        let chroma = match if w < h { w } else { h } / 2 {
+            4 => TxSize::Tx4x4,
+            8 => TxSize::Tx8x8,
+            16 => TxSize::Tx16x16,
+            _ => TxSize::Tx32x32,
+        };
+        if (tx as u8) < (chroma as u8) {
+            tx
+        } else {
+            chroma
+        }
+    }
+
     /// The size of each part when the square at `level` (8x8 is 0, 64x64 is 3) is partitioned.
-    pub(crate) const fn part(level: u8, partition: Partition) -> Self {
+    pub const fn part(level: u8, partition: Partition) -> Self {
         use BlockSize::*;
         let (none, horz, vert, split) = match level {
             0 => (B8x8, B8x4, B4x8, B4x4),
@@ -76,7 +150,7 @@ impl BlockSize {
 
     /// The partition of the square at `level` that yields a block of size `block`, or `Split`
     /// when `block` is smaller than any single partition gives (libvpx's `partition_lookup`).
-    pub(crate) fn partition_to(level: u8, block: Self) -> Partition {
+    pub fn partition_to(level: u8, block: Self) -> Partition {
         [Partition::None, Partition::Horz, Partition::Vert]
             .into_iter()
             .find(|&p| Self::part(level, p) == block)
