@@ -55,6 +55,65 @@ fn write_uncompressed(
     Ok(w.finish()?)
 }
 
+/// Writes the uncompressed and compressed headers of a frame whose blocks take transform sizes
+/// under `tx_mode`, and returns their length. The tiles follow them: [`Frame::write`] codes them
+/// itself, a GPU coder appends its own.
+pub fn write_headers(
+    header: &FrameHeader,
+    tx_mode: TxMode,
+    out: &mut [u8],
+) -> Result<usize, WriteError> {
+    let h = header;
+    check(
+        tx_mode != TxMode::Select,
+        WriteError::Unsupported("per-block transform sizes"),
+    )?;
+    check(
+        !h.refresh_frame_context || h.frame_parallel_decoding,
+        WriteError::Unsupported("backward adaptation"),
+    )?;
+    let seg = &h.segmentation;
+    check(
+        !seg.enabled || seg.data.is_some(),
+        WriteError::Unsupported("segment features from an earlier frame"),
+    )?;
+    check(
+        seg.map.is_none(),
+        WriteError::Unsupported("segment map updates"),
+    )?;
+    let inter = match h.frame_type {
+        FrameType::Key => None,
+        FrameType::Inter(p) => {
+            check(
+                p.interp_filter != InterpFilter::Switchable,
+                WriteError::Unsupported("per-block interpolation filters"),
+            )?;
+            Some(InterCompressed {
+                switchable_interp: false,
+                compound_allowed: p.refs.iter().any(|r| r.sign_bias != p.refs[0].sign_bias),
+                reference_mode: ReferenceMode::Single,
+                allow_high_precision_mv: p.allow_high_precision_mv,
+            })
+        }
+    };
+    let compressed = CompressedHeader {
+        tx_mode,
+        lossless: h.quantization.lossless(),
+        inter,
+    };
+
+    // The uncompressed header ends with the compressed header's size, and its own length does
+    // not depend on that size: write it once to find where the compressed header starts, then
+    // again with the size.
+    let header_len = write_uncompressed(h, out, 0)?;
+    let compressed_len =
+        compressed.write(out.get_mut(header_len..).ok_or(WriteError::Overflow)?)?;
+    let size = u16::try_from(compressed_len)
+        .map_err(|_| WriteError::OutOfRange("compressed header size"))?;
+    write_uncompressed(h, out, size)?;
+    Ok(header_len + compressed_len)
+}
+
 impl Frame<'_> {
     /// Writes the frame into `out` and returns its size.
     pub fn write(&self, out: &mut [u8]) -> Result<usize, WriteError> {
@@ -64,67 +123,21 @@ impl Frame<'_> {
             self.blocks.len() == mi_rows * mi_cols,
             WriteError::Inconsistent("the mode-info grid does not match the frame size"),
         )?;
-        check(
-            self.tx_mode != TxMode::Select,
-            WriteError::Unsupported("per-block transform sizes"),
-        )?;
-        check(
-            !h.refresh_frame_context || h.frame_parallel_decoding,
-            WriteError::Unsupported("backward adaptation"),
-        )?;
+        let mut len = write_headers(h, self.tx_mode, out)?;
+
         let seg = &h.segmentation;
-        let segments = match (seg.enabled, &seg.data) {
-            (false, _) => None,
-            (true, Some(data)) => Some(&data.features),
-            (true, None) => {
-                return Err(WriteError::Unsupported(
-                    "segment features from an earlier frame",
-                ));
-            }
-        };
-        check(
-            seg.map.is_none(),
-            WriteError::Unsupported("segment map updates"),
-        )?;
-        let inter = match h.frame_type {
-            FrameType::Key => None,
-            FrameType::Inter(p) => {
-                check(
-                    p.interp_filter != InterpFilter::Switchable,
-                    WriteError::Unsupported("per-block interpolation filters"),
-                )?;
-                Some(InterCompressed {
-                    switchable_interp: false,
-                    compound_allowed: p.refs.iter().any(|r| r.sign_bias != p.refs[0].sign_bias),
-                    reference_mode: ReferenceMode::Single,
-                    allow_high_precision_mv: p.allow_high_precision_mv,
-                })
-            }
-        };
-        let compressed = CompressedHeader {
-            tx_mode: self.tx_mode,
-            lossless: h.quantization.lossless(),
-            inter,
-        };
-
-        // The uncompressed header ends with the compressed header's size, and its own length
-        // does not depend on that size: write it once to find where the compressed header
-        // starts, then again with the size.
-        let header_len = write_uncompressed(h, out, 0)?;
-        let compressed_len =
-            compressed.write(out.get_mut(header_len..).ok_or(WriteError::Overflow)?)?;
-        let size = u16::try_from(compressed_len)
-            .map_err(|_| WriteError::OutOfRange("compressed header size"))?;
-        write_uncompressed(h, out, size)?;
-        let mut len = header_len + compressed_len;
-
         let cx = TileContext {
             grid: self.blocks,
             mi_rows,
             mi_cols,
             key_frame: matches!(h.frame_type, FrameType::Key),
             probs: self.probs,
-            segments,
+            // `write_headers` refused segmentation without features.
+            segments: seg
+                .data
+                .as_ref()
+                .filter(|_| seg.enabled)
+                .map(|d| &d.features),
             tx_mode: self.tx_mode,
             lossless: h.quantization.lossless(),
             levels: self.levels.as_ref(),

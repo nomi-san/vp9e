@@ -2,6 +2,45 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M2.4: entropy coding on the GPU
+
+- `vp9e-kernels`: `tile_entropy` codes a key frame's tiles, one thread per tile, into slots of
+  device memory: each superblock's partition tree, each block's skip flag and intra modes, and
+  each transform block's tokens, with libvpx's bool encoder. It ports vp9e-core's tile writer.
+  Every context is read from data: partition, skip and mode contexts from the mode-info grid,
+  token contexts from a nonzero map, one word per 4x4 unit, that `intra_sb` now writes. So tiles
+  need nothing from each other, tile rows included, although VP9's above contexts run across
+  them.
+- `gather_tiles` copies the coded tiles into host memory in the same submission, as the frame
+  carries them: each tile but the last after its size as a 4-byte big-endian integer. Only the
+  coded bytes cross the bus. A tile that overflows its slot is reported, never truncated.
+- `vp9e-core::frame::write_headers` writes a frame's uncompressed and compressed headers on their
+  own. The host writes them and appends the GPU's tiles.
+- `vp9e`: the `entropy` stage. Its tables and the default probabilities are uploaded once: key
+  frames code with the defaults, as the CPU writer does. Forward probability updates, and the
+  symbol counts that drive them, come later. `IntraFrameParams` now takes the whole tile layout.
+- Tests on CUDA:
+  - The intra test's 128 key frames, now at eight sizes up to 1100x40 with up to four tile
+    columns and four tile rows, come out of the GPU byte-identical to the CPU writer given the
+    GPU's decisions, and decode to the GPU's reconstruction.
+  - On 72 key frames that the CPU reference encoder coded from random partitions and modes
+    (rectangular blocks, all ten intra modes, every transform mode and tile layout), the GPU's
+    tiles are byte-identical to the CPU writer's. The nonzero map is set past the frame's edge,
+    where the coder must not read.
+  - A tile that overflows its slot is reported.
+  - Mutating any of 21 rules makes them fail: contexts at tile and frame edges, partitions,
+    carries, the superframe-marker guard, token contexts, transform types and scans, extra bits,
+    and the gather's size markers.
+- A thread-local array in a CUDA kernel reserves its size for every thread the GPU can run at
+  once, for the life of the context. The 4 KiB token cache cost 144 MiB on an RTX 5060 until it
+  moved to workgroup memory. A 1080p key-frame encoder now uses 128 MiB of video memory, 100 MiB
+  of it the CUDA context's own.
+- Measured on an RTX 5060 at q 100, median: a 1580x852 desktop frame (0.5 bits a pixel) takes
+  50 ms to entropy-code with 4x4 tiles and 127 ms with 4x1. A noisy synthetic 1080p frame (6.7
+  bits a pixel) takes 213 ms and 695 ms. The gather takes 0.01 to 0.2 ms. One serial coder per
+  tile is far from realtime: at low bitrates the search for each transform block's last nonzero
+  level dominates, at high bitrates the bool coding itself.
+
 ## 2026-12-01 - M2.3: intra key frames on the GPU
 
 - `vp9e-kernels`: `intra_sb` codes a key frame one superblock per workgroup, one anti-diagonal of

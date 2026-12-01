@@ -216,6 +216,11 @@ pub mod intra_sb {
         pub levels_y: u64,
         pub levels_u: u64,
         pub levels_v: u64,
+        /// One word per 4x4 unit of each plane: whether its transform block keeps a nonzero
+        /// level.
+        pub nonzero_y: u64,
+        pub nonzero_u: u64,
+        pub nonzero_v: u64,
         pub grid: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
@@ -229,10 +234,128 @@ pub mod intra_sb {
         pub quant_uv: Quantizer,
     }
 
-    // SAFETY: repr(C), ten 8-byte addresses, six 4-byte words and two structs of six 4-byte
+    // SAFETY: repr(C), thirteen 8-byte addresses, six 4-byte words and two structs of six 4-byte
     // words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 152);
+    const _: () = assert!(size_of::<Frame>() == 176);
+}
+
+/// `kernels/tile_entropy.slang`: each tile of a key frame bool-coded by one thread into its slot.
+pub mod tile_entropy {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("tile_entropy", group = [1, 1, 1]);
+
+    /// `EntropyParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub grid: u64,
+        pub levels_y: u64,
+        pub levels_u: u64,
+        pub levels_v: u64,
+        pub nonzero_y: u64,
+        pub nonzero_u: u64,
+        pub nonzero_v: u64,
+        /// Device address of a [`Tables`].
+        pub tables: u64,
+        /// Device address of a [`Probs`].
+        pub probs: u64,
+        /// `capacity` bytes per tile, tile after tile in raster order.
+        pub output: u64,
+        /// Each tile's size in bytes, or `u32::MAX` where its slot overflowed.
+        pub sizes: u64,
+        /// Samples per luma row of the level planes.
+        pub stride_y: u32,
+        pub mi_rows: u32,
+        pub mi_cols: u32,
+        pub tile_cols_log2: u32,
+        pub tile_rows_log2: u32,
+        /// ONLY_4X4 0 to ALLOW_32X32 3.
+        pub tx_mode: u32,
+        /// A multiple of 4.
+        pub capacity: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), eleven 8-byte addresses then eight 4-byte words, no padding, the order of
+    // the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 120);
+
+    /// `EntropyTables`: VP9's static tables, every entry a 32-bit word.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Tables {
+        /// The default, column (DCT_ADST) and row (ADST_DCT) scans.
+        pub scan4: [[u32; 16]; 3],
+        pub scan8: [[u32; 64]; 3],
+        pub scan16: [[u32; 256]; 3],
+        pub scan32: [u32; 1024],
+        pub neighbors4: [[u32; 34]; 3],
+        pub neighbors8: [[u32; 130]; 3],
+        pub neighbors16: [[u32; 514]; 3],
+        pub neighbors32: [u32; 2050],
+        pub band4: [u32; 16],
+        pub band8plus: [u32; 1024],
+        pub pareto: [[u32; 8]; 255],
+        /// DCT_VAL_CATEGORY1 to 6, one after the other.
+        pub cat_probs: [u32; 29],
+        pub energy_class: [u32; 12],
+        pub kf_y_mode: [[[u32; 9]; 10]; 10],
+        pub kf_uv_mode: [[u32; 9]; 10],
+        pub kf_partition: [[u32; 3]; 16],
+    }
+
+    // SAFETY: repr(C), arrays of 32-bit words only, no padding, the order of the Slang struct.
+    unsafe impl KernelParams for Tables {}
+    const _: () = assert!(size_of::<Tables>() == 10_275 * 4);
+
+    /// One transform size's coefficient probabilities, `[plane type][inter][band][context][node]`.
+    pub type CoefProbs = [[[[[u32; 3]; 6]; 6]; 2]; 2];
+
+    /// `EntropyProbs`: the probabilities a frame codes with.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Probs {
+        /// By transform size from 4x4.
+        pub coef: [CoefProbs; 4],
+        pub skip: [u32; 3],
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), arrays of 32-bit words only, no padding, the order of the Slang struct.
+    unsafe impl KernelParams for Probs {}
+    const _: () = assert!(size_of::<Probs>() == (1728 + 4) * 4);
+}
+
+/// `kernels/gather_tiles.slang`: the coded tiles, from their slots into one buffer as the frame
+/// carries them. Each thread makes every `threads`th 32-bit word of the output.
+pub mod gather_tiles {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("gather_tiles", group = [64, 1, 1]);
+
+    /// `GatherParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub slots: u64,
+        pub sizes: u64,
+        pub out: u64,
+        /// One word: the output's length in bytes, or `u32::MAX` if a tile overflowed.
+        pub length: u64,
+        pub tiles: u32,
+        pub capacity: u32,
+        /// The threads dispatched.
+        pub threads: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), four 8-byte addresses then four 4-byte words, no padding, the order of
+    // the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 48);
 }
 
 #[cfg(test)]

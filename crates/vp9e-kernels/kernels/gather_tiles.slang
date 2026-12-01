@@ -1,0 +1,74 @@
+// Gathers the coded tiles from their slots into one buffer, laid out as the frame carries them:
+// each tile but the last preceded by its size as a 4-byte big-endian integer. The buffer is
+// normally host memory, so the result needs no further copy. The host cannot know the length
+// when it dispatches, so each thread makes every `threads`th 32-bit word of the output. The
+// length goes into `length`, or 0xffffffff if any tile overflowed.
+
+struct GatherParams
+{
+    // `capacity` bytes per tile.
+    uint* slots;
+    uint* sizes;
+    uint* out;
+    uint* length;
+    uint tiles;
+    uint capacity;
+    // The threads dispatched.
+    uint threads;
+    uint pad;
+};
+
+uint slot_byte(GatherParams p, uint tile, uint i)
+{
+    uint at = tile * (p.capacity / 4) + i / 4;
+    return (p.slots[at] >> ((i % 4) * 8)) & 0xff;
+}
+
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void gather_tiles(uint3 id: SV_DispatchThreadID, uniform GatherParams p)
+{
+    uint total = 0;
+    bool overflow = false;
+    for (uint t = 0; t < p.tiles; t++)
+    {
+        overflow = overflow || p.sizes[t] == 0xffffffffu;
+        total += (t + 1 < p.tiles ? 4 : 0) + (overflow ? 0 : p.sizes[t]);
+    }
+    if (id.x == 0)
+        p.length[0] = overflow ? 0xffffffffu : total;
+    if (overflow)
+        return;
+
+    for (uint i = id.x; i * 4 < total; i += p.threads)
+    {
+        uint word = 0;
+        for (uint b = 0; b < 4; b++)
+        {
+            uint pos = i * 4 + b;
+            if (pos >= total)
+                break;
+            // Find the tile, or the size before it, that holds byte `pos`.
+            uint start = 0;
+            uint value = 0;
+            for (uint t = 0; t < p.tiles; t++)
+            {
+                uint marker = t + 1 < p.tiles ? 4 : 0;
+                uint size = p.sizes[t];
+                if (pos < start + marker)
+                {
+                    value = (size >> (8 * (3 - (pos - start)))) & 0xff;
+                    break;
+                }
+                if (pos < start + marker + size)
+                {
+                    value = slot_byte(p, t, pos - start - marker);
+                    break;
+                }
+                start += marker + size;
+            }
+            word |= value << (8 * b);
+        }
+        p.out[i] = word;
+    }
+}

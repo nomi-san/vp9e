@@ -1,15 +1,16 @@
-//! The GPU intra coder against the CPU reference encoder: with the modes the GPU chose, the
-//! reference must compute the same skip flags, levels and reconstruction, and the frame must
-//! decode to that reconstruction.
+//! GPU key frames against the CPU reference encoder: with the modes the GPU chose, the reference
+//! must compute the same skip flags, levels and reconstruction and write the same bytes, and the
+//! frame must decode to that reconstruction.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
+use vp9e::entropy::{EntropyCoder, EntropyOutput};
 use vp9e::intra::{IntraCoder, IntraFrameParams, IntraOutput, IntraPolicy, block_info};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
-use vp9e_core::frame::{Frame, Levels};
+use vp9e_core::frame::{Frame, Levels, write_headers};
 use vp9e_core::header::{Quantization, TileLayout, tile_cols_log2_range};
 use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
@@ -18,10 +19,26 @@ use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, encode_key_frame};
 use vp9e_ref::streams::{Rng, key_header, synthetic_picture};
 
+struct Coders<G: Gpu> {
+    intra: IntraCoder<G::Kernel>,
+    entropy: EntropyCoder<G::Kernel, G::Buffer>,
+}
+
+impl<G: Gpu> Coders<G> {
+    fn new(gpu: &G) -> Self {
+        Self {
+            intra: IntraCoder::new(gpu).unwrap(),
+            entropy: EntropyCoder::new(gpu).unwrap(),
+        }
+    }
+}
+
 struct Coded {
     recon: Picture,
     levels: [Vec<i32>; 3],
     grid: Vec<BlockInfo>,
+    /// The headers the host wrote, then the tiles the GPU coded.
+    frame: Vec<u8>,
 }
 
 fn bytes_of<G: Gpu>(buffer: &G::Buffer) -> Vec<u8> {
@@ -37,13 +54,16 @@ fn words(bytes: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
 /// Uploads `source`, codes it on the GPU and reads everything back.
 fn code_on_gpu<G: Gpu>(
     gpu: &G,
-    coder: &IntraCoder<G::Kernel>,
+    coders: &Coders<G>,
     source: &Picture,
     params: &IntraFrameParams,
 ) -> Coded {
     let (width, height) = (source.width, source.height);
     let gpu_source = GpuPicture::new(gpu, width, height).unwrap();
     let out = IntraOutput::new(gpu, width, height).unwrap();
+    let tiles = 1 << (params.tiles.log2_cols + params.tiles.log2_rows);
+    // Any tile fits in the frame's size at 16 bytes a pixel.
+    let entropy_out = EntropyOutput::new(gpu, tiles, 4096 + 16 * width * height).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
@@ -52,8 +72,13 @@ fn code_on_gpu<G: Gpu>(
         gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
         keep.push(host);
     }
-    coder
+    coders
+        .intra
         .record(gpu, &mut batch, &gpu_source, &out, params)
+        .unwrap();
+    coders
+        .entropy
+        .record(gpu, &mut batch, &out, params, &entropy_out)
         .unwrap();
     let mut read = |buffer: &G::Buffer| {
         let host = gpu.alloc(buffer.size(), Memory::Host).unwrap();
@@ -70,6 +95,14 @@ fn code_on_gpu<G: Gpu>(
     for (plane, host) in picture.planes.iter_mut().zip(&recon) {
         host.read(0, plane).unwrap();
     }
+    let header = key_header(width, height, params.tiles, params.quantization.base_q_idx);
+    let mut frame = vec![0; 1024];
+    let len = write_headers(&header, params.policy.tx_mode, &mut frame).unwrap();
+    frame.truncate(len);
+    entropy_out
+        .read(&mut frame)
+        .unwrap()
+        .expect("the tiles fit their slots");
     Coded {
         recon: picture,
         levels: std::array::from_fn(|p| {
@@ -80,6 +113,7 @@ fn code_on_gpu<G: Gpu>(
         grid: words(&bytes_of::<G>(&grid))
             .map(|w| block_info(u32::from_le_bytes(w)).unwrap())
             .collect(),
+        frame,
     }
 }
 
@@ -102,7 +136,7 @@ fn decode(data: &[u8]) -> [Vec<u8>; 3] {
     })
 }
 
-const SIZES: [(usize, usize); 7] = [
+const SIZES: [(usize, usize); 8] = [
     (8, 8),
     (17, 9),
     (64, 64),
@@ -110,13 +144,14 @@ const SIZES: [(usize, usize); 7] = [
     (130, 70),
     (352, 288),
     (520, 72),
+    (1100, 40),
 ];
 
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_key_frames_match_the_reference_encoder() {
     let gpu = CudaDevice::open(0).unwrap();
-    let coder = IntraCoder::new(&gpu).unwrap();
+    let coders = Coders::new(&gpu);
     let mut rng = Rng::new(0x0069_6e74_7261);
     for (width, height) in SIZES {
         for block in [
@@ -146,11 +181,11 @@ fn cuda_key_frames_match_the_reference_encoder() {
                 };
                 let params = IntraFrameParams {
                     policy: IntraPolicy { block, tx_mode },
-                    tile_cols_log2: tiles.log2_cols,
+                    tiles,
                     quantization,
                 };
                 let source = synthetic_picture(width, height, &mut rng);
-                let gpu_coded = code_on_gpu(&gpu, &coder, &source, &params);
+                let gpu_coded = code_on_gpu(&gpu, &coders, &source, &params);
 
                 let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
                 let mut grid = gpu_coded.grid.clone();
@@ -178,7 +213,11 @@ fn cuda_key_frames_match_the_reference_encoder() {
                 }
                 .write(&mut out)
                 .unwrap();
-                for (p, plane) in decode(&out[..len]).iter().enumerate() {
+                assert!(
+                    gpu_coded.frame == out[..len],
+                    "{what}: the frame's bytes differ"
+                );
+                for (p, plane) in decode(&gpu_coded.frame).iter().enumerate() {
                     assert!(
                         gpu_coded.recon.visible(p) == *plane,
                         "{what}: decoded plane {p} differs"

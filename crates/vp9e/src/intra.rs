@@ -3,7 +3,7 @@
 
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
-use vp9e_core::header::Quantization;
+use vp9e_core::header::{Quantization, TileLayout};
 use vp9e_core::modes::{BlockInfo, IntraMode, Prediction};
 use vp9e_core::quant::{Quantizer, quantizer};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
@@ -24,8 +24,9 @@ pub struct IntraPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntraFrameParams {
     pub policy: IntraPolicy,
-    /// Tile columns, as a base-2 logarithm: prediction does not cross a tile's left edge.
-    pub tile_cols_log2: u8,
+    /// Prediction does not cross a tile's left edge, and the entropy coder codes each tile on
+    /// its own.
+    pub tiles: TileLayout,
     pub quantization: Quantization,
 }
 
@@ -104,6 +105,9 @@ pub struct IntraOutput<B> {
     pub recon: GpuPicture<B>,
     /// Each plane's coefficient levels, one 32-bit value per sample position.
     pub levels: [B; 3],
+    /// Each plane's nonzero map: one 32-bit word per 4x4 unit, set where the transform block
+    /// covering it keeps a nonzero level. The entropy coder reads token contexts from it.
+    pub nonzero: [B; 3],
     /// The mode-info grid, one 32-bit cell per 8x8 (see [`block_info`]).
     pub grid: B,
     /// The kernel's frame parameters.
@@ -120,10 +124,17 @@ impl<B: GpuBuffer> IntraOutput<B> {
             gpu.alloc(recon.planes[1].size() * 4, Memory::Device)?,
             gpu.alloc(recon.planes[2].size() * 4, Memory::Device)?,
         ];
+        // One 4-byte word per 16 samples.
+        let nonzero = [
+            gpu.alloc(recon.planes[0].size() / 4, Memory::Device)?,
+            gpu.alloc(recon.planes[1].size() / 4, Memory::Device)?,
+            gpu.alloc(recon.planes[2].size() / 4, Memory::Device)?,
+        ];
         let cells = width.div_ceil(8) * height.div_ceil(8);
         Ok(Self {
             recon,
             levels,
+            nonzero,
             grid: gpu.alloc(cells * 4, Memory::Device)?,
             frame: gpu.alloc(size_of::<intra_sb::Frame>(), Memory::Device)?,
             staging: gpu.alloc(size_of::<intra_sb::Frame>() + cells * 4, Memory::Host)?,
@@ -170,7 +181,7 @@ impl<K> IntraCoder<K> {
     ) -> Result<(), Error> {
         let IntraFrameParams {
             policy,
-            tile_cols_log2,
+            tiles,
             quantization,
         } = *params;
         let (width, height) = (source.width, source.height);
@@ -189,12 +200,15 @@ impl<K> IntraCoder<K> {
             levels_y: out.levels[0].address(),
             levels_u: out.levels[1].address(),
             levels_v: out.levels[2].address(),
+            nonzero_y: out.nonzero[0].address(),
+            nonzero_u: out.nonzero[1].address(),
+            nonzero_v: out.nonzero[2].address(),
             grid: out.grid.address(),
             stride_y: word(source.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,
             sb_cols: word(sb_cols)?,
-            tile_cols_log2: u32::from(tile_cols_log2),
+            tile_cols_log2: u32::from(tiles.log2_cols),
             tx_mode: (policy.tx_mode.largest() as u32).min(3),
             quant_y: kernel_quantizer(quantizer(&quantization, 0)),
             quant_uv: kernel_quantizer(quantizer(&quantization, 1)),
@@ -215,7 +229,13 @@ impl<K> IntraCoder<K> {
             0,
             cells.len(),
         )?;
-        for plane in out.recon.planes.iter().chain(&out.levels) {
+        for plane in out
+            .recon
+            .planes
+            .iter()
+            .chain(&out.levels)
+            .chain(&out.nonzero)
+        {
             gpu.fill(batch, plane, 0, plane.size(), 0)?;
         }
         for diagonal in 0..sb_rows + sb_cols - 1 {

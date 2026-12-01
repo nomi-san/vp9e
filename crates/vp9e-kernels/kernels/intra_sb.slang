@@ -12,6 +12,10 @@
 //
 // Samples are 8-bit, four to a 32-bit word. Mode-info cells are 32-bit words: block size in bits
 // 0-3 (the host's), skip in bit 4, the luma mode in bits 8-11 and the chroma mode in bits 12-15.
+//
+// For the entropy coder, the kernel also writes a nonzero map: one 32-bit word per 4x4 unit of
+// each plane, set where the transform block covering the unit keeps a nonzero level. That is what
+// a transform block's token context reads, so the coder needs no context state of its own.
 
 import transform;
 
@@ -28,6 +32,10 @@ struct IntraFrame
     int* levels_y;
     int* levels_u;
     int* levels_v;
+    // One word per 4x4 unit, `stride / 4` units per row of each plane.
+    uint* nonzero_y;
+    uint* nonzero_u;
+    uint* nonzero_v;
     // `mi_rows` rows of `mi_cols` cells.
     uint* grid;
     // Samples per luma row, a multiple of 64; chroma rows have half as many.
@@ -74,6 +82,11 @@ uint* recon_plane(IntraFrame f, uint plane)
 int* levels_plane(IntraFrame f, uint plane)
 {
     return plane == 0 ? f.levels_y : (plane == 1 ? f.levels_u : f.levels_v);
+}
+
+uint* nonzero_plane(IntraFrame f, uint plane)
+{
+    return plane == 0 ? f.nonzero_y : (plane == 1 ? f.nonzero_u : f.nonzero_v);
 }
 
 // The 8-bit sample at (x, y) of a plane with `stride` samples per row.
@@ -235,6 +248,10 @@ bool code_tx_block(IntraFrame f, uint plane, uint x, uint y, uint tx_log2, uint 
         uint j = k % size;
         levels[(y + i) * stride + x + j] = any ? g_levels[k] : 0;
     }
+    uint* nonzero = nonzero_plane(f, plane);
+    uint units = size / 4;
+    for (uint k = t; k < units * units; k += 32)
+        nonzero[(y / 4 + k / units) * (stride / 4) + x / 4 + k % units] = any ? 1 : 0;
     // Rows of 4-aligned transform blocks are whole words of the reconstruction.
     uint words = size / 4;
     for (uint k = t; k < size * words; k += 32)

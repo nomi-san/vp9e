@@ -46,5 +46,8 @@ their table initializers.
   `vp9_quantize_fp_32x32_c` (`vp9/encoder/vp9_quantize.c`).
 - `crates/vp9e-kernels/kernels/lib/transform.slang`: the forward transforms, ported from
   `vp9/encoder/vp9_dct.c` and `vpx_dsp/fwd_txfm.c`, and the realtime quantizer.
+- `crates/vp9e-kernels/kernels/tile_entropy.slang`: the bool encoder, ported from
+  `vpx_dsp/bitwriter.h` and `vpx_dsp/bitwriter.c`, and the tile syntax of `tile.rs` and
+  `tokens.rs` above.
 
 Each ported file says so at its top, naming the upstream files it follows.

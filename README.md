@@ -6,9 +6,10 @@ desktop and game streaming.
 ## Status
 
 Pre-alpha. The bitstream writer and a CPU reference encoder produce key frames that rusty_vp9,
-FFmpeg's VP9 decoder and libvpx decode bit-exactly. The GPU runtimes are in place: a smoke kernel
-runs identically on CUDA and on Vulkan across NVIDIA, AMD and Intel GPUs. The GPU encoding path is
-next.
+FFmpeg's VP9 decoder and libvpx decode bit-exactly. On CUDA, the GPU codes key frames end to end
+(colour conversion, intra coding and entropy coding) byte-identical to the CPU reference given
+the same decisions. The Vulkan runtime runs a smoke kernel on NVIDIA, AMD and Intel GPUs and does
+not run the encoding kernels yet.
 
 ## Requirements
 
