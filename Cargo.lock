@@ -196,6 +196,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusty_vp9"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46033a42db101a0d141e42e0ce93aa526dbd3ac1648acc787f07b52365a16d8d"
+
+[[package]]
 name = "serde"
 version = "1.0.229"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -340,6 +346,9 @@ version = "0.0.0"
 [[package]]
 name = "vp9e-core"
 version = "0.0.0"
+dependencies = [
+ "rusty_vp9",
+]
 
 [[package]]
 name = "vp9e-gpu"

@@ -2,6 +2,19 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M1.2: uncompressed header and IVF
+
+- `vp9e-core`: `FrameHeader`, an explicit model of the uncompressed header for profiles 0 and 2:
+  key and inter frames, references with sign bias, size from a reference, interpolation filter,
+  loop filter with per-reference and per-mode deltas, quantizer deltas, segmentation, tiles and
+  the compressed header's size. It also writes the "show existing frame" header.
+  - The writer follows libvpx's field order and rejects out-of-range or contradictory fields
+    instead of writing them; for example, error resilience with a context refresh is refused.
+  - `tile_cols_log2_range` gives the tile-column limits for a frame width.
+- `vp9e-core`: IVF file and frame headers.
+- Tests parse every written header back with rusty_vp9's independent parser (a test-only
+  dependency), from 1x1 to 65536x2.
+
 ## 2026-12-01 - M1.1: bool encoder and bit writer
 
 - `vp9e-core`: `BoolWriter`, the bool encoder, ported from libvpx v1.17.0 `vpx_writer`. It keeps

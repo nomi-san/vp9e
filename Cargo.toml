@@ -29,6 +29,8 @@ windows-sys = "0.101"
 # Test-only: header generation and the C compile check of the public header.
 cbindgen = { version = "0.29.4", default-features = false }
 cc = "1"
+# Test-only: an independent pure-Rust VP9 decoder, the in-process oracle.
+rusty_vp9 = "0.3"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

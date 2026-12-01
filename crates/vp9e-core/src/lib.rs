@@ -32,6 +32,8 @@ extern crate std;
 
 pub mod bits;
 pub mod bool_coder;
+pub mod header;
+pub mod ivf;
 
 use core::fmt;
 
