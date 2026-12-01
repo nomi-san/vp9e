@@ -8,7 +8,8 @@ desktop and game streaming.
 Pre-alpha. The bitstream writer and a CPU reference encoder produce key frames that rusty_vp9,
 FFmpeg's VP9 decoder and libvpx decode bit-exactly. On CUDA, the GPU codes key frames end to end
 (colour conversion, intra coding and entropy coding) byte-identical to the CPU reference given
-the same decisions. The Vulkan runtime runs a smoke kernel on NVIDIA, AMD and Intel GPUs and does
+the same decisions, and the hardware decoders of NVIDIA, AMD and Intel GPUs decode them
+bit-exactly. The Vulkan runtime runs a smoke kernel on NVIDIA, AMD and Intel GPUs and does
 not run the encoding kernels yet.
 
 ## Requirements
@@ -41,6 +42,7 @@ not run the encoding kernels yet.
 | `crates/vp9e` | the safe Rust API |
 | `crates/vp9e-sdk` | the C ABI: `vp9e.dll` and `include/vp9e.h` |
 | `crates/vp9e-cli` | the command-line tool: test streams checked against every available decoder |
+| `crates/vp9e-play` | the decoder the streams are checked with: FFmpeg, on a GPU's decoder or in software |
 | `third_party/` | vendored headers, each with a `PROVENANCE.md` |
 | `scripts/` | binding, kernel and header generation |
 
@@ -53,13 +55,27 @@ without a given GPU vendor's driver simply lacks that backend.
 
 ```
 cargo test --workspace                         # CPU tests
-cargo test --workspace -- --include-ignored    # also the tests that need a GPU
+cargo test --workspace -- --include-ignored    # also the tests that need a GPU or FFmpeg
 cargo run --release -p vp9e-cli -- oracle      # test streams through every available decoder
 ```
 
 The oracle checks that rusty_vp9 (in process), FFmpeg's native VP9 decoder and libvpx (through
 FFmpeg, found on `PATH` or through `VP9E_FFMPEG`) all output exactly the encoder's
-reconstruction, frame by frame.
+reconstruction, frame by frame. With `--gpu` the key frames are coded on the GPU, each checked
+against the CPU reference encoder first.
+
+Hardware decoders are checked with `vp9e-play`, on streams the oracle keeps with the checksum
+of each reconstructed frame beside them:
+
+```
+cargo run --release -p vp9e-cli -- oracle --gpu --keep streams
+cargo run --release -p vp9e-play -- --hwaccel d3d11va --device 0 streams/*.ivf
+```
+
+`vp9e-play` loads FFmpeg 4 to 9 at run time, from `PATH`, `VP9E_FFMPEG_DIR` or `--ffmpeg`, and
+decodes with `d3d11va`, `cuda`, `vulkan`, `qsv` or in software. A picture that comes back
+decoded in software where hardware was asked for counts as a failure, as FFmpeg falls back
+silently when a device cannot decode a stream.
 
 Regenerating the committed artifacts:
 

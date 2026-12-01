@@ -60,6 +60,20 @@ impl Picture {
             .collect()
     }
 
+    /// The MD5 of the visible samples, Y, U and V one plane after another: the checksum a
+    /// decoded frame is compared by.
+    pub fn md5(&self) -> [u8; 16] {
+        let mut md5 = crate::md5::Md5::new();
+        for p in 0..3 {
+            let (w, h) = self.plane_size(p);
+            for row in 0..h {
+                let start = row * self.strides[p];
+                md5.update(&self.planes[p][start..start + w]);
+            }
+        }
+        md5.finish()
+    }
+
     /// Fills the samples outside the visible area by repeating the last visible column and row,
     /// as encoders do with a source picture.
     pub fn extend_edges(&mut self) {
@@ -396,6 +410,18 @@ mod tests {
     use vp9e_core::frame::Frame;
     use vp9e_core::header::{TileLayout, tile_cols_log2_range};
     use vp9e_core::probs::FrameContext;
+
+    #[test]
+    fn the_checksum_covers_the_visible_samples_only() {
+        let mut picture = crate::streams::synthetic_picture(17, 9, &mut Rng::new(3));
+        let visible: Vec<u8> = (0..3).flat_map(|p| picture.visible(p)).collect();
+        assert_eq!(picture.md5(), crate::md5::md5(&visible));
+        let last = picture.strides[2] - 1;
+        picture.planes[2][last] ^= 1;
+        assert_eq!(picture.md5(), crate::md5::md5(&visible));
+        picture.planes[2][0] ^= 1;
+        assert_ne!(picture.md5(), crate::md5::md5(&visible));
+    }
 
     /// Decodes a stream with rusty_vp9 and returns each frame's visible planes.
     fn decode(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {

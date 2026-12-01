@@ -1,22 +1,27 @@
 //! `vp9e-cli`, the encoder's command-line tool. For now it runs the decoder oracles: it codes test
-//! streams with the CPU reference encoder and checks that every available decoder outputs
-//! exactly the reference reconstruction, frame by frame.
+//! streams with the CPU reference encoder, or their key frames on the GPU, and checks that every
+//! available decoder outputs exactly the reference reconstruction, frame by frame.
+
+#[cfg(windows)]
+mod gpu;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::header::{TileLayout, tile_cols_log2_range};
 use vp9e_core::ivf;
 use vp9e_ref::encoder::Picture;
+use vp9e_ref::md5::hex;
 use vp9e_ref::streams::{Rng, StreamConfig, TX_MODES, TestStream, test_stream};
 
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
 
 Codes test streams (a key frame with residual, then P frames that repeat it) at sizes from 1x1
-to 1100x40 and quantizers from lossless to 255, and checks every decoder's output against the
+to 1920x1080 and quantizers from lossless to 255, and checks every decoder's output against the
 reference reconstruction.
 
 options:
@@ -24,9 +29,13 @@ options:
                    missing, unless named)
   --ffmpeg PATH    the FFmpeg executable (default: $VP9E_FFMPEG, then ffmpeg on PATH)
   --seeds N        streams per size and quantizer (default 1)
-  --keep DIR       write the streams there as IVF files instead of a temporary directory";
+  --gpu            code the key frames on the GPU (CUDA), each checked against the CPU reference
+                   encoder given the GPU's decisions; lossless streams are left out
+  --keep DIR       write the streams there as IVF files instead of a temporary directory, each
+                   with a .md5 file beside it: the MD5 of each reconstructed frame's visible Y, U
+                   and V samples, one line a frame";
 
-const SIZES: [(usize, usize); 10] = [
+const SIZES: [(usize, usize); 11] = [
     (1, 1),
     (8, 8),
     (17, 9),
@@ -37,6 +46,14 @@ const SIZES: [(usize, usize); 10] = [
     (352, 288),
     (520, 72),
     (1100, 40),
+    (1920, 1080),
+];
+/// The GPU's block sizes, a different one for each stream in turn.
+const GPU_BLOCKS: [BlockSize; 4] = [
+    BlockSize::B8x8,
+    BlockSize::B16x16,
+    BlockSize::B32x32,
+    BlockSize::B64x64,
 ];
 const QUANTIZERS: [u8; 5] = [0, 1, 40, 120, 255];
 const INTER_FRAMES: usize = 3;
@@ -84,6 +101,7 @@ struct Options {
     named: bool,
     ffmpeg: PathBuf,
     seeds: usize,
+    gpu: bool,
     keep: Option<PathBuf>,
 }
 
@@ -94,6 +112,7 @@ impl Options {
             named: false,
             ffmpeg: std::env::var_os("VP9E_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
             seeds: 1,
+            gpu: false,
             keep: None,
         };
         let mut args = args.iter();
@@ -121,6 +140,7 @@ impl Options {
                         .parse()
                         .map_err(|_| format!("--seeds needs a count\n\n{USAGE}"))?;
                 }
+                "--gpu" => options.gpu = true,
                 "--keep" => options.keep = Some(value()?.into()),
                 _ => return Err(format!("unknown option {flag}\n\n{USAGE}")),
             }
@@ -148,11 +168,21 @@ fn oracle(options: &Options) -> Result<bool, String> {
         None => std::env::temp_dir().join(format!("vp9e-oracle-{}", std::process::id())),
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(windows)]
+    let gpu = options.gpu.then(gpu::KeyFrames::new).transpose()?;
+    #[cfg(not(windows))]
+    if options.gpu {
+        return Err("--gpu needs Windows".to_owned());
+    }
 
     let mut rng = Rng::new(0x6f72_6163_6c65);
     let (mut streams, mut failures) = (0, 0);
     for (width, height) in SIZES {
         for (i, base_q_idx) in QUANTIZERS.into_iter().enumerate() {
+            // Lossless frames take the Walsh-Hadamard transform, which the GPU does not.
+            if options.gpu && base_q_idx == 0 {
+                continue;
+            }
             for _ in 0..options.seeds {
                 // Every tile-column count the width allows, in turn; the rest at random.
                 let (min, max) = tile_cols_log2_range(u32::try_from(width).unwrap_or(u32::MAX));
@@ -172,17 +202,33 @@ fn oracle(options: &Options) -> Result<bool, String> {
                     inter_frames: INTER_FRAMES,
                     seed: rng.next_u64(),
                 };
-                let stream = test_stream(&config).map_err(|e| format!("{config:?}: {e:?}"))?;
+                let block = GPU_BLOCKS[streams % GPU_BLOCKS.len()];
+                #[cfg(windows)]
+                let stream = match &gpu {
+                    Some(gpu) => gpu.stream(&config, block),
+                    None => test_stream(&config).map_err(|e| format!("{e:?}")),
+                };
+                #[cfg(not(windows))]
+                let stream = test_stream(&config).map_err(|e| format!("{e:?}"));
+                let stream = stream.map_err(|e| format!("{config:?}: {e}"))?;
                 let path = dir.join(format!(
                     "{width}x{height}_q{base_q_idx}_{:016x}.ivf",
                     config.seed
                 ));
                 write_ivf(&path, &stream, width, height)?;
+                if options.keep.is_some() {
+                    write_md5(&path.with_extension("md5"), &stream)?;
+                }
                 let mut line = format!(
-                    "{width}x{height} q {base_q_idx} {:?} tiles {}x{}:",
+                    "{width}x{height} q {base_q_idx} {:?} tiles {}x{}{}:",
                     config.tx_mode,
                     1 << config.tiles.log2_cols,
-                    1 << config.tiles.log2_rows
+                    1 << config.tiles.log2_rows,
+                    if options.gpu {
+                        format!(" GPU {block:?}")
+                    } else {
+                        String::new()
+                    }
                 );
                 for &decoder in &decoders {
                     let verdict = match run(decoder, &options.ffmpeg, &path, &stream) {
@@ -209,8 +255,10 @@ fn oracle(options: &Options) -> Result<bool, String> {
     }
     let names: Vec<_> = decoders.iter().map(|d| d.name()).collect();
     println!(
-        "{streams} streams, {} frames each, decoders {}: {failures} failures",
+        "{streams} streams, {} frames each, key frames coded on the {}, decoders {}: {failures} \
+         failures",
         1 + INTER_FRAMES,
+        if options.gpu { "GPU" } else { "CPU" },
         names.join(",")
     );
     Ok(failures == 0)
@@ -235,6 +283,16 @@ fn write_ivf(path: &Path, stream: &TestStream, width: usize, height: usize) -> R
         bytes.extend(frame);
     }
     std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// One line a frame: the MD5 of its reconstruction's visible samples, as `vp9e-play` checks.
+fn write_md5(path: &Path, stream: &TestStream) -> Result<(), String> {
+    let lines: String = stream
+        .pictures
+        .iter()
+        .map(|picture| hex(&picture.md5()) + "\n")
+        .collect();
+    std::fs::write(path, lines).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Each decoded frame's visible Y, U and V samples, one after the other.

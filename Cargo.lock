@@ -355,7 +355,9 @@ name = "vp9e-cli"
 version = "0.0.0"
 dependencies = [
  "rusty_vp9",
+ "vp9e",
  "vp9e-core",
+ "vp9e-gpu",
  "vp9e-ref",
 ]
 
@@ -378,6 +380,15 @@ dependencies = [
 [[package]]
 name = "vp9e-kernels"
 version = "0.0.0"
+
+[[package]]
+name = "vp9e-play"
+version = "0.0.0"
+dependencies = [
+ "vp9e-core",
+ "vp9e-ref",
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "vp9e-ref"

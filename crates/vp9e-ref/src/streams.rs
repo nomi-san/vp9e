@@ -331,23 +331,37 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
         levels: Some(levels),
     })?];
     for _ in 0..inter_frames {
-        let grid = random_partition(&layout, &mut rng, &mut |_, size| BlockInfo {
-            size,
-            skip: true,
-            segment_id: 0,
-            prediction: Prediction::Inter {
-                reference: RefFrame::Last,
-                mode: InterMode::Zero,
-            },
-        });
-        frames.push(write(&Frame {
-            header: copy_header(width, height, tiles, base_q_idx),
-            tx_mode,
-            probs: &FrameContext::DEFAULT,
-            blocks: &grid,
-            levels: None,
-        })?);
+        frames.push(copy_frame(config, &mut rng)?);
     }
     let pictures = std::vec![coded.recon; frames.len()];
     Ok(TestStream { frames, pictures })
+}
+
+/// One of a test stream's P frames: it repeats LAST ([`copy_header`]) over a random partition.
+pub fn copy_frame(config: &StreamConfig, rng: &mut Rng) -> Result<Vec<u8>, WriteError> {
+    let StreamConfig {
+        width,
+        height,
+        base_q_idx,
+        tx_mode,
+        tiles,
+        ..
+    } = *config;
+    let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
+    let grid = random_partition(&layout, rng, &mut |_, size| BlockInfo {
+        size,
+        skip: true,
+        segment_id: 0,
+        prediction: Prediction::Inter {
+            reference: RefFrame::Last,
+            mode: InterMode::Zero,
+        },
+    });
+    write(&Frame {
+        header: copy_header(width, height, tiles, base_q_idx),
+        tx_mode,
+        probs: &FrameContext::DEFAULT,
+        blocks: &grid,
+        levels: None,
+    })
 }

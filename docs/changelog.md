@@ -2,6 +2,39 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M2.5: `vp9e-play`, and the first GPU path through hardware decoders
+
+- `vp9e-play` decodes VP9 IVF streams with the machine's FFmpeg, in software or on a GPU's
+  decoder: D3D11VA, CUDA (NVDEC), Vulkan or Intel's QSV.
+  - FFmpeg 4 to 9 is loaded at run time, with no FFmpeg header and nothing linked.
+  - It checks each picture's MD5 against the checksums beside the stream, and reports the time
+    from frame in to picture in system memory.
+  - Where hardware was asked for, a picture decoded in software is a failure: FFmpeg falls back
+    to software silently when a device cannot decode a stream.
+- `vp9e-cli oracle` changes:
+  - `--gpu` codes each key frame on the GPU and checks it against the CPU reference encoder, given
+    the GPU's decisions.
+  - `--keep` writes each stream's per-frame checksums beside it.
+  - A 1920x1080 size joins the streams.
+- `vp9e-core::ivf` reads IVF files.
+- `vp9e-ref::md5` provides MD5, and `Picture::md5` the frame checksum, which equals FFmpeg's
+  framemd5 for `yuv420p`.
+- Checked on 44 streams whose key frames the GPU coded: 1x1 to 1920x1080, q 1 to 255, every block
+  size and transform mode, up to 4x4 tiles, each key frame followed by three P frames that repeat
+  it. Every picture that a decoder returned matches the encoder's reconstruction. The decoders:
+  - software: FFmpeg's vp9 and libvpx, and rusty_vp9;
+  - D3D11VA on an RTX 5060, a Radeon iGPU and an Arc A380;
+  - NVDEC and Vulkan on the RTX 5060;
+  - QSV on the Arc A380.
+- What the decoders refused:
+  - NVIDIA's VP9 decoders start at 128x128. Smaller streams fall back to software.
+  - D3D11VA on the NVIDIA and AMD GPUs refuses a 1080p key frame of 3.97 MB coded at q 1, which
+    is larger than the raw picture. The other decoders take it. Rate control will keep frames
+    below the raw size.
+  - The AMD and Intel drivers have no Vulkan VP9 decoding.
+  - QSV works through Intel's decoder's own session. With an FFmpeg QSV device it fails to open
+    a session, from FFmpeg's own command line too.
+
 ## 2026-12-01 - M2.5: the CUDA context reserves only the stack its kernels need
 
 - `vp9e-gpu`: the CUDA driver reserves each thread's stack for every thread the device can hold

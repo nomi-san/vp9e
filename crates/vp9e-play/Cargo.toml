@@ -1,0 +1,23 @@
+[package]
+name = "vp9e-play"
+description = "Decodes VP9 streams with the machine's FFmpeg, in hardware or software, and checks each picture's checksum."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+vp9e-core = { path = "../vp9e-core" }
+# The frame checksum, shared with the encoder's tools.
+vp9e-ref = { path = "../vp9e-ref" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+] }
+
+[lints]
+workspace = true
