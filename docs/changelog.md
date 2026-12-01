@@ -2,6 +2,39 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M4.5, step 2: segment ids on the GPU
+
+- Mode-info cells carry each block's segment id in bits 16-18. The host packs it with a block's
+  decisions, `inter_sb` keeps it, and the cells the GPU returns hold it.
+- The tile kernel codes the ids as `vp9e-core` does, reading the frame's segmentation from a
+  buffer beside its parameters.
+  - Under a map update, the segment tree codes each id.
+  - On inter frames with temporal prediction, each block codes a flag for whether it takes the id
+    the previous map predicts, and the tree only when it does not. The prediction is the smallest
+    id over the previous frame's cells the block covers inside the frame. The flag's context
+    counts the above and left blocks' flags, the left one never read across a tile's left edge.
+  - It leaves out what a block's segment implies: the skip flag and the inter mode in a skip
+    segment, and the reference in a segment that fixes it.
+- The previous frame's cells stand in for the decoder's segment map. They hold it when every frame
+  with segmentation updates the map and, once one has, every frame up to the next key frame has
+  segmentation. `EntropyFrame` documents the rule.
+- The loop filter takes each block's levels from its segment.
+- `vp9e-cli oracle --gpu` gives the GPU's P frames random segmentation, always with a map update.
+- Checked:
+  - The GPU's tiles equal the CPU writer's on CUDA, and on Vulkan on all three GPUs. At nine
+    sizes the test codes key and inter frames without segmentation, with ids coded by the tree and
+    with none sent, and three inter frames with ids coded against the previous map.
+  - The GPU's loop filter equals the reference's with random segment ids and segment levels, on
+    every runtime.
+  - On each runtime, the GPU oracle's 44 streams decode to the reference's pictures in rusty_vp9,
+    FFmpeg's decoder and libvpx, and the runtimes' streams are identical. The CPU oracle's 220
+    streams decode too.
+  - The hardware decoders of all three GPUs return every picture they decode as the encoder
+    reconstructed it. AMD's D3D11VA decoder refuses 1080p frames from about 2.5 MB, below the raw
+    picture's 3.1 MB: rate control will need a cap under that.
+  - 24 deliberate errors in the GPU's segment coding, in its use of the ids and in the host's
+    packing each make the tests or the GPU oracle fail.
+
 ## 2026-12-02 - M4.5, step 1: segment ids in the bitstream
 
 - `vp9e-core` codes each block's segment id, in key frames and inter frames, under a map update

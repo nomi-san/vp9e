@@ -9,7 +9,8 @@
 // here, computes exactly the same levels and reconstruction.
 //
 // Samples are 8-bit, four to a 32-bit word. Mode-info cells are 32-bit words: block size in bits
-// 0-3 (the host's), skip in bit 4, the luma mode in bits 8-11 and the chroma mode in bits 12-15.
+// 0-3 (the host's), skip in bit 4, the luma mode in bits 8-11 and the chroma mode in bits 12-15;
+// the segment id, in bits 16-18, is 0: key frames here have no segmentation.
 //
 // For the entropy coder, the kernel also writes a nonzero map: one 32-bit word per 4x4 unit of
 // each plane, set where the transform block covering the unit keeps a nonzero level. That is what

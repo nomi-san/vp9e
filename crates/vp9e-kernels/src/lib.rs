@@ -584,6 +584,8 @@ pub mod tile_entropy {
         pub probs: u64,
         /// Device address of a [`super::mvref::Tables`].
         pub mvref: u64,
+        /// Device address of the frame's [`Segments`].
+        pub segments: u64,
         /// `capacity` bytes per tile, tile after tile in raster order.
         pub output: u64,
         /// Each tile's size in bytes, or `u32::MAX` where its slot overflowed.
@@ -604,10 +606,31 @@ pub mod tile_entropy {
         pub use_prev: u32,
     }
 
-    // SAFETY: repr(C), fifteen 8-byte addresses then ten 4-byte words, no padding, the order of
+    // SAFETY: repr(C), sixteen 8-byte addresses then ten 4-byte words, no padding, the order of
     // the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 160);
+    const _: () = assert!(size_of::<Frame>() == 168);
+
+    /// `Segments`: the frame's segmentation, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Segments {
+        pub enabled: u32,
+        pub update_map: u32,
+        /// The map update predicts ids from the previous map.
+        pub temporal: u32,
+        pub pad: u32,
+        pub tree_probs: [u32; 7],
+        pub pred_probs: [u32; 3],
+        /// Per segment: whether its blocks skip, and the reference it fixes, 0 intra or 1 LAST,
+        /// or 4 for none.
+        pub skip: [u32; 8],
+        pub ref_frame: [u32; 8],
+    }
+
+    // SAFETY: repr(C), 32-bit words and arrays of them, no padding.
+    unsafe impl KernelParams for Segments {}
+    const _: () = assert!(size_of::<Segments>() == 30 * 4);
 
     /// `EntropyTables`: VP9's static tables, every entry a 32-bit word.
     #[repr(C)]

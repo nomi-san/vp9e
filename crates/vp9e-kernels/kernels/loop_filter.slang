@@ -15,8 +15,8 @@
 // samples go back.
 //
 // Mode-info cells are intra_sb's and inter_sb's: block size in bits 0-3, skip in bit 4, the luma
-// mode in bits 8-11 (intra below 10, then NEARESTMV, NEARMV, ZEROMV, NEWMV). Inter blocks predict
-// from LAST. Cells carry no segment: every block takes segment 0's levels.
+// mode in bits 8-11 (intra below 10, then NEARESTMV, NEARMV, ZEROMV, NEWMV), the segment id in
+// bits 16-18. Inter blocks predict from LAST.
 
 struct FilterFrame
 {
@@ -114,7 +114,7 @@ Edge edge_at(FilterFrame* f, uint plane, bool vertical, uint x, uint y, uint edg
     bool last = vertical ? (x >> 3) == f.mi_cols - 1 : (y >> 3) == f.mi_rows - 1;
     e.size = (sub == 1 && base == 2 && last) ? 1 : base;
     uint mode_type = (!intra && y_mode != ZEROMV) ? 1 : 0;
-    e.lvl = f.levels.lvl[0][intra ? 0 : 1][mode_type];
+    e.lvl = f.levels.lvl[(cell >> 16) & 7][intra ? 0 : 1][mode_type];
     return e;
 }
 

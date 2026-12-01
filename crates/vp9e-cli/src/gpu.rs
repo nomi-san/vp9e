@@ -31,8 +31,9 @@ use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, encode_inter_frame, encode_key_frame};
 use vp9e_ref::loopfilter::{Deltas, levels, loop_filter};
 use vp9e_ref::streams::{
-    DecoderState, Rng, StreamConfig, TestStream, copy_frame, inter_header, key_header, last_only,
-    random_gpu_inter_grid, random_inter_params, random_loop_filter, synthetic_picture,
+    DecoderState, GPU_INTRA_MODES, Rng, StreamConfig, TestStream, assign_segments, copy_frame,
+    inter_header, key_header, last_only, random_gpu_inter_grid, random_gpu_segmentation,
+    random_inter_params, random_loop_filter, synthetic_picture,
 };
 
 /// What the GPU made of a frame, read back.
@@ -115,12 +116,14 @@ fn gpu_error(e: Error) -> String {
 }
 
 /// How `header`'s frame is loop filtered, with `deltas` the adjustments in force before it, which
-/// it updates. The GPU's frames have no segments.
+/// it updates, and the segment features the frame sends.
 fn filter_params(header: &FrameHeader, deltas: &mut Deltas, tx_mode: TxMode) -> FilterParams {
     let lf = &header.loop_filter;
     deltas.update(lf);
+    let seg = &header.segmentation;
+    let segments = seg.data.as_ref().filter(|_| seg.enabled);
     FilterParams {
-        levels: levels(lf, deltas, None),
+        levels: levels(lf, deltas, segments),
         sharpness: lf.sharpness,
         tx_mode,
     }
@@ -142,12 +145,14 @@ fn cpu_filter(recon: &mut Picture, grid: &[BlockInfo], layout: &Layout, filter: 
     loop_filter(recon, grid, layout, &filter.levels, filter.sharpness);
 }
 
-/// The bytes the CPU writer makes of a coded frame.
+/// The bytes the CPU writer makes of a coded frame, after a frame with the grid `prev`, and with
+/// `prev_segment_ids` the decoder's segment map before it.
 fn cpu_bytes(
     header: FrameHeader,
     tx_mode: TxMode,
     coded: &Coded,
     prev: Option<&[BlockInfo]>,
+    prev_segment_ids: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     let levels = [0, 1, 2].map(|p| Levels {
         levels: &coded.levels[p],
@@ -162,7 +167,7 @@ fn cpu_bytes(
         blocks: &coded.grid,
         levels: Some(levels),
         prev_blocks: prev,
-        prev_segment_ids: None,
+        prev_segment_ids,
     }
     .write(&mut bytes)
     .map_err(|e| format!("{e:?}"))?;
@@ -199,8 +204,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         let source = synthetic_picture(width, height, &mut rng);
         let mut header = key_header(width, height, config.tiles, config.base_q_idx);
         header.loop_filter = random_loop_filter(&mut rng, config.base_q_idx);
-        // A key frame resets what the decoder keeps. The GPU's frames leave segmentation off,
-        // so the segment map stays the key frame's.
+        // A key frame resets what the decoder keeps: the loop filter's adjustments and the
+        // segment map.
         let mut state = DecoderState::reset(layout.mi_rows * layout.mi_cols);
         let filter = filter_params(&header, &mut state.deltas, tx_mode);
         let quantization = header.quantization;
@@ -217,7 +222,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         if grid != coded.grid || cpu.levels != coded.levels || cpu.recon != coded.recon {
             return Err("the GPU's key frame differs from the CPU reference encoder's".into());
         }
-        if coded.frame != cpu_bytes(header, tx_mode, &coded, None)? {
+        if coded.frame != cpu_bytes(header, tx_mode, &coded, None, None)? {
             return Err("the GPU's key frame bytes differ from the CPU writer's".into());
         }
         let mut prev = coded;
@@ -242,10 +247,20 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             } else {
                 prev.recon.clone()
             };
-            let decisions = random_gpu_inter_grid(&layout, &mut rng);
+            let mut decisions = random_gpu_inter_grid(&layout, &mut rng);
             let inter = random_inter_params(&mut rng);
             let mut header = inter_header(width, height, config.tiles, config.base_q_idx, inter);
             header.loop_filter = random_loop_filter(&mut rng, config.base_q_idx);
+            // Segmentation updated in every GPU frame, so that its cells hold the decoder's map.
+            header.segmentation = random_gpu_segmentation(&mut rng, false);
+            assign_segments(
+                &mut decisions,
+                &layout,
+                &header,
+                &state.segment_ids,
+                &GPU_INTRA_MODES,
+                &mut rng,
+            );
             let filter = filter_params(&header, &mut state.deltas, tx_mode);
             let (last, out) = (&outputs[i % 2], &outputs[(i + 1) % 2]);
             let params = InterFrameParams {
@@ -277,9 +292,11 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                     "the GPU's inter frame differs from the CPU reference encoder's".into(),
                 );
             }
-            if coded.frame != cpu_bytes(header, tx_mode, &coded, Some(&prev.grid))? {
+            let map = Some(state.segment_ids.as_slice());
+            if coded.frame != cpu_bytes(header, tx_mode, &coded, Some(&prev.grid), map)? {
                 return Err("the GPU's inter frame bytes differ from the CPU writer's".into());
             }
+            state.end_frame(&header, &coded.grid);
             stream.frames.push(coded.frame.clone());
             stream.pictures.push(coded.recon.clone());
             prev = coded;
@@ -365,7 +382,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                         if grid != coded.grid
                             || cpu.levels != coded.levels
                             || cpu.recon != coded.recon
-                            || coded.frame != cpu_bytes(header, tx_mode, &coded, None)?
+                            || coded.frame != cpu_bytes(header, tx_mode, &coded, None, None)?
                         {
                             return Err("frame 0 differs from the CPU reference's".into());
                         }
@@ -406,7 +423,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                         if grid != coded.grid
                             || cpu.levels != coded.levels
                             || cpu.recon != coded.recon
-                            || coded.frame != cpu_bytes(header, tx_mode, &coded, Some(&prev.grid))?
+                            || coded.frame
+                                != cpu_bytes(header, tx_mode, &coded, Some(&prev.grid), None)?
                         {
                             return Err(format!("frame {n} differs from the CPU reference's"));
                         }

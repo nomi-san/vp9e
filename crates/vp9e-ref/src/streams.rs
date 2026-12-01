@@ -502,21 +502,31 @@ fn random_alt_lf(rng: &mut Rng, absolute: bool) -> Option<i8> {
     }
 }
 
-/// A random segmentation: off half the time; otherwise with a map update three times in four,
-/// predicted from the previous map half the time on P frames, and with features for every
-/// segment but 0: a loop filter level, and on P frames skip and a reference, intra or LAST. No
-/// segment changes the quantizer.
+/// A random segmentation: off half the time; otherwise [`random_gpu_segmentation`]'s, without its
+/// map update a quarter of the time.
+fn random_segmentation(rng: &mut Rng, key_frame: bool) -> Segmentation {
+    if rng.below(2) == 0 {
+        return Segmentation::default();
+    }
+    let mut segmentation = random_gpu_segmentation(rng, key_frame);
+    if rng.below(4) == 0 {
+        segmentation.map = None;
+    }
+    segmentation
+}
+
+/// A random segmentation as the GPU's frames carry it: on, with a map update, predicted from the
+/// previous map half the time on P frames, so that each frame's cells hold the decoder's map.
+/// Every segment but 0 has features: a loop filter level, and on P frames skip and a reference,
+/// intra or LAST. No segment changes the quantizer.
 ///
 /// Two decoders constrain it. Segment 0 has no features: AMD's D3D11VA decoder keeps applying
 /// segment 0's loop filter level once a later frame turns segmentation off. Key frames' segments
 /// do not skip: rusty_vp9 reads a key frame block's skip flag even where its segment implies it.
 /// The specification, libvpx and FFmpeg do neither.
-fn random_segmentation(rng: &mut Rng, key_frame: bool) -> Segmentation {
-    if rng.below(2) == 0 {
-        return Segmentation::default();
-    }
+pub fn random_gpu_segmentation(rng: &mut Rng, key_frame: bool) -> Segmentation {
     let prob = |rng: &mut Rng| rng.pick(&[1u8, 40, 128, 220, 255]);
-    let map = (rng.below(4) != 0).then(|| SegmentMapUpdate {
+    let map = Some(SegmentMapUpdate {
         tree_probs: core::array::from_fn(|_| prob(rng)),
         temporal: (!key_frame && rng.below(2) == 0).then(|| core::array::from_fn(|_| prob(rng))),
     });
@@ -542,12 +552,14 @@ fn random_segmentation(rng: &mut Rng, key_frame: bool) -> Segmentation {
 /// Gives every block of `grid` its segment id, and the decisions its segment implies. Without a
 /// map update an id is what the decoder predicts from `prev`, the map before the frame (0 on key
 /// frames); with one, half the time the predicted id and otherwise any. A segment's reference
-/// makes a block intra or inter (ZEROMV); a skip segment skips it, with ZEROMV if inter.
-fn assign_segments(
+/// makes a block intra, with modes from `intra_modes`, or inter (ZEROMV); a skip segment skips
+/// it, with ZEROMV if inter.
+pub fn assign_segments(
     grid: &mut [BlockInfo],
     layout: &Layout,
     header: &FrameHeader,
     prev: &[u8],
+    intra_modes: &[IntraMode],
     rng: &mut Rng,
 ) {
     let seg = &header.segmentation;
@@ -581,8 +593,8 @@ fn assign_segments(
         match (features.ref_frame, block.prediction) {
             (Some(0), Prediction::Inter { .. }) => {
                 block.prediction = Prediction::Intra {
-                    y: rng.pick(&INTRA_MODES),
-                    uv: rng.pick(&INTRA_MODES),
+                    y: rng.pick(intra_modes),
+                    uv: rng.pick(intra_modes),
                 };
             }
             (Some(1), Prediction::Intra { .. }) => block.prediction = zero,
@@ -661,7 +673,14 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
     header.segmentation = random_segmentation(&mut rng, true);
     // A key frame resets what the decoder keeps.
     let mut state = DecoderState::reset(grid.len());
-    assign_segments(&mut grid, &layout, &header, &state.segment_ids, &mut rng);
+    assign_segments(
+        &mut grid,
+        &layout,
+        &header,
+        &state.segment_ids,
+        &INTRA_MODES,
+        &mut rng,
+    );
     let mut coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
     filter_frame(&mut coded.recon, &grid, &layout, &header, &mut state.deltas);
     let frame = write(&Frame {
@@ -728,7 +747,14 @@ pub fn copy_frame(
             };
         }
     }
-    assign_segments(&mut grid, &layout, &header, &state.segment_ids, rng);
+    assign_segments(
+        &mut grid,
+        &layout,
+        &header,
+        &state.segment_ids,
+        &INTRA_MODES,
+        rng,
+    );
     // ZEROMV from LAST: past its visible edges, a reference repeats them (8.5.2.4), and the loop
     // filter reads samples there.
     let mut picture = last.clone();
@@ -793,7 +819,14 @@ pub fn append_inter_frames(
             let mut header = inter_header(width, height, tiles, base_q_idx, params);
             header.loop_filter = random_loop_filter(rng, base_q_idx);
             header.segmentation = random_segmentation(rng, false);
-            assign_segments(&mut grid, &layout, &header, &state.segment_ids, rng);
+            assign_segments(
+                &mut grid,
+                &layout,
+                &header,
+                &state.segment_ids,
+                &INTRA_MODES,
+                rng,
+            );
             let mut coded = encode_inter_frame(
                 &source,
                 &mut grid,

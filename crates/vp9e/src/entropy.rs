@@ -4,7 +4,7 @@
 //! after them.
 
 use vp9e_core::compressed::TxMode;
-use vp9e_core::header::{FrameHeader, FrameType};
+use vp9e_core::header::{FrameHeader, FrameType, SegmentFeatures, Segmentation};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::tables::{mode, scan, token};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
@@ -12,6 +12,9 @@ use vp9e_kernels::{gather_tiles, param_bytes, tile_entropy};
 
 use crate::frame::FrameOutput;
 use crate::inter::{mvref_tables, upload};
+
+/// The tile kernel's parameters: the frame, then its segmentation.
+const PARAMS: usize = size_of::<tile_entropy::Frame>() + size_of::<tile_entropy::Segments>();
 
 /// Workgroups of the gather, 64 threads each. The host cannot size the dispatch to the coded
 /// length, so this many threads share the words of any length.
@@ -108,9 +111,32 @@ fn probs(context: &FrameContext) -> tile_entropy::Probs {
     }
 }
 
+/// The frame's segmentation, as the tile kernel reads it.
+fn segments(seg: &Segmentation) -> tile_entropy::Segments {
+    let features = seg
+        .data
+        .filter(|_| seg.enabled)
+        .map_or([SegmentFeatures::default(); 8], |d| d.features);
+    let temporal = seg.map.and_then(|m| m.temporal);
+    tile_entropy::Segments {
+        enabled: u32::from(seg.enabled),
+        update_map: u32::from(seg.map.is_some()),
+        temporal: u32::from(temporal.is_some()),
+        pad: 0,
+        tree_probs: seg.map.map_or([255; 7], |m| m.tree_probs).map(u32::from),
+        pred_probs: temporal.unwrap_or([255; 3]).map(u32::from),
+        skip: features.map(|f| u32::from(f.skip)),
+        ref_frame: features.map(|f| f.ref_frame.map_or(4, u32::from)),
+    }
+}
+
 /// A frame for the entropy coder: the header the host writes and the transform mode, which the
 /// tiles must agree with, the frame's coded blocks, and the previous frame's blocks where motion
 /// vector prediction reads them (see [`crate::inter::InterFrameParams::prev`]).
+///
+/// An inter frame with segmentation predicts its blocks' segment ids from `prev`'s cells, which
+/// must hold the decoder's segment map: they do when every frame with segmentation updates the
+/// map and, once one has, every later frame up to the next key frame has segmentation.
 #[derive(Debug)]
 pub struct EntropyFrame<'a, B> {
     pub header: &'a FrameHeader,
@@ -143,8 +169,8 @@ impl<B: GpuBuffer> EntropyOutput<B> {
             slots: gpu.alloc(tiles * capacity, Memory::Device)?,
             sizes: gpu.alloc(tiles * 4, Memory::Device)?,
             gathered: gpu.alloc(4 + tiles * (capacity + 4), Memory::Host)?,
-            frame: gpu.alloc(size_of::<tile_entropy::Frame>(), Memory::Device)?,
-            staging: gpu.alloc(size_of::<tile_entropy::Frame>(), Memory::Host)?,
+            frame: gpu.alloc(PARAMS, Memory::Device)?,
+            staging: gpu.alloc(PARAMS, Memory::Host)?,
             tiles,
             capacity,
         })
@@ -233,6 +259,11 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             FrameType::Key => None,
             FrameType::Inter(p) => Some(p.allow_high_precision_mv),
         };
+        let seg = &frame.header.segmentation;
+        if allow_hp.is_some() && seg.enabled && frame.prev.is_none() {
+            return Err(Error::OutOfBounds);
+        }
+        let frame_bytes = size_of::<tile_entropy::Frame>();
         let params = tile_entropy::Frame {
             grid: blocks.grid.address(),
             mvs: blocks.mvs.address(),
@@ -247,6 +278,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             tables: self.tables.address(),
             probs: self.probs.address(),
             mvref: self.mvref.address(),
+            segments: out.frame.address()
+                + u64::try_from(frame_bytes).map_err(|_| Error::OutOfBounds)?,
             output: out.slots.address(),
             sizes: out.sizes.address(),
             stride_y: word(blocks.recon.strides()[0])?,
@@ -260,9 +293,10 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             allow_hp: u32::from(allow_hp == Some(true)),
             use_prev: u32::from(frame.prev.is_some()),
         };
-        let bytes = param_bytes(&params);
-        out.staging.write(0, bytes)?;
-        gpu.copy(batch, &out.staging, 0, &out.frame, 0, bytes.len())?;
+        out.staging.write(0, param_bytes(&params))?;
+        out.staging
+            .write(frame_bytes, param_bytes(&segments(seg)))?;
+        gpu.copy(batch, &out.staging, 0, &out.frame, 0, PARAMS)?;
         let tile = tile_entropy::Params {
             frame: out.frame.address(),
         };

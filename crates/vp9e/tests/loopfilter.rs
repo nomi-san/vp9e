@@ -1,12 +1,13 @@
 //! The GPU's loop filter against vp9e-ref's: on random pictures and random grids of blocks of
-//! every shape, intra and inter, skipped or not, in every transform mode, with random levels,
-//! sharpness and adjustments, both must filter every sample alike, on every runtime.
+//! every shape, intra and inter, skipped or not, in random segments with levels of their own, in
+//! every transform mode, with random levels, sharpness and adjustments, both must filter every
+//! sample alike, on every runtime.
 
 #![cfg(windows)]
 
 use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
-use vp9e_core::header::LoopFilter;
+use vp9e_core::header::{LoopFilter, SegmentData, SegmentFeatures};
 use vp9e_core::modes::BlockInfo;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -101,11 +102,12 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
             let layout = Layout::new(width, height, 0, tx_mode);
             let picture = synthetic_picture(width, height, &mut rng);
             let mut grid = random_inter_grid(&layout, &mut rng);
-            // A third of the blocks skipped, every cell of a block alike.
+            // A third of the blocks skipped, in random segments, every cell of a block alike.
             for at in blocks_in_order(&grid, &layout) {
                 let first = at.mi_row * layout.mi_cols + at.mi_col;
                 let mut block = grid[first];
                 block.skip = rng.below(3) == 0;
+                block.segment_id = u8::try_from(rng.below(8)).unwrap();
                 let (w, h) = block.size.mi_dimensions();
                 for r in at.mi_row..(at.mi_row + h as usize).min(layout.mi_rows) {
                     for c in at.mi_col..(at.mi_col + w as usize).min(layout.mi_cols) {
@@ -113,7 +115,7 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
                     }
                 }
             }
-            // Every sharpness, each with a random level and adjustments.
+            // Every sharpness, each with a random level, adjustments and segment levels.
             for sharpness in 0..8 {
                 let lf = LoopFilter {
                     sharpness,
@@ -121,7 +123,19 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
                 };
                 let mut deltas = Deltas::DEFAULT;
                 deltas.update(&lf);
-                let levels = levels(&lf, &deltas, None);
+                let absolute = rng.below(2) == 0;
+                let segments = SegmentData {
+                    absolute,
+                    features: std::array::from_fn(|_| SegmentFeatures {
+                        alt_lf: match rng.below(3) {
+                            0 => None,
+                            _ if absolute => Some(rng.pick(&[0, 9, 40, 63])),
+                            _ => Some(rng.pick(&[-63, -9, -1, 0, 2, 20])),
+                        },
+                        ..SegmentFeatures::default()
+                    }),
+                };
+                let levels = levels(&lf, &deltas, Some(&segments));
                 let mut expected = picture.clone();
                 loop_filter(&mut expected, &grid, &layout, &levels, lf.sharpness);
                 let params = FilterParams {

@@ -434,6 +434,8 @@ void decide_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     ModeCosts* c = f.costs;
     uint at = mi_row * f.mi_cols + mi_col;
     uint size_code = f.grid[at] & 0xf;
+    // The block's size and segment id stay.
+    uint kept = f.grid[at] & 0x7000f;
     Neighbours n = neighbours(f, mi_row, mi_col, tile_start);
     uint2 reference = reference_costs(c, n);
 
@@ -481,7 +483,7 @@ void decide_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
             best_cost = cost;
         }
     }
-    uint cell = size_code | (modes[best] << 8);
+    uint cell = kept | (modes[best] << 8);
     int2 mv = vectors[best];
 
     // Intra: the luma mode, then, if intra wins, the chroma mode.
@@ -516,7 +518,7 @@ void decide_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
                 uv_cost = cost;
             }
         }
-        cell = size_code | (y_mode << 8) | (uv_mode << 12);
+        cell = kept | (y_mode << 8) | (uv_mode << 12);
         mv = int2(0, 0);
     }
 
@@ -674,8 +676,9 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
         }
     }
 
-    // The block, into every cell it covers inside the frame.
-    uint coded = (cell & 0xf) | (nonzero ? 0 : 0x10) | (y_mode << 8) | ((inter ? 0 : uv_mode) << 12);
+    // The block, into every cell it covers inside the frame, with its segment id.
+    uint coded = (cell & 0x7000f) | (nonzero ? 0 : 0x10) | (y_mode << 8)
+                 | ((inter ? 0 : uv_mode) << 12);
     for (uint k = t; k < mi_size * mi_size; k += 32)
     {
         uint r = mi_row + k / mi_size;

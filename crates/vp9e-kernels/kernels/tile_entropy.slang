@@ -62,6 +62,26 @@ struct EntropyProbs
     uint mv_hp[2];
 };
 
+// The frame's segmentation: whether it is on, its map update, and what each segment fixes. A
+// cell's segment id is in its bits 16-18. The previous frame's cells must hold the decoder's
+// segment map, from which an inter frame's ids are predicted: they do when every frame with
+// segmentation updates the map and, once one has, every later frame up to the next key frame has
+// segmentation.
+struct Segments
+{
+    uint enabled;
+    uint update_map;
+    // The map update predicts ids from the previous map.
+    uint temporal;
+    uint pad;
+    uint tree_probs[7];
+    uint pred_probs[3];
+    // Per segment: whether its blocks skip, and their reference, 0 intra or 1 LAST, or 4 where
+    // the segment does not fix it.
+    uint skip[8];
+    uint ref_frame[8];
+};
+
 struct EntropyFrame
 {
     uint* grid;
@@ -79,6 +99,7 @@ struct EntropyFrame
     EntropyTables* tables;
     EntropyProbs* probs;
     MvRefTables* mvref;
+    Segments* segments;
     // `capacity` bytes per tile, tile after tile in raster order.
     uint* output;
     // Each tile's size in bytes, or 0xffffffff where its slot overflowed.
@@ -247,6 +268,78 @@ uint block_size(uint c) { return c & 0xf; }
 bool block_skip(uint c) { return ((c >> 4) & 1) != 0; }
 uint y_mode(uint c) { return (c >> 8) & 0xf; }
 uint uv_mode(uint c) { return (c >> 12) & 0xf; }
+uint segment_of(uint c) { return (c >> 16) & 7; }
+
+// Width and height in 8x8 units by block size, BLOCK_4X4 0 to BLOCK_64X64 12.
+static const uint W8[13] = { 1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8 };
+static const uint H8[13] = { 1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8 };
+static const uint NO_REFERENCE = 4;
+
+// The segment id the previous map predicts for the block of `size` at (mi_row, mi_col): the
+// smallest over the cells it covers inside the frame (vp9e-core's predicted_segment).
+uint predicted_segment(EntropyFrame* f, uint mi_row, uint mi_col, uint size)
+{
+    uint seg = 7;
+    for (uint r = mi_row; r < min(mi_row + H8[size], f.mi_rows); r++)
+    {
+        for (uint c = mi_col; c < min(mi_col + W8[size], f.mi_cols); c++)
+            seg = min(seg, segment_of(f.prev_grid[r * f.mi_cols + c]));
+    }
+    return seg;
+}
+
+// Whether the block covering (mi_row, mi_col), coded before, took its predicted id. Blocks are
+// aligned to their own size.
+bool segment_predicted(EntropyFrame* f, uint mi_row, uint mi_col)
+{
+    uint c = cell(f, mi_row, mi_col);
+    uint size = block_size(c);
+    uint row = mi_row - mi_row % H8[size];
+    uint col = mi_col - mi_col % W8[size];
+    return segment_of(c) == predicted_segment(f, row, col, size);
+}
+
+// A segment id by the segment tree: three bits, high first.
+void write_segment_tree(inout BoolWriter w, Segments* s, uint id)
+{
+    w.write((id >> 2) != 0, s.tree_probs[0]);
+    w.write(((id >> 1) & 1) != 0, s.tree_probs[1 + (id >> 2)]);
+    w.write((id & 1) != 0, s.tree_probs[3 + (id >> 1)]);
+}
+
+// The block's segment id (vp9e-core's write_segment_id): on key frames by the tree under a map
+// update; on inter frames by the tree, or against the prediction with a temporal update, and not
+// at all without an update.
+void write_segment_id(inout BoolWriter w, EntropyFrame* f, uint mi_row, uint mi_col,
+                      uint tile_start, uint me)
+{
+    Segments* s = f.segments;
+    if (s.enabled == 0 || s.update_map == 0)
+        return;
+    uint id = segment_of(me);
+    if (f.inter != 0 && s.temporal != 0)
+    {
+        uint predicted = predicted_segment(f, mi_row, mi_col, block_size(me));
+        bool above = mi_row > 0 && segment_predicted(f, mi_row - 1, mi_col);
+        bool left = mi_col > tile_start && segment_predicted(f, mi_row, mi_col - 1);
+        w.write(id == predicted, s.pred_probs[(above ? 1 : 0) + (left ? 1 : 0)]);
+        if (id == predicted)
+            return;
+    }
+    write_segment_tree(w, s, id);
+}
+
+// Whether the block's segment makes it skip.
+bool segment_skips(EntropyFrame* f, uint me)
+{
+    return f.segments.enabled != 0 && f.segments.skip[segment_of(me)] != 0;
+}
+
+// The reference the block's segment fixes, or NO_REFERENCE.
+uint segment_reference(EntropyFrame* f, uint me)
+{
+    return f.segments.enabled != 0 ? f.segments.ref_frame[segment_of(me)] : NO_REFERENCE;
+}
 
 // The partition of the square at `level` that yields a block of `size` (partition_to).
 uint partition_of(uint level, uint size)
@@ -476,8 +569,10 @@ void write_intra_frame_block(inout BoolWriter w, EntropyFrame* f, uint mi_row, u
     uint above = has_above ? cell(f, mi_row - 1, mi_col) : 0;
     uint left = has_left ? cell(f, mi_row, mi_col - 1) : 0;
 
+    write_segment_id(w, f, mi_row, mi_col, tile_start, me);
     uint ctx = (has_above && block_skip(above) ? 1 : 0) + (has_left && block_skip(left) ? 1 : 0);
-    w.write(block_skip(me), f.probs.skip[ctx]);
+    if (!segment_skips(f, me))
+        w.write(block_skip(me), f.probs.skip[ctx]);
 
     uint above_mode = has_above ? y_mode(above) : 0;
     uint left_mode = has_left ? y_mode(left) : 0;
@@ -556,8 +651,10 @@ void write_inter_frame_block(inout BoolWriter w, EntropyFrame* f, uint mi_row, u
     uint above = has_above ? cell(f, mi_row - 1, mi_col) : 0;
     uint left = has_left ? cell(f, mi_row, mi_col - 1) : 0;
 
+    write_segment_id(w, f, mi_row, mi_col, tile_start, me);
     uint ctx = (has_above && block_skip(above) ? 1 : 0) + (has_left && block_skip(left) ? 1 : 0);
-    w.write(block_skip(me), p.skip[ctx]);
+    if (!segment_skips(f, me))
+        w.write(block_skip(me), p.skip[ctx]);
 
     // is_inter's context: how many of the neighbors there are intra.
     bool above_intra = !is_inter(above);
@@ -568,7 +665,10 @@ void write_inter_frame_block(inout BoolWriter w, EntropyFrame* f, uint mi_row, u
     else if (has_above || has_left)
         inter_ctx = (has_above ? above_intra : left_intra) ? 2 : 0;
     bool inter = is_inter(me);
-    w.write(inter, p.is_inter[inter_ctx]);
+    // A segment that fixes the reference implies it.
+    bool implied_reference = segment_reference(f, me) != NO_REFERENCE;
+    if (!implied_reference)
+        w.write(inter, p.is_inter[inter_ctx]);
 
     uint size = block_size(me);
     if (!inter)
@@ -605,7 +705,8 @@ void write_inter_frame_block(inout BoolWriter w, EntropyFrame* f, uint mi_row, u
             bool intra = has_above ? above_intra : left_intra;
             ref_ctx = intra ? 2 : 4 * (has_above ? above_last : left_last);
         }
-        w.write(false, p.single_ref[ref_ctx][0]);
+        if (!implied_reference)
+            w.write(false, p.single_ref[ref_ctx][0]);
 
         MvRefSource s;
         s.grid = f.grid;
@@ -623,12 +724,16 @@ void write_inter_frame_block(inout BoolWriter w, EntropyFrame* f, uint mi_row, u
         uint m0 = p.inter_mode[refs.mode_context][0];
         uint m1 = p.inter_mode[refs.mode_context][1];
         uint m2 = p.inter_mode[refs.mode_context][2];
-        w.write(mode != ZEROMV, m0);
-        if (mode != ZEROMV)
+        // A skip segment implies ZEROMV.
+        if (!segment_skips(f, me))
         {
-            w.write(mode != NEARESTMV, m1);
-            if (mode != NEARESTMV)
-                w.write(mode == NEWMV, m2);
+            w.write(mode != ZEROMV, m0);
+            if (mode != ZEROMV)
+            {
+                w.write(mode != NEARESTMV, m1);
+                if (mode != NEARESTMV)
+                    w.write(mode == NEWMV, m2);
+            }
         }
         if (mode == NEWMV)
         {

@@ -1,7 +1,8 @@
 //! The GPU entropy coder against the CPU frame writer, on frames the CPU reference encoder coded
 //! from random decisions: rectangular blocks and directional modes, which the GPU's coders do not
 //! choose, under every transform mode and tile layout; key frames, and inter frames with every
-//! inter mode, with the previous frame's motion vectors.
+//! inter mode, with the previous frame's motion vectors; segment ids, coded by the tree, against
+//! the previous frame's map or not at all, and what segments imply.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -20,8 +21,8 @@ use vp9e_ref::encoder::{
     CodedFrame, Layout, blocks_in_order, encode_inter_frame, encode_key_frame, tx_blocks,
 };
 use vp9e_ref::streams::{
-    Rng, TX_MODES, inter_header, key_header, random_inter_grid, random_inter_params,
-    random_intra_grid, random_tiles, synthetic_picture,
+    INTRA_MODES, Rng, TX_MODES, assign_segments, inter_header, key_header, random_gpu_segmentation,
+    random_inter_grid, random_inter_params, random_intra_grid, random_tiles, synthetic_picture,
 };
 
 /// A frame the CPU reference encoder coded, and the bytes the CPU writer made of it.
@@ -44,6 +45,7 @@ fn write(
     grid: &[BlockInfo],
     coded: &CodedFrame,
     prev: Option<&[BlockInfo]>,
+    prev_segment_ids: Option<&[u8]>,
 ) -> Vec<u8> {
     let levels = [0, 1, 2].map(|p| Levels {
         levels: &coded.levels[p],
@@ -58,7 +60,7 @@ fn write(
         blocks: grid,
         levels: Some(levels),
         prev_blocks: prev,
-        prev_segment_ids: None,
+        prev_segment_ids,
     }
     .write(&mut bytes)
     .unwrap();
@@ -66,13 +68,29 @@ fn write(
     bytes
 }
 
+/// How the coded frame sends its blocks' segment ids. With segmentation, every frame of the
+/// sequence has it, and those before the coded frame update the map, as the GPU's frames do: each
+/// frame's grid then holds the decoder's map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ids {
+    /// No segmentation in the sequence.
+    Off,
+    /// By the segment tree.
+    Tree,
+    /// Against the ids the previous map predicts: inter frames only.
+    Temporal,
+    /// Not at all, without a map update: the blocks take the ids the previous map predicts.
+    Predicted,
+}
+
 /// A key frame of random partitions and intra modes, then, with `inter`, two inter frames of
-/// random decisions after it; the last frame coded.
+/// random decisions after it; the last frame coded, its segment ids sent as `ids` says.
 fn random_frame(
     width: usize,
     height: usize,
     base_q_idx: u8,
     inter: bool,
+    ids: Ids,
     rng: &mut Rng,
 ) -> RandomFrame {
     let tx_mode = rng.pick(&TX_MODES);
@@ -81,13 +99,41 @@ fn random_frame(
     let source = synthetic_picture(width, height, rng);
     let mut grid = random_intra_grid(&layout, rng, false);
     let mut header = key_header(width, height, tiles, base_q_idx);
+    // The decoder's segment map, which the key frame clears.
+    let mut map = vec![0u8; grid.len()];
+    let segment = |header: &mut FrameHeader,
+                   grid: &mut [BlockInfo],
+                   map: &[u8],
+                   key: bool,
+                   last: bool,
+                   rng: &mut Rng| {
+        if ids == Ids::Off {
+            return;
+        }
+        header.segmentation = random_gpu_segmentation(rng, key);
+        if last {
+            if ids == Ids::Predicted {
+                header.segmentation.map = None;
+            } else if let Some(update) = &mut header.segmentation.map {
+                update.temporal = (ids == Ids::Temporal)
+                    .then(|| std::array::from_fn(|_| 1 + rng.below(255) as u8));
+            }
+        }
+        assign_segments(grid, &layout, header, map, &INTRA_MODES, rng);
+    };
+    segment(&mut header, &mut grid, &map, true, !inter, rng);
     let mut coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
+    if header.segmentation.enabled && header.segmentation.map.is_some() {
+        map = grid.iter().map(|b| b.segment_id).collect();
+    }
     let mut prev = None;
-    for _ in 0..if inter { 2 } else { 0 } {
+    let mut prev_map = None;
+    for i in 0..if inter { 2 } else { 0 } {
         let source = synthetic_picture(width, height, rng);
         let mut next = random_inter_grid(&layout, rng);
         let params = random_inter_params(rng);
         header = inter_header(width, height, tiles, base_q_idx, params);
+        segment(&mut header, &mut next, &map, false, i == 1, rng);
         coded = encode_inter_frame(
             &source,
             &mut next,
@@ -97,9 +143,20 @@ fn random_frame(
             &coded.recon,
             Some(&grid),
         );
+        prev_map = Some(map.clone());
+        if header.segmentation.enabled && header.segmentation.map.is_some() {
+            map = next.iter().map(|b| b.segment_id).collect();
+        }
         prev = Some(std::mem::replace(&mut grid, next));
     }
-    let bytes = write(header, tx_mode, &grid, &coded, prev.as_deref());
+    let bytes = write(
+        header,
+        tx_mode,
+        &grid,
+        &coded,
+        prev.as_deref(),
+        prev_map.as_deref(),
+    );
     RandomFrame {
         width,
         height,
@@ -211,6 +268,22 @@ const SIZES: [(usize, usize); 9] = [
     (136, 264),
 ];
 
+/// The frames coded at each size: key frames and inter frames without segmentation, with ids
+/// coded by the tree and with none sent; and three inter frames with ids coded against the
+/// previous map, the coding with the most cases: the prediction and its flag's contexts meet the
+/// frame's and the tiles' edges.
+const CASES: [(bool, Ids); 9] = [
+    (false, Ids::Off),
+    (false, Ids::Tree),
+    (false, Ids::Predicted),
+    (true, Ids::Off),
+    (true, Ids::Tree),
+    (true, Ids::Predicted),
+    (true, Ids::Temporal),
+    (true, Ids::Temporal),
+    (true, Ids::Temporal),
+];
+
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_tiles_match_the_cpu_writer_on_random_frames() {
@@ -230,10 +303,10 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
     let coder = EntropyCoder::new(gpu).unwrap();
     let mut rng = Rng::new(0x0065_6e74_726f_7079);
     for (width, height) in SIZES {
-        for i in 0..8 {
+        for (inter, ids) in CASES {
             // Lossless frames take the Walsh-Hadamard transform, which the GPU does not.
             let q = 1 + rng.below(255) as u8;
-            let frame = random_frame(width, height, q, i % 2 == 1, &mut rng);
+            let frame = random_frame(width, height, q, inter, ids, &mut rng);
             // Any tile fits in the frame's size at 16 bytes a pixel.
             let capacity = 4096 + 16 * width * height;
             let bytes = code_on_gpu(gpu, &coder, &frame, capacity);
@@ -245,8 +318,8 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
             });
             assert!(
                 bytes.as_ref() == Some(&frame.bytes),
-                "{width}x{height} {} {:?} {:?} q {q} on {}: the frame's bytes differ: {:?} bytes \
-                 against {}, first at {first:?}",
+                "{width}x{height} {} {:?} {:?} ids {ids:?} q {q} on {}: the frame's bytes differ: \
+                 {:?} bytes against {}, first at {first:?}",
                 if frame.prev.is_some() { "inter" } else { "key" },
                 frame.tx_mode,
                 frame.header.tiles,
@@ -276,7 +349,7 @@ fn vulkan_tiles_that_overflow_their_slots_are_reported() {
 fn tiles_that_overflow_their_slots_are_reported<G: Gpu>(gpu: &G) {
     let coder = EntropyCoder::new(gpu).unwrap();
     let mut rng = Rng::new(0x6f76_6572);
-    let mut frame = random_frame(64, 64, 40, false, &mut rng);
+    let mut frame = random_frame(64, 64, 40, false, Ids::Off, &mut rng);
     assert!(code_on_gpu(gpu, &coder, &frame, 1 << 16).as_ref() == Some(&frame.bytes));
     for log2_rows in [0, 1] {
         // Of two tile rows, the first holds no superblock row: that empty tile fits in 8 bytes,

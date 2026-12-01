@@ -102,8 +102,9 @@ const INTER_MODES: [InterMode; 4] = [
 /// A block's decisions from its mode-info cell and its motion vector word, as the kernels read
 /// and write them. The cell holds the block size in bits 0-3, skip in bit 4, the luma mode in bits
 /// 8-11, numbered as the specification's `y_mode` (the intra modes, then NEARESTMV 10, NEARMV 11,
-/// ZEROMV 12 and NEWMV 13), and an intra block's chroma mode in bits 12-15. The word holds the
-/// vector's row in its low 16 bits and its column in the high 16. Inter blocks predict from LAST.
+/// ZEROMV 12 and NEWMV 13), an intra block's chroma mode in bits 12-15, and the segment id in bits
+/// 16-18. The word holds the vector's row in its low 16 bits and its column in the high 16. Inter
+/// blocks predict from LAST.
 pub fn block_info(cell: u32, mv: u32) -> Option<BlockInfo> {
     let field = |shift: u32| usize::try_from((cell >> shift) & 0xf).ok();
     let y_mode = field(8)?;
@@ -127,7 +128,7 @@ pub fn block_info(cell: u32, mv: u32) -> Option<BlockInfo> {
     Some(BlockInfo {
         size: *SIZES.get(field(0)?)?,
         skip: cell & 0x10 != 0,
-        segment_id: 0,
+        segment_id: u8::try_from((cell >> 16) & 7).ok()?,
         prediction,
     })
 }
@@ -142,7 +143,11 @@ pub fn cell_words(block: &BlockInfo) -> [u32; 2] {
     let mv = block.mv();
     let ([r0, r1], [c0, c1]) = (mv.row.to_le_bytes(), mv.col.to_le_bytes());
     [
-        block.size as u32 | u32::from(block.skip) << 4 | y << 8 | uv << 12,
+        block.size as u32
+            | u32::from(block.skip) << 4
+            | y << 8
+            | uv << 12
+            | u32::from(block.segment_id) << 16,
         u32::from_le_bytes([r0, r1, c0, c1]),
     ]
 }
