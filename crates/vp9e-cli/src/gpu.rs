@@ -17,9 +17,11 @@ use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
+use vp9e_core::cost;
 use vp9e_core::frame::{Frame, Levels, write_headers};
 use vp9e_core::header::{
-    FrameHeader, InterpFilter, Quantization, TileLayout, tile_cols_log2_range,
+    FrameHeader, InterpFilter, LoopFilter, LoopFilterDeltas, Quantization, TileLayout,
+    tile_cols_log2_range,
 };
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
@@ -121,6 +123,17 @@ fn filter_params(header: &FrameHeader, deltas: &mut Deltas, tx_mode: TxMode) -> 
         levels: levels(lf, deltas, None),
         sharpness: lf.sharpness,
         tx_mode,
+    }
+}
+
+/// A sequence frame's loop filter, as libvpx's realtime mode sets it: the level from the
+/// quantizer ([`cost::filter_level`]), sharpness 0, and the default adjustments by reference
+/// and mode, unchanged.
+fn loop_filter_of(base_q_idx: u8, key_frame: bool) -> LoopFilter {
+    LoopFilter {
+        level: cost::filter_level(base_q_idx, key_frame),
+        sharpness: 0,
+        deltas: Some(LoopFilterDeltas::default()),
     }
 }
 
@@ -329,7 +342,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             }
             let coded = match &prev {
                 None => {
-                    let header = key_header(width, height, tiles, base_q_idx);
+                    let mut header = key_header(width, height, tiles, base_q_idx);
+                    header.loop_filter = loop_filter_of(base_q_idx, true);
                     let filter = filter_params(&header, &mut deltas, tx_mode);
                     let params = IntraFrameParams {
                         policy: IntraPolicy {
@@ -357,7 +371,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                     coded
                 }
                 Some(prev) => {
-                    let header = inter_header(width, height, tiles, base_q_idx, inter);
+                    let mut header = inter_header(width, height, tiles, base_q_idx, inter);
+                    header.loop_filter = loop_filter_of(base_q_idx, false);
                     let filter = filter_params(&header, &mut deltas, tx_mode);
                     let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
                     let params = InterFrameParams {

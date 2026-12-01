@@ -55,6 +55,19 @@ pub fn sad_per_bit(base_q_idx: u8) -> u32 {
     (418 * q + 96_428) / 40_000
 }
 
+/// The loop filter level for a frame at `base_q_idx`, libvpx's realtime rule
+/// (`vp9_pick_filter_level`, `LPF_PICK_FROM_Q`): a linear fit of the level its search found to the
+/// AC step, 4 lower on key frames.
+pub fn filter_level(base_q_idx: u8, key_frame: bool) -> u8 {
+    let step = AC_QLOOKUP
+        .get(usize::from(base_q_idx))
+        .copied()
+        .unwrap_or(0);
+    let guess = (i32::from(step) * 20723 + 1_015_158 + (1 << 17)) >> 18;
+    let guess = if key_frame { guess - 4 } else { guess };
+    u8::try_from(guess.clamp(0, 63)).unwrap_or(0)
+}
+
 /// The cost of coding `bit` with `prob`, the probability of a 0 (libvpx's `vp9_cost_bit`).
 pub fn bit(prob: Prob, bit: bool) -> u32 {
     let p = if bit {
@@ -123,6 +136,15 @@ mod tests {
         assert_eq!(sad_per_bit(100), 3);
         assert_eq!(sad_per_bit(255), 21);
         assert_eq!(rdmult(0), 4 * 4 * 4150 / 1000);
+    }
+
+    #[test]
+    fn filter_levels_are_libvpxs() {
+        // libvpx's realtime stream at q 100 carried 9 on its key frame and 13 on P frames.
+        assert_eq!(filter_level(100, true), 9);
+        assert_eq!(filter_level(100, false), 13);
+        assert_eq!(filter_level(0, true), 0);
+        assert_eq!(filter_level(255, false), 63);
     }
 
     #[test]

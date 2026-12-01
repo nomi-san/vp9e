@@ -2,6 +2,41 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M4.4, step 3: the loop filter's level from the quantizer
+
+- `vp9e-cli encode` filters every frame at libvpx's realtime level for the quantizer,
+  `vp9e_core::cost::filter_level`, from `vp9_picklpf.c`. It is a linear fit of the level
+  libvpx's search finds to the AC step, 4 lower on key frames. At q 100 that is 13, and 9 on the
+  key frame, the levels libvpx's own stream carries.
+  - Like libvpx, it keeps the decoder's default adjustments, which raise intra blocks by 1 at
+    levels below 32.
+- Checked:
+  - Each of the capture's 240 frames, filtered, is the CPU reference's.
+  - Every runtime codes the same bytes.
+  - FFmpeg's decoder, libvpx and the hardware decoders of all three GPUs return every frame as
+    the encoder reconstructed it.
+- Compared at q 100 with libvpx's realtime mode and with the unfiltered encoder of M4.2:
+
+  | Sequence | vp9e P frame | PSNR Y, unfiltered | PSNR Y, filtered | libvpx |
+  |---|---|---|---|---|
+  | Capture, 240 frames | 28.9 KB | 38.9 dB | 39.4 dB | 21.4 KB, 40.8 dB |
+  | Scroll, 4 rows a frame | 6.8 KB | 40.4 dB | 40.8 dB | 4.9 KB, 42.4 dB |
+  | Pan, 6 samples a frame | 7.8 KB | 40.6 dB | 41.5 dB | 14.4 KB, 42.9 dB |
+  | Pan by fractions | 95 KB | 39.0 dB | 39.2 dB | 61 KB, 40.4 dB |
+
+  The filter gains 0.2 to 1 dB for about the same bits.
+- The filter at 1080p, level 13, median (p99):
+
+  | GPU and runtime | Loop filter |
+  |---|---|
+  | RTX 5060, CUDA | 5.1 (5.4) ms |
+  | RTX 5060, Vulkan | 12.8 (13.3) ms |
+  | Arc A380, Vulkan | 15.9 (16.0) ms |
+  | Radeon iGPU, Vulkan | 24.4 (24.8) ms |
+
+  Each of its 62 dispatches, one per diagonal, does little work. The gap between CUDA and Vulkan on
+  the same GPU is likely the cost of each dispatch, not yet measured.
+
 ## 2026-12-01 - M4.4, step 2: the loop filter on the GPU
 
 - A new kernel, `loop_filter`, filters a coded frame's reconstruction in place, as `vp9e-ref`'s
