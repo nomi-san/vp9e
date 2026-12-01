@@ -605,6 +605,7 @@ mod tests {
                     blocks: &grid,
                     levels: None,
                     prev_blocks: None,
+                    prev_segment_ids: None,
                 }
                 .write(&mut out)
                 .unwrap();

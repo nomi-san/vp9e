@@ -58,6 +58,7 @@ fn write(
         blocks: grid,
         levels: Some(levels),
         prev_blocks: prev,
+        prev_segment_ids: None,
     }
     .write(&mut bytes)
     .unwrap();

@@ -235,6 +235,7 @@ fn key_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     blocks: &gpu_coded.grid,
                     levels: Some(levels),
                     prev_blocks: None,
+                    prev_segment_ids: None,
                 }
                 .write(&mut out)
                 .unwrap();

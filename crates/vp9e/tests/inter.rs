@@ -198,6 +198,7 @@ fn cpu_bytes(
         blocks: &coded.grid,
         levels: Some(levels),
         prev_blocks: prev,
+        prev_segment_ids: None,
     }
     .write(&mut out)
     .unwrap();

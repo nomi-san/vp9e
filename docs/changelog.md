@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M4.5, step 1: segment ids in the bitstream
+
+- `vp9e-core` codes each block's segment id, in key frames and inter frames, under a map update
+  or without one.
+  - Key frames code ids with the segment tree.
+  - Inter frames predict each id from the decoder's previous map: the smallest id over the
+    cells the block covers inside the frame.
+  - With temporal prediction a block codes whether it takes that id, and the tree only when not.
+  - `Frame` takes the decoder's previous map, which a frame replaces only when it has
+    segmentation on and updates the map, and which key frames clear.
+- Test streams give key frames and P frames random segmentation:
+  - maps coded outright or against the previous map;
+  - features for each segment: a loop filter level, skip, and a reference;
+  - `streams::DecoderState` keeps what a decoder keeps between frames, the loop filter's
+    adjustments and the segment map.
+  - The last P frame codes no map, so its blocks take the predicted ids.
+- Two decoders constrain the streams, and the encoder too:
+  - AMD's D3D11VA decoder keeps applying segment 0's loop filter level once a later frame turns
+    segmentation off, so segment 0 carries no features.
+  - rusty_vp9 reads a key frame block's skip flag even when its segment implies it, so key frames
+    have no skip segments.
+  - The specification, libvpx, FFmpeg, NVIDIA's decoders and Intel's do neither.
+- Checked:
+  - With four seeds, the CPU oracle's 220 streams decode to the reference's pictures in
+    rusty_vp9, FFmpeg's decoder and libvpx.
+  - The hardware decoders of all three GPUs return every picture they decode as the encoder
+    reconstructed it.
+  - 12 deliberate errors in the id coding and in the decoder's state each make the tests fail.
+
 ## 2026-12-01 - M4.4, step 3: the loop filter's level from the quantizer
 
 - `vp9e-cli encode` filters every frame at libvpx's realtime level for the quantizer,

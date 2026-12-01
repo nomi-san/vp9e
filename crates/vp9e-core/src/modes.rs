@@ -194,6 +194,9 @@ pub(crate) const MV_CLASS_TREE: [i8; 20] = [
 /// The two fractional bits of a motion vector component.
 pub(crate) const MV_FR_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
 
+/// A block's segment id, 0 to 7.
+pub(crate) const SEGMENT_TREE: [i8; 14] = [2, 4, 6, 8, 10, 12, 0, -1, -2, -3, -4, -5, -6, -7];
+
 /// Codes `leaf` with `tree` and the probabilities of its nodes (`probs[node / 2]`).
 pub(crate) fn write_tree(w: &mut BoolWriter<'_>, tree: &[i8], probs: &[Prob], leaf: u8) {
     walk_tree(tree, probs, leaf, |bit, prob| w.write(bit, prob));
@@ -272,6 +275,7 @@ mod tests {
             (&PARTITION_TREE[..], 4),
             (&INTER_MODE_TREE[..], 4),
             (&MV_CLASS_TREE[..], 11),
+            (&SEGMENT_TREE[..], 8),
         ] {
             let mut buf = [0u8; 128];
             let mut w = BoolWriter::new(&mut buf);

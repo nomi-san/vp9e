@@ -31,7 +31,7 @@ use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, encode_inter_frame, encode_key_frame};
 use vp9e_ref::loopfilter::{Deltas, levels, loop_filter};
 use vp9e_ref::streams::{
-    Rng, StreamConfig, TestStream, copy_frame, inter_header, key_header, last_only,
+    DecoderState, Rng, StreamConfig, TestStream, copy_frame, inter_header, key_header, last_only,
     random_gpu_inter_grid, random_inter_params, random_loop_filter, synthetic_picture,
 };
 
@@ -162,6 +162,7 @@ fn cpu_bytes(
         blocks: &coded.grid,
         levels: Some(levels),
         prev_blocks: prev,
+        prev_segment_ids: None,
     }
     .write(&mut bytes)
     .map_err(|e| format!("{e:?}"))?;
@@ -198,9 +199,10 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         let source = synthetic_picture(width, height, &mut rng);
         let mut header = key_header(width, height, config.tiles, config.base_q_idx);
         header.loop_filter = random_loop_filter(&mut rng, config.base_q_idx);
-        // A key frame resets the loop filter's adjustments.
-        let mut deltas = Deltas::DEFAULT;
-        let filter = filter_params(&header, &mut deltas, tx_mode);
+        // A key frame resets what the decoder keeps. The GPU's frames leave segmentation off,
+        // so the segment map stays the key frame's.
+        let mut state = DecoderState::reset(layout.mi_rows * layout.mi_cols);
+        let filter = filter_params(&header, &mut state.deltas, tx_mode);
         let quantization = header.quantization;
         let params = IntraFrameParams {
             policy: IntraPolicy { block, tx_mode },
@@ -227,7 +229,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         for i in 0..config.inter_frames {
             if i + 1 == config.inter_frames {
                 let (frame, _, picture) =
-                    copy_frame(config, &mut rng, &prev.grid, &prev.recon, &mut deltas)
+                    copy_frame(config, &mut rng, &prev.grid, &prev.recon, &mut state)
                         .map_err(|e| format!("{e:?}"))?;
                 stream.frames.push(frame);
                 stream.pictures.push(picture);
@@ -244,7 +246,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             let inter = random_inter_params(&mut rng);
             let mut header = inter_header(width, height, config.tiles, config.base_q_idx, inter);
             header.loop_filter = random_loop_filter(&mut rng, config.base_q_idx);
-            let filter = filter_params(&header, &mut deltas, tx_mode);
+            let filter = filter_params(&header, &mut state.deltas, tx_mode);
             let (last, out) = (&outputs[i % 2], &outputs[(i + 1) % 2]);
             let params = InterFrameParams {
                 decisions: &decisions,

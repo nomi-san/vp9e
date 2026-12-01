@@ -26,10 +26,10 @@ use crate::block::{BlockSize, Partition};
 use crate::bool_coder::{BoolWriter, Prob};
 use crate::compressed::TxMode;
 use crate::frame::Levels;
-use crate::header::{MAX_SEGMENTS, SegmentFeatures};
+use crate::header::{MAX_SEGMENTS, SegmentFeatures, SegmentMapUpdate};
 use crate::modes::{
     BlockInfo, INTER_MODE_TREE, INTRA_MODE_TREE, InterMode, IntraMode, Mv, PARTITION_TREE,
-    Prediction, RefFrame, tx_type, write_tree,
+    Prediction, RefFrame, SEGMENT_TREE, tx_type, write_tree,
 };
 use crate::mv::write_mv;
 use crate::mvref::{MvRefContext, find_mv_refs};
@@ -49,6 +49,8 @@ pub(crate) struct TileContext<'a> {
     pub(crate) probs: &'a FrameContext,
     /// Each segment's features, when segmentation is enabled.
     pub(crate) segments: Option<&'a [SegmentFeatures; MAX_SEGMENTS]>,
+    /// How the blocks' segment ids are coded, when segmentation is enabled.
+    pub(crate) segment_map: Option<SegmentMap<'a>>,
     pub(crate) tx_mode: TxMode,
     pub(crate) lossless: bool,
     /// The coefficient levels of each plane, when any block has residual.
@@ -58,6 +60,18 @@ pub(crate) struct TileContext<'a> {
     /// `ref_frame_sign_bias`, indexed by reference.
     pub(crate) sign_bias: [bool; 4],
     pub(crate) allow_high_precision_mv: bool,
+}
+
+/// How a frame codes its blocks' segment ids (the specification's `intra_segment_id` and
+/// `inter_segment_id`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SegmentMap<'a> {
+    /// The frame's map update; without one, key frames' ids are 0 and inter frames' are
+    /// predicted.
+    pub(crate) update: Option<SegmentMapUpdate>,
+    /// The decoder's map from before the frame (the specification's `PrevSegmentIds`), one id
+    /// per mode-info cell, from which inter frames predict; empty for key frames.
+    pub(crate) prev: &'a [u8],
 }
 
 /// Writes the tile covering mi rows `rows` and mi columns `cols`.
@@ -224,6 +238,7 @@ impl Tile<'_, '_> {
                 SegmentFeatures::default()
             }
         };
+        self.write_segment_id(mi_row, mi_col, &block)?;
         if self.cx.key_frame {
             self.write_intra_frame_block(mi_row, mi_col, &block, &features)
         } else {
@@ -243,11 +258,6 @@ impl Tile<'_, '_> {
         let Prediction::Intra { y, uv } = block.prediction else {
             return Err(WriteError::Inconsistent("inter prediction in a key frame"));
         };
-        // Without a map update, the decoder gives every block of a key frame segment 0.
-        check(
-            block.segment_id == 0,
-            WriteError::Inconsistent("a key frame's segment ids are not coded"),
-        )?;
         let above = self.above(mi_row, mi_col)?.copied();
         let left = self.left(mi_row, mi_col)?.copied();
         if features.skip {
@@ -273,6 +283,89 @@ impl Tile<'_, '_> {
             self.write_residual(mi_row, mi_col, block)?;
         }
         Ok(())
+    }
+
+    /// The block's segment id: on key frames, coded when the map is updated and otherwise 0; on
+    /// inter frames, predicted from the decoder's previous map, coded against the prediction
+    /// with temporal updates, and coded outright with plain ones (libvpx's `write_segment_id`
+    /// and the `seg_id_predicted` flag). The flag is set exactly when the prediction holds.
+    fn write_segment_id(
+        &mut self,
+        mi_row: usize,
+        mi_col: usize,
+        block: &BlockInfo,
+    ) -> Result<(), WriteError> {
+        let Some(map) = self.cx.segment_map else {
+            return Ok(());
+        };
+        let id = block.segment_id;
+        if self.cx.key_frame {
+            return match map.update {
+                Some(update) => {
+                    write_tree(self.w, &SEGMENT_TREE, &update.tree_probs, id);
+                    Ok(())
+                }
+                None => check(
+                    id == 0,
+                    WriteError::Inconsistent("a key frame's segment ids are not coded"),
+                ),
+            };
+        }
+        let predicted = self.predicted_segment(mi_row, mi_col, block.size)?;
+        match map.update {
+            None => check(
+                id == predicted,
+                WriteError::Inconsistent("a segment id the previous map does not predict"),
+            ),
+            Some(update) => {
+                if let Some(pred_probs) = update.temporal {
+                    let above = match mi_row {
+                        0 => false,
+                        _ => self.segment_predicted(mi_row - 1, mi_col)?,
+                    };
+                    let left =
+                        mi_col > self.col_start && self.segment_predicted(mi_row, mi_col - 1)?;
+                    let ctx = usize::from(above) + usize::from(left);
+                    self.w.write(id == predicted, *entry(&pred_probs, ctx)?);
+                    if id == predicted {
+                        return Ok(());
+                    }
+                }
+                write_tree(self.w, &SEGMENT_TREE, &update.tree_probs, id);
+                Ok(())
+            }
+        }
+    }
+
+    /// The segment id the decoder's previous map predicts for the block of `size` at
+    /// `(mi_row, mi_col)`: the smallest over the cells it covers inside the frame
+    /// (`get_segment_id`).
+    fn predicted_segment(
+        &self,
+        mi_row: usize,
+        mi_col: usize,
+        size: BlockSize,
+    ) -> Result<u8, WriteError> {
+        let prev = self.cx.segment_map.map_or(&[][..], |m| m.prev);
+        let (w, h) = size.mi_dimensions();
+        let rows = mi_row..(mi_row + h as usize).min(self.cx.mi_rows);
+        let mut predicted = 7;
+        for r in rows {
+            for c in mi_col..(mi_col + w as usize).min(self.cx.mi_cols) {
+                predicted = predicted.min(*entry(prev, r * self.cx.mi_cols + c)?);
+            }
+        }
+        Ok(predicted)
+    }
+
+    /// Whether the block covering cell `(mi_row, mi_col)`, coded before, took its predicted
+    /// segment id: the specification's `AboveSegPredContext` and `LeftSegPredContext`, which
+    /// that block set. Blocks are aligned to their own size.
+    fn segment_predicted(&self, mi_row: usize, mi_col: usize) -> Result<bool, WriteError> {
+        let block = *self.cell(mi_row, mi_col)?;
+        let (w, h) = block.size.mi_dimensions();
+        let (row, col) = (mi_row - mi_row % h as usize, mi_col - mi_col % w as usize);
+        Ok(block.segment_id == self.predicted_segment(row, col, block.size)?)
     }
 
     /// The tokens of every transform block of the block that starts inside the frame, plane by

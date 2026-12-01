@@ -8,7 +8,7 @@ use crate::compressed::{CompressedHeader, InterCompressed, ReferenceMode, TxMode
 use crate::header::{FrameHeader, FrameType, InterpFilter};
 use crate::modes::BlockInfo;
 use crate::probs::FrameContext;
-use crate::tile::{TileContext, write_tile};
+use crate::tile::{SegmentMap, TileContext, write_tile};
 use crate::{WriteError, check};
 
 /// One plane's quantized coefficient levels: each transform block's levels in raster order at
@@ -36,6 +36,11 @@ pub struct Frame<'a> {
     /// specification's `UsePrevFrameMvs` holds: the previous frame had this frame's size and was
     /// shown, and this is an inter frame without error resilience. `None` otherwise.
     pub prev_blocks: Option<&'a [BlockInfo]>,
+    /// The decoder's segment map from before this frame (the specification's
+    /// `PrevSegmentIds`), one id per mode-info cell, which inter frames with segmentation
+    /// predict their blocks' ids from. Key frames clear it; a frame replaces it only when it has
+    /// segmentation on and updates the map. `None` for frames that do not read it.
+    pub prev_segment_ids: Option<&'a [u8]>,
 }
 
 /// The 8x8 mode-info units covering `pixels`.
@@ -80,10 +85,6 @@ pub fn write_headers(
     check(
         !seg.enabled || seg.data.is_some(),
         WriteError::Unsupported("segment features from an earlier frame"),
-    )?;
-    check(
-        seg.map.is_none(),
-        WriteError::Unsupported("segment map updates"),
     )?;
     let inter = match h.frame_type {
         FrameType::Key => None,
@@ -136,6 +137,14 @@ impl Frame<'_> {
             self.prev_blocks.is_none() || !h.error_resilient,
             WriteError::Inconsistent("previous-frame motion vectors with error resilience"),
         )?;
+        let inter = matches!(h.frame_type, FrameType::Inter(_));
+        check(
+            !(inter && h.segmentation.enabled)
+                || self
+                    .prev_segment_ids
+                    .is_some_and(|ids| ids.len() == self.blocks.len()),
+            WriteError::Inconsistent("inter segment ids without the previous map"),
+        )?;
         let mut len = write_headers(h, self.tx_mode, out)?;
 
         let (sign_bias, allow_high_precision_mv) = match h.frame_type {
@@ -163,6 +172,10 @@ impl Frame<'_> {
                 .as_ref()
                 .filter(|_| seg.enabled)
                 .map(|d| &d.features),
+            segment_map: seg.enabled.then(|| SegmentMap {
+                update: seg.map,
+                prev: self.prev_segment_ids.unwrap_or(&[]),
+            }),
             tx_mode: self.tx_mode,
             lossless: h.quantization.lossless(),
             levels: self.levels.as_ref(),
@@ -446,6 +459,8 @@ mod tests {
 
     fn encode(header: FrameHeader, grid: &Grid) -> Vec<u8> {
         let mut out = vec![0; 4096 + grid.cells.len() * 4];
+        // These streams code no segment map, so the decoder's stays a key frame's: all 0.
+        let no_map = vec![0u8; grid.cells.len()];
         let frame = Frame {
             header,
             tx_mode: TxMode::Allow32x32,
@@ -453,6 +468,7 @@ mod tests {
             blocks: &grid.cells,
             levels: None,
             prev_blocks: None,
+            prev_segment_ids: Some(&no_map),
         };
         let len = frame.write(&mut out).unwrap();
         out.truncate(len);
@@ -541,6 +557,7 @@ mod tests {
                 blocks,
                 levels: None,
                 prev_blocks: None,
+                prev_segment_ids: None,
             }
             .write(out)
         };
@@ -588,6 +605,7 @@ mod tests {
             blocks: &grid.cells,
             levels: None,
             prev_blocks: Some(&grid.cells),
+            prev_segment_ids: None,
         };
         assert!(matches!(
             resilient.write(&mut out),
