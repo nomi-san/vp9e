@@ -25,6 +25,7 @@ use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, encode_inter_frame, encode_key_frame};
+use vp9e_ref::loopfilter::Deltas;
 use vp9e_ref::streams::{
     Rng, StreamConfig, TestStream, copy_frame, inter_header, key_header, last_only,
     random_gpu_inter_grid, random_inter_params, synthetic_picture,
@@ -185,10 +186,14 @@ impl<G: Gpu> GpuCoders for Coders<G> {
 
         for i in 0..config.inter_frames {
             if i + 1 == config.inter_frames {
-                let (frame, _) =
-                    copy_frame(config, &mut rng, &prev.grid).map_err(|e| format!("{e:?}"))?;
+                // The GPU's frames leave the loop filter off, so the adjustments are a key
+                // frame's.
+                let mut deltas = Deltas::DEFAULT;
+                let (frame, _, picture) =
+                    copy_frame(config, &mut rng, &prev.grid, &prev.recon, &mut deltas)
+                        .map_err(|e| format!("{e:?}"))?;
                 stream.frames.push(frame);
-                stream.pictures.push(prev.recon.clone());
+                stream.pictures.push(picture);
                 break;
             }
             // A new picture, or LAST's again: then every block predicting with a zero vector is

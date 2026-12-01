@@ -2,6 +2,36 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M4.4, step 1: the loop filter on the CPU
+
+- `vp9e-ref` has the loop filter (`loopfilter`), written from the specification's process:
+  superblocks in raster order, and in each, plane by plane, the vertical edges and then the
+  horizontal ones, edge after edge. For each point of an edge it works out:
+  - whether to filter, from the block's size, transform size, skip flag and prediction;
+  - how wide a filter it may take, the 4x4 transforms widened on 32-sample boundaries and
+    chroma's narrowed at the frame's last column and row;
+  - its level, from the frame's, the segment's, and the adjustments by reference and mode;
+  - then the narrow filter, or the wide filter over 8 or 16 samples.
+- The adjustments persist from frame to frame in a decoder; `loopfilter::Deltas` keeps them the
+  same way, and key frames reset them.
+- Test streams now filter every frame, with a random level, sharpness and adjustments. Each frame
+  predicts from the filtered frame before it.
+  - The last P frame also gives its segment a level of its own, absolute or relative.
+  - Synthetic pictures gained flat areas, where the widest filter applies, and the P frames skip
+    some blocks, intra ones among them.
+- A stream's last P frame repeats its reference. Its picture now repeats the reference's edges
+  past the visible area, as a decoder's prediction does, since the loop filter reads samples
+  there.
+- Checked:
+  - With four seeds, the CPU oracle's 220 streams of four frames decode to the filtered pictures
+    in rusty_vp9, FFmpeg's decoder and libvpx.
+  - The hardware decoders of all three GPUs return the same pictures for every stream they
+    accept. NVIDIA's take nothing below 128x128, and AMD's D3D11VA refused a 1080p q 1 frame
+    larger than the raw picture, as before.
+  - 37 deliberate errors in the filter, from the level table to the wide filter's last tap, each
+    make `vp9e-ref`'s tests fail. Four survived a first round, which led to the flat areas and
+    the skipped blocks.
+
 ## 2026-12-01 - M4.2, step 3: mode decision on the GPU
 
 - The GPU decides each block of a P frame itself, on a partition the host gives: 16x16 blocks

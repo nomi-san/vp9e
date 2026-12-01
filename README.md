@@ -6,13 +6,14 @@ desktop and game streaming.
 ## Status
 
 Pre-alpha. The bitstream writer and a CPU reference encoder produce key frames and inter frames
-(every inter mode, motion vectors, residual) that rusty_vp9, FFmpeg's VP9 decoder, libvpx and
-the hardware decoders of all three vendors decode bit-exactly. The GPU codes key frames end to
-end (colour conversion, intra coding and entropy coding), and inter frames for decisions it is
-given (inter prediction with every filter, residual and entropy coding), on CUDA and on Vulkan,
-across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as
-the CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to
-an eighth of a sample and decides each block's mode and skip itself; the loop filter is next.
+(every inter mode, motion vectors, residual, the loop filter) that rusty_vp9, FFmpeg's VP9 decoder,
+libvpx and the hardware decoders of all three vendors decode bit-exactly. The GPU codes key frames
+end to end (colour conversion, intra coding and entropy coding), and inter frames for decisions it
+is given (inter prediction with every filter, residual and entropy coding), on CUDA and on Vulkan,
+across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as the
+CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to an
+eighth of a sample and decides each block's mode and skip itself. The loop filter runs on the CPU;
+the GPU's is next.
 
 ## Requirements
 

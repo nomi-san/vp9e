@@ -1,6 +1,6 @@
 //! Test streams for the decoder oracles: synthetic pictures and random coding decisions, coded
-//! with the reference encoder, together with the pictures every decoder must output.
-//! Deterministic for a given seed.
+//! with the reference encoder and loop filtered, together with the pictures every decoder must
+//! output. Deterministic for a given seed.
 
 use vp9e_core::WriteError;
 use vp9e_core::block::{BlockSize, Partition};
@@ -8,13 +8,14 @@ use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels};
 use vp9e_core::header::{
     ColorConfig, ColorSpace, FrameHeader, FrameType, InterParams, InterpFilter, LoopFilter,
-    MAX_SEGMENTS, Profile, Quantization, RefSlot, SegmentData, SegmentFeatures, Segmentation,
-    TileLayout, tile_cols_log2_range,
+    LoopFilterDeltas, MAX_SEGMENTS, Profile, Quantization, RefSlot, SegmentData, SegmentFeatures,
+    Segmentation, TileLayout, tile_cols_log2_range,
 };
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 
 use crate::encoder::{CodedFrame, Layout, Picture, encode_inter_frame, encode_key_frame};
+use crate::loopfilter::{Deltas, levels as filter_levels, loop_filter};
 
 /// A small deterministic generator: xorshift64*.
 #[derive(Debug, Clone)]
@@ -237,14 +238,23 @@ pub fn random_tiles(width: usize, rng: &mut Rng) -> TileLayout {
 }
 
 /// A picture with what a codec finds hard and easy side by side: gradients, a sharp two-level
-/// pattern like text, and noise, in 16x16 patches.
+/// pattern like text, and noise, in 16x16 patches; and, as desktops have, flat 32x32 areas of
+/// nearby values, where the loop filter's widest filter applies.
 pub fn synthetic_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
     let mut picture = Picture::new(width, height, 0);
     for p in 0..3 {
         let (w, h) = picture.plane_size(p);
         let stride = picture.strides[p];
+        let areas = w.div_ceil(32);
+        let flat: Vec<Option<u8>> = (0..areas * h.div_ceil(32))
+            .map(|_| (rng.below(3) == 0).then(|| 100 + rng.pick(&[0, 1, 2, 6, 12, 24])))
+            .collect();
         for y in 0..h {
             for x in 0..w {
+                if let Some(value) = flat[(y / 32) * areas + x / 32] {
+                    picture.planes[p][y * stride + x] = value;
+                    continue;
+                }
                 picture.planes[p][y * stride + x] = match (x / 16 + y / 16 + p) % 3 {
                     0 => u8::try_from(x * 255 / w).unwrap_or(u8::MAX),
                     1 => {
@@ -405,6 +415,53 @@ pub fn copy_header(width: usize, height: usize, tiles: TileLayout, base_q_idx: u
     h
 }
 
+/// Loop filter adjustments and levels the streams pick from: none, small ones, and ones that
+/// saturate.
+const DELTAS: [i8; 9] = [-63, -8, -2, -1, 0, 1, 3, 9, 63];
+
+/// A random loop filter for a frame at `base_q_idx`: off a quarter of the time, otherwise any
+/// level and sharpness, and half the time with adjustments, each of which the frame changes or
+/// keeps. Lossless frames are not filtered, as libvpx's encoder leaves them.
+pub fn random_loop_filter(rng: &mut Rng, base_q_idx: u8) -> LoopFilter {
+    let level = if base_q_idx == 0 || rng.below(4) == 0 {
+        0
+    } else {
+        u8::try_from(1 + rng.below(63)).unwrap_or(1)
+    };
+    let sharpness = u8::try_from(rng.below(8)).unwrap_or(0);
+    let delta = |rng: &mut Rng| (rng.below(2) == 0).then(|| rng.pick(&DELTAS));
+    let deltas = (rng.below(2) == 0).then(|| LoopFilterDeltas {
+        ref_deltas: core::array::from_fn(|_| delta(rng)),
+        mode_deltas: core::array::from_fn(|_| delta(rng)),
+    });
+    LoopFilter {
+        level,
+        sharpness,
+        deltas,
+    }
+}
+
+/// Filters a frame's reconstruction as a decoder does, with the frame's loop filter, the
+/// adjustments in force after its header (which `deltas` tracks), and the segment features it
+/// sends.
+fn filter_frame(
+    picture: &mut Picture,
+    grid: &[BlockInfo],
+    layout: &Layout,
+    header: &FrameHeader,
+    deltas: &mut Deltas,
+) {
+    let lf = &header.loop_filter;
+    deltas.update(lf);
+    let segments = header
+        .segmentation
+        .data
+        .as_ref()
+        .filter(|_| header.segmentation.enabled);
+    let levels = filter_levels(lf, deltas, segments);
+    loop_filter(picture, grid, layout, &levels, lf.sharpness);
+}
+
 /// What a test stream is made of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamConfig {
@@ -459,8 +516,12 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
     let source = synthetic_picture(width, height, &mut rng);
     let mut grid = random_intra_grid(&layout, &mut rng, false);
-    let header = key_header(width, height, tiles, base_q_idx);
-    let coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
+    let mut header = key_header(width, height, tiles, base_q_idx);
+    header.loop_filter = random_loop_filter(&mut rng, base_q_idx);
+    let mut coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
+    // A key frame resets the adjustments.
+    let mut deltas = Deltas::DEFAULT;
+    filter_frame(&mut coded.recon, &grid, &layout, &header, &mut deltas);
     let frame = write(&Frame {
         header,
         tx_mode,
@@ -473,17 +534,21 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
         frames: std::vec![frame],
         pictures: std::vec![coded.recon],
     };
-    append_inter_frames(config, &mut rng, grid, &mut stream)?;
+    append_inter_frames(config, &mut rng, grid, &mut deltas, &mut stream)?;
     Ok(stream)
 }
 
 /// A test stream's last P frame, which repeats its reference ([`copy_header`]) over a random
-/// partition, after a frame whose grid is `prev`; with its grid.
+/// partition, after a frame whose grid is `prev` and whose picture is `last`. It filters its
+/// blocks' edges with a random loop filter, the segment's level absolute, a delta or the frame's,
+/// and `deltas` the adjustments in force before it. Returns its bytes, its grid and its picture.
 pub fn copy_frame(
     config: &StreamConfig,
     rng: &mut Rng,
     prev: &[BlockInfo],
-) -> Result<(Vec<u8>, Vec<BlockInfo>), WriteError> {
+    last: &Picture,
+    deltas: &mut Deltas,
+) -> Result<(Vec<u8>, Vec<BlockInfo>, Picture), WriteError> {
     let StreamConfig {
         width,
         height,
@@ -503,26 +568,43 @@ pub fn copy_frame(
             mv: Mv::ZERO,
         },
     });
+    let mut header = copy_header(width, height, tiles, base_q_idx);
+    header.loop_filter = random_loop_filter(rng, base_q_idx);
+    if let Some(data) = &mut header.segmentation.data {
+        data.absolute = rng.below(2) == 0;
+        data.features[0].alt_lf = match rng.below(3) {
+            0 => None,
+            _ if data.absolute => Some(rng.pick(&[0, 1, 9, 40, 63])),
+            _ => Some(rng.pick(&DELTAS)),
+        };
+    }
+    // ZEROMV from LAST: past its visible edges, a reference repeats them (8.5.2.4), and the loop
+    // filter reads samples there.
+    let mut picture = last.clone();
+    picture.extend_edges();
+    filter_frame(&mut picture, &grid, &layout, &header, deltas);
     let frame = write(&Frame {
-        header: copy_header(width, height, tiles, base_q_idx),
+        header,
         tx_mode,
         probs: &FrameContext::DEFAULT,
         blocks: &grid,
         levels: None,
         prev_blocks: Some(prev),
     })?;
-    Ok((frame, grid))
+    Ok((frame, grid, picture))
 }
 
-/// Appends the P frames of `config` to `stream`, whose last frame has the grid `prev`. Each but
-/// the last codes a new synthetic picture or its reference's picture again over a random inter
-/// grid ([`random_inter_grid`]), with a random interpolation filter and motion vector precision;
-/// the last repeats its reference ([`copy_header`]) over a random partition. Every P frame
-/// predicts from the frame before it and reads that frame's motion vectors.
+/// Appends the P frames of `config` to `stream`, whose last frame has the grid `prev`, with
+/// `deltas` the loop filter adjustments in force after it. Each but the last codes a new synthetic
+/// picture or its reference's picture again over a random inter grid ([`random_inter_grid`]),
+/// with a random interpolation filter, motion vector precision and loop filter; the last repeats
+/// its reference ([`copy_frame`]). Every P frame predicts from the frame before it, filtered, and
+/// reads that frame's motion vectors.
 pub fn append_inter_frames(
     config: &StreamConfig,
     rng: &mut Rng,
     mut prev: Vec<BlockInfo>,
+    deltas: &mut Deltas,
     stream: &mut TestStream,
 ) -> Result<(), WriteError> {
     let StreamConfig {
@@ -538,8 +620,8 @@ pub fn append_inter_frames(
     for i in 0..inter_frames {
         let last = &stream.pictures[stream.pictures.len() - 1];
         let (frame, picture, grid) = if i + 1 == inter_frames {
-            let (frame, grid) = copy_frame(config, rng, &prev)?;
-            (frame, last.clone(), grid)
+            let (frame, grid, picture) = copy_frame(config, rng, &prev, last, deltas)?;
+            (frame, picture, grid)
         } else {
             // A new picture, or LAST's again: then every block predicting with a zero vector is
             // left without residual.
@@ -549,9 +631,15 @@ pub fn append_inter_frames(
                 last.clone()
             };
             let mut grid = random_inter_grid(&layout, rng);
+            // Some blocks skipped: they keep their prediction, and the loop filter leaves the
+            // transform edges inside skipped inter blocks alone, but not inside intra ones.
+            for cell in &mut grid {
+                cell.skip = rng.below(4) == 0;
+            }
             let params = random_inter_params(rng);
-            let header = inter_header(width, height, tiles, base_q_idx, params);
-            let coded = encode_inter_frame(
+            let mut header = inter_header(width, height, tiles, base_q_idx, params);
+            header.loop_filter = random_loop_filter(rng, base_q_idx);
+            let mut coded = encode_inter_frame(
                 &source,
                 &mut grid,
                 &layout,
@@ -560,6 +648,7 @@ pub fn append_inter_frames(
                 last,
                 Some(&prev),
             );
+            filter_frame(&mut coded.recon, &grid, &layout, &header, deltas);
             let frame = write(&Frame {
                 header,
                 tx_mode,
