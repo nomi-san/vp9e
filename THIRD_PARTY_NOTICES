@@ -6,6 +6,18 @@ which keeps its own licence. Code ported from other projects is listed here as i
 notice its licence requires.
 
 
+libvpx
+------
+Location:  third_party/libvpx/ (LICENSE, PATENTS, AUTHORS, and the upstream sources tables are
+           generated from)
+Upstream:  https://chromium.googlesource.com/webm/libvpx, tag v1.17.0
+Licence:   BSD-3-Clause, Copyright (c) 2010, The WebM Project authors; with Google's additional
+           patent grant. The full texts are third_party/libvpx/LICENSE and
+           third_party/libvpx/PATENTS.
+Derived:   code ported from libvpx says so at the top of its file and names the upstream files it
+           follows; third_party/libvpx/PROVENANCE.md lists every such file.
+
+
 nv-codec-headers
 ----------------
 Location:  third_party/nvcodec/

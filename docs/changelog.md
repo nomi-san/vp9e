@@ -2,6 +2,19 @@
 
 Working log, newest first.
 
+## 2026-12-01 - M1.1: bool encoder and bit writer
+
+- `vp9e-core`: `BoolWriter`, the bool encoder, ported from libvpx v1.17.0 `vpx_writer`. It keeps
+  libvpx's arithmetic, with the pending-bit count held as an unsigned value. It writes the
+  leading marker bit, pads the end so that the last byte never reads as a superframe marker, and
+  reports a full buffer instead of writing past it.
+- `vp9e-core`: `BitWriter`, for the uncompressed header's `f(n)` and `su(n)` fields.
+- Tests decode every stream with the specification's bool decoding process (9.2), written
+  independently of the encoder: random streams, the least likely outcomes in long carry chains,
+  literals, and overflow.
+- `third_party/libvpx`: libvpx's licence, patent grant and authors, with a provenance note; the
+  port is listed in `THIRD_PARTY_NOTICES`.
+
 ## 2026-12-01 - M0: scaffold
 
 - Cargo workspace: edition 2024, MSRV 1.95, MIT. Crates `vp9e-core` (`no_std`), `vp9e-ref`,

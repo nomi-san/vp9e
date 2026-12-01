@@ -15,10 +15,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SECTION_SIGN = "§"
-# Upstream files stay byte-identical to their release (third_party/*/PROVENANCE.md is ours and is
-# checked), and compiled kernels are binary.
-SKIP_PREFIXES = ("third_party/nvcodec/include/", "third_party/nvcodec/README")
+# Upstream files stay byte-identical to their release, so everything under third_party/ is skipped
+# except the PROVENANCE.md files, which are ours. Compiled kernels are binary.
 SKIP_SUFFIXES = (".spv",)
+
+
+def skipped(rel):
+    if rel.endswith(SKIP_SUFFIXES):
+        return True
+    return rel.startswith("third_party/") and not rel.endswith("/PROVENANCE.md")
 
 
 def tracked_files():
@@ -33,7 +38,7 @@ def tracked_files():
 def main():
     failures = 0
     for rel in tracked_files():
-        if rel.startswith(SKIP_PREFIXES) or rel.endswith(SKIP_SUFFIXES):
+        if skipped(rel):
             continue
         path = ROOT / rel
         if not path.is_file():
