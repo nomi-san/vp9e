@@ -2,6 +2,25 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.4, step 4: one desktop in a player and both browsers at once
+
+- One live capture played at once in `vp9e-play` with D3D11VA, in Chrome 158 and in Firefox 161:
+  1920x1080 from a 60 Hz virtual display rendered by the RTX 5060, coded with CUDA at 10 Mbps
+  with a one-frame VBV, 13.2 frames a second over 1,200 frames. The player took every frame
+  from the first; the browsers took every frame from their key frames on, at frames 51 and 54.
+  Every frame arrived as sent, and each client decoded and showed all of them.
+- From the desktop's present, p50 / p95 / p99:
+  - to the bitstream: 82.6 / 98.8 / 119.4 ms;
+  - to `Present` returning in `vp9e-play`: 83.0 / 99.3 / 119.9 ms;
+  - to drawing in Chrome: 84.2 / 100.2 / 119.9 ms;
+  - to drawing in Firefox: 91.1 / 106.9 / 128.2 ms.
+- The encoder is nearly all of it. From acquisition to the bitstream a frame takes 75.1 ms p50
+  and 111.9 ms p99, against the goal of a few milliseconds; the desktop's picture is 7.5 ms old
+  when acquired. Past the bitstream the clients add 0.4 ms (`vp9e-play`, as the CPU sees it),
+  1.5 ms (Chrome) and 8.5 ms (Firefox) at p50.
+- The stream decodes alike in libvpx, FFmpeg's decoder, rusty_vp9 and both browsers, and in
+  `vp9e-play` with D3D11VA on all three GPUs, NVDEC, NVIDIA's Vulkan decoder and QSV.
+
 ## 2026-12-02 - M5.4, step 3: vp9e-play live in a window
 
 - `vp9e-play --live ADDRESS` plays the stream `vp9e-cli capture --serve` serves, in a window, as
