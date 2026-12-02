@@ -14,7 +14,7 @@ use vp9e_ref::md5::{hex, md5};
 
 use crate::USAGE;
 use crate::libyuv::bgr709;
-use crate::serve::{Message, Server, WebSocket};
+use crate::serve::{Connection, Message, Server, WebSocket};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Browser {
@@ -231,10 +231,14 @@ fn check(
 
 fn converse(browser: Browser, server: &Server, streams: &[Stream]) -> Result<bool, String> {
     let name = browser.name();
-    let mut socket = server
-        .sockets
-        .recv_timeout(Duration::from_secs(60))
-        .map_err(|_| format!("{name}: the page did not connect in 60 s"))?;
+    let mut socket = loop {
+        match server.sockets.recv_timeout(Duration::from_secs(60)) {
+            Ok(Connection::Page(socket)) => break socket,
+            // A player has no part in this check.
+            Ok(Connection::Stream(_)) => {}
+            Err(_) => return Err(format!("{name}: the page did not connect in 60 s")),
+        }
+    };
     let io = |e: std::io::Error| format!("{name}: {e}");
     socket
         .set_timeout(Some(Duration::from_secs(30)))

@@ -1,9 +1,14 @@
 //! `vp9e-play`, the decoder the encoder is checked with: it decodes VP9 streams with the
 //! machine's own FFmpeg, on a GPU's hardware decoder or in software, and checks each picture's
-//! checksum against the one the encoder's tools wrote beside the stream.
+//! checksum against the one the encoder's tools wrote beside the stream. Or it plays a live
+//! stream in a window and measures each picture's latency.
 
 #[cfg(windows)]
 mod lavc;
+#[cfg(windows)]
+mod live;
+#[cfg(windows)]
+mod present;
 
 use std::process::ExitCode;
 
@@ -38,11 +43,20 @@ mod play {
 
     const USAGE: &str = "\
 usage: vp9e-play [options] FILE.ivf...
+       vp9e-play [options] --live ADDRESS [--window X,Y,W,H]
 
 Decodes VP9 IVF files with the machine's FFmpeg, on a GPU's hardware decoder or in software. Each
 picture's checksum, the MD5 of its visible Y, U and V samples, is checked against FILE.md5 beside
 the stream where there is one, one line a frame, as `vp9e-cli oracle --keep` writes them;
 otherwise the checksums are printed.
+
+--live plays the stream `vp9e-cli capture --serve` serves at ADDRESS, such as 127.0.0.1:8760, in a
+window as it arrives. The device's video processor converts and scales each picture into a
+Direct3D 11 swap chain: a d3d11va picture where the decoder left it, any other copied to the
+device first. When the stream ends it prints the latency of each stage, p50, p95 and p99: from
+the desktop's present to the bitstream, its arrival, the decoded picture, and `Present`
+returning. --window opens a borderless window over that rectangle of the desktop instead of a
+normal one.
 
 options:
   --hwaccel NAME  none (default), d3d11va, cuda, vulkan or qsv (Intel's decoder, which picks
@@ -58,6 +72,8 @@ options:
         device: Option<String>,
         ffmpeg: Option<PathBuf>,
         files: Vec<PathBuf>,
+        live: Option<String>,
+        window: Option<[i32; 4]>,
     }
 
     impl Options {
@@ -67,6 +83,8 @@ options:
                 device: None,
                 ffmpeg: None,
                 files: Vec::new(),
+                live: None,
+                window: None,
             };
             let mut args = args.iter();
             while let Some(arg) = args.next() {
@@ -86,13 +104,25 @@ options:
                     }
                     "--device" => options.device = Some(value()?.clone()),
                     "--ffmpeg" => options.ffmpeg = Some(value()?.into()),
+                    "--live" => options.live = Some(value()?.clone()),
+                    "--window" => {
+                        let rect: Vec<i32> = value()?
+                            .split(',')
+                            .map(str::parse)
+                            .collect::<Result<_, _>>()
+                            .map_err(|_| format!("--window takes X,Y,W,H\n\n{USAGE}"))?;
+                        options.window = Some(
+                            rect.try_into()
+                                .map_err(|_| format!("--window takes X,Y,W,H\n\n{USAGE}"))?,
+                        );
+                    }
                     _ if arg.starts_with("--") => {
                         return Err(format!("unknown option {arg}\n\n{USAGE}"));
                     }
                     _ => options.files.push(arg.into()),
                 }
             }
-            if options.files.is_empty() {
+            if options.files.is_empty() == options.live.is_none() {
                 return Err(USAGE.to_owned());
             }
             Ok(options)
@@ -147,6 +177,15 @@ options:
             (Some(h), Some(device)) => println!("decoding with {} on device {device}", h.name),
             (Some(h), None) => println!("decoding with {}", h.name),
             (None, _) => println!("decoding in software"),
+        }
+        if let Some(address) = &options.live {
+            return crate::live::run(
+                &lavc,
+                options.hwaccel,
+                options.device.as_deref(),
+                options.window,
+                address,
+            );
         }
         let mut latencies = Vec::new();
         let (mut matched, mut mismatched, mut failed) = (0, 0, 0);

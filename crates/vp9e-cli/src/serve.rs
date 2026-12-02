@@ -2,9 +2,9 @@
 //! loopback address only, a thread a connection. A WebSocket is taken only from this server's own
 //! page, by its Origin header: browsers let any site's page open a WebSocket to a local port, and
 //! the streams may show the desktop. The page is served cross-origin isolated (COOP and COEP),
-//! which gives it a fine-grained clock. Connections send without delay (no Nagle), since a live
-//! frame or the answer to a ping held back until the last segment is acknowledged would count as
-//! latency.
+//! which gives it a fine-grained clock. A player takes the stream from `GET /stream` instead,
+//! as length-prefixed frames. Connections send without delay (no Nagle), since a live frame or
+//! the answer to a ping held back until the last segment is acknowledged would count as latency.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -19,10 +19,27 @@ const PAGE: &str = include_str!("../../../web/dist/page.js");
 /// The largest message a page may send, far over any it does.
 const MAX_MESSAGE: u64 = 16 << 20;
 
-/// A server on 127.0.0.1; the page's WebSocket connections arrive on `sockets`.
+/// A server on 127.0.0.1; pages' and players' connections arrive on `sockets`.
 pub(crate) struct Server {
     pub address: SocketAddr,
-    pub sockets: Receiver<WebSocket>,
+    pub sockets: Receiver<Connection>,
+}
+
+/// A connection the server hands over.
+pub(crate) enum Connection {
+    /// A page's WebSocket.
+    Page(WebSocket),
+    /// A player's stream, `GET /stream`: frames go out length-prefixed and nothing comes back.
+    Stream(
+        #[cfg_attr(
+            not(windows),
+            expect(
+                dead_code,
+                reason = "the live stream, which captures on Windows, writes it"
+            )
+        )]
+        Writer,
+    ),
 }
 
 impl Server {
@@ -46,8 +63,8 @@ impl Server {
     }
 }
 
-/// Answers one request: the page, its script, or a WebSocket handed back to the caller.
-fn serve(stream: TcpStream, address: SocketAddr) -> io::Result<Option<WebSocket>> {
+/// Answers one request: the page or its script, or a connection handed back to the caller.
+fn serve(stream: TcpStream, address: SocketAddr) -> io::Result<Option<Connection>> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -90,14 +107,31 @@ fn serve(stream: TcpStream, address: SocketAddr) -> io::Result<Option<WebSocket>
                         accept_key(key)
                     )?;
                     reader.get_ref().set_read_timeout(None)?;
-                    Ok(Some(WebSocket {
+                    Ok(Some(Connection::Page(WebSocket {
                         reader,
                         writer: Writer(Arc::new(Mutex::new(writer))),
-                    }))
+                    })))
                 }
                 _ => respond(&mut writer, "403 Forbidden", "text/plain", "forbidden\n"),
             }
         }
+        // Only for a request that names this server as its host, which one from a page whose
+        // site rebinds its name to this address does not, and that carries a header no page of
+        // another site sends without asking first, which this server never answers.
+        ("GET", "/stream")
+            if header("host") == Some(address.to_string().as_str())
+                && header("x-vp9e-stream").is_some() =>
+        {
+            write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 Cache-Control: no-store\r\n\r\n"
+            )?;
+            Ok(Some(Connection::Stream(Writer(Arc::new(Mutex::new(
+                writer,
+            ))))))
+        }
+        ("GET", "/stream") => respond(&mut writer, "403 Forbidden", "text/plain", "forbidden\n"),
         _ => respond(&mut writer, "404 Not Found", "text/plain", "not found\n"),
     }
 }
@@ -107,7 +141,7 @@ fn respond(
     status: &str,
     kind: &str,
     body: &str,
-) -> io::Result<Option<WebSocket>> {
+) -> io::Result<Option<Connection>> {
     write!(
         writer,
         "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\
@@ -132,7 +166,7 @@ pub(crate) struct WebSocket {
     writer: Writer,
 }
 
-/// A WebSocket's sending side, which threads may share: each message goes out whole.
+/// A connection's sending side, which threads may share: each message goes out whole.
 #[derive(Clone)]
 pub(crate) struct Writer(Arc<Mutex<TcpStream>>);
 
@@ -146,12 +180,30 @@ impl Writer {
     }
 
     fn send(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        let mut stream = self
-            .0
-            .lock()
-            .map_err(|_| io::Error::other("websocket: a sender panicked"))?;
+        let mut stream = self.lock()?;
         stream.write_all(&frame_header(opcode, payload.len()))?;
         stream.write_all(payload)
+    }
+
+    /// A message on a player's stream: its length, 32-bit little-endian, then the message.
+    #[cfg(windows)]
+    pub(crate) fn send_prefixed(&self, message: &[u8]) -> io::Result<()> {
+        let len = u32::try_from(message.len()).map_err(|_| invalid("stream: message too large"))?;
+        let mut stream = self.lock()?;
+        stream.write_all(&len.to_le_bytes())?;
+        stream.write_all(message)
+    }
+
+    /// Ends a player's stream.
+    #[cfg(windows)]
+    pub(crate) fn close(&self) -> io::Result<()> {
+        self.lock()?.shutdown(std::net::Shutdown::Both)
+    }
+
+    fn lock(&self) -> io::Result<std::sync::MutexGuard<'_, TcpStream>> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("connection: a sender panicked"))
     }
 }
 
@@ -426,7 +478,10 @@ mod tests {
         assert!(refused.starts_with("HTTP/1.1 403"), "{refused}");
         let (client, accepted) = handshake(&format!("http://{}", server.address));
         assert!(accepted.starts_with("HTTP/1.1 101"), "{accepted}");
-        let mut socket = server.sockets.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Ok(Connection::Page(mut socket)) = server.sockets.recv_timeout(Duration::from_secs(5))
+        else {
+            panic!("no page");
+        };
         // The page is silent: receive gives up at the socket's timeout, not at the request's.
         socket
             .set_timeout(Some(Duration::from_millis(200)))
@@ -446,5 +501,31 @@ mod tests {
             "{waited:?}"
         );
         drop(client);
+    }
+
+    #[test]
+    fn the_stream_goes_only_to_players_of_this_host() {
+        let server = Server::start(0).unwrap();
+        let request = |host: &str, header: &str| {
+            let mut client = TcpStream::connect(server.address).unwrap();
+            write!(
+                client,
+                "GET /stream HTTP/1.1\r\nHost: {host}\r\n{header}\r\n"
+            )
+            .unwrap();
+            let mut status = String::new();
+            BufReader::new(&client).read_line(&mut status).unwrap();
+            status
+        };
+        let own = server.address.to_string();
+        // A page of another site, or one whose site rebound its name to this address.
+        assert!(request(&own, "").starts_with("HTTP/1.1 403"));
+        assert!(request("example.com", "X-Vp9e-Stream: 1\r\n").starts_with("HTTP/1.1 403"));
+        let status = request(&own, "X-Vp9e-Stream: 1\r\n");
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        assert!(matches!(
+            server.sockets.recv_timeout(Duration::from_secs(5)),
+            Ok(Connection::Stream(_))
+        ));
     }
 }

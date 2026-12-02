@@ -3,7 +3,9 @@
 //! the page gets every frame from there, each with the desktop's present of it and the time its
 //! bytes were ready, in microseconds of the performance counter. The page reports when each frame
 //! arrived, came out of its decoder and was drawn, in that clock, with the MD5 of the bytes it
-//! received, and each page's latencies are printed at the end, stage by stage.
+//! received, and each page's latencies are printed at the end, stage by stage. A player
+//! (`vp9e-play --live`) joins as it connects and gets the same frames, length-prefixed; it reads
+//! the performance counter itself and reports its own latencies.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant};
 use vp9e_ref::md5::{hex, md5};
 
 use crate::capture::now;
-use crate::serve::{Message, Server, WebSocket, Writer};
+use crate::serve::{Connection, Message, Server, WebSocket, Writer};
 
 /// A frame message's header: index, flags, present and ready times.
 const HEADER: usize = 24;
@@ -33,6 +35,8 @@ struct State {
     joined: bool,
     /// It has had its key frame, and takes every frame from there.
     started: bool,
+    /// The index of that key frame.
+    first: usize,
     /// It has reported every frame it was sent.
     done: bool,
     closed: bool,
@@ -44,6 +48,8 @@ struct State {
 
 struct Page {
     writer: Writer,
+    /// A player's stream rather than a page's WebSocket.
+    player: bool,
     state: Mutex<State>,
 }
 
@@ -92,14 +98,30 @@ impl Live {
     /// Takes in the pages that connected since the last frame; whether one has joined and waits
     /// for its key frame.
     pub(crate) fn wants_key(&mut self) -> bool {
-        while let Ok(socket) = self.server.sockets.try_recv() {
-            let page = Arc::new(Page {
-                writer: socket.writer(),
-                state: Mutex::default(),
-            });
-            let (listener, frequency) = (Arc::clone(&page), self.frequency);
-            thread::spawn(move || listen(socket, &listener, frequency));
-            self.pages.push(page);
+        while let Ok(connection) = self.server.sockets.try_recv() {
+            match connection {
+                Connection::Page(socket) => {
+                    let page = Arc::new(Page {
+                        writer: socket.writer(),
+                        player: false,
+                        state: Mutex::default(),
+                    });
+                    let (listener, frequency) = (Arc::clone(&page), self.frequency);
+                    thread::spawn(move || listen(socket, &listener, frequency));
+                    self.pages.push(page);
+                }
+                // A player joins as it connects, and reports nothing.
+                Connection::Stream(writer) => self.pages.push(Arc::new(Page {
+                    writer,
+                    player: true,
+                    state: Mutex::new(State {
+                        agent: "vp9e-play".to_owned(),
+                        joined: true,
+                        done: true,
+                        ..State::default()
+                    }),
+                })),
+            }
         }
         self.pages.iter().any(|page| {
             let state = page.state();
@@ -133,15 +155,21 @@ impl Live {
                     continue;
                 }
                 let first = !state.started;
-                state.started = true;
+                if first {
+                    state.started = true;
+                    state.first = self.stamps.len() - 1;
+                }
                 first
             };
-            let sent = if first {
-                page.writer.send_text(&size)
+            let sent = if page.player {
+                page.writer.send_prefixed(&message)
+            } else if first {
+                page.writer
+                    .send_text(&size)
+                    .and_then(|()| page.writer.send_binary(&message))
             } else {
-                Ok(())
-            }
-            .and_then(|()| page.writer.send_binary(&message));
+                page.writer.send_binary(&message)
+            };
             if sent.is_err() {
                 page.state().closed = true;
             }
@@ -152,7 +180,9 @@ impl Live {
     /// page's latencies. `payloads` are the frames as sent, which the reports' MD5s must match.
     pub(crate) fn finish(self, payloads: &[&[u8]]) {
         for page in &self.pages {
-            if page.state().started {
+            if page.player {
+                let _ = page.writer.close();
+            } else if page.state().started {
                 let _ = page.writer.send_text("{\"type\":\"end\"}");
             }
         }
@@ -173,7 +203,16 @@ impl Live {
                 continue;
             }
             any = true;
-            self.print(&state, &md5s);
+            if page.player {
+                println!(
+                    "live: {}, frames {} to {} sent; it reports its latencies itself",
+                    state.agent,
+                    state.first,
+                    self.stamps.len().saturating_sub(1)
+                );
+            } else {
+                self.print(&state, &md5s);
+            }
         }
         if !any {
             println!("live: no page joined");
@@ -181,7 +220,7 @@ impl Live {
     }
 
     fn print(&self, state: &State, md5s: &[String]) {
-        let first = state.reports.iter().map(|r| r.index).min().unwrap_or(0);
+        let first = state.first;
         let mut wrong = Vec::new();
         let (mut coding, mut transit, mut decoding, mut drawing, mut total) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());

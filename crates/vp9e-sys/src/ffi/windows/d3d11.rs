@@ -139,11 +139,13 @@ where
         }
     }
 }
+pub const DXGI_USAGE_RENDER_TARGET_OUTPUT: u32 = 32;
 pub const DXGI_SHARED_RESOURCE_READ: u32 = 2147483648;
 pub const DXGI_SHARED_RESOURCE_WRITE: u32 = 1;
 pub const D3D11_SDK_VERSION: u32 = 7;
 pub type wchar_t = ::std::os::raw::c_ushort;
 pub type ULONG = ::std::os::raw::c_ulong;
+pub type USHORT = ::std::os::raw::c_ushort;
 pub type DWORD = ::std::os::raw::c_ulong;
 pub type BOOL = ::std::os::raw::c_int;
 pub type BYTE = ::std::os::raw::c_uchar;
@@ -165,6 +167,7 @@ pub type LPCSTR = *const CHAR;
 pub type HANDLE = *mut ::std::os::raw::c_void;
 pub type HRESULT = ::std::os::raw::c_long;
 pub type LONGLONG = ::std::os::raw::c_longlong;
+pub type ULONGLONG = ::std::os::raw::c_ulonglong;
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub union _LARGE_INTEGER {
@@ -317,6 +320,20 @@ const _: () = {
     ["Offset of field: tagPOINT::y"][::std::mem::offset_of!(tagPOINT, y) - 4usize];
 };
 pub type POINT = tagPOINT;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct tagSIZE {
+    pub cx: LONG,
+    pub cy: LONG,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of tagSIZE"][::std::mem::size_of::<tagSIZE>() - 8usize];
+    ["Alignment of tagSIZE"][::std::mem::align_of::<tagSIZE>() - 4usize];
+    ["Offset of field: tagSIZE::cx"][::std::mem::offset_of!(tagSIZE, cx) - 0usize];
+    ["Offset of field: tagSIZE::cy"][::std::mem::offset_of!(tagSIZE, cy) - 4usize];
+};
+pub type SIZE = tagSIZE;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct _SECURITY_ATTRIBUTES {
@@ -540,6 +557,25 @@ const _: () = {
     ["Offset of field: DXGI_RGB::Green"][::std::mem::offset_of!(DXGI_RGB, Green) - 4usize];
     ["Offset of field: DXGI_RGB::Blue"][::std::mem::offset_of!(DXGI_RGB, Blue) - 8usize];
 };
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct _D3DCOLORVALUE {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of _D3DCOLORVALUE"][::std::mem::size_of::<_D3DCOLORVALUE>() - 16usize];
+    ["Alignment of _D3DCOLORVALUE"][::std::mem::align_of::<_D3DCOLORVALUE>() - 4usize];
+    ["Offset of field: _D3DCOLORVALUE::r"][::std::mem::offset_of!(_D3DCOLORVALUE, r) - 0usize];
+    ["Offset of field: _D3DCOLORVALUE::g"][::std::mem::offset_of!(_D3DCOLORVALUE, g) - 4usize];
+    ["Offset of field: _D3DCOLORVALUE::b"][::std::mem::offset_of!(_D3DCOLORVALUE, b) - 8usize];
+    ["Offset of field: _D3DCOLORVALUE::a"][::std::mem::offset_of!(_D3DCOLORVALUE, a) - 12usize];
+};
+pub type D3DCOLORVALUE = _D3DCOLORVALUE;
+pub type DXGI_RGBA = D3DCOLORVALUE;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct DXGI_GAMMA_CONTROL {
@@ -1952,15 +1988,489 @@ const _: () = {
         [::std::mem::offset_of!(DXGI_SWAP_CHAIN_FULLSCREEN_DESC, Windowed) - 16usize];
 };
 #[repr(C)]
-#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_PRESENT_PARAMETERS {
+    pub DirtyRectsCount: UINT,
+    pub pDirtyRects: *mut RECT,
+    pub pScrollRect: *mut RECT,
+    pub pScrollOffset: *mut POINT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_PRESENT_PARAMETERS"][::std::mem::size_of::<DXGI_PRESENT_PARAMETERS>() - 32usize];
+    ["Alignment of DXGI_PRESENT_PARAMETERS"]
+        [::std::mem::align_of::<DXGI_PRESENT_PARAMETERS>() - 8usize];
+    ["Offset of field: DXGI_PRESENT_PARAMETERS::DirtyRectsCount"]
+        [::std::mem::offset_of!(DXGI_PRESENT_PARAMETERS, DirtyRectsCount) - 0usize];
+    ["Offset of field: DXGI_PRESENT_PARAMETERS::pDirtyRects"]
+        [::std::mem::offset_of!(DXGI_PRESENT_PARAMETERS, pDirtyRects) - 8usize];
+    ["Offset of field: DXGI_PRESENT_PARAMETERS::pScrollRect"]
+        [::std::mem::offset_of!(DXGI_PRESENT_PARAMETERS, pScrollRect) - 16usize];
+    ["Offset of field: DXGI_PRESENT_PARAMETERS::pScrollOffset"]
+        [::std::mem::offset_of!(DXGI_PRESENT_PARAMETERS, pScrollOffset) - 24usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGISwapChain1Vtbl {
+    pub QueryInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            riid: *const IID,
+            ppvObject: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub AddRef: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGISwapChain1) -> ULONG>,
+    pub Release: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGISwapChain1) -> ULONG>,
+    pub SetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            Name: *const GUID,
+            DataSize: UINT,
+            pData: *const ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateDataInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            Name: *const GUID,
+            pUnknown: *const IUnknown,
+        ) -> HRESULT,
+    >,
+    pub GetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            Name: *const GUID,
+            pDataSize: *mut UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetParent: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            riid: *const IID,
+            ppParent: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetDevice: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            riid: *const IID,
+            ppDevice: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub Present: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            SyncInterval: UINT,
+            Flags: UINT,
+        ) -> HRESULT,
+    >,
+    pub GetBuffer: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            Buffer: UINT,
+            riid: *const IID,
+            ppSurface: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetFullscreenState: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            Fullscreen: BOOL,
+            pTarget: *mut IDXGIOutput,
+        ) -> HRESULT,
+    >,
+    pub GetFullscreenState: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            pFullscreen: *mut BOOL,
+            ppTarget: *mut *mut IDXGIOutput,
+        ) -> HRESULT,
+    >,
+    pub GetDesc: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            pDesc: *mut DXGI_SWAP_CHAIN_DESC,
+        ) -> HRESULT,
+    >,
+    pub ResizeBuffers: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            BufferCount: UINT,
+            Width: UINT,
+            Height: UINT,
+            NewFormat: DXGI_FORMAT,
+            SwapChainFlags: UINT,
+        ) -> HRESULT,
+    >,
+    pub ResizeTarget: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            pNewTargetParameters: *const DXGI_MODE_DESC,
+        ) -> HRESULT,
+    >,
+    pub GetContainingOutput: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            ppOutput: *mut *mut IDXGIOutput,
+        ) -> HRESULT,
+    >,
+    pub GetFrameStatistics: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            pStats: *mut DXGI_FRAME_STATISTICS,
+        ) -> HRESULT,
+    >,
+    pub GetLastPresentCount: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGISwapChain1, pLastPresentCount: *mut UINT) -> HRESULT,
+    >,
+    pub GetDesc1: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            pDesc: *mut DXGI_SWAP_CHAIN_DESC1,
+        ) -> HRESULT,
+    >,
+    pub GetFullscreenDesc: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            pDesc: *mut DXGI_SWAP_CHAIN_FULLSCREEN_DESC,
+        ) -> HRESULT,
+    >,
+    pub GetHwnd: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGISwapChain1, pHwnd: *mut HWND) -> HRESULT,
+    >,
+    pub GetCoreWindow: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            refiid: *const IID,
+            ppUnk: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub Present1: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            SyncInterval: UINT,
+            PresentFlags: UINT,
+            pPresentParameters: *const DXGI_PRESENT_PARAMETERS,
+        ) -> HRESULT,
+    >,
+    pub IsTemporaryMonoSupported:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGISwapChain1) -> BOOL>,
+    pub GetRestrictToOutput: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            ppRestrictToOutput: *mut *mut IDXGIOutput,
+        ) -> HRESULT,
+    >,
+    pub SetBackgroundColor: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGISwapChain1, pColor: *const DXGI_RGBA) -> HRESULT,
+    >,
+    pub GetBackgroundColor: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGISwapChain1, pColor: *mut DXGI_RGBA) -> HRESULT,
+    >,
+    pub SetRotation: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGISwapChain1, Rotation: DXGI_MODE_ROTATION) -> HRESULT,
+    >,
+    pub GetRotation: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGISwapChain1,
+            pRotation: *mut DXGI_MODE_ROTATION,
+        ) -> HRESULT,
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGISwapChain1Vtbl"][::std::mem::size_of::<IDXGISwapChain1Vtbl>() - 232usize];
+    ["Alignment of IDXGISwapChain1Vtbl"][::std::mem::align_of::<IDXGISwapChain1Vtbl>() - 8usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::QueryInterface"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, QueryInterface) - 0usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::AddRef"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, AddRef) - 8usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::Release"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, Release) - 16usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::SetPrivateData"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, SetPrivateData) - 24usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::SetPrivateDataInterface"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, SetPrivateDataInterface) - 32usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetPrivateData"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetPrivateData) - 40usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetParent"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetParent) - 48usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetDevice"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetDevice) - 56usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::Present"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, Present) - 64usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetBuffer"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetBuffer) - 72usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::SetFullscreenState"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, SetFullscreenState) - 80usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetFullscreenState"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetFullscreenState) - 88usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetDesc"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetDesc) - 96usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::ResizeBuffers"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, ResizeBuffers) - 104usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::ResizeTarget"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, ResizeTarget) - 112usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetContainingOutput"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetContainingOutput) - 120usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetFrameStatistics"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetFrameStatistics) - 128usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetLastPresentCount"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetLastPresentCount) - 136usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetDesc1"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetDesc1) - 144usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetFullscreenDesc"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetFullscreenDesc) - 152usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetHwnd"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetHwnd) - 160usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetCoreWindow"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetCoreWindow) - 168usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::Present1"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, Present1) - 176usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::IsTemporaryMonoSupported"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, IsTemporaryMonoSupported) - 184usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetRestrictToOutput"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetRestrictToOutput) - 192usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::SetBackgroundColor"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, SetBackgroundColor) - 200usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetBackgroundColor"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetBackgroundColor) - 208usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::SetRotation"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, SetRotation) - 216usize];
+    ["Offset of field: IDXGISwapChain1Vtbl::GetRotation"]
+        [::std::mem::offset_of!(IDXGISwapChain1Vtbl, GetRotation) - 224usize];
+};
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct IDXGISwapChain1 {
-    pub _bindgen_opaque_blob: u64,
+    pub lpVtbl: *mut IDXGISwapChain1Vtbl,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of IDXGISwapChain1"][::std::mem::size_of::<IDXGISwapChain1>() - 8usize];
     ["Alignment of IDXGISwapChain1"][::std::mem::align_of::<IDXGISwapChain1>() - 8usize];
+    ["Offset of field: IDXGISwapChain1::lpVtbl"]
+        [::std::mem::offset_of!(IDXGISwapChain1, lpVtbl) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGIFactory2Vtbl {
+    pub QueryInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            riid: *const IID,
+            ppvObject: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub AddRef: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIFactory2) -> ULONG>,
+    pub Release: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIFactory2) -> ULONG>,
+    pub SetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            Name: *const GUID,
+            DataSize: UINT,
+            pData: *const ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateDataInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            Name: *const GUID,
+            pUnknown: *const IUnknown,
+        ) -> HRESULT,
+    >,
+    pub GetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            Name: *const GUID,
+            pDataSize: *mut UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetParent: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            riid: *const IID,
+            ppParent: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub EnumAdapters: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            Adapter: UINT,
+            ppAdapter: *mut *mut IDXGIAdapter,
+        ) -> HRESULT,
+    >,
+    pub MakeWindowAssociation: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIFactory2, WindowHandle: HWND, Flags: UINT) -> HRESULT,
+    >,
+    pub GetWindowAssociation: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIFactory2, pWindowHandle: *mut HWND) -> HRESULT,
+    >,
+    pub CreateSwapChain: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            pDevice: *mut IUnknown,
+            pDesc: *mut DXGI_SWAP_CHAIN_DESC,
+            ppSwapChain: *mut *mut IDXGISwapChain,
+        ) -> HRESULT,
+    >,
+    pub CreateSoftwareAdapter: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            Module: HMODULE,
+            ppAdapter: *mut *mut IDXGIAdapter,
+        ) -> HRESULT,
+    >,
+    pub EnumAdapters1: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            Adapter: UINT,
+            ppAdapter: *mut *mut IDXGIAdapter1,
+        ) -> HRESULT,
+    >,
+    pub IsCurrent: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIFactory2) -> BOOL>,
+    pub IsWindowedStereoEnabled:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIFactory2) -> BOOL>,
+    pub CreateSwapChainForHwnd: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            pDevice: *mut IUnknown,
+            hWnd: HWND,
+            pDesc: *const DXGI_SWAP_CHAIN_DESC1,
+            pFullscreenDesc: *const DXGI_SWAP_CHAIN_FULLSCREEN_DESC,
+            pRestrictToOutput: *mut IDXGIOutput,
+            ppSwapChain: *mut *mut IDXGISwapChain1,
+        ) -> HRESULT,
+    >,
+    pub CreateSwapChainForCoreWindow: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            pDevice: *mut IUnknown,
+            pWindow: *mut IUnknown,
+            pDesc: *const DXGI_SWAP_CHAIN_DESC1,
+            pRestrictToOutput: *mut IDXGIOutput,
+            ppSwapChain: *mut *mut IDXGISwapChain1,
+        ) -> HRESULT,
+    >,
+    pub GetSharedResourceAdapterLuid: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            hResource: HANDLE,
+            pLuid: *mut LUID,
+        ) -> HRESULT,
+    >,
+    pub RegisterStereoStatusWindow: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            WindowHandle: HWND,
+            wMsg: UINT,
+            pdwCookie: *mut DWORD,
+        ) -> HRESULT,
+    >,
+    pub RegisterStereoStatusEvent: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            hEvent: HANDLE,
+            pdwCookie: *mut DWORD,
+        ) -> HRESULT,
+    >,
+    pub UnregisterStereoStatus:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIFactory2, dwCookie: DWORD)>,
+    pub RegisterOcclusionStatusWindow: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            WindowHandle: HWND,
+            wMsg: UINT,
+            pdwCookie: *mut DWORD,
+        ) -> HRESULT,
+    >,
+    pub RegisterOcclusionStatusEvent: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            hEvent: HANDLE,
+            pdwCookie: *mut DWORD,
+        ) -> HRESULT,
+    >,
+    pub UnregisterOcclusionStatus:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIFactory2, dwCookie: DWORD)>,
+    pub CreateSwapChainForComposition: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIFactory2,
+            pDevice: *mut IUnknown,
+            pDesc: *const DXGI_SWAP_CHAIN_DESC1,
+            pRestrictToOutput: *mut IDXGIOutput,
+            ppSwapChain: *mut *mut IDXGISwapChain1,
+        ) -> HRESULT,
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGIFactory2Vtbl"][::std::mem::size_of::<IDXGIFactory2Vtbl>() - 200usize];
+    ["Alignment of IDXGIFactory2Vtbl"][::std::mem::align_of::<IDXGIFactory2Vtbl>() - 8usize];
+    ["Offset of field: IDXGIFactory2Vtbl::QueryInterface"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, QueryInterface) - 0usize];
+    ["Offset of field: IDXGIFactory2Vtbl::AddRef"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, AddRef) - 8usize];
+    ["Offset of field: IDXGIFactory2Vtbl::Release"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, Release) - 16usize];
+    ["Offset of field: IDXGIFactory2Vtbl::SetPrivateData"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, SetPrivateData) - 24usize];
+    ["Offset of field: IDXGIFactory2Vtbl::SetPrivateDataInterface"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, SetPrivateDataInterface) - 32usize];
+    ["Offset of field: IDXGIFactory2Vtbl::GetPrivateData"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, GetPrivateData) - 40usize];
+    ["Offset of field: IDXGIFactory2Vtbl::GetParent"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, GetParent) - 48usize];
+    ["Offset of field: IDXGIFactory2Vtbl::EnumAdapters"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, EnumAdapters) - 56usize];
+    ["Offset of field: IDXGIFactory2Vtbl::MakeWindowAssociation"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, MakeWindowAssociation) - 64usize];
+    ["Offset of field: IDXGIFactory2Vtbl::GetWindowAssociation"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, GetWindowAssociation) - 72usize];
+    ["Offset of field: IDXGIFactory2Vtbl::CreateSwapChain"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, CreateSwapChain) - 80usize];
+    ["Offset of field: IDXGIFactory2Vtbl::CreateSoftwareAdapter"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, CreateSoftwareAdapter) - 88usize];
+    ["Offset of field: IDXGIFactory2Vtbl::EnumAdapters1"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, EnumAdapters1) - 96usize];
+    ["Offset of field: IDXGIFactory2Vtbl::IsCurrent"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, IsCurrent) - 104usize];
+    ["Offset of field: IDXGIFactory2Vtbl::IsWindowedStereoEnabled"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, IsWindowedStereoEnabled) - 112usize];
+    ["Offset of field: IDXGIFactory2Vtbl::CreateSwapChainForHwnd"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, CreateSwapChainForHwnd) - 120usize];
+    ["Offset of field: IDXGIFactory2Vtbl::CreateSwapChainForCoreWindow"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, CreateSwapChainForCoreWindow) - 128usize];
+    ["Offset of field: IDXGIFactory2Vtbl::GetSharedResourceAdapterLuid"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, GetSharedResourceAdapterLuid) - 136usize];
+    ["Offset of field: IDXGIFactory2Vtbl::RegisterStereoStatusWindow"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, RegisterStereoStatusWindow) - 144usize];
+    ["Offset of field: IDXGIFactory2Vtbl::RegisterStereoStatusEvent"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, RegisterStereoStatusEvent) - 152usize];
+    ["Offset of field: IDXGIFactory2Vtbl::UnregisterStereoStatus"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, UnregisterStereoStatus) - 160usize];
+    ["Offset of field: IDXGIFactory2Vtbl::RegisterOcclusionStatusWindow"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, RegisterOcclusionStatusWindow) - 168usize];
+    ["Offset of field: IDXGIFactory2Vtbl::RegisterOcclusionStatusEvent"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, RegisterOcclusionStatusEvent) - 176usize];
+    ["Offset of field: IDXGIFactory2Vtbl::UnregisterOcclusionStatus"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, UnregisterOcclusionStatus) - 184usize];
+    ["Offset of field: IDXGIFactory2Vtbl::CreateSwapChainForComposition"]
+        [::std::mem::offset_of!(IDXGIFactory2Vtbl, CreateSwapChainForComposition) - 192usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGIFactory2 {
+    pub lpVtbl: *mut IDXGIFactory2Vtbl,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGIFactory2"][::std::mem::size_of::<IDXGIFactory2>() - 8usize];
+    ["Alignment of IDXGIFactory2"][::std::mem::align_of::<IDXGIFactory2>() - 8usize];
+    ["Offset of field: IDXGIFactory2::lpVtbl"]
+        [::std::mem::offset_of!(IDXGIFactory2, lpVtbl) - 0usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -5385,6 +5895,1991 @@ const _: () = {
     ["Alignment of ID3D11DeviceContext"][::std::mem::align_of::<ID3D11DeviceContext>() - 8usize];
     ["Offset of field: ID3D11DeviceContext::lpVtbl"]
         [::std::mem::offset_of!(ID3D11DeviceContext, lpVtbl) - 0usize];
+};
+pub type APP_DEPRECATED_HRESULT = HRESULT;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_DECODER_DESC {
+    pub Guid: GUID,
+    pub SampleWidth: UINT,
+    pub SampleHeight: UINT,
+    pub OutputFormat: DXGI_FORMAT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_DECODER_DESC"]
+        [::std::mem::size_of::<D3D11_VIDEO_DECODER_DESC>() - 28usize];
+    ["Alignment of D3D11_VIDEO_DECODER_DESC"]
+        [::std::mem::align_of::<D3D11_VIDEO_DECODER_DESC>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_DESC::Guid"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_DESC, Guid) - 0usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_DESC::SampleWidth"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_DESC, SampleWidth) - 16usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_DESC::SampleHeight"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_DESC, SampleHeight) - 20usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_DESC::OutputFormat"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_DESC, OutputFormat) - 24usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_DECODER_CONFIG {
+    pub guidConfigBitstreamEncryption: GUID,
+    pub guidConfigMBcontrolEncryption: GUID,
+    pub guidConfigResidDiffEncryption: GUID,
+    pub ConfigBitstreamRaw: UINT,
+    pub ConfigMBcontrolRasterOrder: UINT,
+    pub ConfigResidDiffHost: UINT,
+    pub ConfigSpatialResid8: UINT,
+    pub ConfigResid8Subtraction: UINT,
+    pub ConfigSpatialHost8or9Clipping: UINT,
+    pub ConfigSpatialResidInterleaved: UINT,
+    pub ConfigIntraResidUnsigned: UINT,
+    pub ConfigResidDiffAccelerator: UINT,
+    pub ConfigHostInverseScan: UINT,
+    pub ConfigSpecificIDCT: UINT,
+    pub Config4GroupedCoefs: UINT,
+    pub ConfigMinRenderTargetBuffCount: USHORT,
+    pub ConfigDecoderSpecific: USHORT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_DECODER_CONFIG"]
+        [::std::mem::size_of::<D3D11_VIDEO_DECODER_CONFIG>() - 100usize];
+    ["Alignment of D3D11_VIDEO_DECODER_CONFIG"]
+        [::std::mem::align_of::<D3D11_VIDEO_DECODER_CONFIG>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::guidConfigBitstreamEncryption"][::std::mem::offset_of!(
+        D3D11_VIDEO_DECODER_CONFIG,
+        guidConfigBitstreamEncryption
+    ) - 0usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::guidConfigMBcontrolEncryption"][::std::mem::offset_of!(
+        D3D11_VIDEO_DECODER_CONFIG,
+        guidConfigMBcontrolEncryption
+    ) - 16usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::guidConfigResidDiffEncryption"][::std::mem::offset_of!(
+        D3D11_VIDEO_DECODER_CONFIG,
+        guidConfigResidDiffEncryption
+    ) - 32usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigBitstreamRaw"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigBitstreamRaw) - 48usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigMBcontrolRasterOrder"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigMBcontrolRasterOrder) - 52usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigResidDiffHost"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigResidDiffHost) - 56usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigSpatialResid8"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigSpatialResid8) - 60usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigResid8Subtraction"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigResid8Subtraction) - 64usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigSpatialHost8or9Clipping"][::std::mem::offset_of!(
+        D3D11_VIDEO_DECODER_CONFIG,
+        ConfigSpatialHost8or9Clipping
+    ) - 68usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigSpatialResidInterleaved"][::std::mem::offset_of!(
+        D3D11_VIDEO_DECODER_CONFIG,
+        ConfigSpatialResidInterleaved
+    ) - 72usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigIntraResidUnsigned"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigIntraResidUnsigned) - 76usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigResidDiffAccelerator"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigResidDiffAccelerator) - 80usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigHostInverseScan"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigHostInverseScan) - 84usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigSpecificIDCT"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigSpecificIDCT) - 88usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::Config4GroupedCoefs"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, Config4GroupedCoefs) - 92usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigMinRenderTargetBuffCount"][::std::mem::offset_of!(
+        D3D11_VIDEO_DECODER_CONFIG,
+        ConfigMinRenderTargetBuffCount
+    ) - 96usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_CONFIG::ConfigDecoderSpecific"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_CONFIG, ConfigDecoderSpecific) - 98usize];
+};
+pub const D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS: D3D11_VIDEO_DECODER_BUFFER_TYPE = 0;
+pub const D3D11_VIDEO_DECODER_BUFFER_MACROBLOCK_CONTROL: D3D11_VIDEO_DECODER_BUFFER_TYPE = 1;
+pub const D3D11_VIDEO_DECODER_BUFFER_RESIDUAL_DIFFERENCE: D3D11_VIDEO_DECODER_BUFFER_TYPE = 2;
+pub const D3D11_VIDEO_DECODER_BUFFER_DEBLOCKING_CONTROL: D3D11_VIDEO_DECODER_BUFFER_TYPE = 3;
+pub const D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX: D3D11_VIDEO_DECODER_BUFFER_TYPE =
+    4;
+pub const D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL: D3D11_VIDEO_DECODER_BUFFER_TYPE = 5;
+pub const D3D11_VIDEO_DECODER_BUFFER_BITSTREAM: D3D11_VIDEO_DECODER_BUFFER_TYPE = 6;
+pub const D3D11_VIDEO_DECODER_BUFFER_MOTION_VECTOR: D3D11_VIDEO_DECODER_BUFFER_TYPE = 7;
+pub const D3D11_VIDEO_DECODER_BUFFER_FILM_GRAIN: D3D11_VIDEO_DECODER_BUFFER_TYPE = 8;
+pub const D3D11_VIDEO_DECODER_BUFFER_HUFFMAN_TABLE: D3D11_VIDEO_DECODER_BUFFER_TYPE = 9;
+pub type D3D11_VIDEO_DECODER_BUFFER_TYPE = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_ENCRYPTED_BLOCK_INFO {
+    pub NumEncryptedBytesAtBeginning: UINT,
+    pub NumBytesInSkipPattern: UINT,
+    pub NumBytesInEncryptPattern: UINT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_ENCRYPTED_BLOCK_INFO"]
+        [::std::mem::size_of::<D3D11_ENCRYPTED_BLOCK_INFO>() - 12usize];
+    ["Alignment of D3D11_ENCRYPTED_BLOCK_INFO"]
+        [::std::mem::align_of::<D3D11_ENCRYPTED_BLOCK_INFO>() - 4usize];
+    ["Offset of field: D3D11_ENCRYPTED_BLOCK_INFO::NumEncryptedBytesAtBeginning"]
+        [::std::mem::offset_of!(D3D11_ENCRYPTED_BLOCK_INFO, NumEncryptedBytesAtBeginning) - 0usize];
+    ["Offset of field: D3D11_ENCRYPTED_BLOCK_INFO::NumBytesInSkipPattern"]
+        [::std::mem::offset_of!(D3D11_ENCRYPTED_BLOCK_INFO, NumBytesInSkipPattern) - 4usize];
+    ["Offset of field: D3D11_ENCRYPTED_BLOCK_INFO::NumBytesInEncryptPattern"]
+        [::std::mem::offset_of!(D3D11_ENCRYPTED_BLOCK_INFO, NumBytesInEncryptPattern) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_DECODER_BUFFER_DESC {
+    pub BufferType: D3D11_VIDEO_DECODER_BUFFER_TYPE,
+    pub BufferIndex: UINT,
+    pub DataOffset: UINT,
+    pub DataSize: UINT,
+    pub FirstMBaddress: UINT,
+    pub NumMBsInBuffer: UINT,
+    pub Width: UINT,
+    pub Height: UINT,
+    pub Stride: UINT,
+    pub ReservedBits: UINT,
+    pub pIV: *mut ::std::os::raw::c_void,
+    pub IVSize: UINT,
+    pub PartialEncryption: BOOL,
+    pub EncryptedBlockInfo: D3D11_ENCRYPTED_BLOCK_INFO,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_DECODER_BUFFER_DESC"]
+        [::std::mem::size_of::<D3D11_VIDEO_DECODER_BUFFER_DESC>() - 72usize];
+    ["Alignment of D3D11_VIDEO_DECODER_BUFFER_DESC"]
+        [::std::mem::align_of::<D3D11_VIDEO_DECODER_BUFFER_DESC>() - 8usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::BufferType"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, BufferType) - 0usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::BufferIndex"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, BufferIndex) - 4usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::DataOffset"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, DataOffset) - 8usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::DataSize"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, DataSize) - 12usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::FirstMBaddress"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, FirstMBaddress) - 16usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::NumMBsInBuffer"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, NumMBsInBuffer) - 20usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::Width"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, Width) - 24usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::Height"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, Height) - 28usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::Stride"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, Stride) - 32usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::ReservedBits"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, ReservedBits) - 36usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::pIV"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, pIV) - 40usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::IVSize"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, IVSize) - 48usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::PartialEncryption"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, PartialEncryption) - 52usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_BUFFER_DESC::EncryptedBlockInfo"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_BUFFER_DESC, EncryptedBlockInfo) - 56usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_DECODER_EXTENSION {
+    pub Function: UINT,
+    pub pPrivateInputData: *mut ::std::os::raw::c_void,
+    pub PrivateInputDataSize: UINT,
+    pub pPrivateOutputData: *mut ::std::os::raw::c_void,
+    pub PrivateOutputDataSize: UINT,
+    pub ResourceCount: UINT,
+    pub ppResourceList: *mut *mut ID3D11Resource,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_DECODER_EXTENSION"]
+        [::std::mem::size_of::<D3D11_VIDEO_DECODER_EXTENSION>() - 48usize];
+    ["Alignment of D3D11_VIDEO_DECODER_EXTENSION"]
+        [::std::mem::align_of::<D3D11_VIDEO_DECODER_EXTENSION>() - 8usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_EXTENSION::Function"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_EXTENSION, Function) - 0usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_EXTENSION::pPrivateInputData"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_EXTENSION, pPrivateInputData) - 8usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_EXTENSION::PrivateInputDataSize"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_EXTENSION, PrivateInputDataSize) - 16usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_EXTENSION::pPrivateOutputData"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_EXTENSION, pPrivateOutputData) - 24usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_EXTENSION::PrivateOutputDataSize"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_EXTENSION, PrivateOutputDataSize) - 32usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_EXTENSION::ResourceCount"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_EXTENSION, ResourceCount) - 36usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_EXTENSION::ppResourceList"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_EXTENSION, ppResourceList) - 40usize];
+};
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoDecoder {
+    pub _bindgen_opaque_blob: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoDecoder"][::std::mem::size_of::<ID3D11VideoDecoder>() - 8usize];
+    ["Alignment of ID3D11VideoDecoder"][::std::mem::align_of::<ID3D11VideoDecoder>() - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_CONTENT_PROTECTION_CAPS {
+    pub Caps: UINT,
+    pub KeyExchangeTypeCount: UINT,
+    pub BlockAlignmentSize: UINT,
+    pub ProtectedMemorySize: ULONGLONG,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_CONTENT_PROTECTION_CAPS"]
+        [::std::mem::size_of::<D3D11_VIDEO_CONTENT_PROTECTION_CAPS>() - 24usize];
+    ["Alignment of D3D11_VIDEO_CONTENT_PROTECTION_CAPS"]
+        [::std::mem::align_of::<D3D11_VIDEO_CONTENT_PROTECTION_CAPS>() - 8usize];
+    ["Offset of field: D3D11_VIDEO_CONTENT_PROTECTION_CAPS::Caps"]
+        [::std::mem::offset_of!(D3D11_VIDEO_CONTENT_PROTECTION_CAPS, Caps) - 0usize];
+    ["Offset of field: D3D11_VIDEO_CONTENT_PROTECTION_CAPS::KeyExchangeTypeCount"][::std::mem::offset_of!(
+        D3D11_VIDEO_CONTENT_PROTECTION_CAPS,
+        KeyExchangeTypeCount
+    ) - 4usize];
+    ["Offset of field: D3D11_VIDEO_CONTENT_PROTECTION_CAPS::BlockAlignmentSize"]
+        [::std::mem::offset_of!(D3D11_VIDEO_CONTENT_PROTECTION_CAPS, BlockAlignmentSize) - 8usize];
+    ["Offset of field: D3D11_VIDEO_CONTENT_PROTECTION_CAPS::ProtectedMemorySize"][::std::mem::offset_of!(
+        D3D11_VIDEO_CONTENT_PROTECTION_CAPS,
+        ProtectedMemorySize
+    ) - 16usize];
+};
+pub const D3D11_VIDEO_PROCESSOR_FILTER_BRIGHTNESS: D3D11_VIDEO_PROCESSOR_FILTER = 0;
+pub const D3D11_VIDEO_PROCESSOR_FILTER_CONTRAST: D3D11_VIDEO_PROCESSOR_FILTER = 1;
+pub const D3D11_VIDEO_PROCESSOR_FILTER_HUE: D3D11_VIDEO_PROCESSOR_FILTER = 2;
+pub const D3D11_VIDEO_PROCESSOR_FILTER_SATURATION: D3D11_VIDEO_PROCESSOR_FILTER = 3;
+pub const D3D11_VIDEO_PROCESSOR_FILTER_NOISE_REDUCTION: D3D11_VIDEO_PROCESSOR_FILTER = 4;
+pub const D3D11_VIDEO_PROCESSOR_FILTER_EDGE_ENHANCEMENT: D3D11_VIDEO_PROCESSOR_FILTER = 5;
+pub const D3D11_VIDEO_PROCESSOR_FILTER_ANAMORPHIC_SCALING: D3D11_VIDEO_PROCESSOR_FILTER = 6;
+pub const D3D11_VIDEO_PROCESSOR_FILTER_STEREO_ADJUSTMENT: D3D11_VIDEO_PROCESSOR_FILTER = 7;
+pub type D3D11_VIDEO_PROCESSOR_FILTER = ::std::os::raw::c_int;
+pub const D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE: D3D11_VIDEO_FRAME_FORMAT = 0;
+pub const D3D11_VIDEO_FRAME_FORMAT_INTERLACED_TOP_FIELD_FIRST: D3D11_VIDEO_FRAME_FORMAT = 1;
+pub const D3D11_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST: D3D11_VIDEO_FRAME_FORMAT = 2;
+pub type D3D11_VIDEO_FRAME_FORMAT = ::std::os::raw::c_int;
+pub const D3D11_VIDEO_USAGE_PLAYBACK_NORMAL: D3D11_VIDEO_USAGE = 0;
+pub const D3D11_VIDEO_USAGE_OPTIMAL_SPEED: D3D11_VIDEO_USAGE = 1;
+pub const D3D11_VIDEO_USAGE_OPTIMAL_QUALITY: D3D11_VIDEO_USAGE = 2;
+pub type D3D11_VIDEO_USAGE = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+    pub InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT,
+    pub InputFrameRate: DXGI_RATIONAL,
+    pub InputWidth: UINT,
+    pub InputHeight: UINT,
+    pub OutputFrameRate: DXGI_RATIONAL,
+    pub OutputWidth: UINT,
+    pub OutputHeight: UINT,
+    pub Usage: D3D11_VIDEO_USAGE,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_PROCESSOR_CONTENT_DESC"]
+        [::std::mem::size_of::<D3D11_VIDEO_PROCESSOR_CONTENT_DESC>() - 40usize];
+    ["Alignment of D3D11_VIDEO_PROCESSOR_CONTENT_DESC"]
+        [::std::mem::align_of::<D3D11_VIDEO_PROCESSOR_CONTENT_DESC>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_CONTENT_DESC::InputFrameFormat"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_CONTENT_DESC, InputFrameFormat) - 0usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_CONTENT_DESC::InputFrameRate"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_CONTENT_DESC, InputFrameRate) - 4usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_CONTENT_DESC::InputWidth"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_CONTENT_DESC, InputWidth) - 12usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_CONTENT_DESC::InputHeight"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_CONTENT_DESC, InputHeight) - 16usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_CONTENT_DESC::OutputFrameRate"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_CONTENT_DESC, OutputFrameRate) - 20usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_CONTENT_DESC::OutputWidth"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_CONTENT_DESC, OutputWidth) - 28usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_CONTENT_DESC::OutputHeight"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_CONTENT_DESC, OutputHeight) - 32usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_CONTENT_DESC::Usage"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_CONTENT_DESC, Usage) - 36usize];
+};
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoProcessorEnumerator {
+    pub _bindgen_opaque_blob: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoProcessorEnumerator"]
+        [::std::mem::size_of::<ID3D11VideoProcessorEnumerator>() - 8usize];
+    ["Alignment of ID3D11VideoProcessorEnumerator"]
+        [::std::mem::align_of::<ID3D11VideoProcessorEnumerator>() - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_COLOR_RGBA {
+    pub R: f32,
+    pub G: f32,
+    pub B: f32,
+    pub A: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_COLOR_RGBA"][::std::mem::size_of::<D3D11_VIDEO_COLOR_RGBA>() - 16usize];
+    ["Alignment of D3D11_VIDEO_COLOR_RGBA"]
+        [::std::mem::align_of::<D3D11_VIDEO_COLOR_RGBA>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_COLOR_RGBA::R"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR_RGBA, R) - 0usize];
+    ["Offset of field: D3D11_VIDEO_COLOR_RGBA::G"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR_RGBA, G) - 4usize];
+    ["Offset of field: D3D11_VIDEO_COLOR_RGBA::B"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR_RGBA, B) - 8usize];
+    ["Offset of field: D3D11_VIDEO_COLOR_RGBA::A"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR_RGBA, A) - 12usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_COLOR_YCbCrA {
+    pub Y: f32,
+    pub Cb: f32,
+    pub Cr: f32,
+    pub A: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_COLOR_YCbCrA"]
+        [::std::mem::size_of::<D3D11_VIDEO_COLOR_YCbCrA>() - 16usize];
+    ["Alignment of D3D11_VIDEO_COLOR_YCbCrA"]
+        [::std::mem::align_of::<D3D11_VIDEO_COLOR_YCbCrA>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_COLOR_YCbCrA::Y"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR_YCbCrA, Y) - 0usize];
+    ["Offset of field: D3D11_VIDEO_COLOR_YCbCrA::Cb"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR_YCbCrA, Cb) - 4usize];
+    ["Offset of field: D3D11_VIDEO_COLOR_YCbCrA::Cr"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR_YCbCrA, Cr) - 8usize];
+    ["Offset of field: D3D11_VIDEO_COLOR_YCbCrA::A"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR_YCbCrA, A) - 12usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct D3D11_VIDEO_COLOR {
+    pub __bindgen_anon_1: D3D11_VIDEO_COLOR__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union D3D11_VIDEO_COLOR__bindgen_ty_1 {
+    pub YCbCr: D3D11_VIDEO_COLOR_YCbCrA,
+    pub RGBA: D3D11_VIDEO_COLOR_RGBA,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_COLOR__bindgen_ty_1"]
+        [::std::mem::size_of::<D3D11_VIDEO_COLOR__bindgen_ty_1>() - 16usize];
+    ["Alignment of D3D11_VIDEO_COLOR__bindgen_ty_1"]
+        [::std::mem::align_of::<D3D11_VIDEO_COLOR__bindgen_ty_1>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_COLOR__bindgen_ty_1::YCbCr"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR__bindgen_ty_1, YCbCr) - 0usize];
+    ["Offset of field: D3D11_VIDEO_COLOR__bindgen_ty_1::RGBA"]
+        [::std::mem::offset_of!(D3D11_VIDEO_COLOR__bindgen_ty_1, RGBA) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_COLOR"][::std::mem::size_of::<D3D11_VIDEO_COLOR>() - 16usize];
+    ["Alignment of D3D11_VIDEO_COLOR"][::std::mem::align_of::<D3D11_VIDEO_COLOR>() - 4usize];
+};
+pub const D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_UNDEFINED: D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE = 0;
+pub const D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235: D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE = 1;
+pub const D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255: D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE = 2;
+pub type D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+    pub _bitfield_align_1: [u32; 0],
+    pub _bitfield_1: __BindgenBitfieldUnit<[u8; 4usize]>,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_PROCESSOR_COLOR_SPACE"]
+        [::std::mem::size_of::<D3D11_VIDEO_PROCESSOR_COLOR_SPACE>() - 4usize];
+    ["Alignment of D3D11_VIDEO_PROCESSOR_COLOR_SPACE"]
+        [::std::mem::align_of::<D3D11_VIDEO_PROCESSOR_COLOR_SPACE>() - 4usize];
+};
+impl D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
+    #[inline]
+    pub fn Usage(&self) -> UINT {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get(0usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_Usage(&mut self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            self._bitfield_1.set(0usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn Usage_raw(this: *const Self) -> UINT {
+        unsafe {
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::std::ptr::addr_of!((*this)._bitfield_1),
+                0usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_Usage_raw(this: *mut Self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                0usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn RGB_Range(&self) -> UINT {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get(1usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_RGB_Range(&mut self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            self._bitfield_1.set(1usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn RGB_Range_raw(this: *const Self) -> UINT {
+        unsafe {
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::std::ptr::addr_of!((*this)._bitfield_1),
+                1usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_RGB_Range_raw(this: *mut Self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                1usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn YCbCr_Matrix(&self) -> UINT {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get(2usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_YCbCr_Matrix(&mut self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            self._bitfield_1.set(2usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn YCbCr_Matrix_raw(this: *const Self) -> UINT {
+        unsafe {
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::std::ptr::addr_of!((*this)._bitfield_1),
+                2usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_YCbCr_Matrix_raw(this: *mut Self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                2usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn YCbCr_xvYCC(&self) -> UINT {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get(3usize, 1u8) as u32) }
+    }
+    #[inline]
+    pub fn set_YCbCr_xvYCC(&mut self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            self._bitfield_1.set(3usize, 1u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn YCbCr_xvYCC_raw(this: *const Self) -> UINT {
+        unsafe {
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::std::ptr::addr_of!((*this)._bitfield_1),
+                3usize,
+                1u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_YCbCr_xvYCC_raw(this: *mut Self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                3usize,
+                1u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn Nominal_Range(&self) -> UINT {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get(4usize, 2u8) as u32) }
+    }
+    #[inline]
+    pub fn set_Nominal_Range(&mut self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            self._bitfield_1.set(4usize, 2u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn Nominal_Range_raw(this: *const Self) -> UINT {
+        unsafe {
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::std::ptr::addr_of!((*this)._bitfield_1),
+                4usize,
+                2u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_Nominal_Range_raw(this: *mut Self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                4usize,
+                2u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn Reserved(&self) -> UINT {
+        unsafe { ::std::mem::transmute(self._bitfield_1.get(6usize, 26u8) as u32) }
+    }
+    #[inline]
+    pub fn set_Reserved(&mut self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            self._bitfield_1.set(6usize, 26u8, val as u64)
+        }
+    }
+    #[inline]
+    pub unsafe fn Reserved_raw(this: *const Self) -> UINT {
+        unsafe {
+            ::std::mem::transmute(<__BindgenBitfieldUnit<[u8; 4usize]>>::raw_get(
+                ::std::ptr::addr_of!((*this)._bitfield_1),
+                6usize,
+                26u8,
+            ) as u32)
+        }
+    }
+    #[inline]
+    pub unsafe fn set_Reserved_raw(this: *mut Self, val: UINT) {
+        unsafe {
+            let val: u32 = ::std::mem::transmute(val);
+            <__BindgenBitfieldUnit<[u8; 4usize]>>::raw_set(
+                ::std::ptr::addr_of_mut!((*this)._bitfield_1),
+                6usize,
+                26u8,
+                val as u64,
+            )
+        }
+    }
+    #[inline]
+    pub fn new_bitfield_1(
+        Usage: UINT,
+        RGB_Range: UINT,
+        YCbCr_Matrix: UINT,
+        YCbCr_xvYCC: UINT,
+        Nominal_Range: UINT,
+        Reserved: UINT,
+    ) -> __BindgenBitfieldUnit<[u8; 4usize]> {
+        let mut __bindgen_bitfield_unit: __BindgenBitfieldUnit<[u8; 4usize]> = Default::default();
+        __bindgen_bitfield_unit.set(0usize, 1u8, {
+            let Usage: u32 = unsafe { ::std::mem::transmute(Usage) };
+            Usage as u64
+        });
+        __bindgen_bitfield_unit.set(1usize, 1u8, {
+            let RGB_Range: u32 = unsafe { ::std::mem::transmute(RGB_Range) };
+            RGB_Range as u64
+        });
+        __bindgen_bitfield_unit.set(2usize, 1u8, {
+            let YCbCr_Matrix: u32 = unsafe { ::std::mem::transmute(YCbCr_Matrix) };
+            YCbCr_Matrix as u64
+        });
+        __bindgen_bitfield_unit.set(3usize, 1u8, {
+            let YCbCr_xvYCC: u32 = unsafe { ::std::mem::transmute(YCbCr_xvYCC) };
+            YCbCr_xvYCC as u64
+        });
+        __bindgen_bitfield_unit.set(4usize, 2u8, {
+            let Nominal_Range: u32 = unsafe { ::std::mem::transmute(Nominal_Range) };
+            Nominal_Range as u64
+        });
+        __bindgen_bitfield_unit.set(6usize, 26u8, {
+            let Reserved: u32 = unsafe { ::std::mem::transmute(Reserved) };
+            Reserved as u64
+        });
+        __bindgen_bitfield_unit
+    }
+}
+pub const D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE: D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE = 0;
+pub const D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_BACKGROUND: D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE =
+    1;
+pub const D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_DESTINATION: D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE =
+    2;
+pub const D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_SOURCE_STREAM:
+    D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE = 3;
+pub type D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE = ::std::os::raw::c_int;
+pub const D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_NORMAL: D3D11_VIDEO_PROCESSOR_OUTPUT_RATE = 0;
+pub const D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_HALF: D3D11_VIDEO_PROCESSOR_OUTPUT_RATE = 1;
+pub const D3D11_VIDEO_PROCESSOR_OUTPUT_RATE_CUSTOM: D3D11_VIDEO_PROCESSOR_OUTPUT_RATE = 2;
+pub type D3D11_VIDEO_PROCESSOR_OUTPUT_RATE = ::std::os::raw::c_int;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_MONO: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT = 0;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_HORIZONTAL: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT = 1;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_VERTICAL: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT = 2;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_SEPARATE: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT = 3;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_MONO_OFFSET: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT = 4;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_ROW_INTERLEAVED: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT =
+    5;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_COLUMN_INTERLEAVED:
+    D3D11_VIDEO_PROCESSOR_STEREO_FORMAT = 6;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FORMAT_CHECKERBOARD: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT = 7;
+pub type D3D11_VIDEO_PROCESSOR_STEREO_FORMAT = ::std::os::raw::c_int;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FLIP_NONE: D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE = 0;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FLIP_FRAME0: D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE = 1;
+pub const D3D11_VIDEO_PROCESSOR_STEREO_FLIP_FRAME1: D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE = 2;
+pub type D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE = ::std::os::raw::c_int;
+pub const D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY: D3D11_VIDEO_PROCESSOR_ROTATION = 0;
+pub const D3D11_VIDEO_PROCESSOR_ROTATION_90: D3D11_VIDEO_PROCESSOR_ROTATION = 1;
+pub const D3D11_VIDEO_PROCESSOR_ROTATION_180: D3D11_VIDEO_PROCESSOR_ROTATION = 2;
+pub const D3D11_VIDEO_PROCESSOR_ROTATION_270: D3D11_VIDEO_PROCESSOR_ROTATION = 3;
+pub type D3D11_VIDEO_PROCESSOR_ROTATION = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_VIDEO_PROCESSOR_STREAM {
+    pub Enable: BOOL,
+    pub OutputIndex: UINT,
+    pub InputFrameOrField: UINT,
+    pub PastFrames: UINT,
+    pub FutureFrames: UINT,
+    pub ppPastSurfaces: *mut *mut ID3D11VideoProcessorInputView,
+    pub pInputSurface: *mut ID3D11VideoProcessorInputView,
+    pub ppFutureSurfaces: *mut *mut ID3D11VideoProcessorInputView,
+    pub ppPastSurfacesRight: *mut *mut ID3D11VideoProcessorInputView,
+    pub pInputSurfaceRight: *mut ID3D11VideoProcessorInputView,
+    pub ppFutureSurfacesRight: *mut *mut ID3D11VideoProcessorInputView,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_PROCESSOR_STREAM"]
+        [::std::mem::size_of::<D3D11_VIDEO_PROCESSOR_STREAM>() - 72usize];
+    ["Alignment of D3D11_VIDEO_PROCESSOR_STREAM"]
+        [::std::mem::align_of::<D3D11_VIDEO_PROCESSOR_STREAM>() - 8usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::Enable"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, Enable) - 0usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::OutputIndex"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, OutputIndex) - 4usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::InputFrameOrField"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, InputFrameOrField) - 8usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::PastFrames"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, PastFrames) - 12usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::FutureFrames"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, FutureFrames) - 16usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::ppPastSurfaces"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, ppPastSurfaces) - 24usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::pInputSurface"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, pInputSurface) - 32usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::ppFutureSurfaces"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, ppFutureSurfaces) - 40usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::ppPastSurfacesRight"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, ppPastSurfacesRight) - 48usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::pInputSurfaceRight"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, pInputSurfaceRight) - 56usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_STREAM::ppFutureSurfacesRight"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_STREAM, ppFutureSurfacesRight) - 64usize];
+};
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoProcessor {
+    pub _bindgen_opaque_blob: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoProcessor"][::std::mem::size_of::<ID3D11VideoProcessor>() - 8usize];
+    ["Alignment of ID3D11VideoProcessor"][::std::mem::align_of::<ID3D11VideoProcessor>() - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_OMAC {
+    pub Omac: [BYTE; 16usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_OMAC"][::std::mem::size_of::<D3D11_OMAC>() - 16usize];
+    ["Alignment of D3D11_OMAC"][::std::mem::align_of::<D3D11_OMAC>() - 1usize];
+    ["Offset of field: D3D11_OMAC::Omac"][::std::mem::offset_of!(D3D11_OMAC, Omac) - 0usize];
+};
+pub const D3D11_AUTHENTICATED_CHANNEL_D3D11: D3D11_AUTHENTICATED_CHANNEL_TYPE = 1;
+pub const D3D11_AUTHENTICATED_CHANNEL_DRIVER_SOFTWARE: D3D11_AUTHENTICATED_CHANNEL_TYPE = 2;
+pub const D3D11_AUTHENTICATED_CHANNEL_DRIVER_HARDWARE: D3D11_AUTHENTICATED_CHANNEL_TYPE = 3;
+pub type D3D11_AUTHENTICATED_CHANNEL_TYPE = ::std::os::raw::c_int;
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11AuthenticatedChannel {
+    pub _bindgen_opaque_blob: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11AuthenticatedChannel"]
+        [::std::mem::size_of::<ID3D11AuthenticatedChannel>() - 8usize];
+    ["Alignment of ID3D11AuthenticatedChannel"]
+        [::std::mem::align_of::<ID3D11AuthenticatedChannel>() - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_AUTHENTICATED_CONFIGURE_OUTPUT {
+    pub omac: D3D11_OMAC,
+    pub ConfigureType: GUID,
+    pub hChannel: HANDLE,
+    pub SequenceNumber: UINT,
+    pub ReturnCode: HRESULT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_AUTHENTICATED_CONFIGURE_OUTPUT"]
+        [::std::mem::size_of::<D3D11_AUTHENTICATED_CONFIGURE_OUTPUT>() - 48usize];
+    ["Alignment of D3D11_AUTHENTICATED_CONFIGURE_OUTPUT"]
+        [::std::mem::align_of::<D3D11_AUTHENTICATED_CONFIGURE_OUTPUT>() - 8usize];
+    ["Offset of field: D3D11_AUTHENTICATED_CONFIGURE_OUTPUT::omac"]
+        [::std::mem::offset_of!(D3D11_AUTHENTICATED_CONFIGURE_OUTPUT, omac) - 0usize];
+    ["Offset of field: D3D11_AUTHENTICATED_CONFIGURE_OUTPUT::ConfigureType"]
+        [::std::mem::offset_of!(D3D11_AUTHENTICATED_CONFIGURE_OUTPUT, ConfigureType) - 16usize];
+    ["Offset of field: D3D11_AUTHENTICATED_CONFIGURE_OUTPUT::hChannel"]
+        [::std::mem::offset_of!(D3D11_AUTHENTICATED_CONFIGURE_OUTPUT, hChannel) - 32usize];
+    ["Offset of field: D3D11_AUTHENTICATED_CONFIGURE_OUTPUT::SequenceNumber"]
+        [::std::mem::offset_of!(D3D11_AUTHENTICATED_CONFIGURE_OUTPUT, SequenceNumber) - 40usize];
+    ["Offset of field: D3D11_AUTHENTICATED_CONFIGURE_OUTPUT::ReturnCode"]
+        [::std::mem::offset_of!(D3D11_AUTHENTICATED_CONFIGURE_OUTPUT, ReturnCode) - 44usize];
+};
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11CryptoSession {
+    pub _bindgen_opaque_blob: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11CryptoSession"][::std::mem::size_of::<ID3D11CryptoSession>() - 8usize];
+    ["Alignment of ID3D11CryptoSession"][::std::mem::align_of::<ID3D11CryptoSession>() - 8usize];
+};
+pub const D3D11_VDOV_DIMENSION_UNKNOWN: D3D11_VDOV_DIMENSION = 0;
+pub const D3D11_VDOV_DIMENSION_TEXTURE2D: D3D11_VDOV_DIMENSION = 1;
+pub type D3D11_VDOV_DIMENSION = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_TEX2D_VDOV {
+    pub ArraySlice: UINT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_TEX2D_VDOV"][::std::mem::size_of::<D3D11_TEX2D_VDOV>() - 4usize];
+    ["Alignment of D3D11_TEX2D_VDOV"][::std::mem::align_of::<D3D11_TEX2D_VDOV>() - 4usize];
+    ["Offset of field: D3D11_TEX2D_VDOV::ArraySlice"]
+        [::std::mem::offset_of!(D3D11_TEX2D_VDOV, ArraySlice) - 0usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
+    pub DecodeProfile: GUID,
+    pub ViewDimension: D3D11_VDOV_DIMENSION,
+    pub __bindgen_anon_1: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC__bindgen_ty_1 {
+    pub Texture2D: D3D11_TEX2D_VDOV,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC__bindgen_ty_1"]
+        [::std::mem::size_of::<D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC__bindgen_ty_1>() - 4usize];
+    ["Alignment of D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC__bindgen_ty_1"]
+        [::std::mem::align_of::<D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC__bindgen_ty_1>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC__bindgen_ty_1::Texture2D"][::std::mem::offset_of!(
+        D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC__bindgen_ty_1,
+        Texture2D
+    ) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC"]
+        [::std::mem::size_of::<D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC>() - 24usize];
+    ["Alignment of D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC"]
+        [::std::mem::align_of::<D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC::DecodeProfile"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC, DecodeProfile) - 0usize];
+    ["Offset of field: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC::ViewDimension"]
+        [::std::mem::offset_of!(D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC, ViewDimension) - 16usize];
+};
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoDecoderOutputView {
+    pub _bindgen_opaque_blob: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoDecoderOutputView"]
+        [::std::mem::size_of::<ID3D11VideoDecoderOutputView>() - 8usize];
+    ["Alignment of ID3D11VideoDecoderOutputView"]
+        [::std::mem::align_of::<ID3D11VideoDecoderOutputView>() - 8usize];
+};
+pub const D3D11_VPIV_DIMENSION_UNKNOWN: D3D11_VPIV_DIMENSION = 0;
+pub const D3D11_VPIV_DIMENSION_TEXTURE2D: D3D11_VPIV_DIMENSION = 1;
+pub type D3D11_VPIV_DIMENSION = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_TEX2D_VPIV {
+    pub MipSlice: UINT,
+    pub ArraySlice: UINT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_TEX2D_VPIV"][::std::mem::size_of::<D3D11_TEX2D_VPIV>() - 8usize];
+    ["Alignment of D3D11_TEX2D_VPIV"][::std::mem::align_of::<D3D11_TEX2D_VPIV>() - 4usize];
+    ["Offset of field: D3D11_TEX2D_VPIV::MipSlice"]
+        [::std::mem::offset_of!(D3D11_TEX2D_VPIV, MipSlice) - 0usize];
+    ["Offset of field: D3D11_TEX2D_VPIV::ArraySlice"]
+        [::std::mem::offset_of!(D3D11_TEX2D_VPIV, ArraySlice) - 4usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+    pub FourCC: UINT,
+    pub ViewDimension: D3D11_VPIV_DIMENSION,
+    pub __bindgen_anon_1: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC__bindgen_ty_1 {
+    pub Texture2D: D3D11_TEX2D_VPIV,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC__bindgen_ty_1"]
+        [::std::mem::size_of::<D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC__bindgen_ty_1>() - 8usize];
+    ["Alignment of D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC__bindgen_ty_1"]
+        [::std::mem::align_of::<D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC__bindgen_ty_1>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC__bindgen_ty_1::Texture2D"][::std::mem::offset_of!(
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC__bindgen_ty_1,
+        Texture2D
+    ) - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC"]
+        [::std::mem::size_of::<D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC>() - 16usize];
+    ["Alignment of D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC"]
+        [::std::mem::align_of::<D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC::FourCC"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, FourCC) - 0usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC::ViewDimension"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, ViewDimension) - 4usize];
+};
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoProcessorInputView {
+    pub _bindgen_opaque_blob: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoProcessorInputView"]
+        [::std::mem::size_of::<ID3D11VideoProcessorInputView>() - 8usize];
+    ["Alignment of ID3D11VideoProcessorInputView"]
+        [::std::mem::align_of::<ID3D11VideoProcessorInputView>() - 8usize];
+};
+pub const D3D11_VPOV_DIMENSION_UNKNOWN: D3D11_VPOV_DIMENSION = 0;
+pub const D3D11_VPOV_DIMENSION_TEXTURE2D: D3D11_VPOV_DIMENSION = 1;
+pub const D3D11_VPOV_DIMENSION_TEXTURE2DARRAY: D3D11_VPOV_DIMENSION = 2;
+pub type D3D11_VPOV_DIMENSION = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_TEX2D_VPOV {
+    pub MipSlice: UINT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_TEX2D_VPOV"][::std::mem::size_of::<D3D11_TEX2D_VPOV>() - 4usize];
+    ["Alignment of D3D11_TEX2D_VPOV"][::std::mem::align_of::<D3D11_TEX2D_VPOV>() - 4usize];
+    ["Offset of field: D3D11_TEX2D_VPOV::MipSlice"]
+        [::std::mem::offset_of!(D3D11_TEX2D_VPOV, MipSlice) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct D3D11_TEX2D_ARRAY_VPOV {
+    pub MipSlice: UINT,
+    pub FirstArraySlice: UINT,
+    pub ArraySize: UINT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_TEX2D_ARRAY_VPOV"][::std::mem::size_of::<D3D11_TEX2D_ARRAY_VPOV>() - 12usize];
+    ["Alignment of D3D11_TEX2D_ARRAY_VPOV"]
+        [::std::mem::align_of::<D3D11_TEX2D_ARRAY_VPOV>() - 4usize];
+    ["Offset of field: D3D11_TEX2D_ARRAY_VPOV::MipSlice"]
+        [::std::mem::offset_of!(D3D11_TEX2D_ARRAY_VPOV, MipSlice) - 0usize];
+    ["Offset of field: D3D11_TEX2D_ARRAY_VPOV::FirstArraySlice"]
+        [::std::mem::offset_of!(D3D11_TEX2D_ARRAY_VPOV, FirstArraySlice) - 4usize];
+    ["Offset of field: D3D11_TEX2D_ARRAY_VPOV::ArraySize"]
+        [::std::mem::offset_of!(D3D11_TEX2D_ARRAY_VPOV, ArraySize) - 8usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+    pub ViewDimension: D3D11_VPOV_DIMENSION,
+    pub __bindgen_anon_1: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1,
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub union D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1 {
+    pub Texture2D: D3D11_TEX2D_VPOV,
+    pub Texture2DArray: D3D11_TEX2D_ARRAY_VPOV,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1"]
+        [::std::mem::size_of::<D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1>() - 12usize];
+    ["Alignment of D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1"]
+        [::std::mem::align_of::<D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1::Texture2D"][::std::mem::offset_of!(
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1,
+        Texture2D
+    )
+        - 0usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1::Texture2DArray"][::std::mem::offset_of!(
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC__bindgen_ty_1,
+        Texture2DArray
+    )
+        - 0usize];
+};
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC"]
+        [::std::mem::size_of::<D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC>() - 16usize];
+    ["Alignment of D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC"]
+        [::std::mem::align_of::<D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC>() - 4usize];
+    ["Offset of field: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC::ViewDimension"]
+        [::std::mem::offset_of!(D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, ViewDimension) - 0usize];
+};
+#[repr(C)]
+#[repr(align(8))]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoProcessorOutputView {
+    pub _bindgen_opaque_blob: u64,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoProcessorOutputView"]
+        [::std::mem::size_of::<ID3D11VideoProcessorOutputView>() - 8usize];
+    ["Alignment of ID3D11VideoProcessorOutputView"]
+        [::std::mem::align_of::<ID3D11VideoProcessorOutputView>() - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoContextVtbl {
+    pub QueryInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            riid: *const IID,
+            ppvObject: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub AddRef: ::std::option::Option<unsafe extern "C" fn(This: *mut ID3D11VideoContext) -> ULONG>,
+    pub Release:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut ID3D11VideoContext) -> ULONG>,
+    pub GetDevice: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut ID3D11VideoContext, ppDevice: *mut *mut ID3D11Device),
+    >,
+    pub GetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            guid: *const GUID,
+            pDataSize: *mut UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            guid: *const GUID,
+            DataSize: UINT,
+            pData: *const ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateDataInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            guid: *const GUID,
+            pData: *const IUnknown,
+        ) -> HRESULT,
+    >,
+    pub GetDecoderBuffer: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pDecoder: *mut ID3D11VideoDecoder,
+            Type: D3D11_VIDEO_DECODER_BUFFER_TYPE,
+            pBufferSize: *mut UINT,
+            ppBuffer: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub ReleaseDecoderBuffer: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pDecoder: *mut ID3D11VideoDecoder,
+            Type: D3D11_VIDEO_DECODER_BUFFER_TYPE,
+        ) -> HRESULT,
+    >,
+    pub DecoderBeginFrame: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pDecoder: *mut ID3D11VideoDecoder,
+            pView: *mut ID3D11VideoDecoderOutputView,
+            ContentKeySize: UINT,
+            pContentKey: *const ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub DecoderEndFrame: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pDecoder: *mut ID3D11VideoDecoder,
+        ) -> HRESULT,
+    >,
+    pub SubmitDecoderBuffers: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pDecoder: *mut ID3D11VideoDecoder,
+            NumBuffers: UINT,
+            pBufferDesc: *const D3D11_VIDEO_DECODER_BUFFER_DESC,
+        ) -> HRESULT,
+    >,
+    pub DecoderExtension: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pDecoder: *mut ID3D11VideoDecoder,
+            pExtensionData: *const D3D11_VIDEO_DECODER_EXTENSION,
+        ) -> APP_DEPRECATED_HRESULT,
+    >,
+    pub VideoProcessorSetOutputTargetRect: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            Enable: BOOL,
+            pRect: *const RECT,
+        ),
+    >,
+    pub VideoProcessorSetOutputBackgroundColor: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            YCbCr: BOOL,
+            pColor: *const D3D11_VIDEO_COLOR,
+        ),
+    >,
+    pub VideoProcessorSetOutputColorSpace: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pColorSpace: *const D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        ),
+    >,
+    pub VideoProcessorSetOutputAlphaFillMode: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            AlphaFillMode: D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE,
+            StreamIndex: UINT,
+        ),
+    >,
+    pub VideoProcessorSetOutputConstriction: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            Enable: BOOL,
+            Size: SIZE,
+        ),
+    >,
+    pub VideoProcessorSetOutputStereoMode: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            Enable: BOOL,
+        ),
+    >,
+    pub VideoProcessorSetOutputExtension: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pExtensionGuid: *const GUID,
+            DataSize: UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> APP_DEPRECATED_HRESULT,
+    >,
+    pub VideoProcessorGetOutputTargetRect: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            Enabled: *mut BOOL,
+            pRect: *mut RECT,
+        ),
+    >,
+    pub VideoProcessorGetOutputBackgroundColor: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pYCbCr: *mut BOOL,
+            pColor: *mut D3D11_VIDEO_COLOR,
+        ),
+    >,
+    pub VideoProcessorGetOutputColorSpace: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pColorSpace: *mut D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        ),
+    >,
+    pub VideoProcessorGetOutputAlphaFillMode: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pAlphaFillMode: *mut D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE,
+            pStreamIndex: *mut UINT,
+        ),
+    >,
+    pub VideoProcessorGetOutputConstriction: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pEnabled: *mut BOOL,
+            pSize: *mut SIZE,
+        ),
+    >,
+    pub VideoProcessorGetOutputStereoMode: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pEnabled: *mut BOOL,
+        ),
+    >,
+    pub VideoProcessorGetOutputExtension: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pExtensionGuid: *const GUID,
+            DataSize: UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> APP_DEPRECATED_HRESULT,
+    >,
+    pub VideoProcessorSetStreamFrameFormat: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            FrameFormat: D3D11_VIDEO_FRAME_FORMAT,
+        ),
+    >,
+    pub VideoProcessorSetStreamColorSpace: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pColorSpace: *const D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        ),
+    >,
+    pub VideoProcessorSetStreamOutputRate: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            OutputRate: D3D11_VIDEO_PROCESSOR_OUTPUT_RATE,
+            RepeatFrame: BOOL,
+            pCustomRate: *const DXGI_RATIONAL,
+        ),
+    >,
+    pub VideoProcessorSetStreamSourceRect: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Enable: BOOL,
+            pRect: *const RECT,
+        ),
+    >,
+    pub VideoProcessorSetStreamDestRect: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Enable: BOOL,
+            pRect: *const RECT,
+        ),
+    >,
+    pub VideoProcessorSetStreamAlpha: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Enable: BOOL,
+            Alpha: FLOAT,
+        ),
+    >,
+    pub VideoProcessorSetStreamPalette: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Count: UINT,
+            pEntries: *const UINT,
+        ),
+    >,
+    pub VideoProcessorSetStreamPixelAspectRatio: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Enable: BOOL,
+            pSourceAspectRatio: *const DXGI_RATIONAL,
+            pDestinationAspectRatio: *const DXGI_RATIONAL,
+        ),
+    >,
+    pub VideoProcessorSetStreamLumaKey: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Enable: BOOL,
+            Lower: FLOAT,
+            Upper: FLOAT,
+        ),
+    >,
+    pub VideoProcessorSetStreamStereoFormat: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Enable: BOOL,
+            Format: D3D11_VIDEO_PROCESSOR_STEREO_FORMAT,
+            LeftViewFrame0: BOOL,
+            BaseViewFrame0: BOOL,
+            FlipMode: D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE,
+            MonoOffset: ::std::os::raw::c_int,
+        ),
+    >,
+    pub VideoProcessorSetStreamAutoProcessingMode: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Enable: BOOL,
+        ),
+    >,
+    pub VideoProcessorSetStreamFilter: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Filter: D3D11_VIDEO_PROCESSOR_FILTER,
+            Enable: BOOL,
+            Level: ::std::os::raw::c_int,
+        ),
+    >,
+    pub VideoProcessorSetStreamExtension: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pExtensionGuid: *const GUID,
+            DataSize: UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> APP_DEPRECATED_HRESULT,
+    >,
+    pub VideoProcessorGetStreamFrameFormat: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pFrameFormat: *mut D3D11_VIDEO_FRAME_FORMAT,
+        ),
+    >,
+    pub VideoProcessorGetStreamColorSpace: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pColorSpace: *mut D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
+        ),
+    >,
+    pub VideoProcessorGetStreamOutputRate: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pOutputRate: *mut D3D11_VIDEO_PROCESSOR_OUTPUT_RATE,
+            pRepeatFrame: *mut BOOL,
+            pCustomRate: *mut DXGI_RATIONAL,
+        ),
+    >,
+    pub VideoProcessorGetStreamSourceRect: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pEnabled: *mut BOOL,
+            pRect: *mut RECT,
+        ),
+    >,
+    pub VideoProcessorGetStreamDestRect: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pEnabled: *mut BOOL,
+            pRect: *mut RECT,
+        ),
+    >,
+    pub VideoProcessorGetStreamAlpha: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pEnabled: *mut BOOL,
+            pAlpha: *mut FLOAT,
+        ),
+    >,
+    pub VideoProcessorGetStreamPalette: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Count: UINT,
+            pEntries: *mut UINT,
+        ),
+    >,
+    pub VideoProcessorGetStreamPixelAspectRatio: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pEnabled: *mut BOOL,
+            pSourceAspectRatio: *mut DXGI_RATIONAL,
+            pDestinationAspectRatio: *mut DXGI_RATIONAL,
+        ),
+    >,
+    pub VideoProcessorGetStreamLumaKey: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pEnabled: *mut BOOL,
+            pLower: *mut FLOAT,
+            pUpper: *mut FLOAT,
+        ),
+    >,
+    pub VideoProcessorGetStreamStereoFormat: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pEnable: *mut BOOL,
+            pFormat: *mut D3D11_VIDEO_PROCESSOR_STEREO_FORMAT,
+            pLeftViewFrame0: *mut BOOL,
+            pBaseViewFrame0: *mut BOOL,
+            pFlipMode: *mut D3D11_VIDEO_PROCESSOR_STEREO_FLIP_MODE,
+            MonoOffset: *mut ::std::os::raw::c_int,
+        ),
+    >,
+    pub VideoProcessorGetStreamAutoProcessingMode: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pEnabled: *mut BOOL,
+        ),
+    >,
+    pub VideoProcessorGetStreamFilter: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Filter: D3D11_VIDEO_PROCESSOR_FILTER,
+            pEnabled: *mut BOOL,
+            pLevel: *mut ::std::os::raw::c_int,
+        ),
+    >,
+    pub VideoProcessorGetStreamExtension: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pExtensionGuid: *const GUID,
+            DataSize: UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> APP_DEPRECATED_HRESULT,
+    >,
+    pub VideoProcessorBlt: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            pView: *mut ID3D11VideoProcessorOutputView,
+            OutputFrame: UINT,
+            StreamCount: UINT,
+            pStreams: *const D3D11_VIDEO_PROCESSOR_STREAM,
+        ) -> HRESULT,
+    >,
+    pub NegotiateCryptoSessionKeyExchange: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pCryptoSession: *mut ID3D11CryptoSession,
+            DataSize: UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub EncryptionBlt: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pCryptoSession: *mut ID3D11CryptoSession,
+            pSrcSurface: *mut ID3D11Texture2D,
+            pDstSurface: *mut ID3D11Texture2D,
+            IVSize: UINT,
+            pIV: *mut ::std::os::raw::c_void,
+        ),
+    >,
+    pub DecryptionBlt: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pCryptoSession: *mut ID3D11CryptoSession,
+            pSrcSurface: *mut ID3D11Texture2D,
+            pDstSurface: *mut ID3D11Texture2D,
+            pEncryptedBlockInfo: *mut D3D11_ENCRYPTED_BLOCK_INFO,
+            ContentKeySize: UINT,
+            pContentKey: *const ::std::os::raw::c_void,
+            IVSize: UINT,
+            pIV: *mut ::std::os::raw::c_void,
+        ),
+    >,
+    pub StartSessionKeyRefresh: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pCryptoSession: *mut ID3D11CryptoSession,
+            RandomNumberSize: UINT,
+            pRandomNumber: *mut ::std::os::raw::c_void,
+        ),
+    >,
+    pub FinishSessionKeyRefresh: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pCryptoSession: *mut ID3D11CryptoSession,
+        ),
+    >,
+    pub GetEncryptionBltKey: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pCryptoSession: *mut ID3D11CryptoSession,
+            KeySize: UINT,
+            pReadbackKey: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub NegotiateAuthenticatedChannelKeyExchange: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pChannel: *mut ID3D11AuthenticatedChannel,
+            DataSize: UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub QueryAuthenticatedChannel: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pChannel: *mut ID3D11AuthenticatedChannel,
+            InputSize: UINT,
+            pInput: *const ::std::os::raw::c_void,
+            OutputSize: UINT,
+            pOutput: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub ConfigureAuthenticatedChannel: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pChannel: *mut ID3D11AuthenticatedChannel,
+            InputSize: UINT,
+            pInput: *const ::std::os::raw::c_void,
+            pOutput: *mut D3D11_AUTHENTICATED_CONFIGURE_OUTPUT,
+        ) -> HRESULT,
+    >,
+    pub VideoProcessorSetStreamRotation: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            Enable: BOOL,
+            Rotation: D3D11_VIDEO_PROCESSOR_ROTATION,
+        ),
+    >,
+    pub VideoProcessorGetStreamRotation: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoContext,
+            pVideoProcessor: *mut ID3D11VideoProcessor,
+            StreamIndex: UINT,
+            pEnable: *mut BOOL,
+            pRotation: *mut D3D11_VIDEO_PROCESSOR_ROTATION,
+        ),
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoContextVtbl"][::std::mem::size_of::<ID3D11VideoContextVtbl>() - 520usize];
+    ["Alignment of ID3D11VideoContextVtbl"]
+        [::std::mem::align_of::<ID3D11VideoContextVtbl>() - 8usize];
+    ["Offset of field: ID3D11VideoContextVtbl::QueryInterface"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, QueryInterface) - 0usize];
+    ["Offset of field: ID3D11VideoContextVtbl::AddRef"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, AddRef) - 8usize];
+    ["Offset of field: ID3D11VideoContextVtbl::Release"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, Release) - 16usize];
+    ["Offset of field: ID3D11VideoContextVtbl::GetDevice"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, GetDevice) - 24usize];
+    ["Offset of field: ID3D11VideoContextVtbl::GetPrivateData"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, GetPrivateData) - 32usize];
+    ["Offset of field: ID3D11VideoContextVtbl::SetPrivateData"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, SetPrivateData) - 40usize];
+    ["Offset of field: ID3D11VideoContextVtbl::SetPrivateDataInterface"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, SetPrivateDataInterface) - 48usize];
+    ["Offset of field: ID3D11VideoContextVtbl::GetDecoderBuffer"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, GetDecoderBuffer) - 56usize];
+    ["Offset of field: ID3D11VideoContextVtbl::ReleaseDecoderBuffer"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, ReleaseDecoderBuffer) - 64usize];
+    ["Offset of field: ID3D11VideoContextVtbl::DecoderBeginFrame"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, DecoderBeginFrame) - 72usize];
+    ["Offset of field: ID3D11VideoContextVtbl::DecoderEndFrame"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, DecoderEndFrame) - 80usize];
+    ["Offset of field: ID3D11VideoContextVtbl::SubmitDecoderBuffers"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, SubmitDecoderBuffers) - 88usize];
+    ["Offset of field: ID3D11VideoContextVtbl::DecoderExtension"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, DecoderExtension) - 96usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetOutputTargetRect"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetOutputTargetRect
+    ) - 104usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetOutputBackgroundColor"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetOutputBackgroundColor
+    )
+        - 112usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetOutputColorSpace"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetOutputColorSpace
+    ) - 120usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetOutputAlphaFillMode"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetOutputAlphaFillMode
+    ) - 128usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetOutputConstriction"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetOutputConstriction
+    ) - 136usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetOutputStereoMode"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetOutputStereoMode
+    ) - 144usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetOutputExtension"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetOutputExtension
+    ) - 152usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetOutputTargetRect"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetOutputTargetRect
+    ) - 160usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetOutputBackgroundColor"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetOutputBackgroundColor
+    )
+        - 168usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetOutputColorSpace"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetOutputColorSpace
+    ) - 176usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetOutputAlphaFillMode"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetOutputAlphaFillMode
+    ) - 184usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetOutputConstriction"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetOutputConstriction
+    ) - 192usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetOutputStereoMode"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetOutputStereoMode
+    ) - 200usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetOutputExtension"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetOutputExtension
+    ) - 208usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamFrameFormat"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamFrameFormat
+    ) - 216usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamColorSpace"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamColorSpace
+    ) - 224usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamOutputRate"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamOutputRate
+    ) - 232usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamSourceRect"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamSourceRect
+    ) - 240usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamDestRect"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamDestRect
+    ) - 248usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamAlpha"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorSetStreamAlpha) - 256usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamPalette"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorSetStreamPalette) - 264usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamPixelAspectRatio"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamPixelAspectRatio
+    )
+        - 272usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamLumaKey"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorSetStreamLumaKey) - 280usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamStereoFormat"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamStereoFormat
+    ) - 288usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamAutoProcessingMode"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamAutoProcessingMode
+    )
+        - 296usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamFilter"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorSetStreamFilter) - 304usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamExtension"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamExtension
+    ) - 312usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamFrameFormat"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamFrameFormat
+    ) - 320usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamColorSpace"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamColorSpace
+    ) - 328usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamOutputRate"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamOutputRate
+    ) - 336usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamSourceRect"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamSourceRect
+    ) - 344usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamDestRect"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamDestRect
+    ) - 352usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamAlpha"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorGetStreamAlpha) - 360usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamPalette"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorGetStreamPalette) - 368usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamPixelAspectRatio"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamPixelAspectRatio
+    )
+        - 376usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamLumaKey"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorGetStreamLumaKey) - 384usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamStereoFormat"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamStereoFormat
+    ) - 392usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamAutoProcessingMode"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamAutoProcessingMode
+    )
+        - 400usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamFilter"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorGetStreamFilter) - 408usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamExtension"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamExtension
+    ) - 416usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorBlt"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, VideoProcessorBlt) - 424usize];
+    ["Offset of field: ID3D11VideoContextVtbl::NegotiateCryptoSessionKeyExchange"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        NegotiateCryptoSessionKeyExchange
+    ) - 432usize];
+    ["Offset of field: ID3D11VideoContextVtbl::EncryptionBlt"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, EncryptionBlt) - 440usize];
+    ["Offset of field: ID3D11VideoContextVtbl::DecryptionBlt"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, DecryptionBlt) - 448usize];
+    ["Offset of field: ID3D11VideoContextVtbl::StartSessionKeyRefresh"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, StartSessionKeyRefresh) - 456usize];
+    ["Offset of field: ID3D11VideoContextVtbl::FinishSessionKeyRefresh"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, FinishSessionKeyRefresh) - 464usize];
+    ["Offset of field: ID3D11VideoContextVtbl::GetEncryptionBltKey"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, GetEncryptionBltKey) - 472usize];
+    ["Offset of field: ID3D11VideoContextVtbl::NegotiateAuthenticatedChannelKeyExchange"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        NegotiateAuthenticatedChannelKeyExchange
+    )
+        - 480usize];
+    ["Offset of field: ID3D11VideoContextVtbl::QueryAuthenticatedChannel"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, QueryAuthenticatedChannel) - 488usize];
+    ["Offset of field: ID3D11VideoContextVtbl::ConfigureAuthenticatedChannel"]
+        [::std::mem::offset_of!(ID3D11VideoContextVtbl, ConfigureAuthenticatedChannel) - 496usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorSetStreamRotation"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorSetStreamRotation
+    ) - 504usize];
+    ["Offset of field: ID3D11VideoContextVtbl::VideoProcessorGetStreamRotation"][::std::mem::offset_of!(
+        ID3D11VideoContextVtbl,
+        VideoProcessorGetStreamRotation
+    ) - 512usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoContext {
+    pub lpVtbl: *mut ID3D11VideoContextVtbl,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoContext"][::std::mem::size_of::<ID3D11VideoContext>() - 8usize];
+    ["Alignment of ID3D11VideoContext"][::std::mem::align_of::<ID3D11VideoContext>() - 8usize];
+    ["Offset of field: ID3D11VideoContext::lpVtbl"]
+        [::std::mem::offset_of!(ID3D11VideoContext, lpVtbl) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoDeviceVtbl {
+    pub QueryInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            riid: *const IID,
+            ppvObject: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub AddRef: ::std::option::Option<unsafe extern "C" fn(This: *mut ID3D11VideoDevice) -> ULONG>,
+    pub Release: ::std::option::Option<unsafe extern "C" fn(This: *mut ID3D11VideoDevice) -> ULONG>,
+    pub CreateVideoDecoder: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pVideoDesc: *const D3D11_VIDEO_DECODER_DESC,
+            pConfig: *const D3D11_VIDEO_DECODER_CONFIG,
+            ppDecoder: *mut *mut ID3D11VideoDecoder,
+        ) -> HRESULT,
+    >,
+    pub CreateVideoProcessor: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pEnum: *mut ID3D11VideoProcessorEnumerator,
+            RateConversionIndex: UINT,
+            ppVideoProcessor: *mut *mut ID3D11VideoProcessor,
+        ) -> HRESULT,
+    >,
+    pub CreateAuthenticatedChannel: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            ChannelType: D3D11_AUTHENTICATED_CHANNEL_TYPE,
+            ppAuthenticatedChannel: *mut *mut ID3D11AuthenticatedChannel,
+        ) -> HRESULT,
+    >,
+    pub CreateCryptoSession: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pCryptoType: *const GUID,
+            pDecoderProfile: *const GUID,
+            pKeyExchangeType: *const GUID,
+            ppCryptoSession: *mut *mut ID3D11CryptoSession,
+        ) -> HRESULT,
+    >,
+    pub CreateVideoDecoderOutputView: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pResource: *mut ID3D11Resource,
+            pDesc: *const D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC,
+            ppVDOVView: *mut *mut ID3D11VideoDecoderOutputView,
+        ) -> HRESULT,
+    >,
+    pub CreateVideoProcessorInputView: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pResource: *mut ID3D11Resource,
+            pEnum: *mut ID3D11VideoProcessorEnumerator,
+            pDesc: *const D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
+            ppVPIView: *mut *mut ID3D11VideoProcessorInputView,
+        ) -> HRESULT,
+    >,
+    pub CreateVideoProcessorOutputView: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pResource: *mut ID3D11Resource,
+            pEnum: *mut ID3D11VideoProcessorEnumerator,
+            pDesc: *const D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
+            ppVPOView: *mut *mut ID3D11VideoProcessorOutputView,
+        ) -> HRESULT,
+    >,
+    pub CreateVideoProcessorEnumerator: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pDesc: *const D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+            ppEnum: *mut *mut ID3D11VideoProcessorEnumerator,
+        ) -> HRESULT,
+    >,
+    pub GetVideoDecoderProfileCount:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut ID3D11VideoDevice) -> UINT>,
+    pub GetVideoDecoderProfile: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            Index: UINT,
+            pDecoderProfile: *mut GUID,
+        ) -> HRESULT,
+    >,
+    pub CheckVideoDecoderFormat: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pDecoderProfile: *const GUID,
+            Format: DXGI_FORMAT,
+            pSupported: *mut BOOL,
+        ) -> HRESULT,
+    >,
+    pub GetVideoDecoderConfigCount: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pDesc: *const D3D11_VIDEO_DECODER_DESC,
+            pCount: *mut UINT,
+        ) -> HRESULT,
+    >,
+    pub GetVideoDecoderConfig: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pDesc: *const D3D11_VIDEO_DECODER_DESC,
+            Index: UINT,
+            pConfig: *mut D3D11_VIDEO_DECODER_CONFIG,
+        ) -> HRESULT,
+    >,
+    pub GetContentProtectionCaps: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pCryptoType: *const GUID,
+            pDecoderProfile: *const GUID,
+            pCaps: *mut D3D11_VIDEO_CONTENT_PROTECTION_CAPS,
+        ) -> HRESULT,
+    >,
+    pub CheckCryptoKeyExchange: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            pCryptoType: *const GUID,
+            pDecoderProfile: *const GUID,
+            Index: UINT,
+            pKeyExchangeType: *mut GUID,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            guid: *const GUID,
+            DataSize: UINT,
+            pData: *const ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateDataInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut ID3D11VideoDevice,
+            guid: *const GUID,
+            pData: *const IUnknown,
+        ) -> HRESULT,
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoDeviceVtbl"][::std::mem::size_of::<ID3D11VideoDeviceVtbl>() - 160usize];
+    ["Alignment of ID3D11VideoDeviceVtbl"]
+        [::std::mem::align_of::<ID3D11VideoDeviceVtbl>() - 8usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::QueryInterface"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, QueryInterface) - 0usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::AddRef"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, AddRef) - 8usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::Release"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, Release) - 16usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CreateVideoDecoder"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CreateVideoDecoder) - 24usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CreateVideoProcessor"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CreateVideoProcessor) - 32usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CreateAuthenticatedChannel"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CreateAuthenticatedChannel) - 40usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CreateCryptoSession"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CreateCryptoSession) - 48usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CreateVideoDecoderOutputView"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CreateVideoDecoderOutputView) - 56usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CreateVideoProcessorInputView"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CreateVideoProcessorInputView) - 64usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CreateVideoProcessorOutputView"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CreateVideoProcessorOutputView) - 72usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CreateVideoProcessorEnumerator"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CreateVideoProcessorEnumerator) - 80usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::GetVideoDecoderProfileCount"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, GetVideoDecoderProfileCount) - 88usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::GetVideoDecoderProfile"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, GetVideoDecoderProfile) - 96usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CheckVideoDecoderFormat"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CheckVideoDecoderFormat) - 104usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::GetVideoDecoderConfigCount"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, GetVideoDecoderConfigCount) - 112usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::GetVideoDecoderConfig"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, GetVideoDecoderConfig) - 120usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::GetContentProtectionCaps"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, GetContentProtectionCaps) - 128usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::CheckCryptoKeyExchange"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, CheckCryptoKeyExchange) - 136usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::SetPrivateData"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, SetPrivateData) - 144usize];
+    ["Offset of field: ID3D11VideoDeviceVtbl::SetPrivateDataInterface"]
+        [::std::mem::offset_of!(ID3D11VideoDeviceVtbl, SetPrivateDataInterface) - 152usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ID3D11VideoDevice {
+    pub lpVtbl: *mut ID3D11VideoDeviceVtbl,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of ID3D11VideoDevice"][::std::mem::size_of::<ID3D11VideoDevice>() - 8usize];
+    ["Alignment of ID3D11VideoDevice"][::std::mem::align_of::<ID3D11VideoDevice>() - 8usize];
+    ["Offset of field: ID3D11VideoDevice::lpVtbl"]
+        [::std::mem::offset_of!(ID3D11VideoDevice, lpVtbl) - 0usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

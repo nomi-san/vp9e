@@ -59,8 +59,10 @@ EOF
 # opaque, so their own tables are not generated, and allowlisted as well, since an opaque type
 # that nothing allowlists is not emitted.
 opaque=(
-    'IDXGI(Adapter|Output|Surface|Surface1|Surface2|SwapChain|SwapChain1|Object|DeviceSubObject)'
+    'IDXGI(Adapter|Output|Surface|Surface1|Surface2|SwapChain|Object|DeviceSubObject)'
     'ID3D11(Buffer|Texture1D|Texture3D|Texture2D1|Texture3D1|Resource)'
+    'ID3D11Video(ProcessorEnumerator|Processor|ProcessorInputView|ProcessorOutputView)'
+    'ID3D11(VideoDecoder|VideoDecoderOutputView|CryptoSession|AuthenticatedChannel)'
     'ID3D11(ShaderResourceView|ShaderResourceView1|RenderTargetView|RenderTargetView1)'
     'ID3D11(DepthStencilView|UnorderedAccessView|UnorderedAccessView1|View)'
     'ID3D11(Vertex|Hull|Domain|Geometry|Pixel|Compute)Shader'
@@ -94,6 +96,12 @@ bindgen "$work/d3d11.h" \
     --allowlist-type 'IDXGI(Output1|OutputDuplication)' \
     --allowlist-type 'DXGI_(OUTPUT_DESC|OUTDUPL_DESC|OUTDUPL_FRAME_INFO)' \
     --allowlist-var 'DXGI_SHARED_RESOURCE_(READ|WRITE)' \
+    `# The player's window: a flip-model swap chain, and the video processor that blits decoded` \
+    `# pictures into it.` \
+    --allowlist-type 'IDXGI(Factory2|SwapChain1)' \
+    --allowlist-var 'DXGI_USAGE_RENDER_TARGET_OUTPUT' \
+    --allowlist-type 'ID3D11Video(Device|Context)' \
+    --allowlist-type 'D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE' \
     `# The entry point resolved at run time, and the flags passed as plain integers.` \
     --allowlist-type 'PFN_D3D11_CREATE_DEVICE' \
     --allowlist-type 'D3D11_(TEXTURE2D_DESC|SUBRESOURCE_DATA|MAPPED_SUBRESOURCE|BOX)' \
@@ -125,13 +133,15 @@ def read(rel):
     return open(inc + "/" + rel, encoding="utf-8", errors="replace").read()
 
 interfaces = {
-    "um/d3d11.h": ["ID3D11Device", "ID3D11DeviceContext", "ID3D11Texture2D", "ID3D11Resource"],
+    "um/d3d11.h": ["ID3D11Device", "ID3D11DeviceContext", "ID3D11Texture2D", "ID3D11Resource",
+                   "ID3D11VideoDevice", "ID3D11VideoContext"],
     "um/d3d11_1.h": ["ID3D11Device1"],
     "um/d3d11_3.h": ["ID3D11Fence", "ID3D11DeviceContext4"],
     "um/d3d11_4.h": ["ID3D11Device5", "ID3D11Multithread"],
     "shared/dxgi.h": ["IDXGIFactory1", "IDXGIAdapter1", "IDXGIDevice", "IDXGIResource",
                       "IDXGIKeyedMutex"],
-    "shared/dxgi1_2.h": ["IDXGIResource1", "IDXGIOutput1", "IDXGIOutputDuplication"],
+    "shared/dxgi1_2.h": ["IDXGIResource1", "IDXGIOutput1", "IDXGIOutputDuplication",
+                         "IDXGIFactory2", "IDXGISwapChain1"],
     "shared/dxgi1_6.h": ["IDXGIFactory6"],
 }
 

@@ -445,6 +445,27 @@ pub(crate) const HWACCELS: [Hwaccel; 4] = [
     },
 ];
 
+/// A picture as [`Decoder::decode_live`] hands it out, valid until the call it was handed to
+/// returns.
+#[derive(Debug)]
+pub(crate) enum Picture<'a> {
+    /// A slice of an array texture of the decoder's Direct3D 11 device, an `ID3D11Texture2D`:
+    /// FFmpeg's d3d11 frames carry the texture in `data[0]` and the slice in `data[1]`.
+    Texture {
+        texture: *mut c_void,
+        slice: u32,
+        width: usize,
+        height: usize,
+    },
+    /// In memory as NV12, `width` and `height` rounded up to even: the luma rows, then the
+    /// interleaved chroma rows, all the rounded width apart.
+    Nv12 {
+        data: &'a [u8],
+        width: usize,
+        height: usize,
+    },
+}
+
 /// A decoded picture.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Decoded {
@@ -465,6 +486,10 @@ pub(crate) struct Decoder<'a> {
     download: *mut Frame,
     /// The pixel format of hardware pictures, if decoding on a device.
     hardware: Option<c_int>,
+    /// Hardware pictures are Direct3D 11 textures.
+    textures: bool,
+    /// A live picture packed as NV12.
+    packed: Vec<u8>,
 }
 
 impl Drop for Decoder<'_> {
@@ -482,8 +507,9 @@ impl Drop for Decoder<'_> {
 }
 
 impl<'a> Decoder<'a> {
-    /// A decoder on `hwaccel`'s device `device`, or in software. One thread, so each picture
-    /// comes out as soon as its frame goes in.
+    /// A decoder on `hwaccel`'s device `device`, or in software. One thread, and for Intel's
+    /// decoder one frame in flight rather than four, so each picture comes out as soon as its
+    /// frame goes in; decoders without the option ignore it.
     pub(crate) fn new(
         lavc: &'a Lavc,
         hwaccel: Option<Hwaccel>,
@@ -508,6 +534,8 @@ impl<'a> Decoder<'a> {
                 frame: (lavc.frame_alloc)(),
                 download: (lavc.frame_alloc)(),
                 hardware: None,
+                textures: false,
+                packed: Vec::new(),
             }
         };
         if this.context.is_null()
@@ -526,6 +554,7 @@ impl<'a> Decoder<'a> {
         // SAFETY: the dictionary is created by the first set, handed to the open, and freed.
         let status = unsafe {
             (lavc.dict_set)(&mut options, c"threads".as_ptr(), c"1".as_ptr(), 0);
+            (lavc.dict_set)(&mut options, c"async_depth".as_ptr(), c"1".as_ptr(), 0);
             let status = (lavc.open)(this.context, codec, &mut options);
             (lavc.dict_free)(&mut options);
             status
@@ -548,6 +577,7 @@ impl<'a> Decoder<'a> {
     ) -> Result<(), String> {
         let lavc = self.lavc;
         let kind = device_type.to_string_lossy();
+        let textures = format == c"d3d11";
         // SAFETY: lookups by name in static tables.
         let (device_type, format) = unsafe {
             (
@@ -600,6 +630,7 @@ impl<'a> Decoder<'a> {
             slot.write(buffer);
         }
         self.hardware = Some(format);
+        self.textures = textures;
         Ok(())
     }
 
@@ -608,6 +639,109 @@ impl<'a> Decoder<'a> {
     pub(crate) fn decode(&mut self, data: Option<&[u8]>) -> Result<Vec<Decoded>, String> {
         let lavc = self.lavc;
         let start = Instant::now();
+        self.send(data)?;
+        let mut pictures = Vec::new();
+        loop {
+            // SAFETY: the context and frame are the library's; the frame is unreferenced after
+            // each picture is read.
+            let status = unsafe { (lavc.receive_frame)(self.context, self.frame) };
+            if status == EAGAIN || status == EOF {
+                return Ok(pictures);
+            }
+            if status < 0 {
+                return Err(format!("the decoder failed: {}", lavc.error(status)));
+            }
+            let picture = self.picture(start);
+            // SAFETY: as above.
+            unsafe { (lavc.frame_unref)(self.frame) };
+            pictures.push(picture?);
+        }
+    }
+
+    /// Feeds one coded frame and hands each picture that comes out to `show` while the decoder
+    /// still holds it: a d3d11va picture where it lies, any other in memory.
+    pub(crate) fn decode_live(
+        &mut self,
+        data: &[u8],
+        mut show: impl FnMut(Picture<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let lavc = self.lavc;
+        self.send(Some(data))?;
+        loop {
+            // SAFETY: as in `decode`.
+            let status = unsafe { (lavc.receive_frame)(self.context, self.frame) };
+            if status == EAGAIN || status == EOF {
+                return Ok(());
+            }
+            if status < 0 {
+                return Err(format!("the decoder failed: {}", lavc.error(status)));
+            }
+            let shown = self.show(&mut show);
+            // SAFETY: as in `decode`.
+            unsafe { (lavc.frame_unref)(self.frame) };
+            shown?;
+        }
+    }
+
+    /// Hands the picture in `frame` to `show`.
+    fn show(
+        &mut self,
+        show: &mut impl FnMut(Picture<'_>) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let lavc = self.lavc;
+        // SAFETY: `frame` holds a picture the decoder returned. A d3d11 frame's first two data
+        // pointers are its texture and slice; `download` is empty and the transfer fills it
+        // with a copy in system memory, unreferenced once packed.
+        unsafe {
+            let frame = &*self.frame;
+            let size = |v: c_int| usize::try_from(v).map_err(|_| "a negative size".to_owned());
+            let Some(hardware) = self.hardware else {
+                let (width, height) =
+                    pack_nv12(frame, self.chroma(frame.format)?, &mut self.packed)?;
+                return show(Picture::Nv12 {
+                    data: &self.packed,
+                    width,
+                    height,
+                });
+            };
+            if frame.format != hardware {
+                return Err(format!(
+                    "the device did not decode: the picture came back as {}",
+                    lavc.format_name(frame.format)
+                ));
+            }
+            if self.textures {
+                return show(Picture::Texture {
+                    texture: frame.data[0].cast(),
+                    slice: u32::try_from(frame.data[1].addr())
+                        .map_err(|_| "a slice out of range")?,
+                    width: size(frame.width)?,
+                    height: size(frame.height)?,
+                });
+            }
+            let status = (lavc.transfer_data)(self.download, self.frame, 0);
+            if status < 0 {
+                return Err(format!(
+                    "the picture could not be copied from the device: {}",
+                    lavc.error(status)
+                ));
+            }
+            let packed = self
+                .chroma((*self.download).format)
+                .and_then(|chroma| pack_nv12(&*self.download, chroma, &mut self.packed));
+            (lavc.frame_unref)(self.download);
+            let (width, height) = packed?;
+            show(Picture::Nv12 {
+                data: &self.packed,
+                width,
+                height,
+            })
+        }
+    }
+
+    /// Sends one coded frame to the decoder, or `None` to drain it.
+    fn send(&mut self, data: Option<&[u8]>) -> Result<(), String> {
+        let lavc = self.lavc;
         // SAFETY: the packet was allocated by the library; `av_new_packet` gives it a buffer of
         // `data.len()` bytes, which the copy fills, and the unref releases it.
         let status = unsafe {
@@ -632,22 +766,7 @@ impl<'a> Decoder<'a> {
                 lavc.error(status)
             ));
         }
-        let mut pictures = Vec::new();
-        loop {
-            // SAFETY: the context and frame are the library's; the frame is unreferenced after
-            // each picture is read.
-            let status = unsafe { (lavc.receive_frame)(self.context, self.frame) };
-            if status == EAGAIN || status == EOF {
-                return Ok(pictures);
-            }
-            if status < 0 {
-                return Err(format!("the decoder failed: {}", lavc.error(status)));
-            }
-            let picture = self.picture(start);
-            // SAFETY: as above.
-            unsafe { (lavc.frame_unref)(self.frame) };
-            pictures.push(picture?);
-        }
+        Ok(())
     }
 
     /// The picture in `frame`, copied from its device first if it is on one.
@@ -745,6 +864,49 @@ pub(crate) unsafe fn checksum(frame: &Frame, chroma: Chroma) -> Result<[u8; 16],
     Ok(md5.finish())
 }
 
+/// Packs a picture into `out` as NV12 at its size rounded up to even, the size an NV12 texture
+/// takes: the luma rows, then the interleaved chroma rows, all the rounded width apart. The row
+/// and column added to an odd size are zero; the visible size is returned.
+///
+/// # Safety
+///
+/// As for [`checksum`].
+pub(crate) unsafe fn pack_nv12(
+    frame: &Frame,
+    chroma: Chroma,
+    out: &mut Vec<u8>,
+) -> Result<(usize, usize), String> {
+    let size = |v: c_int| usize::try_from(v).map_err(|_| "a negative size".to_owned());
+    let (width, height) = (size(frame.width)?, size(frame.height)?);
+    let (even_width, even_height) = (width.next_multiple_of(2), height.next_multiple_of(2));
+    let (chroma_width, chroma_height) = (even_width / 2, even_height / 2);
+    let row = |plane: usize, row: usize, len: usize| -> Result<&[u8], String> {
+        let stride = size(frame.linesize[plane])?;
+        // SAFETY: the caller's contract; rows are in bounds and the stride positive.
+        Ok(unsafe { core::slice::from_raw_parts(frame.data[plane].add(row * stride), len) })
+    };
+    out.clear();
+    out.resize(even_width * (even_height + chroma_height), 0);
+    let (luma, interleaved) = out.split_at_mut(even_width * even_height);
+    for y in 0..height {
+        luma[y * even_width..][..width].copy_from_slice(row(0, y, width)?);
+    }
+    for y in 0..chroma_height {
+        let line = &mut interleaved[y * even_width..][..even_width];
+        match chroma {
+            Chroma::Interleaved => line.copy_from_slice(row(1, y, even_width)?),
+            Chroma::Planar => {
+                let (u, v) = (row(1, y, chroma_width)?, row(2, y, chroma_width)?);
+                for (pair, (&u, &v)) in line.as_chunks_mut::<2>().0.iter_mut().zip(u.iter().zip(v))
+                {
+                    *pair = [u, v];
+                }
+            }
+        }
+    }
+    Ok((width, height))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,5 +970,28 @@ mod tests {
             unsafe { checksum(&frame, Chroma::Interleaved) }.unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn odd_pictures_pack_as_even_nv12() {
+        // 3x3: luma 4 wide and 4 high once packed, chroma 2x2, interleaved U then V.
+        let luma: Vec<u8> = (0..12).collect();
+        let (u, v) = (vec![10, 11, 12, 13], vec![20, 21, 22, 23]);
+        let mut expected = vec![0, 1, 2, 0, 4, 5, 6, 0, 8, 9, 10, 0, 0, 0, 0, 0];
+        expected.extend([10, 20, 11, 21, 12, 22, 13, 23]);
+        let mut planar = [luma.clone(), u, v];
+        let frame = view(3, 3, &mut planar, &[4, 2, 2]);
+        let mut out = Vec::new();
+        // SAFETY: the planes hold the rows the view describes.
+        assert_eq!(
+            unsafe { pack_nv12(&frame, Chroma::Planar, &mut out) }.unwrap(),
+            (3, 3)
+        );
+        assert_eq!(out, expected);
+        let mut nv12 = [luma, vec![10, 20, 11, 21, 12, 22, 13, 23]];
+        let frame = view(3, 3, &mut nv12, &[4, 4]);
+        // SAFETY: as above.
+        unsafe { pack_nv12(&frame, Chroma::Interleaved, &mut out) }.unwrap();
+        assert_eq!(out, expected);
     }
 }

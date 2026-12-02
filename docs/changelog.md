@@ -2,6 +2,38 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.4, step 3: vp9e-play live in a window
+
+- `vp9e-play --live ADDRESS` plays the stream `vp9e-cli capture --serve` serves, in a window, as
+  it arrives. The capture serves players at `GET /stream`: the frames length-prefixed, with the
+  stamps the pages get, from a key frame coded as the player connects. It answers only a request
+  that names the server's own address as its host and carries a header no page of another site
+  sends without asking first, so neither another site's page nor one whose name was rebound to
+  the loopback address can take the desktop.
+- Each picture goes through the device's video processor into a flip-model swap chain,
+  converted from BT.709 limited-range YUV and scaled, with no shaders. A d3d11va picture is
+  blitted from the decoder's own texture on FFmpeg's device; a cuda, vulkan, qsv or software
+  picture is copied from memory into an NV12 texture first. `--window X,Y,W,H` opens a
+  borderless window over that rectangle of the desktop.
+- The player reads the same performance counter as the capture, so it measures each stage with
+  no clock to map: from the desktop's present to the bitstream, the frame's arrival, the decoded
+  picture and `Present` returning.
+- Intel's decoder now keeps one frame in flight rather than four. With four, live pictures came
+  out late and the last three frames of a stream never came out.
+- NVIDIA's video processor refuses an NV12 texture bound only as a shader resource, so the
+  texture pictures are copied into is bound as a decoder's pictures are.
+- The Direct3D 11 bindings add the swap chain, the DXGI factory that makes it, and the video
+  device and context.
+- Live at 10 Mbps with a one-frame VBV: 1920x1080 coded with CUDA on the RTX 5060, about 13
+  frames a second, 600 frames for each decoder, every one shown. From the desktop's present to
+  `Present` returning, p50 / p95 / p99, of which the encoder takes about 80 ms:
+  - d3d11va 80.2 / 92.1 / 110.8 ms: arrival 0.10 ms, decoding 0.21 ms and the blit and
+    `Present` 0.08 ms as the CPU sees them, for the GPU decodes and blits afterwards;
+  - cuda 83.0 / 96.0 / 118.3 ms, decoding and the copy to memory 3.23 ms;
+  - vulkan 84.5 / 98.9 / 120.3 ms, 1.53 ms;
+  - qsv 84.6 / 103.5 / 288.7 ms, 2.62 ms, a few frames taking over 180 ms.
+- Each stream decodes alike in libvpx, FFmpeg's decoder and the four hardware decoders.
+
 ## 2026-12-02 - M5.4, step 2: live to Chrome and Firefox
 
 - `vp9e-cli capture --serve PORT` serves the stream live to pages opened at

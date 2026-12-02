@@ -392,6 +392,7 @@ version = "0.0.0"
 dependencies = [
  "vp9e-core",
  "vp9e-ref",
+ "vp9e-sys",
  "windows-sys 0.101.0",
 ]
 

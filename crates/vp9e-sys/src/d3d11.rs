@@ -225,10 +225,14 @@ interfaces! {
     ID3D11DeviceContext4 = IID_ID3D11DeviceContext4,
     ID3D11Fence = IID_ID3D11Fence,
     ID3D11Texture2D = IID_ID3D11Texture2D,
+    ID3D11VideoContext = IID_ID3D11VideoContext,
+    ID3D11VideoDevice = IID_ID3D11VideoDevice,
     IDXGIAdapter1 = IID_IDXGIAdapter1,
     IDXGIDevice = IID_IDXGIDevice,
+    IDXGIFactory2 = IID_IDXGIFactory2,
     IDXGIOutput1 = IID_IDXGIOutput1,
     IDXGIResource1 = IID_IDXGIResource1,
+    IDXGISwapChain1 = IID_IDXGISwapChain1,
 }
 
 /// A method of an interface's table, or `E_NOINTERFACE` if the table lacks it.
