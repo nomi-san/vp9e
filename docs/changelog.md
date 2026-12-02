@@ -2,6 +2,24 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.1, step 3: locks with a timeout
+
+- `Session::lock` takes a timeout. A frame not done in time returns `Timeout` and stays to be
+  locked again. A zero timeout only checks, a nonzero one under a millisecond waits a millisecond,
+  and `Duration::MAX` waits as long as it takes.
+- `Gpu::wait_timeout` on both runtimes:
+  - CUDA's events cannot be waited on with a timeout. Each batch ends with a host function on the
+    stream that sets a Win32 event, before the batch's end event. The stream runs it in order, so
+    the end completes only once the Win32 event is set.
+  - Vulkan waits on its timeline semaphore with a timeout.
+- A per-ticket Win32 event that applications can wait on themselves comes with Direct3D 11 input,
+  from a D3D11 fence shared into either runtime. Vulkan has no Win32 event of its own without a
+  D3D11 or D3D12 device, or a thread of the SDK's.
+- Checked:
+  - On every runtime, a lock that only checks finds a 1080p key frame, just encoded, not done; one
+    that waits gets it. A session dropped with a frame pending waits for it.
+  - Timed locks keep the frames free of heap allocations, on every runtime.
+
 ## 2026-12-02 - M5.1, step 2: frames without heap allocations
 
 - Once a session has coded a few frames, encoding and locking more takes nothing from the heap: P

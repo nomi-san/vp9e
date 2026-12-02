@@ -11,6 +11,7 @@
 
 use core::ffi::{c_char, c_void};
 use core::fmt;
+use core::time::Duration;
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -433,17 +434,18 @@ impl Device {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .submitted;
-        self.wait_for(value)
+        self.wait_for(value, u64::MAX)
     }
 
-    fn wait_for(&self, value: u64) -> Result<(), vk::Result> {
+    /// Waits up to `timeout_ns` for the timeline to reach `value`.
+    fn wait_for(&self, value: u64, timeout_ns: u64) -> Result<(), vk::Result> {
         let semaphores = [self.timeline];
         let values = [value];
         let info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&values);
         // SAFETY: the semaphore is this device's.
-        unsafe { self.device.wait_semaphores(&info, u64::MAX) }
+        unsafe { self.device.wait_semaphores(&info, timeout_ns) }
     }
 
     /// Picks a memory type for `requirements`: one with all of `required`, preferring one with
@@ -691,7 +693,7 @@ pub struct VulkanPending {
 impl Drop for VulkanPending {
     fn drop(&mut self) {
         // The command buffer and its queries may be reused only once the work is done.
-        let _ = self.device.wait_for(self.value);
+        let _ = self.device.wait_for(self.value, u64::MAX);
         if let Some(commands) = self.commands.take() {
             self.device.give_commands(commands);
         }
@@ -1045,7 +1047,16 @@ impl Gpu for VulkanDevice {
     }
 
     fn wait(&self, pending: &VulkanPending) -> Result<(), Error> {
-        Ok(self.device.wait_for(pending.value)?)
+        Ok(self.device.wait_for(pending.value, u64::MAX)?)
+    }
+
+    fn wait_timeout(&self, pending: &VulkanPending, timeout: Duration) -> Result<bool, Error> {
+        let ns = u64::try_from(timeout.as_nanos()).unwrap_or(u64::MAX);
+        match self.device.wait_for(pending.value, ns) {
+            Ok(()) => Ok(true),
+            Err(vk::Result::TIMEOUT) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn done(&self, pending: &VulkanPending) -> Result<bool, Error> {

@@ -7,6 +7,8 @@
 //!   of the host's; the last P frame, which repeats its reference, is the CPU's.
 //! - Sequences: raw pictures, coded by a [`Session`], each frame read back for the checks.
 
+use std::time::Duration;
+
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
 use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
@@ -233,7 +235,7 @@ fn encode_on<G: Gpu>(
             force_key: false,
         };
         let ticket = session.encode(&input).map_err(session_error)?;
-        let output = session.lock(ticket).map_err(session_error)?;
+        let output = session.lock(ticket, Duration::MAX).map_err(session_error)?;
         let back = output
             .readback()
             .map_err(session_error)?

@@ -9,6 +9,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use vp9e::session::{Input, Picture, Session, SessionParams};
 use vp9e_gpu::Gpu;
@@ -121,11 +122,11 @@ fn frames_allocate_nothing<G: Gpu>(gpu: G) {
             };
             let ticket = session.encode(&input).unwrap();
             if let Some(previous) = held.replace(ticket) {
-                drop(session.lock(previous).unwrap());
+                drop(session.lock(previous, Duration::from_secs(10)).unwrap());
             }
         }
         if let Some(last) = held {
-            drop(session.lock(last).unwrap());
+            drop(session.lock(last, Duration::from_secs(10)).unwrap());
         }
     };
     frames(0, 6);

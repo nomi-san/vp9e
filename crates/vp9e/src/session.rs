@@ -16,6 +16,7 @@
 //! superblocks ([`crate::statics`]). Every frame takes the session's quantizer.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use vp9e_core::WriteError;
 use vp9e_core::block::BlockSize;
@@ -66,6 +67,8 @@ pub enum Error {
     Busy,
     /// The ticket is not a frame waiting to be locked.
     UnknownTicket,
+    /// The frame was not done within the time given; it may be locked again.
+    Timeout,
     /// A coded tile did not fit the room the session keeps for it. The frame is lost, and so is
     /// every frame after it until a key frame.
     FrameTooLarge,
@@ -737,8 +740,10 @@ impl<G: Gpu> Session<G> {
         Ok(ticket)
     }
 
-    /// Waits for the frame of `ticket` and locks it in its slot until the output is dropped.
-    pub fn lock(&self, ticket: Ticket) -> Result<Output<'_, G>, Error> {
+    /// Waits up to `timeout` for the frame of `ticket`, and locks it in its slot until the output
+    /// is dropped. A zero timeout only checks, a nonzero one shorter than a millisecond waits a
+    /// millisecond, and `Duration::MAX` waits as long as it takes.
+    pub fn lock(&self, ticket: Ticket, timeout: Duration) -> Result<Output<'_, G>, Error> {
         let slots = self.slots.len() as u64;
         let index = usize::try_from(ticket.0 % slots).map_err(|_| Error::UnknownTicket)?;
         let slot = self.slots.get(index).ok_or(Error::UnknownTicket)?;
@@ -756,7 +761,14 @@ impl<G: Gpu> Session<G> {
         if *pending_ticket != ticket {
             return Err(Error::UnknownTicket);
         }
-        self.gpu.wait(pending)?;
+        let timeout = if timeout.is_zero() {
+            timeout
+        } else {
+            timeout.max(Duration::from_millis(1))
+        };
+        if !self.gpu.wait_timeout(pending, timeout)? {
+            return Err(Error::Timeout);
+        }
         let mut times = [0u64; TIMESTAMPS];
         let count = self.gpu.timestamps(pending, &mut times)?;
         let t = times.get(..count).unwrap_or(&[]);

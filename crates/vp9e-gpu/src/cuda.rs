@@ -11,8 +11,16 @@
 //! so that no launch has to grow it.
 
 use core::ffi::{CStr, c_char, c_void};
-use core::ptr::null_mut;
+use core::ptr::{null, null_mut};
+use core::time::Duration;
 use std::sync::{Arc, Mutex, PoisonError};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForSingleObject,
+};
 
 use vp9e_kernels::{Kernel, KernelParams};
 use vp9e_sys::cuda::extra::{CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_MEMHOSTALLOC_DEVICEMAP};
@@ -77,6 +85,7 @@ impl Context {
             marks: Vec::new(),
             used: 0,
             end: null_mut(),
+            done: null_mut(),
         })
     }
 
@@ -134,6 +143,9 @@ impl Drop for Context {
                         if !event.is_null() {
                             (api.event_destroy)(event);
                         }
+                    }
+                    if !set.done.is_null() {
+                        CloseHandle(set.done);
                     }
                 }
                 (api.stream_destroy)(self.stream);
@@ -320,14 +332,23 @@ impl Drop for CudaKernel {
     }
 }
 
-/// A batch's events: those its timestamps record, `used` of them so far, and the one that marks
-/// its end, null until first recorded. The context keeps them from batch to batch, and destroys
-/// them with itself.
+/// A batch's events: those its timestamps record, `used` of them so far, the one that marks its
+/// end, and a Win32 event that a host function on the stream sets just before it, for waits
+/// with a timeout, which the driver's events lack. The two ends are null until first made. The
+/// context keeps them from batch to batch, and destroys them with itself.
 #[derive(Debug)]
 struct EventSet {
     marks: Vec<CUevent>,
     used: usize,
     end: CUevent,
+    done: HANDLE,
+}
+
+/// Sets the Win32 event `done` (`cuLaunchHostFunc`'s callback, on a thread of the driver's).
+unsafe extern "system" fn set_done(done: *mut c_void) {
+    // SAFETY: `done` is the event of a set whose pending result waits for this call before the
+    // set is used again or destroyed.
+    unsafe { SetEvent(done) };
 }
 
 // SAFETY: event handles may be used from any thread under their context.
@@ -360,6 +381,13 @@ pub struct CudaPending {
 impl Drop for CudaPending {
     fn drop(&mut self) {
         if let Some(set) = self.events.take() {
+            // The host function that sets `done` runs before the end event completes: once the
+            // end is reached, nothing will set `done` again until the set is submitted anew.
+            let end = set.end;
+            let _ = self.cx.run(|api| {
+                // SAFETY: the event was recorded on this context's stream.
+                check(unsafe { (api.event_synchronize)(end) })
+            });
             self.cx.give_events(set);
         }
     }
@@ -368,6 +396,40 @@ impl Drop for CudaPending {
 impl CudaPending {
     fn end(&self) -> CUevent {
         self.events.as_ref().map_or(null_mut(), |set| set.end)
+    }
+}
+
+impl CudaDevice {
+    /// Ends a batch on the stream: the host function that sets `set`'s Win32 event, then the end
+    /// event. The stream runs the host function in order, so the end completes only once the
+    /// Win32 event is set.
+    fn end(&self, set: &mut EventSet) -> Result<(), Error> {
+        if set.done.is_null() {
+            // SAFETY: a manual-reset event, not set, without a name or security attributes.
+            set.done = unsafe { CreateEventW(null(), 1, 0, null()) };
+            if set.done.is_null() {
+                // SAFETY: reads this thread's last error.
+                return Err(Error::Windows(unsafe { GetLastError() }));
+            }
+        }
+        // SAFETY: the event is live, and no host function will set it again: the set's last
+        // pending result waited for its end.
+        if unsafe { ResetEvent(set.done) } == 0 {
+            // SAFETY: reads this thread's last error.
+            return Err(Error::Windows(unsafe { GetLastError() }));
+        }
+        let (stream, done) = (self.cx.stream, set.done);
+        self.cx.run(|api| {
+            // SAFETY: the stream belongs to the current context; the callback takes the event,
+            // which outlives the call (see `set_done`).
+            check(unsafe { (api.launch_host_func)(stream, Some(set_done), done) })
+        })?;
+        // Waiting on the end blocks the thread rather than spinning: the host should not compete
+        // with a game for a CPU core while the GPU works.
+        self.cx.record(
+            &mut set.end,
+            CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING,
+        )
     }
 }
 
@@ -544,17 +606,12 @@ impl Gpu for CudaDevice {
 
     fn submit(&self, mut batch: CudaBatch) -> Result<CudaPending, Error> {
         let mut set = batch.events.take().ok_or(Error::OutOfBounds)?;
-        // Waiting on the end blocks the thread rather than spinning: the host should not compete
-        // with a game for a CPU core while the GPU works.
-        let flags = CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING;
-        if let Err(e) = self.cx.record(&mut set.end, flags) {
-            self.cx.give_events(set);
-            return Err(e);
-        }
-        Ok(CudaPending {
+        let ended = self.end(&mut set);
+        let pending = CudaPending {
             cx: Arc::clone(&self.cx),
             events: Some(set),
-        })
+        };
+        ended.map(|()| pending)
     }
 
     fn wait(&self, pending: &CudaPending) -> Result<(), Error> {
@@ -563,6 +620,27 @@ impl Gpu for CudaDevice {
             // SAFETY: the event was recorded on this context's stream.
             check(unsafe { (api.event_synchronize)(end) })
         })
+    }
+
+    fn wait_timeout(&self, pending: &CudaPending, timeout: Duration) -> Result<bool, Error> {
+        let done = pending.events.as_ref().map_or(null_mut(), |set| set.done);
+        if done.is_null() {
+            return Err(Error::OutOfBounds);
+        }
+        let ms = if timeout == Duration::MAX {
+            INFINITE
+        } else {
+            // Rounded up, so a short wait is a wait, below INFINITE.
+            let ms = timeout.as_nanos().div_ceil(1_000_000);
+            u32::try_from(ms).unwrap_or(INFINITE - 1).min(INFINITE - 1)
+        };
+        // SAFETY: the event lives as long as the pending result.
+        match unsafe { WaitForSingleObject(done, ms) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            // SAFETY: reads this thread's last error.
+            _ => Err(Error::Windows(unsafe { GetLastError() })),
+        }
     }
 
     fn done(&self, pending: &CudaPending) -> Result<bool, Error> {

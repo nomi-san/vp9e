@@ -53,6 +53,11 @@ pub mod extra {
     pub type tcuEventElapsedTime = Option<
         unsafe extern "C" fn(pMilliseconds: *mut f32, hStart: CUevent, hEnd: CUevent) -> CUresult,
     >;
+    /// `CUhostFn`: `CUDA_CB` is `__stdcall` on Windows.
+    pub type CUhostFn = Option<unsafe extern "system" fn(userData: *mut c_void)>;
+    pub type tcuLaunchHostFunc = Option<
+        unsafe extern "C" fn(hStream: CUstream, fn_: CUhostFn, userData: *mut c_void) -> CUresult,
+    >;
 }
 
 use extra::*;
@@ -98,6 +103,7 @@ entry_points! {
         event_query: tcuEventQuery = c"cuEventQuery",
         event_synchronize: tcuEventSynchronize = c"cuEventSynchronize",
         event_elapsed_time: tcuEventElapsedTime = c"cuEventElapsedTime",
+        launch_host_func: tcuLaunchHostFunc = c"cuLaunchHostFunc",
         get_error_name: tcuGetErrorName = c"cuGetErrorName",
     }
 }

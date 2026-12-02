@@ -375,6 +375,7 @@ dependencies = [
  "ash",
  "vp9e-kernels",
  "vp9e-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

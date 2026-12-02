@@ -7,6 +7,7 @@ pub mod cuda;
 pub mod vulkan;
 
 use core::fmt;
+use core::time::Duration;
 
 use vp9e_kernels::{Kernel, KernelParams};
 
@@ -89,6 +90,10 @@ pub trait Gpu {
     /// Blocks until the submitted work has finished.
     fn wait(&self, pending: &Self::Pending) -> Result<(), Error>;
 
+    /// Blocks until the submitted work has finished or `timeout` has passed, and returns whether
+    /// it has finished. A zero timeout only checks; `Duration::MAX` waits as long as it takes.
+    fn wait_timeout(&self, pending: &Self::Pending, timeout: Duration) -> Result<bool, Error>;
+
     /// Whether the submitted work has finished, without blocking.
     fn done(&self, pending: &Self::Pending) -> Result<bool, Error>;
 
@@ -154,6 +159,8 @@ pub enum Error {
     Unaligned,
     /// The host reads and writes only host memory.
     NotHostMemory,
+    /// A Windows call failed with this error code.
+    Windows(u32),
 }
 
 impl fmt::Display for Error {
@@ -172,6 +179,7 @@ impl fmt::Display for Error {
             Self::OutOfBounds => f.write_str("copy does not fit the buffer"),
             Self::Unaligned => f.write_str("range not aligned to 4 bytes"),
             Self::NotHostMemory => f.write_str("not host memory"),
+            Self::Windows(code) => write!(f, "Windows error {code}"),
         }
     }
 }

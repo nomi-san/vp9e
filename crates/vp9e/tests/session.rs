@@ -2,13 +2,15 @@
 //! pictures, with a key frame asked for midway, coded with several frames in flight, must decode
 //! in rusty_vp9 to the reconstructions the session reads back, and give each frame's ticket, kind
 //! and timestamp back. A session refuses what it cannot take: more frames than it has slots, a
-//! ticket it does not hold, a picture of the wrong size, parameters out of range. Encoding and
-//! locking may run on different threads.
+//! ticket it does not hold, a picture of the wrong size, parameters out of range. A lock gives up
+//! on a frame not done in time, which stays to be locked. Encoding and locking may run on
+//! different threads.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use vp9e::session::{Error, Input, Picture, Session, SessionParams, Ticket};
 use vp9e_gpu::Gpu;
@@ -139,7 +141,7 @@ fn sessions_code_streams<G: Gpu>(open: impl Fn() -> G) {
         let mut waiting = VecDeque::new();
         let (mut frames, mut recons) = (Vec::new(), Vec::new());
         let mut take = |ticket: Ticket, frames: &mut Vec<Vec<u8>>| {
-            let output = session.lock(ticket).unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
             let info = *output.info();
             assert_eq!(info.ticket, ticket, "{what}");
             assert_eq!(info.timestamp, 1000 + ticket.0, "{what}");
@@ -184,12 +186,12 @@ fn sessions_code_streams<G: Gpu>(open: impl Fn() -> G) {
         }
         // A ticket already taken, or never given, is refused.
         assert_eq!(
-            session.lock(Ticket(6)).err(),
+            session.lock(Ticket(6), Duration::MAX).err(),
             Some(Error::UnknownTicket),
             "{what}"
         );
         assert_eq!(
-            session.lock(Ticket(99)).err(),
+            session.lock(Ticket(99), Duration::MAX).err(),
             Some(Error::UnknownTicket),
             "{what}"
         );
@@ -266,7 +268,7 @@ fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
     };
     let ticket = session.encode(&input).unwrap();
     assert_eq!(ticket, Ticket(0));
-    let output = session.lock(ticket).unwrap();
+    let output = session.lock(ticket, Duration::MAX).unwrap();
     assert!(output.info().key);
     assert!(output.readback().unwrap().is_none());
 }
@@ -294,7 +296,10 @@ fn sessions_encode_and_lock_on_different_threads() {
         let locker = scope.spawn(move || {
             receiver
                 .iter()
-                .map(|ticket| session.lock(ticket).unwrap().bytes().to_vec())
+                .map(|ticket| {
+                    let output = session.lock(ticket, Duration::from_secs(10)).unwrap();
+                    output.bytes().to_vec()
+                })
                 .collect::<Vec<_>>()
         });
         for n in 0..12 {
@@ -317,4 +322,63 @@ fn sessions_encode_and_lock_on_different_threads() {
     });
     assert_eq!(frames.len(), 12);
     assert_eq!(decode(&frames).len(), 12);
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_locks_give_up_in_time() {
+    locks_give_up_in_time(CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_locks_give_up_in_time() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        locks_give_up_in_time(instance.open(device).unwrap());
+    }
+}
+
+/// A 1080p key frame takes the GPU milliseconds at least: a lock that only checks, right after
+/// the frame is encoded, finds it not done, and one that waits gets it. A session dropped with a
+/// frame still pending waits for it.
+fn locks_give_up_in_time<G: Gpu>(gpu: G) {
+    let (width, height) = (1920, 1080);
+    let session = Session::new(
+        gpu,
+        SessionParams {
+            width,
+            height,
+            base_q_idx: 40,
+            frames_in_flight: 2,
+            readback: false,
+        },
+    )
+    .unwrap();
+    let name = session.gpu().name().to_owned();
+    let mut rng = Rng::new(0x0074_696d_656f_7574);
+    let source = source(width, height, &mut rng);
+    let ticket = session
+        .encode(&Input {
+            picture: picture(&source, width, 0),
+            timestamp: 0,
+            force_key: false,
+        })
+        .unwrap();
+    assert_eq!(
+        session.lock(ticket, Duration::ZERO).err(),
+        Some(Error::Timeout),
+        "{name}"
+    );
+    let output = session.lock(ticket, Duration::from_secs(30)).unwrap();
+    assert!(output.info().key, "{name}");
+    assert!(output.bytes().len() > 1000, "{name}");
+    drop(output);
+    session
+        .encode(&Input {
+            picture: picture(&source, width, 1),
+            timestamp: 1,
+            force_key: true,
+        })
+        .unwrap();
 }
