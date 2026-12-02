@@ -23,7 +23,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use vp9e_kernels::{Kernel, KernelParams};
-use vp9e_sys::cuda::extra::{CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_MEMHOSTALLOC_DEVICEMAP};
+use vp9e_sys::cuda::extra::{
+    CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_MEMHOSTALLOC_DEVICEMAP, CUDA_ERROR_NO_DEVICE,
+};
 use vp9e_sys::cuda::{Api, Cuda, CudaError, check};
 use vp9e_sys::ffi::windows::cuda::*;
 
@@ -165,6 +167,39 @@ pub struct CudaDevice {
 }
 
 impl CudaDevice {
+    /// The names of the devices the driver reports, in ordinal order, without opening any. A
+    /// machine without NVIDIA's driver, or with the driver and no device, has none.
+    pub fn names() -> Result<Vec<String>, Error> {
+        let cuda = match Cuda::load() {
+            Ok(cuda) => cuda,
+            Err(vp9e_sys::LoadError::Missing(_)) => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let api = &cuda.api;
+        // SAFETY: the flags must be zero.
+        match unsafe { (api.init)(0) } {
+            CUDA_ERROR_NO_DEVICE => return Ok(Vec::new()),
+            status => check(status)?,
+        }
+        let mut count = 0;
+        // SAFETY: the driver writes one int.
+        check(unsafe { (api.device_get_count)(&mut count) })?;
+        (0..count)
+            .map(|ordinal| {
+                let mut device: CUdevice = 0;
+                // SAFETY: the driver writes one handle.
+                check(unsafe { (api.device_get)(&mut device, ordinal) })?;
+                let mut name = [0 as c_char; 256];
+                // SAFETY: the buffer's length is passed with it.
+                check(unsafe { (api.device_get_name)(name.as_mut_ptr(), 256, device) })?;
+                // SAFETY: the driver NUL-terminates the name within the buffer.
+                Ok(unsafe { CStr::from_ptr(name.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned())
+            })
+            .collect()
+    }
+
     /// Opens device `ordinal`: a new context, and a stream at the context's greatest priority.
     pub fn open(ordinal: i32) -> Result<Self, Error> {
         let cuda = Cuda::load()?;

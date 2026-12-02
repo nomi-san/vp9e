@@ -18,6 +18,8 @@ pub mod extra {
         CUdeviceptr, CUevent, CUfunction, CUlimit, CUresult, CUstream,
     };
 
+    /// `cuInit`: the driver finds no device.
+    pub const CUDA_ERROR_NO_DEVICE: CUresult = 100;
     /// `cuMemHostAlloc`: pinned host memory the device can map.
     pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
     /// `cuFuncGetAttribute`: the local memory each thread of a function uses, in bytes.

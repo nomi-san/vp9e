@@ -2,9 +2,10 @@
 //! pictures, with a key frame asked for midway, coded with several frames in flight, must decode
 //! in rusty_vp9 to the reconstructions the session reads back, and give each frame's ticket, kind
 //! and timestamp back. A session refuses what it cannot take: more frames than it has slots, a
-//! ticket it does not hold, a picture of the wrong size, parameters out of range. A lock gives up
-//! on a frame not done in time, which stays to be locked. Encoding and locking may run on
-//! different threads.
+//! ticket it does not hold, a picture of the wrong size, parameters out of range. A frame locked
+//! raw stays locked until unlocked by its ticket, once; a frame an output holds is not. A lock
+//! gives up on a frame not done in time, which stays to be locked. Encoding and locking may run
+//! on different threads.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -269,8 +270,23 @@ fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
     let ticket = session.encode(&input).unwrap();
     assert_eq!(ticket, Ticket(0));
     let output = session.lock(ticket, Duration::MAX).unwrap();
+    // Only the output's drop frees the frame it holds.
+    assert_eq!(session.unlock(ticket), Err(Error::UnknownTicket));
     assert!(output.info().key);
     assert!(output.readback().unwrap().is_none());
+    drop(output);
+    let ticket = session.encode(&input).unwrap();
+    assert_eq!(session.unlock(ticket), Err(Error::UnknownTicket));
+    let raw = session.lock_raw(ticket, Duration::MAX).unwrap();
+    assert_eq!(raw.info.ticket, ticket);
+    assert!(!raw.info.key);
+    assert!(raw.bytes.len() > 0);
+    assert_eq!(
+        session.lock(ticket, Duration::MAX).err(),
+        Some(Error::UnknownTicket)
+    );
+    assert_eq!(session.unlock(ticket), Ok(()));
+    assert_eq!(session.unlock(ticket), Err(Error::UnknownTicket));
 }
 
 #[test]

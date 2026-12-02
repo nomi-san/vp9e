@@ -10,6 +10,8 @@ pub mod inter;
 pub mod intra;
 pub mod loopfilter;
 pub mod motion;
+#[cfg(windows)]
+pub mod runtime;
 pub mod session;
 pub mod source;
 pub mod statics;

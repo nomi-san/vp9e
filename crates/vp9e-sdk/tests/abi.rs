@@ -1,5 +1,6 @@
-//! The public header is generated from this crate and committed. These tests regenerate it and
-//! fail on any difference, then compile C against the committed copy.
+//! The C ABI as C sees it. The public header is generated from this crate and committed: these
+//! tests regenerate it and fail on any difference, compile C and C++ against the committed copy,
+//! and drive a freshly built vp9e.dll from a C program linked to it as an application links it.
 
 use std::path::PathBuf;
 
@@ -61,5 +62,223 @@ fn the_header_compiles_as_c_and_cpp() {
             .cargo_metadata(false)
             .try_compile(&format!("vp9e_abi_{}", if cpp { "cpp" } else { "c" }))
             .unwrap_or_else(|e| panic!("{source}: {e}"));
+    }
+}
+
+/// `tests/c/run.c`, linked to vp9e.dll.
+#[cfg(all(windows, target_arch = "x86_64", target_env = "msvc"))]
+mod program {
+    #![allow(clippy::cast_possible_truncation)]
+
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::Duration;
+
+    use api::runtime::{AnySession, Runtime, devices};
+    use api::session::{Input, Picture, SessionParams};
+
+    use super::{crate_dir, include_dir};
+
+    // The sequence run.c encodes.
+    const WIDTH: usize = 331;
+    const HEIGHT: usize = 193;
+    const FRAMES: u64 = 10;
+    const IN_FLIGHT: usize = 3;
+    const FORCED_KEY: u64 = 6;
+    const Q: u8 = 60;
+    const LUMA_PITCH: usize = WIDTH + 13;
+    const UV_PITCH: usize = 2 * WIDTH.div_ceil(2) + 6;
+    const BGRA_PITCH: usize = 4 * WIDTH + 12;
+
+    /// The profile directory, where cargo puts vp9e.dll and its import library. Found by name: a
+    /// test executable's depth below it differs between cargo versions.
+    fn profile() -> PathBuf {
+        let exe = std::env::current_exe().expect("a running test has a path");
+        exe.ancestors()
+            .find(|dir| {
+                dir.file_name()
+                    .is_some_and(|name| name == "debug" || name == "release")
+            })
+            .expect("a test executable lives under a profile directory")
+            .to_path_buf()
+    }
+
+    /// Builds vp9e.dll, which `cargo test` does not: it builds this crate's tests, and the DLL in
+    /// the profile directory would otherwise be whatever an earlier build left there.
+    fn build_library() -> PathBuf {
+        let profile = profile();
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo.args(["build", "--quiet", "-p", "vp9e-sdk"]);
+        if profile.file_name().is_some_and(|name| name == "release") {
+            cargo.arg("--release");
+        }
+        let built = cargo.output().expect("cargo runs");
+        assert!(
+            built.status.success(),
+            "vp9e.dll does not build:\n{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        profile
+    }
+
+    /// Compiles run.c into a directory of its own, `name`, beside a copy of vp9e.dll, which
+    /// Windows looks for in the program's directory first.
+    fn build_program(name: &str) -> PathBuf {
+        let profile = build_library();
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory for the program");
+        let mut cl = cc::windows_registry::find("x86_64-pc-windows-msvc", "cl.exe")
+            .expect("cl.exe is installed with Visual Studio");
+        cl.current_dir(&dir)
+            .args(["/nologo", "/std:c11", "/W4", "/WX", "/I"])
+            .arg(include_dir())
+            .arg(crate_dir().join("tests/c/run.c"))
+            .arg("/link")
+            .arg(profile.join("vp9e.dll.lib"));
+        let built = cl.output().expect("cl.exe runs");
+        assert!(
+            built.status.success(),
+            "run.c does not compile:\n{}{}",
+            String::from_utf8_lossy(&built.stdout),
+            String::from_utf8_lossy(&built.stderr)
+        );
+        std::fs::copy(profile.join("vp9e.dll"), dir.join("vp9e.dll"))
+            .expect("vp9e.dll copies beside the program");
+        dir
+    }
+
+    /// Runs the program in `dir`, which must succeed, and gives what it printed.
+    fn run(dir: &Path, args: &[&OsStr]) -> String {
+        let ran = Command::new(dir.join("run.exe"))
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("the program runs");
+        let printed = String::from_utf8_lossy(&ran.stdout).into_owned();
+        assert!(
+            ran.status.success(),
+            "the program failed:\n{printed}{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        printed
+    }
+
+    /// Frame `n` of the sequence as run.c makes it: NV12 planes and BGRA pixels.
+    fn planes(n: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let n = n as usize;
+        let mut luma = vec![0; LUMA_PITCH * HEIGHT];
+        let mut uv = vec![0; UV_PITCH * HEIGHT.div_ceil(2)];
+        let mut bgra = vec![0; BGRA_PITCH * HEIGHT];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let blue = (((x + 2 * n) * 3) ^ (y * 5)) as u8;
+                luma[y * LUMA_PITCH + x] = blue;
+                let at = y * BGRA_PITCH + 4 * x;
+                bgra[at..at + 4].copy_from_slice(&[blue, (x + y) as u8, (y * 2 + n) as u8, 255]);
+            }
+        }
+        for y in 0..HEIGHT.div_ceil(2) {
+            for x in 0..WIDTH.div_ceil(2) {
+                uv[y * UV_PITCH + 2 * x] = (128 + ((x + n) & 31)) as u8;
+                uv[y * UV_PITCH + 2 * x + 1] = (96 + ((y * 3) & 63)) as u8;
+            }
+        }
+        (luma, uv, bgra)
+    }
+
+    /// The sequence encoded through the Rust API on `device` of `runtime`, a frame at a time.
+    fn encode_in_rust(runtime: Runtime, device: usize) -> Vec<Vec<u8>> {
+        let params = SessionParams {
+            width: WIDTH,
+            height: HEIGHT,
+            base_q_idx: Q,
+            frames_in_flight: IN_FLIGHT,
+            readback: false,
+        };
+        let session = AnySession::open(runtime, device, params).expect("the session opens");
+        (0..FRAMES)
+            .map(|n| {
+                let (luma, uv, bgra) = planes(n);
+                let picture = if n % 2 == 0 {
+                    Picture::Nv12 {
+                        luma: &luma,
+                        luma_pitch: LUMA_PITCH,
+                        uv: &uv,
+                        uv_pitch: UV_PITCH,
+                    }
+                } else {
+                    Picture::Bgra {
+                        pixels: &bgra,
+                        pitch: BGRA_PITCH,
+                    }
+                };
+                let input = Input {
+                    picture,
+                    timestamp: n * 1000 + 1,
+                    force_key: n == FORCED_KEY,
+                };
+                let ticket = session.encode(&input).expect("the frame encodes");
+                let locked = session
+                    .lock_raw(ticket, Duration::MAX)
+                    .expect("the frame locks");
+                // SAFETY: the frame stays locked until it is unlocked below.
+                let bytes = unsafe { &*locked.bytes }.to_vec();
+                session.unlock(ticket).expect("the frame unlocks");
+                bytes
+            })
+            .collect()
+    }
+
+    /// The frames run.c wrote to `file`.
+    fn frames_of(file: &Path) -> Vec<Vec<u8>> {
+        let bytes = std::fs::read(file)
+            .unwrap_or_else(|e| panic!("{} was not written: {e}", file.display()));
+        let mut frames = Vec::new();
+        let mut rest = bytes.as_slice();
+        while let Some((length, after)) = rest.split_first_chunk::<4>() {
+            let (frame, after) = after.split_at(u32::from_le_bytes(*length) as usize);
+            frames.push(frame.to_vec());
+            rest = after;
+        }
+        frames
+    }
+
+    /// The checks every call makes of its arguments, which need no GPU.
+    #[test]
+    fn a_c_program_has_its_arguments_checked() {
+        let dir = build_program("run-checks");
+        run(&dir, &[OsStr::new("checks")]);
+    }
+
+    /// On every device of each runtime: the checks that need a session, and a sequence encoded
+    /// through the C ABI, frames in flight, byte for byte as the Rust API encodes it.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_c_program_encodes_as_the_rust_api_does() {
+        let dir = build_program("run-encode");
+        let frames = dir.join("frames");
+        std::fs::create_dir_all(&frames).expect("a directory for the frames");
+        let printed = run(&dir, &[OsStr::new("encode"), frames.as_os_str()]);
+        let mut compared = 0;
+        for (runtime, name) in [(Runtime::Cuda, "cuda"), (Runtime::Vulkan, "vulkan")] {
+            let names = devices(runtime).expect("the runtime lists its devices");
+            for (device, device_name) in names.iter().enumerate() {
+                let from_c = frames_of(&frames.join(format!("{name}-{device}.bin")));
+                let from_rust = encode_in_rust(runtime, device);
+                assert_eq!(from_c.len(), from_rust.len(), "{device_name} ({name})");
+                for (n, (c, rust)) in from_c.iter().zip(&from_rust).enumerate() {
+                    assert!(
+                        c == rust,
+                        "{device_name} ({name}): frame {n} differs, {} bytes from C, {} from Rust",
+                        c.len(),
+                        rust.len()
+                    );
+                }
+                compared += 1;
+            }
+        }
+        assert!(compared > 0, "no device encoded:\n{printed}");
     }
 }

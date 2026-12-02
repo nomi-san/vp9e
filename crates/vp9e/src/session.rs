@@ -51,6 +51,12 @@ const FILTER: InterpFilter = InterpFilter::Regular;
 /// The timestamps a frame records: before and after each of its six stages.
 const TIMESTAMPS: usize = 7;
 
+/// The largest frame width and height a session takes, the format's own limit.
+pub const MAX_DIMENSION: usize = 65536;
+
+/// The most frames a session keeps in flight.
+pub const MAX_FRAMES_IN_FLIGHT: usize = 16;
+
 /// Why a session call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -59,19 +65,42 @@ pub enum Error {
     Gpu(vp9e_gpu::Error),
     /// A header could not be written.
     Header(WriteError),
+    /// The runtime has no device at that index, or its driver is not installed.
+    NoDevice,
     /// The session's parameters are out of range ([`SessionParams`]).
     InvalidParams,
     /// The picture is not of the session's size, or its rows do not fit its slices.
     InvalidInput,
     /// Every slot holds a frame not yet locked and dropped.
     Busy,
-    /// The ticket is not a frame waiting to be locked.
+    /// The ticket is not a frame waiting to be locked or, to [`Session::unlock`], a frame locked
+    /// by [`Session::lock_raw`].
     UnknownTicket,
     /// The frame was not done within the time given; it may be locked again.
     Timeout,
     /// A coded tile did not fit the room the session keeps for it. The frame is lost, and so is
     /// every frame after it until a key frame.
     FrameTooLarge,
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gpu(e) => write!(f, "the GPU failed: {e}"),
+            Self::Header(e) => write!(f, "a header could not be written: {e}"),
+            Self::NoDevice => f.write_str("no such device, or its driver is not installed"),
+            Self::InvalidParams => f.write_str("the session parameters are out of range"),
+            Self::InvalidInput => {
+                f.write_str("the picture is not of the session's size, or its rows do not fit")
+            }
+            Self::Busy => f.write_str("every frame in flight is taken"),
+            Self::UnknownTicket => {
+                f.write_str("the ticket is not a frame waiting to be locked, or locked to unlock")
+            }
+            Self::Timeout => f.write_str("the frame was not done in time"),
+            Self::FrameTooLarge => f.write_str("a coded tile did not fit: the frame is lost"),
+        }
+    }
 }
 
 impl From<vp9e_gpu::Error> for Error {
@@ -89,12 +118,12 @@ impl From<WriteError> for Error {
 /// What a session codes, fixed for its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionParams {
-    /// The frame size, 1 to 65536 each way.
+    /// The frame size, 1 to [`MAX_DIMENSION`] each way.
     pub width: usize,
     pub height: usize,
     /// Every frame's quantizer index, 1 to 255: lossless coding is not supported.
     pub base_q_idx: u8,
-    /// How many frames may be encoded and not yet dropped at once, 2 to 16.
+    /// How many frames may be encoded and not yet dropped at once, 2 to [`MAX_FRAMES_IN_FLIGHT`].
     pub frames_in_flight: usize,
     /// Read every frame's reconstruction and blocks back with it, for checks
     /// ([`Output::readback`]). It costs a copy of each, and host memory to hold it.
@@ -173,6 +202,15 @@ pub struct Readback<'a> {
     /// as [`crate::frame::block_info`] reads them.
     pub cells: &'a [u8],
     pub mvs: &'a [u8],
+}
+
+/// An encoded frame locked by [`Session::lock_raw`], held in its slot until [`Session::unlock`].
+#[derive(Debug, Clone, Copy)]
+pub struct RawOutput {
+    pub info: FrameInfo,
+    /// The frame, as a decoder takes it, in the session's memory. It may be read until the frame
+    /// is unlocked or the session dropped.
+    pub bytes: *const [u8],
 }
 
 /// An encoded frame, held in its slot until dropped.
@@ -254,9 +292,11 @@ enum SlotState<P> {
         /// The headers' length, before the tiles.
         headers: usize,
     },
-    /// Locked by an [`Output`].
+    /// Locked by an [`Output`], or by [`Session::lock_raw`] until unlocked.
     Locked {
         header: FrameHeader,
+        /// The frame's ticket, if [`Session::lock_raw`] locked it.
+        raw: Option<Ticket>,
     },
 }
 
@@ -288,7 +328,7 @@ impl<G: Gpu> Slot<G> {
     /// The header of the slot's frame, once locked.
     fn header(&self) -> Option<FrameHeader> {
         match &*self.state() {
-            SlotState::Locked { header } => Some(*header),
+            SlotState::Locked { header, .. } => Some(*header),
             _ => None,
         }
     }
@@ -393,10 +433,10 @@ impl<G: Gpu> Session<G> {
             frames_in_flight,
             readback,
         } = params;
-        if !(1..=65536).contains(&width)
-            || !(1..=65536).contains(&height)
+        if !(1..=MAX_DIMENSION).contains(&width)
+            || !(1..=MAX_DIMENSION).contains(&height)
             || base_q_idx == 0
-            || !(2..=16).contains(&frames_in_flight)
+            || !(2..=MAX_FRAMES_IN_FLIGHT).contains(&frames_in_flight)
         {
             return Err(Error::InvalidParams);
         }
@@ -744,9 +784,58 @@ impl<G: Gpu> Session<G> {
     /// is dropped. A zero timeout only checks, a nonzero one shorter than a millisecond waits a
     /// millisecond, and `Duration::MAX` waits as long as it takes.
     pub fn lock(&self, ticket: Ticket, timeout: Duration) -> Result<Output<'_, G>, Error> {
+        let (slot, info, bytes) = self.lock_slot(ticket, timeout, false)?;
+        Ok(Output {
+            session: self,
+            slot,
+            info,
+            bytes,
+        })
+    }
+
+    /// [`Session::lock`] for callers that cannot hold an [`Output`], such as the C ABI: the frame
+    /// stays locked until [`Session::unlock`].
+    pub fn lock_raw(&self, ticket: Ticket, timeout: Duration) -> Result<RawOutput, Error> {
+        let (_, info, bytes) = self.lock_slot(ticket, timeout, true)?;
+        Ok(RawOutput {
+            info,
+            bytes: std::ptr::from_ref(bytes),
+        })
+    }
+
+    /// Unlocks the frame of `ticket`, locked by [`Session::lock_raw`], and frees its slot. Its
+    /// bytes must not be read again.
+    pub fn unlock(&self, ticket: Ticket) -> Result<(), Error> {
+        let (_, slot) = self.slot(ticket)?;
+        let mut state = slot.state();
+        match *state {
+            SlotState::Locked {
+                raw: Some(locked), ..
+            } if locked == ticket => {
+                *state = SlotState::Free;
+                Ok(())
+            }
+            _ => Err(Error::UnknownTicket),
+        }
+    }
+
+    /// The slot of `ticket`'s frame, and its index.
+    fn slot(&self, ticket: Ticket) -> Result<(usize, &Slot<G>), Error> {
         let slots = self.slots.len() as u64;
         let index = usize::try_from(ticket.0 % slots).map_err(|_| Error::UnknownTicket)?;
         let slot = self.slots.get(index).ok_or(Error::UnknownTicket)?;
+        Ok((index, slot))
+    }
+
+    /// Waits for `ticket`'s frame and locks its slot, which `raw` leaves for [`Session::unlock`]
+    /// to free: the slot's index, the frame's information and its bytes.
+    fn lock_slot(
+        &self,
+        ticket: Ticket,
+        timeout: Duration,
+        raw: bool,
+    ) -> Result<(usize, FrameInfo, &[u8]), Error> {
+        let (index, slot) = self.slot(ticket)?;
         let mut state = slot.state();
         let SlotState::Pending {
             ticket: pending_ticket,
@@ -789,17 +878,15 @@ impl<G: Gpu> Session<G> {
         };
         let (header, headers) = (*header, *headers);
         // SAFETY: the frame's work is done, and no other is recorded into the slot until the
-        // output, which borrows the bytes, drops and frees it.
+        // output, which borrows the bytes, drops and frees it, or until a raw lock is unlocked.
         let bytes = unsafe { slot.entropy.frame(headers) };
         match bytes {
             Ok(Some(bytes)) => {
-                *state = SlotState::Locked { header };
-                Ok(Output {
-                    session: self,
-                    slot: index,
-                    info,
-                    bytes,
-                })
+                *state = SlotState::Locked {
+                    header,
+                    raw: raw.then_some(ticket),
+                };
+                Ok((index, info, bytes))
             }
             Ok(None) => {
                 *state = SlotState::Free;

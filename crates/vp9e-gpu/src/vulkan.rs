@@ -87,6 +87,7 @@ impl fmt::Debug for VulkanInstance {
 
 impl VulkanInstance {
     /// Opens the system's Vulkan loader, from System32 only, and creates a Vulkan 1.3 instance.
+    /// A loader that finds no driver gives [`Error::NoDevice`].
     pub fn new() -> Result<Self, Error> {
         let path = vp9e_sys::system_library_path("vulkan-1.dll").ok_or(Error::VulkanMissing)?;
         // SAFETY: loading the system's Vulkan loader runs only its own initialization.
@@ -96,7 +97,11 @@ impl VulkanInstance {
             .api_version(vk::API_VERSION_1_3);
         let info = vk::InstanceCreateInfo::default().application_info(&app);
         // SAFETY: the create info and everything it points to outlive the call.
-        let instance = unsafe { entry.create_instance(&info, None) }?;
+        let instance = match unsafe { entry.create_instance(&info, None) } {
+            Ok(instance) => instance,
+            Err(vk::Result::ERROR_INCOMPATIBLE_DRIVER) => return Err(Error::NoDevice),
+            Err(e) => return Err(e.into()),
+        };
         Ok(Self {
             instance: Arc::new(Instance {
                 _entry: entry,
@@ -109,6 +114,20 @@ impl VulkanInstance {
     pub fn physical_devices(&self) -> Result<Vec<vk::PhysicalDevice>, Error> {
         // SAFETY: the instance is live.
         Ok(unsafe { self.instance.instance.enumerate_physical_devices() }?)
+    }
+
+    /// The name `physical` reports.
+    pub fn device_name(&self, physical: vk::PhysicalDevice) -> String {
+        // SAFETY: `physical` came from this instance.
+        let properties = unsafe {
+            self.instance
+                .instance
+                .get_physical_device_properties(physical)
+        };
+        properties
+            .device_name_as_c_str()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
     }
 
     /// Opens `physical` with one compute queue: a compute-only family where the device has one,

@@ -15,7 +15,9 @@ CPU reference given the same decisions. The GPU searches each 16x16 block's moti
 eighth of a sample, decides each block's mode and skip itself, and runs the loop filter at libvpx's
 level for the quantizer. Superblocks whose source has stopped changing are refined for a few frames,
 then skip whole, in a segment of their own, without being searched or decided: an unchanged 1080p
-frame costs about 130 bytes. An encoding API with Direct3D 11 input and rate control is next.
+frame costs about 130 bytes. An encoding session takes NV12 or BGRA pictures from host memory,
+through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight. Direct3D 11
+input and rate control are next.
 
 ## Requirements
 

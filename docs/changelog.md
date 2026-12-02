@@ -2,6 +2,38 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.1, step 4: the C ABI
+
+- `include/vp9e.h` declares the session as `vp9e.dll` exports it:
+  - `vp9e_query_caps` describes a device of a runtime, CUDA or Vulkan: its name and a session's
+    limits. Each runtime numbers its devices from 0, and the first number past the last gives
+    `VP9E_ERROR_NO_DEVICE`.
+  - `vp9e_session_create` opens the device and a session on it. `vp9e_session_destroy` waits for
+    the frames in flight.
+  - `vp9e_encode` copies an NV12 or BGRA picture at any pitch, submits the frame and gives its
+    ticket at once.
+  - `vp9e_lock_output` waits up to a timeout, then gives the frame in place, with its ticket, kind,
+    quantizer, timestamp and the GPU time of each stage. `vp9e_unlock_output` frees its slot.
+  - `vp9e_get_last_error_message` says why the calling thread's last failed call failed.
+- Every structure starts with its `size`, which must be the library's exactly. Runtimes, formats
+  and flags cross as integers, so a value out of range is refused instead of becoming an invalid
+  Rust enum. A panic is contained at the call and returned as `VP9E_ERROR_INTERNAL`.
+- What the C layer needed is in the Rust API:
+  - `vp9e::runtime::AnySession`, a session on either runtime opened by device index, and
+    `devices`, the names of a runtime's devices.
+  - `Session::lock_raw` and `Session::unlock`: a lock held until released by ticket.
+  - `Error::NoDevice`, and a message for every error.
+- A machine with a GPU driver but no device lists no devices instead of failing. CUDA's `cuInit`
+  returns `CUDA_ERROR_NO_DEVICE` there, and the Vulkan loader `VK_ERROR_INCOMPATIBLE_DRIVER`.
+- Checked:
+  - A C program, linked to a freshly built `vp9e.dll` through its import library, checks how the
+    calls refuse bad arguments: null pointers, sizes, runtimes, devices, formats, flags, pitches
+    and tickets.
+  - On every device of each runtime, the program encodes 10 frames at 331x193 with 3 in flight,
+    in both formats, with a key frame asked for. The bytes are the Rust API's and the same on
+    every device, and libvpx and FFmpeg decode them to the same pictures.
+  - Four faults planted in the C layer are each caught.
+
 ## 2026-12-02 - M5.1, step 3: locks with a timeout
 
 - `Session::lock` takes a timeout. A frame not done in time returns `Timeout` and stays to be
