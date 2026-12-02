@@ -1,6 +1,15 @@
-// Compiles the public header as C++, which takes its declarations through the extern "C" guard.
-// Never run.
+// Compiles the public header as C++, which takes its declarations through the extern "C" guard,
+// and checks that every function is noexcept. Never run.
 #include "vp9e.h"
+
+static_assert(noexcept(vp9e_get_version()), "vp9e_get_version is noexcept");
+static_assert(noexcept(vp9e_get_last_error_message()), "vp9e_get_last_error_message is noexcept");
+static_assert(noexcept(vp9e_query_caps(0, 0, nullptr)), "vp9e_query_caps is noexcept");
+static_assert(noexcept(vp9e_session_create(nullptr, nullptr)), "vp9e_session_create is noexcept");
+static_assert(noexcept(vp9e_session_destroy(nullptr)), "vp9e_session_destroy is noexcept");
+static_assert(noexcept(vp9e_encode(nullptr, nullptr, nullptr)), "vp9e_encode is noexcept");
+static_assert(noexcept(vp9e_lock_output(nullptr, 0, 0, nullptr)), "vp9e_lock_output is noexcept");
+static_assert(noexcept(vp9e_unlock_output(nullptr, 0)), "vp9e_unlock_output is noexcept");
 
 int vp9e_abi_check_cpp();
 

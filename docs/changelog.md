@@ -2,6 +2,13 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.1: the header for C++ callers
+
+- `include/vp9e.h` is included once through `#pragma once` instead of an include guard.
+- Every function is declared `noexcept` in C++, through `VP9E_NOEXCEPT`, which is empty in C. No
+  exception can leave the library: each entry point catches a panic and returns a status.
+- The C++ check compiles only while every function is `noexcept`.
+
 ## 2026-12-02 - M5.1, step 4: the C ABI
 
 - `include/vp9e.h` declares the session as `vp9e.dll` exports it:

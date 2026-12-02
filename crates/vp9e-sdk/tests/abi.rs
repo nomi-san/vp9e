@@ -21,7 +21,22 @@ fn generate() -> String {
         .expect("cbindgen generates the header");
     let mut out = Vec::new();
     bindings.write(&mut out);
-    String::from_utf8(out).expect("the header is UTF-8")
+    join_postfix(&String::from_utf8(out).expect("the header is UTF-8"))
+}
+
+/// Keeps `VP9E_NOEXCEPT` on the line that closes a declaration's arguments. cbindgen puts the
+/// postfix on a line of its own whenever it wraps them, where it reads as a stray statement.
+fn join_postfix(header: &str) -> String {
+    let mut out = String::with_capacity(header.len());
+    for line in header.lines() {
+        if line == "VP9E_NOEXCEPT;" && out.ends_with(")\n") {
+            out.pop();
+            out.push(' ');
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
 }
 
 #[test]
