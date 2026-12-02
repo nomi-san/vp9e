@@ -15,11 +15,19 @@ pub mod extra {
     use core::ffi::{c_int, c_uint, c_void};
 
     use crate::ffi::windows::cuda::{
-        CUdeviceptr, CUevent, CUfunction, CUlimit, CUresult, CUstream,
+        CUdeviceptr, CUevent, CUexternalMemoryHandleType, CUexternalSemaphoreHandleType,
+        CUfunction, CUlimit, CUresult, CUstream,
     };
 
     /// `cuInit`: the driver finds no device.
     pub const CUDA_ERROR_NO_DEVICE: CUresult = 100;
+    /// `cuImportExternalMemory`: an NT handle to a Direct3D 11 resource.
+    pub const CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE: CUexternalMemoryHandleType = 6;
+    /// `cuImportExternalMemory`: the memory is a dedicated allocation, as a Direct3D 11
+    /// resource's must be declared.
+    pub const CUDA_EXTERNAL_MEMORY_DEDICATED: c_uint = 0x1;
+    /// `cuImportExternalSemaphore`: an NT handle to a Direct3D 11 fence.
+    pub const CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE: CUexternalSemaphoreHandleType = 5;
     /// `cuMemHostAlloc`: pinned host memory the device can map.
     pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
     /// `cuFuncGetAttribute`: the local memory each thread of a function uses, in bytes.
@@ -91,6 +99,7 @@ entry_points! {
         mem_host_get_device_pointer: tcuMemHostGetDevicePointer_v2 =
             c"cuMemHostGetDevicePointer_v2",
         memcpy_async: tcuMemcpyAsync = c"cuMemcpyAsync",
+        memcpy_2d_async: tcuMemcpy2DAsync_v2 = c"cuMemcpy2DAsync_v2",
         memset_d32_async: tcuMemsetD32Async = c"cuMemsetD32Async",
         module_load_data: tcuModuleLoadData = c"cuModuleLoadData",
         module_unload: tcuModuleUnload = c"cuModuleUnload",
@@ -99,6 +108,7 @@ entry_points! {
         launch_kernel: tcuLaunchKernel = c"cuLaunchKernel",
         stream_create_with_priority: tcuStreamCreateWithPriority = c"cuStreamCreateWithPriority",
         stream_destroy: tcuStreamDestroy_v2 = c"cuStreamDestroy_v2",
+        stream_synchronize: tcuStreamSynchronize = c"cuStreamSynchronize",
         event_create: tcuEventCreate = c"cuEventCreate",
         event_destroy: tcuEventDestroy_v2 = c"cuEventDestroy_v2",
         event_record: tcuEventRecord = c"cuEventRecord",
@@ -106,6 +116,18 @@ entry_points! {
         event_synchronize: tcuEventSynchronize = c"cuEventSynchronize",
         event_elapsed_time: tcuEventElapsedTime = c"cuEventElapsedTime",
         launch_host_func: tcuLaunchHostFunc = c"cuLaunchHostFunc",
+        import_external_memory: tcuImportExternalMemory = c"cuImportExternalMemory",
+        destroy_external_memory: tcuDestroyExternalMemory = c"cuDestroyExternalMemory",
+        external_memory_get_mapped_mipmapped_array: tcuExternalMemoryGetMappedMipmappedArray =
+            c"cuExternalMemoryGetMappedMipmappedArray",
+        mipmapped_array_get_level: tcuMipmappedArrayGetLevel = c"cuMipmappedArrayGetLevel",
+        mipmapped_array_destroy: tcuMipmappedArrayDestroy = c"cuMipmappedArrayDestroy",
+        import_external_semaphore: tcuImportExternalSemaphore = c"cuImportExternalSemaphore",
+        destroy_external_semaphore: tcuDestroyExternalSemaphore = c"cuDestroyExternalSemaphore",
+        signal_external_semaphores_async: tcuSignalExternalSemaphoresAsync =
+            c"cuSignalExternalSemaphoresAsync",
+        wait_external_semaphores_async: tcuWaitExternalSemaphoresAsync =
+            c"cuWaitExternalSemaphoresAsync",
         get_error_name: tcuGetErrorName = c"cuGetErrorName",
     }
 }

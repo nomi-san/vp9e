@@ -278,8 +278,9 @@ mod program {
         let printed = run(&dir, &[OsStr::new("encode"), frames.as_os_str()]);
         let mut compared = 0;
         for (runtime, name) in [(Runtime::Cuda, "cuda"), (Runtime::Vulkan, "vulkan")] {
-            let names = devices(runtime).expect("the runtime lists its devices");
-            for (device, device_name) in names.iter().enumerate() {
+            let listed = devices(runtime).expect("the runtime lists its devices");
+            for (device, info) in listed.iter().enumerate() {
+                let device_name = &info.name;
                 let from_c = frames_of(&frames.join(format!("{name}-{device}.bin")));
                 let from_rust = encode_in_rust(runtime, device);
                 assert_eq!(from_c.len(), from_rust.len(), "{device_name} ({name})");

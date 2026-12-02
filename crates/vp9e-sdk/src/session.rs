@@ -212,8 +212,8 @@ pub unsafe extern "C" fn vp9e_query_caps(
     call("vp9e_query_caps", || {
         // SAFETY: as the caller promises.
         let size = unsafe { sized(caps, "caps") }?;
-        let names = devices(runtime_of(runtime)?)?;
-        let name = names.get(index(device)).ok_or(Error::NoDevice)?;
+        let listed = devices(runtime_of(runtime)?)?;
+        let name = &listed.get(index(device)).ok_or(Error::NoDevice)?.name;
         let mut device_name = [0; 256];
         let mut end = name.len().min(device_name.len() - 1);
         while !name.is_char_boundary(end) {

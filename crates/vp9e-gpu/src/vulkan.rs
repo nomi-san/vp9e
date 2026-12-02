@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ash::vk;
 use vp9e_kernels::{Kernel, KernelParams, param_bytes};
 
-use crate::{Error, Gpu, GpuBuffer, Memory, fits};
+use crate::{DeviceInfo, Error, Gpu, GpuBuffer, Memory, TextureFormat, fits, texture_rows};
 
 impl From<vk::Result> for Error {
     fn from(result: vk::Result) -> Self {
@@ -116,18 +116,23 @@ impl VulkanInstance {
         Ok(unsafe { self.instance.instance.enumerate_physical_devices() }?)
     }
 
-    /// The name `physical` reports.
-    pub fn device_name(&self, physical: vk::PhysicalDevice) -> String {
-        // SAFETY: `physical` came from this instance.
-        let properties = unsafe {
+    /// The name and LUID `physical` reports.
+    pub fn device_info(&self, physical: vk::PhysicalDevice) -> DeviceInfo {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        // SAFETY: `physical` came from this instance; the chain is core in Vulkan 1.1.
+        unsafe {
             self.instance
                 .instance
-                .get_physical_device_properties(physical)
-        };
-        properties
+                .get_physical_device_properties2(physical, &mut properties);
+        }
+        let name = properties
+            .properties
             .device_name_as_c_str()
             .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let luid = (id.device_luid_valid == vk::TRUE).then_some(id.device_luid);
+        DeviceInfo { name, luid }
     }
 
     /// Opens `physical` with one compute queue: a compute-only family where the device has one,
@@ -165,6 +170,14 @@ struct Device {
     name: String,
     /// Commands that batches handed back once their work was done, for the next ones.
     free: Mutex<Vec<Commands>>,
+    /// The Win32 interop commands, if the device has both extensions.
+    win32: Option<Win32>,
+}
+
+/// The commands that open Direct3D 11 textures and fences.
+struct Win32 {
+    memory: ash::khr::external_memory_win32::Device,
+    semaphore: ash::khr::external_semaphore_win32::Device,
 }
 
 // SAFETY: the handles may be used from any thread; the queue, which may not be used by two at
@@ -296,10 +309,21 @@ impl Device {
             unsafe { vk.get_physical_device_features2(physical, &mut features) };
         }
         let occupancy = occupancy_features.compute_occupancy_priority == vk::TRUE;
+        let interop = has(ash::khr::external_memory_win32::NAME)
+            && has(ash::khr::external_semaphore_win32::NAME);
 
         let mut device = None;
         for priority in tries {
-            match Self::create(vk, physical, family, global_priority, priority, occupancy) {
+            let created = Self::create(
+                vk,
+                physical,
+                family,
+                global_priority,
+                priority,
+                occupancy,
+                interop,
+            );
+            match created {
                 Ok(created) => {
                     device = Some((created, priority));
                     break;
@@ -329,6 +353,10 @@ impl Device {
         let queue = unsafe { device.get_device_queue(family, 0) };
         // SAFETY: `physical` came from this instance.
         let memory = unsafe { vk.get_physical_device_memory_properties(physical) };
+        let win32 = interop.then(|| Win32 {
+            memory: ash::khr::external_memory_win32::Device::new(vk, &device),
+            semaphore: ash::khr::external_semaphore_win32::Device::new(vk, &device),
+        });
         let occupancy = if occupancy {
             // SAFETY: the extension is enabled; the pointer is the command's, cast to its type.
             unsafe {
@@ -359,6 +387,7 @@ impl Device {
             priority: priority.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM),
             name,
             free: Mutex::new(Vec::new()),
+            win32,
         })
     }
 
@@ -398,7 +427,7 @@ impl Device {
     }
 
     /// Creates the device with the features the kernels and this runtime use, its compute queue
-    /// at `priority` if one is asked for.
+    /// at `priority` if one is asked for, and the Win32 interop extensions if `interop`.
     fn create(
         vk: &ash::Instance,
         physical: vk::PhysicalDevice,
@@ -406,6 +435,7 @@ impl Device {
         global_priority: Option<&core::ffi::CStr>,
         priority: Option<vk::QueueGlobalPriorityKHR>,
         occupancy: bool,
+        interop: bool,
     ) -> Result<ash::Device, vk::Result> {
         let priorities = [1.0_f32];
         let mut global = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
@@ -427,6 +457,10 @@ impl Device {
         };
         if occupancy {
             extensions.push(OCCUPANCY_EXTENSION.as_ptr());
+        }
+        if interop {
+            extensions.push(ash::khr::external_memory_win32::NAME.as_ptr());
+            extensions.push(ash::khr::external_semaphore_win32::NAME.as_ptr());
         }
         let features = vk::PhysicalDeviceFeatures::default().shader_int64(true);
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
@@ -683,6 +717,89 @@ pub struct VulkanBatch {
     device: Arc<Device>,
     /// Taken by `submit`.
     commands: Option<Commands>,
+    /// The fence value the batch waits for, and the one it signals, with its submission.
+    wait: Option<(vk::Semaphore, u64)>,
+    signal: Option<(vk::Semaphore, u64)>,
+}
+
+/// A Direct3D 11 texture imported into the device: an image bound to the texture's memory.
+pub struct VulkanTexture {
+    device: Arc<Device>,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+impl fmt::Debug for VulkanTexture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanTexture")
+            .field("format", &self.format)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for VulkanTexture {
+    fn drop(&mut self) {
+        let _ = self.device.wait_submitted();
+        // SAFETY: the handles came from `import_texture` and are destroyed once, after the work
+        // that may use them; null handles are ignored.
+        unsafe {
+            self.device.device.destroy_image(self.image, None);
+            self.device.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// A Direct3D 11 fence imported into the device as a timeline semaphore.
+pub struct VulkanFence {
+    device: Arc<Device>,
+    semaphore: vk::Semaphore,
+}
+
+impl fmt::Debug for VulkanFence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VulkanFence").finish_non_exhaustive()
+    }
+}
+
+impl Drop for VulkanFence {
+    fn drop(&mut self) {
+        let _ = self.device.wait_submitted();
+        // SAFETY: the semaphore came from `import_fence` and is destroyed once, after the work
+        // that may use it; a null one is ignored.
+        unsafe { self.device.device.destroy_semaphore(self.semaphore, None) };
+    }
+}
+
+/// The barrier that hands a Direct3D 11 texture's image between the APIs: from the external
+/// queue family before a copy (`acquire`), back to it after (`!acquire`). Images shared with
+/// Direct3D 11 stay in the general layout, the one APIs without layouts expect.
+fn handover(image: vk::Image, family: u32, acquire: bool) -> vk::ImageMemoryBarrier2<'static> {
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let barrier = vk::ImageMemoryBarrier2::default()
+        .old_layout(vk::ImageLayout::GENERAL)
+        .new_layout(vk::ImageLayout::GENERAL)
+        .image(image)
+        .subresource_range(range);
+    if acquire {
+        barrier
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .src_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+            .dst_queue_family_index(family)
+    } else {
+        barrier
+            .src_stage_mask(vk::PipelineStageFlags2::COPY)
+            .src_queue_family_index(family)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
+    }
 }
 
 impl VulkanBatch {
@@ -746,6 +863,8 @@ impl Gpu for VulkanDevice {
     type Kernel = VulkanKernel;
     type Batch = VulkanBatch;
     type Pending = VulkanPending;
+    type Texture = VulkanTexture;
+    type Fence = VulkanFence;
 
     fn name(&self) -> &str {
         &self.device.name
@@ -870,6 +989,8 @@ impl Gpu for VulkanDevice {
         let mut batch = VulkanBatch {
             device: Arc::clone(&self.device),
             commands: Some(commands),
+            wait: None,
+            signal: None,
         };
         let commands = batch.commands()?;
         commands.timestamps = 0;
@@ -1025,6 +1146,7 @@ impl Gpu for VulkanDevice {
     }
 
     fn submit(&self, mut batch: VulkanBatch) -> Result<VulkanPending, Error> {
+        let (wait, signal) = (batch.wait.take(), batch.signal.take());
         let commands = batch.commands()?;
         let device = &self.device.device;
         // The host must see every write once the work is done.
@@ -1047,13 +1169,23 @@ impl Gpu for VulkanDevice {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let value = queue.submitted + 1;
-        let signals = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.device.timeline)
-            .value(value)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        // The ownership handovers of shared textures wait for the fence at every stage.
+        let fence = |(semaphore, value): (vk::Semaphore, u64)| {
+            vk::SemaphoreSubmitInfo::default()
+                .semaphore(semaphore)
+                .value(value)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+        };
+        let waits = wait.map(fence);
+        let own = fence((self.device.timeline, value));
+        let signals = [own, signal.map_or(own, fence)];
+        let signals = signals
+            .get(..1 + usize::from(signal.is_some()))
+            .unwrap_or_default();
         let submit = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(waits.as_slice())
             .command_buffer_infos(&buffers)
-            .signal_semaphore_infos(&signals);
+            .signal_semaphore_infos(signals);
         // SAFETY: the queue is held by this thread alone; the command buffer is complete and
         // outlives the work (`VulkanPending` waits before handing it back).
         unsafe { device.queue_submit2(queue.queue, &[submit], vk::Fence::null()) }?;
@@ -1067,6 +1199,191 @@ impl Gpu for VulkanDevice {
 
     fn wait(&self, pending: &VulkanPending) -> Result<(), Error> {
         Ok(self.device.wait_for(pending.value, u64::MAX)?)
+    }
+
+    unsafe fn import_texture(
+        &self,
+        handle: *mut c_void,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<VulkanTexture, Error> {
+        let win32 = self.device.win32.as_ref().ok_or(Error::Unsupported)?;
+        let device = &self.device.device;
+        let kind = vk::ExternalMemoryHandleTypeFlags::D3D11_TEXTURE;
+        // ash spells a Win32 handle as an integer.
+        let handle = handle as vk::HANDLE;
+        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(kind);
+        let info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(match format {
+                TextureFormat::Bgra8 => vk::Format::B8G8R8A8_UNORM,
+            })
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external);
+        // SAFETY: the device is live and the create info outlives the call.
+        let image = unsafe { device.create_image(&info, None) }?;
+        // From here on the image is the texture's, destroyed on any error.
+        let mut texture = VulkanTexture {
+            device: Arc::clone(&self.device),
+            image,
+            memory: vk::DeviceMemory::null(),
+            format,
+            width,
+            height,
+        };
+        // SAFETY: the image is live.
+        let mut requirements = unsafe { device.get_image_memory_requirements(image) };
+        let mut properties = vk::MemoryWin32HandlePropertiesKHR::default();
+        // SAFETY: the handle is a D3D11 texture's (the caller's contract).
+        unsafe {
+            win32
+                .memory
+                .get_memory_win32_handle_properties(kind, handle, &mut properties)
+        }?;
+        requirements.memory_type_bits &= properties.memory_type_bits;
+        use vk::MemoryPropertyFlags as F;
+        let index = self
+            .device
+            .memory_type(&requirements, F::empty(), F::DEVICE_LOCAL, F::empty())
+            .ok_or(Error::NoMemoryType)?;
+        let mut import = vk::ImportMemoryWin32HandleInfoKHR::default()
+            .handle_type(kind)
+            .handle(handle);
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        // The size is the OS's for a D3D11 texture, whatever is asked.
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(index)
+            .push_next(&mut import)
+            .push_next(&mut dedicated);
+        // SAFETY: the allocate info and its chain outlive the call; the import does not take
+        // the handle over.
+        texture.memory = unsafe { device.allocate_memory(&allocate, None) }?;
+        // SAFETY: the memory is the image's own.
+        unsafe { device.bind_image_memory(image, texture.memory, 0) }?;
+        Ok(texture)
+    }
+
+    fn copy_texture(
+        &self,
+        batch: &mut VulkanBatch,
+        texture: &VulkanTexture,
+        buffer: &VulkanBuffer,
+        offset: usize,
+        pitch: usize,
+    ) -> Result<(), Error> {
+        let format = texture.format;
+        let (_, rows) = texture_rows(
+            format,
+            texture.width,
+            texture.height,
+            offset,
+            pitch,
+            buffer.size,
+        )?;
+        let count = |n: usize| u32::try_from(n).map_err(|_| Error::OutOfBounds);
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(offset as u64)
+            .buffer_row_length(count(pitch / format.texel_bytes())?)
+            .image_subresource(
+                vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .layer_count(1),
+            )
+            .image_extent(vk::Extent3D {
+                width: texture.width,
+                height: count(rows)?,
+                depth: 1,
+            });
+        let family = self.device.family;
+        let commands = batch.commands()?;
+        self.barrier(commands);
+        let device = &self.device.device;
+        let acquire = [handover(texture.image, family, true)];
+        let release = [handover(texture.image, family, false)];
+        // SAFETY: the command buffer is recording; the image is the texture's, in the general
+        // layout, and the region lies inside it and the buffer (checked above).
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                commands.buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(&acquire),
+            );
+            device.cmd_copy_image_to_buffer(
+                commands.buffer,
+                texture.image,
+                vk::ImageLayout::GENERAL,
+                buffer.buffer,
+                &[region],
+            );
+            device.cmd_pipeline_barrier2(
+                commands.buffer,
+                &vk::DependencyInfo::default().image_memory_barriers(&release),
+            );
+        }
+        Ok(())
+    }
+
+    unsafe fn import_fence(&self, handle: *mut c_void) -> Result<VulkanFence, Error> {
+        let win32 = self.device.win32.as_ref().ok_or(Error::Unsupported)?;
+        // ash spells a Win32 handle as an integer.
+        let handle = handle as vk::HANDLE;
+        let mut kind = vk::SemaphoreTypeCreateInfo::default()
+            .semaphore_type(vk::SemaphoreType::TIMELINE)
+            .initial_value(0);
+        let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+        // SAFETY: the device is live and the create info outlives the call.
+        let semaphore = unsafe { self.device.device.create_semaphore(&info, None) }?;
+        let fence = VulkanFence {
+            device: Arc::clone(&self.device),
+            semaphore,
+        };
+        // A D3D11 fence imports by the D3D12 fence's handle type, which it shares.
+        let import = vk::ImportSemaphoreWin32HandleInfoKHR::default()
+            .semaphore(semaphore)
+            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D11_FENCE)
+            .handle(handle);
+        // SAFETY: the handle is a D3D11 fence's (the caller's contract); the import does not take
+        // it over.
+        unsafe { win32.semaphore.import_semaphore_win32_handle(&import) }?;
+        Ok(fence)
+    }
+
+    fn wait_fence(
+        &self,
+        batch: &mut VulkanBatch,
+        fence: &VulkanFence,
+        value: u64,
+    ) -> Result<(), Error> {
+        if batch.wait.is_some() {
+            return Err(Error::Unsupported);
+        }
+        batch.wait = Some((fence.semaphore, value));
+        Ok(())
+    }
+
+    fn signal_fence(
+        &self,
+        batch: &mut VulkanBatch,
+        fence: &VulkanFence,
+        value: u64,
+    ) -> Result<(), Error> {
+        if batch.signal.is_some() {
+            return Err(Error::Unsupported);
+        }
+        batch.signal = Some((fence.semaphore, value));
+        Ok(())
     }
 
     fn wait_timeout(&self, pending: &VulkanPending, timeout: Duration) -> Result<bool, Error> {

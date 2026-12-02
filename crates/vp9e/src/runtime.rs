@@ -3,9 +3,9 @@
 
 use std::time::Duration;
 
-use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::{VulkanDevice, VulkanInstance};
+use vp9e_gpu::{DeviceInfo, Gpu};
 
 use crate::session::{Error, Input, RawOutput, Session, SessionParams, Ticket};
 
@@ -25,11 +25,11 @@ fn vulkan() -> Result<Option<VulkanInstance>, Error> {
     }
 }
 
-/// The names of `runtime`'s devices, in the order [`AnySession::open`] numbers them. A runtime
-/// whose driver is not installed has none.
-pub fn devices(runtime: Runtime) -> Result<Vec<String>, Error> {
+/// `runtime`'s devices, in the order [`AnySession::open`] numbers them. A runtime whose driver
+/// is not installed has none.
+pub fn devices(runtime: Runtime) -> Result<Vec<DeviceInfo>, Error> {
     match runtime {
-        Runtime::Cuda => Ok(CudaDevice::names()?),
+        Runtime::Cuda => Ok(CudaDevice::devices()?),
         Runtime::Vulkan => {
             let Some(instance) = vulkan()? else {
                 return Ok(Vec::new());
@@ -37,7 +37,7 @@ pub fn devices(runtime: Runtime) -> Result<Vec<String>, Error> {
             let physical = instance.physical_devices()?;
             Ok(physical
                 .into_iter()
-                .map(|p| instance.device_name(p))
+                .map(|p| instance.device_info(p))
                 .collect())
         }
     }
@@ -56,7 +56,7 @@ impl AnySession {
     pub fn open(runtime: Runtime, index: usize, params: SessionParams) -> Result<Self, Error> {
         match runtime {
             Runtime::Cuda => {
-                if index >= CudaDevice::names()?.len() {
+                if index >= CudaDevice::devices()?.len() {
                     return Err(Error::NoDevice);
                 }
                 let ordinal = i32::try_from(index).map_err(|_| Error::NoDevice)?;

@@ -24,12 +24,14 @@ use windows_sys::Win32::System::Threading::{
 
 use vp9e_kernels::{Kernel, KernelParams};
 use vp9e_sys::cuda::extra::{
+    CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE, CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE,
     CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_MEMHOSTALLOC_DEVICEMAP, CUDA_ERROR_NO_DEVICE,
+    CUDA_EXTERNAL_MEMORY_DEDICATED,
 };
 use vp9e_sys::cuda::{Api, Cuda, CudaError, check};
 use vp9e_sys::ffi::windows::cuda::*;
 
-use crate::{Error, Gpu, GpuBuffer, Memory, fits};
+use crate::{DeviceInfo, Error, Gpu, GpuBuffer, Memory, TextureFormat, fits, texture_rows};
 
 impl From<CudaError> for Error {
     fn from(error: CudaError) -> Self {
@@ -167,9 +169,9 @@ pub struct CudaDevice {
 }
 
 impl CudaDevice {
-    /// The names of the devices the driver reports, in ordinal order, without opening any. A
-    /// machine without NVIDIA's driver, or with the driver and no device, has none.
-    pub fn names() -> Result<Vec<String>, Error> {
+    /// The devices the driver reports, in ordinal order, without opening any. A machine without
+    /// NVIDIA's driver, or with the driver and no device, has none.
+    pub fn devices() -> Result<Vec<DeviceInfo>, Error> {
         let cuda = match Cuda::load() {
             Ok(cuda) => cuda,
             Err(vp9e_sys::LoadError::Missing(_)) => return Ok(Vec::new()),
@@ -192,10 +194,17 @@ impl CudaDevice {
                 let mut name = [0 as c_char; 256];
                 // SAFETY: the buffer's length is passed with it.
                 check(unsafe { (api.device_get_name)(name.as_mut_ptr(), 256, device) })?;
-                // SAFETY: the driver NUL-terminates the name within the buffer.
-                Ok(unsafe { CStr::from_ptr(name.as_ptr()) }
-                    .to_string_lossy()
-                    .into_owned())
+                let (mut luid, mut mask) = ([0 as c_char; 8], 0);
+                // SAFETY: the driver writes 8 bytes and one int; a device outside WDDM has no LUID.
+                let found = unsafe { (api.device_get_luid)(luid.as_mut_ptr(), &mut mask, device) };
+                Ok(DeviceInfo {
+                    // SAFETY: the driver NUL-terminates the name within the buffer.
+                    name: unsafe { CStr::from_ptr(name.as_ptr()) }
+                        .to_string_lossy()
+                        .into_owned(),
+                    luid: (found == CUDA_SUCCESS)
+                        .then(|| luid.map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()))),
+                })
             })
             .collect()
     }
@@ -395,6 +404,8 @@ pub struct CudaBatch {
     cx: Arc<Context>,
     /// Taken by `submit`.
     events: Option<EventSet>,
+    /// The fence to set once the batch's work is done, which `submit` queues after it.
+    signal: Option<(CUexternalSemaphore, u64)>,
 }
 
 impl Drop for CudaBatch {
@@ -434,7 +445,86 @@ impl CudaPending {
     }
 }
 
+/// A Direct3D 11 texture imported into the context: an array over its memory.
+#[derive(Debug)]
+pub struct CudaTexture {
+    cx: Arc<Context>,
+    memory: CUexternalMemory,
+    mipmap: CUmipmappedArray,
+    /// The mipmapped array's one level, which belongs to it.
+    array: CUarray,
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+}
+
+// SAFETY: the handles may be used from any thread under their context.
+unsafe impl Send for CudaTexture {}
+// SAFETY: as above.
+unsafe impl Sync for CudaTexture {}
+
+impl Drop for CudaTexture {
+    fn drop(&mut self) {
+        let (memory, mipmap, stream) = (self.memory, self.mipmap, self.cx.stream);
+        let _ = self.cx.run(|api| {
+            // SAFETY: the stream belongs to the current context; work queued so far may read the
+            // texture.
+            let synced = check(unsafe { (api.stream_synchronize)(stream) });
+            // SAFETY: both came from `import_texture` and are destroyed once, the array before
+            // the memory it maps; a null one was never made.
+            unsafe {
+                if !mipmap.is_null() {
+                    (api.mipmapped_array_destroy)(mipmap);
+                }
+                if !memory.is_null() {
+                    (api.destroy_external_memory)(memory);
+                }
+            }
+            synced
+        });
+    }
+}
+
+/// A Direct3D 11 fence imported into the context.
+#[derive(Debug)]
+pub struct CudaFence {
+    cx: Arc<Context>,
+    semaphore: CUexternalSemaphore,
+}
+
+// SAFETY: the handle may be used from any thread under its context.
+unsafe impl Send for CudaFence {}
+// SAFETY: as above.
+unsafe impl Sync for CudaFence {}
+
+impl Drop for CudaFence {
+    fn drop(&mut self) {
+        let (semaphore, stream) = (self.semaphore, self.cx.stream);
+        let _ = self.cx.run(|api| {
+            // SAFETY: as for a texture: work queued so far may wait for or signal the fence.
+            let synced = check(unsafe { (api.stream_synchronize)(stream) });
+            if !semaphore.is_null() {
+                // SAFETY: it came from `import_fence` and is destroyed once.
+                unsafe { (api.destroy_external_semaphore)(semaphore) };
+            }
+            synced
+        });
+    }
+}
+
 impl CudaDevice {
+    /// Queues setting `semaphore` to `value` once the work on the stream so far is done.
+    fn signal(&self, semaphore: CUexternalSemaphore, value: u64) -> Result<(), Error> {
+        let stream = self.cx.stream;
+        self.cx.run(|api| {
+            // SAFETY: plain data, zero for every field but the value.
+            let mut params: CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS = unsafe { core::mem::zeroed() };
+            params.params.fence.value = value;
+            // SAFETY: the semaphore and the stream belong to the current context.
+            check(unsafe { (api.signal_external_semaphores_async)(&semaphore, &params, 1, stream) })
+        })
+    }
+
     /// Ends a batch on the stream: the host function that sets `set`'s Win32 event, then the end
     /// event. The stream runs the host function in order, so the end completes only once the
     /// Win32 event is set.
@@ -473,6 +563,8 @@ impl Gpu for CudaDevice {
     type Kernel = CudaKernel;
     type Batch = CudaBatch;
     type Pending = CudaPending;
+    type Texture = CudaTexture;
+    type Fence = CudaFence;
 
     fn name(&self) -> &str {
         &self.name
@@ -544,6 +636,7 @@ impl Gpu for CudaDevice {
         Ok(CudaBatch {
             cx: Arc::clone(&self.cx),
             events: Some(self.cx.take_events()),
+            signal: None,
         })
     }
 
@@ -640,12 +733,17 @@ impl Gpu for CudaDevice {
     }
 
     fn submit(&self, mut batch: CudaBatch) -> Result<CudaPending, Error> {
+        let signalled = match batch.signal.take() {
+            Some((semaphore, value)) => self.signal(semaphore, value),
+            None => Ok(()),
+        };
         let mut set = batch.events.take().ok_or(Error::OutOfBounds)?;
         let ended = self.end(&mut set);
         let pending = CudaPending {
             cx: Arc::clone(&self.cx),
             events: Some(set),
         };
+        signalled?;
         ended.map(|()| pending)
     }
 
@@ -708,6 +806,140 @@ impl Gpu for CudaDevice {
             }
             Ok(marks.len())
         })
+    }
+
+    unsafe fn import_texture(
+        &self,
+        handle: *mut c_void,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> Result<CudaTexture, Error> {
+        let (w, h) = (
+            usize::try_from(width).map_err(|_| Error::OutOfBounds)?,
+            usize::try_from(height).map_err(|_| Error::OutOfBounds)?,
+        );
+        // CUDA wants the memory's size, which D3D11 does not report and the driver does not
+        // check for a texture, as long as it is not zero: the texture's own bytes.
+        let bytes = u64::from(width) * u64::from(height) * format.texel_bytes() as u64;
+        let mut texture = CudaTexture {
+            cx: Arc::clone(&self.cx),
+            memory: null_mut(),
+            mipmap: null_mut(),
+            array: null_mut(),
+            format,
+            width,
+            height,
+        };
+        // From here on what is made is the texture's, destroyed on any error.
+        self.cx.run(|api| {
+            // SAFETY: plain data, zero for every field not set.
+            let mut desc: CUDA_EXTERNAL_MEMORY_HANDLE_DESC = unsafe { core::mem::zeroed() };
+            desc.type_ = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE;
+            desc.handle.win32.handle = handle;
+            desc.size = bytes;
+            desc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+            // SAFETY: the handle is a D3D11 texture's (the caller's contract); the import does
+            // not take it over.
+            check(unsafe { (api.import_external_memory)(&mut texture.memory, &desc) })?;
+            // SAFETY: plain data, zero for every field not set.
+            let mut array: CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC =
+                unsafe { core::mem::zeroed() };
+            array.arrayDesc.Width = w;
+            array.arrayDesc.Height = h;
+            array.arrayDesc.Format = match format {
+                TextureFormat::Bgra8 => CU_AD_FORMAT_UNSIGNED_INT8,
+            };
+            array.arrayDesc.NumChannels = 4;
+            array.numLevels = 1;
+            // SAFETY: the description is the texture's (the caller's contract).
+            check(unsafe {
+                (api.external_memory_get_mapped_mipmapped_array)(
+                    &mut texture.mipmap,
+                    texture.memory,
+                    &array,
+                )
+            })?;
+            // SAFETY: the mipmapped array has one level.
+            check(unsafe { (api.mipmapped_array_get_level)(&mut texture.array, texture.mipmap, 0) })
+        })?;
+        Ok(texture)
+    }
+
+    fn copy_texture(
+        &self,
+        _batch: &mut CudaBatch,
+        texture: &CudaTexture,
+        buffer: &CudaBuffer,
+        offset: usize,
+        pitch: usize,
+    ) -> Result<(), Error> {
+        let (width, height) = (texture.width, texture.height);
+        let (row_bytes, rows) =
+            texture_rows(texture.format, width, height, offset, pitch, buffer.size)?;
+        let stream = self.cx.stream;
+        self.cx.run(|api| {
+            // SAFETY: plain data, zero for every field not set.
+            let mut copy: CUDA_MEMCPY2D = unsafe { core::mem::zeroed() };
+            copy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+            copy.srcArray = texture.array;
+            copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+            copy.dstDevice = buffer.address + offset as u64;
+            copy.dstPitch = pitch;
+            copy.WidthInBytes = row_bytes;
+            copy.Height = rows;
+            // SAFETY: the rows lie inside the buffer (checked above), and the array is the
+            // texture's, of that many rows of that many bytes.
+            check(unsafe { (api.memcpy_2d_async)(&copy, stream) })
+        })
+    }
+
+    unsafe fn import_fence(&self, handle: *mut c_void) -> Result<CudaFence, Error> {
+        let mut fence = CudaFence {
+            cx: Arc::clone(&self.cx),
+            semaphore: null_mut(),
+        };
+        self.cx.run(|api| {
+            // SAFETY: plain data, zero for every field not set.
+            let mut desc: CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC = unsafe { core::mem::zeroed() };
+            desc.type_ = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE;
+            desc.handle.win32.handle = handle;
+            // SAFETY: the handle is a D3D11 fence's (the caller's contract); the import does not
+            // take it over.
+            check(unsafe { (api.import_external_semaphore)(&mut fence.semaphore, &desc) })
+        })?;
+        Ok(fence)
+    }
+
+    fn wait_fence(
+        &self,
+        _batch: &mut CudaBatch,
+        fence: &CudaFence,
+        value: u64,
+    ) -> Result<(), Error> {
+        let stream = self.cx.stream;
+        self.cx.run(|api| {
+            // SAFETY: plain data, zero for every field but the value.
+            let mut params: CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS = unsafe { core::mem::zeroed() };
+            params.params.fence.value = value;
+            // SAFETY: the semaphore and the stream belong to the current context.
+            check(unsafe {
+                (api.wait_external_semaphores_async)(&fence.semaphore, &params, 1, stream)
+            })
+        })
+    }
+
+    fn signal_fence(
+        &self,
+        batch: &mut CudaBatch,
+        fence: &CudaFence,
+        value: u64,
+    ) -> Result<(), Error> {
+        if batch.signal.is_some() {
+            return Err(Error::Unsupported);
+        }
+        batch.signal = Some((fence.semaphore, value));
+        Ok(())
     }
 }
 

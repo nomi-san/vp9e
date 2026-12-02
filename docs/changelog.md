@@ -2,6 +2,39 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.2, step 1: Direct3D 11 textures and fences in the runtimes
+
+- Both runtimes open what a Direct3D 11 device on the same adapter shares by NT handle:
+  - A BGRA8 texture. CUDA maps an array over the imported memory; Vulkan binds an image to it. A
+    batch copies the texture into a buffer at any offset and pitch of whole texels. On Vulkan the
+    copy takes the image over from the external queue family and hands it back, in the general
+    layout, as images shared with Direct3D 11 must be.
+  - A fence, as a CUDA external semaphore or a Vulkan timeline semaphore. A batch waits for one
+    value before its work and signals another once all of it is done. On CUDA the signal is queued
+    at submit, after the batch's work, as Vulkan's comes with the submission.
+- Each device reports its adapter's LUID (`CudaDevice::devices`, `VulkanInstance::device_info`):
+  every CUDA and Vulkan device shares one with a Direct3D 11 adapter, which is how a session will
+  find the device an application's Direct3D 11 device runs on.
+- NV12 textures are not imported. Of the drivers checked, only the Radeon's Vulkan reads the
+  chroma plane where Direct3D 11 put it: Vulkan on the Arc A380 looks for it at a 64 KiB boundary,
+  Vulkan on the RTX 5060 reads zeros and stray bytes, and CUDA's NV12 array reads 1080p chroma
+  wrong, though Direct3D 11's own readback shows the textures are right. NV12 from host memory is
+  unaffected.
+- A shared fence takes one signaller: Direct3D 11 refuses to signal a value below one another
+  device has queued on it.
+- Checked, on CUDA and every Vulkan device: a batch that copies a texture is submitted waiting
+  for a fence Direct3D 11 has not signalled; only then does Direct3D 11 write a new picture into
+  the texture and signal. The copy is that picture, byte for byte, at 333x199, 1x1 and 1080p, and
+  Direct3D 11 sees the batch's signal. The Vulkan path is clean under the validation layer. GPU
+  time to copy a 1080p texture into device memory, p50 of 20:
+
+  | | 1080p BGRA8 |
+  |---|---|
+  | RTX 5060, CUDA | 53 us |
+  | RTX 5060, Vulkan | 21 us |
+  | Arc A380, Vulkan | 176 us |
+  | Radeon iGPU, Vulkan | 478 us |
+
 ## 2026-12-02 - M5.1: the header for C++ callers
 
 - `include/vp9e.h` is included once through `#pragma once` instead of an include guard.
