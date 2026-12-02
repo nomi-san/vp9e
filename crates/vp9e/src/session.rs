@@ -17,7 +17,9 @@
 //! ([`crate::rate`]), which learns each frame's size when the frame is locked: a stream depends
 //! on the order of the calls that make it, never on how fast the GPU is. A key frame's quantizer
 //! is chosen on the host; a P frame's on the GPU, over the macroblocks of the superblocks that
-//! are not static, once the frame's change detection has found them ([`crate::pick`], D38).
+//! changed, once the frame's change detection has found them ([`crate::pick`], D38). What the
+//! change leaves of the frame's target refines unchanged superblocks last coded at a coarser
+//! quantizer, coarsest first (D41, D45).
 //!
 //! No frame comes out larger than the session's cap on frame size (D39): one that would is
 //! replaced, a P frame by a frame that shows the previous one again, a key frame by a flat grey
@@ -395,11 +397,11 @@ enum SlotState<P> {
         header: FrameHeader,
         /// The headers' length, before the tiles.
         headers: usize,
-        /// What the rate control charged the frame, and the macroblocks it codes.
+        /// What the rate control charged the frame, and, for a key frame, the macroblocks its
+        /// prediction is worth, in 256ths.
         target: i64,
-        coded_mbs: u32,
-        /// The GPU chose the frame's quantizer: its quantizer and macroblocks are in the slot's
-        /// pick.
+        effective_mbs: u32,
+        /// The GPU chose the frame's quantizer: its choice is in the slot's pick.
         picked: bool,
     },
     /// Locked by an [`Output`], or by [`Session::lock_raw`] until unlocked. A replaced frame has
@@ -853,7 +855,7 @@ impl<G: Gpu> Session<G> {
                     .get((index + slots.len() - 1) % slots.len())
                     .ok_or(Error::InvalidParams)?;
                 // As a P frame: what the frame before left, and the counts of unchanged frames
-                // before this frame's change detection.
+                // and last quantizers before this frame's change detection and choice.
                 let mut as_p = Vec::new();
                 for (from, to) in prev.source.planes.iter().zip(&slot.source.planes) {
                     as_p.push(copy(from, to)?);
@@ -864,14 +866,17 @@ impl<G: Gpu> Session<G> {
                 as_p.push(copy(&prev.out.grid, &slot.out.grid)?);
                 as_p.push(copy(&prev.out.mvs, &slot.out.mvs)?);
                 as_p.push(copy(&statics.saved, &statics.ages)?);
+                as_p.push(copy(&statics.saved_q, &statics.last_q)?);
                 // As a key frame: the grey frame, decoded and as its source. Its counts of
-                // unchanged frames are restarted already.
+                // unchanged frames are restarted already; a grey picture it shows exactly, so its
+                // superblocks are as fine as any frame codes, with nothing to refine.
                 let mut as_key = Vec::new();
                 for plane in slot.source.planes.iter().chain(&slot.out.recon.planes) {
                     as_key.push(fill(plane, GREY)?);
                 }
                 as_key.push(copy(&grey_blocks.cells, &slot.out.grid)?);
                 as_key.push(copy(&grey_blocks.mvs, &slot.out.mvs)?);
+                as_key.push(fill(&statics.last_q, 1)?);
                 Ok([Restore::new(&gpu, &as_p)?, Restore::new(&gpu, &as_key)?])
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -1109,7 +1114,8 @@ impl<G: Gpu> Session<G> {
         let quantization = header.quantization;
         if key {
             // A key frame codes every superblock afresh.
-            self.statics.restart(gpu, &mut batch)?;
+            self.statics
+                .restart(gpu, &mut batch, quantization.base_q_idx)?;
             gpu.timestamp(&mut batch)?;
             gpu.timestamp(&mut batch)?;
             let params = IntraFrameParams {
@@ -1241,7 +1247,7 @@ impl<G: Gpu> Session<G> {
             header,
             headers,
             target: plan.target,
-            coded_mbs: mbs,
+            effective_mbs: mbs << 8,
             picked: !key,
         };
         state.next += 1;
@@ -1314,7 +1320,7 @@ impl<G: Gpu> Session<G> {
             header,
             headers,
             target,
-            coded_mbs,
+            effective_mbs,
             picked,
         } = &*state
         else {
@@ -1359,13 +1365,15 @@ impl<G: Gpu> Session<G> {
             },
             ..*info
         };
-        let (mut header, headers, target, mut coded_mbs) = (*header, *headers, *target, *coded_mbs);
+        let (mut header, headers, target) = (*header, *headers, *target);
+        let (mut effective_mbs, mut refinement_only) = (*effective_mbs, false);
         if *picked {
-            let (q, coded) = slot.pick.result()?;
-            info.base_q_idx = q;
-            header.quantization.base_q_idx = q;
-            header.loop_filter.level = loop_filter(q, false).level;
-            coded_mbs = coded;
+            let chosen = slot.pick.result()?;
+            info.base_q_idx = chosen.q;
+            header.quantization.base_q_idx = chosen.q;
+            header.loop_filter.level = loop_filter(chosen.q, false).level;
+            effective_mbs = chosen.effective_mbs;
+            refinement_only = chosen.changed_mbs == 0;
         }
         // SAFETY: the frame's work is done, and no other is recorded into the slot until the
         // output, which borrows the bytes, drops and frees it, or until a raw lock is unlocked.
@@ -1391,7 +1399,8 @@ impl<G: Gpu> Session<G> {
         self.rate().update(&Coded {
             key: info.key,
             q: info.base_q_idx,
-            coded_mbs,
+            effective_mbs,
+            refinement_only,
             coded_bytes: size(coded),
             sent_bytes: size(bytes.len()),
             target,

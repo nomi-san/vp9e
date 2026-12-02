@@ -2,6 +2,52 @@
 
 Working log, newest first.
 
+## 2026-12-03 - M6.1, step 2: refine still content within the bitrate
+
+- Under a bitrate, a slide, or anything that stops changing, no longer stays at the quantizer of
+  the frame that brought it. Each superblock keeps the quantizer it was last coded at, and what a
+  P frame's changed content leaves of its target refines the unchanged superblocks last coded at
+  a coarser quantizer: the coarsest first, in raster order within a quantizer, as many as the
+  budget pays for. Each is priced at the bits between its quantizer and the frame's, plus what
+  re-coding its macroblocks costs at all. A frame with nothing changed refines to the quantizer
+  with twice the bits per macroblock of the coarsest superblock left, libvpx's ratio for screen
+  content, down to the session's minimum.
+- Refining part of the frame at a time is what makes this work at low rates. A re-coded
+  superblock costs its sixteen blocks' mode information even when none needs residual: about
+  5 KB for a whole 1080p frame, more than a 2 Mbps frame's share.
+- A frame that only refines moves neither the rate control's quantizer averages nor its guard
+  against resonance. libvpx's best quantizer follows those averages, which stop moving once
+  refinement catches up with them, and the refinement would stall there.
+- The GPU makes the choice. Change detection marks each superblock unchanged and settled; the
+  quantizer choice then decides which unchanged ones stay static, sets the last quantizer of
+  those it codes, and keeps the old ones for a frame replaced over the cap. Re-coding an unsettled
+  superblock at its own quantizer is priced as fresh content: it codes real residual, and priced
+  at the overhead alone it drove the correction factor up. At a constant quantizer a frame codes
+  everything it may refine or settle, and constant-quantizer streams are byte for byte as before.
+- Measured on six slides rendered from HTML and a desktop frame, each held 2 s at 1080p60, every
+  frame scored by libvmaf, against libvpx's realtime encoder (speed 8, screen tuning, cyclic
+  refresh) and NVENC (p4, ultra-low-latency tuning). One-frame VBV, mean PSNR-Y over all frames:
+
+  | Target | Before | Now | libvpx |
+  |---|---|---|---|
+  | 2 Mbps | 0.28 Mbps, 29.3 dB | 1.73 Mbps, 43.8 dB | 1.39 Mbps, 41.6 dB |
+  | 4 Mbps | 0.41 Mbps, 31.6 dB | 2.62 Mbps, 50.3 dB | 2.63 Mbps, 47.3 dB |
+  | 8 Mbps | 0.54 Mbps, 34.5 dB | 2.97 Mbps, 54.5 dB | 4.30 Mbps, 51.4 dB |
+  | 16 Mbps | 0.96 Mbps, 40.4 dB | 2.91 Mbps, 56.7 dB | 5.73 Mbps, 53.1 dB |
+
+  BD-rate against libvpx: -23% on PSNR-Y, -42% on SSIM and -20% on VMAF with a one-frame VBV;
+  -35%, -50% and -33% with a one-second VBV. NVENC's H.264 and AV1 stay ahead, at -50% and -61%
+  on PSNR-Y against libvpx. At 2 Mbps each slide goes from 26-35 dB at its change to 54-60 dB
+  within its 2 s, the desktop frame and the densest page of text from 25-26 dB to 37 and 43 dB.
+- Not right yet: refinement frames overshoot a one-frame VBV more often than libvpx's frames do
+  (237 of 840 frames at 2 Mbps, against 164), as the model prices refinement low. The change to
+  the desktop frame comes out at 28 times its 2 Mbps share even at q 255, where libvpx's largest
+  frame is 9 times it: partitions and intra modes, which the search work in this milestone takes
+  up.
+- Streams under a bitrate on CUDA and on Vulkan on all three GPUs code the same bytes, every frame
+  as the CPU reference codes it, and libvpx and FFmpeg decode them to the encoder's
+  reconstruction.
+
 ## 2026-12-02 - M5.4, step 4: one desktop in a player and both browsers at once
 
 - One live capture played at once in `vp9e-play` with D3D11VA, in Chrome 158 and in Firefox 161:

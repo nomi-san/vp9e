@@ -29,7 +29,7 @@ struct SearchFrame
     // 16, in eighths of a sample; and its sum of absolute differences.
     uint* vectors;
     uint* costs;
-    // With use_statics: one word per superblock in raster order, 1 where it is static.
+    // With use_statics: one word per superblock in raster order, bit 0 set where it is static.
     uint* statics;
     // Samples per row, and the visible size, at each level.
     uint stride0;
@@ -127,7 +127,7 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
     uint t = local.x;
     uint bx = group.x % f.blocks_wide;
     uint by = group.x / f.blocks_wide;
-    if (f.use_statics != 0 && f.statics[(by / 4) * ((f.blocks_wide + 3) / 4) + bx / 4] != 0)
+    if (f.use_statics != 0 && (f.statics[(by / 4) * ((f.blocks_wide + 3) / 4) + bx / 4] & 1) != 0)
     {
         if (t == 0)
         {

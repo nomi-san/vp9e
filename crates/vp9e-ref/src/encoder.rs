@@ -9,6 +9,7 @@ use vp9e_core::frame::tile_offset;
 use vp9e_core::header::{InterParams, Quantization};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
+use vp9e_core::rate::Change;
 
 use crate::fdct::forward_transform;
 use crate::inter::predict_inter;
@@ -97,18 +98,18 @@ impl Picture {
     }
 }
 
-/// Which 64x64 superblocks of `source` are static, in raster order: those whose visible samples
-/// in every plane are `prev`'s, a picture of the same size, and either whose blocks the previous
-/// frame's `prev_grid` all skipped, or whose source has been unchanged for `settle_frames` frames in
-/// a row. `ages` holds each superblock's count of unchanged frames, up to `settle_frames`, and is
-/// updated.
-pub fn static_superblocks(
+/// How each 64x64 superblock of `source` compares with the previous frame, in raster order:
+/// unchanged where its visible samples in every plane are `prev`'s, a picture of the same size,
+/// and then settled where the previous frame's `prev_grid` skipped all its blocks or its source
+/// has been unchanged for `settle_frames` frames in a row. `ages` holds each superblock's count of
+/// unchanged frames, up to `settle_frames`, and is updated.
+pub fn superblock_changes(
     source: &Picture,
     prev: &Picture,
     prev_grid: &[BlockInfo],
     ages: &mut [u32],
     settle_frames: u32,
-) -> Vec<bool> {
+) -> Vec<Change> {
     let sb_cols = source.width.div_ceil(64);
     let superblocks = sb_cols * source.height.div_ceil(64);
     let mut unchanged = vec![true; superblocks];
@@ -142,7 +143,13 @@ pub fn static_superblocks(
             } else {
                 0
             };
-            unchanged && (settled || *age >= settle_frames)
+            if !unchanged {
+                Change::Changed
+            } else if settled || *age >= settle_frames {
+                Change::Settled
+            } else {
+                Change::Unsettled
+            }
         })
         .collect()
 }

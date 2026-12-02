@@ -1,10 +1,11 @@
-// Static superblocks: those whose source is the previous frame's source, sample for sample, over
-// the visible frame and in every plane, and that have settled, or waited long enough. Settled: every
-// block of theirs was skipped in the previous frame, which coded no residual for them. Long enough:
-// their source has been unchanged for `settle_frames` frames in a row, which `ages` counts per
-// superblock, up to `settle_frames`. One 64-thread workgroup per superblock: thread t compares the
-// superblock's luma row t, and its chroma row t % 32, of U for the first 32 threads and of V for
-// the others, and reads its cell t of the previous frame.
+// Change detection: which superblocks' source is the previous frame's source, sample for sample,
+// over the visible frame and in every plane, and of those which have settled, or waited long
+// enough. Settled: every block of theirs was skipped in the previous frame, which coded no residual
+// for them. Long enough: their source has been unchanged for `settle_frames` frames in a row, which
+// `ages` counts per superblock, up to `settle_frames`. A settled superblock is static unless the
+// frame's quantizer choice, which rewrites bit 0, refines it (rate_pick). One 64-thread workgroup
+// per superblock: thread t compares the superblock's luma row t, and its chroma row t % 32, of U
+// for the first 32 threads and of V for the others, and reads its cell t of the previous frame.
 //
 // Planes are 8-bit, four samples to a word. Samples past the visible edges are not compared.
 // Mode-info cells hold skip in bit 4.
@@ -19,9 +20,10 @@ struct StaticParams
     uint* prev_v;
     // The previous frame's cells, `mi_cols` to a row.
     uint* prev_grid;
-    // Per superblock in raster order: 1 where it is static, 0 elsewhere; and how many frames in a
-    // row its source has been unchanged, up to settle_frames, which the kernel updates, keeping
-    // the counts it found in `saved` for a frame that is replaced and rolled back.
+    // Per superblock in raster order: bit 1 set where its source is unchanged, and bit 0 where it
+    // is also settled; and how many frames in a row its source has been unchanged, up to
+    // settle_frames, which the kernel updates, keeping the counts it found in `saved` for a frame
+    // that is replaced and rolled back.
     uint* statics;
     uint* ages;
     uint* saved;
@@ -97,7 +99,7 @@ void static_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform S
         p.saved[group.x] = p.ages[group.x];
         uint age = g_changed != 0 ? 0 : min(p.ages[group.x] + 1, p.settle_frames);
         p.ages[group.x] = age;
-        bool fixed = g_changed == 0 && (g_unsettled == 0 || age >= p.settle_frames);
-        p.statics[group.x] = fixed ? 1 : 0;
+        bool settled = g_unsettled == 0 || age >= p.settle_frames;
+        p.statics[group.x] = g_changed != 0 ? 0 : (settled ? 3 : 2);
     }
 }

@@ -92,7 +92,7 @@ struct InterFrame
     // With `decide`: the costs, and the motion search's vector for each 16x16 block in raster order.
     ModeCosts* costs;
     uint* searched;
-    // With `use_statics`: one word per superblock in raster order, 1 where it is static.
+    // With `use_statics`: one word per superblock in raster order, bit 0 set where it is static.
     uint* statics;
     // Samples per luma row, a multiple of 64; chroma rows have half as many.
     uint stride_y;
@@ -740,7 +740,7 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
     }
 
     // A static superblock's blocks, into its cells.
-    bool fixed = f.use_statics != 0 && f.statics[sb_row * f.sb_cols + sb_col] != 0;
+    bool fixed = f.use_statics != 0 && (f.statics[sb_row * f.sb_cols + sb_col] & 1) != 0;
     if (fixed)
     {
         for (uint k = t; k < 64; k += 32)

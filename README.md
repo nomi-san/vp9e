@@ -20,7 +20,9 @@ or BGRA textures of an application's Direct3D 11 device without passing them thr
 through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight, and
 `vp9e-cli capture` codes a display live through Desktop Duplication. Sessions code at a constant
 quantizer or a constant bitrate, by libvpx's one-pass CBR, and no frame comes out larger than
-hardware decoders take.
+hardware decoders take. Under a bitrate, what a frame's changes leave of its budget refines the
+superblocks that stopped changing at a coarse quantizer, the coarsest first, so a slide shown
+after a change sharpens instead of staying as coarse as the frame that brought it.
 
 ## Requirements
 

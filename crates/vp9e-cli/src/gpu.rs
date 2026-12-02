@@ -14,7 +14,7 @@ use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
 use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
-use vp9e::rate::Rate;
+use vp9e::rate::{Rate, RateMode};
 use vp9e::session::{
     Content, Error as SessionError, Input, Picture as SessionPicture, Readback, Session,
     SessionParams,
@@ -28,11 +28,12 @@ use vp9e_core::header::{FrameHeader, FrameType};
 use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
+use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{
-    Layout, Picture, encode_inter_frame, encode_key_frame, static_superblocks,
+    Layout, Picture, encode_inter_frame, encode_key_frame, superblock_changes,
 };
 use vp9e_ref::loopfilter::loop_filter;
 use vp9e_ref::streams::{
@@ -227,7 +228,8 @@ fn encode_on<G: Gpu>(
     };
     let session = Session::new(gpu, params).map_err(session_error)?;
     let name = session.gpu().name().to_owned();
-    let mut checker = check.then(|| Checker::new(width, height));
+    let constant_q = matches!(rate.mode, RateMode::ConstantQ(_));
+    let mut checker = check.then(|| Checker::new(width, height, constant_q));
     let mut frames = Vec::new();
     for (n, source) in (0u64..).zip(sources) {
         let source = source?;
@@ -334,10 +336,13 @@ fn coded_of(
 struct Checker {
     width: usize,
     height: usize,
+    /// A constant quantizer: every superblock a frame may refine or settle is coded.
+    constant_q: bool,
     /// The loop filter's adjustments.
     deltas: Deltas,
-    /// Each superblock's count of unchanged frames.
+    /// Each superblock's count of unchanged frames, and the quantizer it was last coded at.
     ages: Vec<u32>,
+    last_q: Vec<u8>,
     /// The P frames' blocks before decisions, and the static blocks.
     blocks: Vec<BlockSize>,
     largest: Vec<BlockSize>,
@@ -346,13 +351,16 @@ struct Checker {
 }
 
 impl Checker {
-    fn new(width: usize, height: usize) -> Self {
+    fn new(width: usize, height: usize, constant_q: bool) -> Self {
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
+        let superblocks = width.div_ceil(64) * height.div_ceil(64);
         Self {
             width,
             height,
+            constant_q,
             deltas: Deltas::DEFAULT,
-            ages: vec![0; width.div_ceil(64) * height.div_ceil(64)],
+            ages: vec![0; superblocks],
+            last_q: vec![0; superblocks],
             blocks: partition(mi_rows, mi_cols, BlockSize::B16x16),
             largest: partition(mi_rows, mi_cols, BlockSize::B64x64),
             prev: None,
@@ -360,7 +368,10 @@ impl Checker {
     }
 
     /// Checks that the CPU reference codes the GPU's decisions for `source` into `coded`, frame
-    /// and bytes, and that the static superblocks are those it finds.
+    /// and bytes, and that the superblocks the GPU left static are ones it could: unchanged, and
+    /// neither refined nor settling by the rule of `vp9e_core::rate::pick_frame`. Which of those
+    /// a frame under a bitrate refines depends on its target, which the check does not have; at
+    /// a constant quantizer it codes them all.
     fn check(
         &mut self,
         source: &Picture,
@@ -374,6 +385,7 @@ impl Checker {
         if key {
             self.deltas = Deltas::DEFAULT;
             self.ages.fill(0);
+            self.last_q.fill(quantization.base_q_idx);
         }
         let filter = filter_params(&header, &mut self.deltas, tx_mode);
         let mut grid = coded.grid.clone();
@@ -383,7 +395,7 @@ impl Checker {
                     return Err("a P frame without inter parameters".into());
                 };
                 // Static superblocks hold static blocks, the others the 16x16 blocks.
-                let found = static_superblocks(
+                let changes = superblock_changes(
                     source,
                     prev_source,
                     &prev.grid,
@@ -391,16 +403,42 @@ impl Checker {
                     SETTLE_FRAMES,
                 );
                 let sb_cols = layout.mi_cols.div_ceil(8);
+                let mut fixed = vec![true; changes.len()];
+                for (i, block) in coded.grid.iter().enumerate() {
+                    let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
+                    let sb = r / 8 * sb_cols + c / 8;
+                    if *block != static_block(self.largest[i]) {
+                        fixed[sb] = false;
+                    }
+                }
+                let q = quantization.base_q_idx;
+                for (sb, ((change, &fixed), last)) in
+                    changes.iter().zip(&fixed).zip(&mut self.last_q).enumerate()
+                {
+                    let candidate = *last > q || (*last == q && *change == Change::Unsettled);
+                    let allowed = match change {
+                        Change::Changed => !fixed,
+                        Change::Unsettled | Change::Settled => {
+                            (candidate || fixed) && (!self.constant_q || !candidate || !fixed)
+                        }
+                    };
+                    if !allowed {
+                        return Err(format!(
+                            "superblock {sb} ({change:?}, last q {last}, q {q}) is {}",
+                            if fixed { "static" } else { "coded" }
+                        ));
+                    }
+                    if !fixed {
+                        *last = q;
+                    }
+                }
                 let cells = coded.grid.iter().enumerate().all(|(i, block)| {
                     let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
-                    if found[r / 8 * sb_cols + c / 8] {
-                        *block == static_block(self.largest[i])
-                    } else {
-                        block.segment_id == 0 && block.size == self.blocks[i]
-                    }
+                    fixed[r / 8 * sb_cols + c / 8]
+                        || (block.segment_id == 0 && block.size == self.blocks[i])
                 });
                 if !cells {
-                    return Err("the static superblocks differ".into());
+                    return Err("the coded superblocks hold other blocks".into());
                 }
                 let cpu = encode_inter_frame(
                     source,

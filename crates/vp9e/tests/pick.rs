@@ -1,5 +1,7 @@
-//! The GPU's choice of a P frame's quantizer against the host's, `vp9e_core::rate::pick_q`, on
-//! random static maps, picks, tables and headers.
+//! The GPU's choice of a P frame's quantizer and of the superblocks it codes against the host's,
+//! `vp9e_core::rate::pick_frame`, on random changes, last quantizers, picks, tables and headers,
+//! with rounds whose prediction sits exactly at half the cap, whose refinement exactly fills the
+//! budget or falls a bit short of it, and whose superblocks have all settled at the floor.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -7,7 +9,9 @@
 use vp9e::pick::{HeaderAt, PickOutput, QuantizerPick, Table};
 use vp9e::statics::StaticMap;
 use vp9e_core::header::QuantizerBits;
-use vp9e_core::rate::{Choice, Pick, Window, macroblocks, pick_q};
+use vp9e_core::rate::{
+    Change, Choice, Pick, RECODE_MB_BITS, Superblock, Window, pick_frame, refinement_q,
+};
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
@@ -132,11 +136,157 @@ fn read_back<G: Gpu>(gpu: &G, buffer: &G::Buffer, bytes: usize) -> Vec<u8> {
     out
 }
 
+fn read_words<G: Gpu>(gpu: &G, buffer: &G::Buffer) -> Vec<u32> {
+    read_back(gpu, buffer, buffer.size())
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect()
+}
+
+fn write_words<G: Gpu>(gpu: &G, buffer: &G::Buffer, words: &[u32]) {
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
+    host.write(0, &bytes).unwrap();
+    let mut batch = gpu.batch().unwrap();
+    gpu.copy(&mut batch, &host, 0, buffer, 0, bytes.len())
+        .unwrap();
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+}
+
 fn bits_at(bytes: &[u8], at: usize, count: usize) -> u32 {
     (0..count).fold(0, |v, i| {
         let bit = at + i;
         (v << 1) | u32::from(bytes[bit / 8] >> (7 - bit % 8) & 1)
     })
+}
+
+/// Change detection's word for a superblock.
+fn kind(change: Change) -> u32 {
+    match change {
+        Change::Changed => 0,
+        Change::Unsettled => 2,
+        Change::Settled => 3,
+    }
+}
+
+/// A frame's superblocks: none changed, all, or each with a chance of its own, the others half
+/// settled; their last quantizers from a handful of values most rounds, so that a quantizer holds
+/// several and refinement takes some of them, or each its own.
+fn random_superblocks(width: usize, height: usize, rng: &mut Rng) -> Vec<Superblock> {
+    let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
+    let sb_cols = mi_cols.div_ceil(8);
+    let count = sb_cols * mi_rows.div_ceil(8);
+    let density = rng.below(5);
+    let values: Vec<u8> = (0..1 + rng.below(4))
+        .map(|_| rng.below(256) as u8)
+        .collect();
+    let spread = rng.below(4) == 0;
+    (0..count)
+        .map(|i| {
+            let (row, col) = (i / sb_cols, i % sb_cols);
+            let cols = (mi_cols - col * 8).min(8) as u32;
+            let rows = (mi_rows - row * 8).min(8) as u32;
+            let change = if density == 4 || (density != 0 && rng.below(4) < density) {
+                Change::Changed
+            } else if rng.below(2) == 0 {
+                Change::Unsettled
+            } else {
+                Change::Settled
+            };
+            let last_q = if spread {
+                rng.below(256) as u8
+            } else {
+                values[rng.below(values.len() as u64) as usize]
+            };
+            Superblock {
+                change,
+                last_q,
+                mbs: cols.div_ceil(2) * rows.div_ceil(2),
+            }
+        })
+        .collect()
+}
+
+/// What a frame at constant quantizer `q` may code, scaled by 2^9, computed here on its own: the
+/// changed macroblocks at q, each unchanged one last coded coarser at the difference plus the
+/// re-coding, each unsettled one at q as a changed one.
+fn everything(pick: &Pick, superblocks: &[Superblock], q: u8) -> i64 {
+    let per_mb = |q: u8| i64::from(pick.bits_per_mb[usize::from(q)].max(0));
+    let recode = i64::from(RECODE_MB_BITS);
+    superblocks
+        .iter()
+        .map(|sb| {
+            let mbs = i64::from(sb.mbs);
+            match sb.change {
+                Change::Changed => per_mb(q) * mbs,
+                _ if sb.last_q > q => ((per_mb(q) - per_mb(sb.last_q)).max(0) + recode) * mbs,
+                Change::Unsettled if sb.last_q == q => per_mb(q) * mbs,
+                _ => 0,
+            }
+        })
+        .sum()
+}
+
+/// Makes `pick` a frame with nothing changed whose budget fits exactly the coarsest
+/// superblocks' refinement, all of them or the first few in raster order, or falls a bit short of
+/// the first few.
+fn exact_budget(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
+    for b in &mut pick.bits_per_mb {
+        *b = (*b).max(0) / 512 * 512;
+    }
+    for sb in superblocks.iter_mut() {
+        if sb.change == Change::Changed {
+            sb.change = Change::Unsettled;
+        }
+    }
+    let (low, high) = (rng.below(40) as u8, 200 + rng.below(56) as u8);
+    pick.choice = Choice::Regulate {
+        best: 1,
+        worst: 255,
+        window: None,
+        range: (low, high),
+        beyond_worst: false,
+    };
+    pick.cap = i64::MAX / 4;
+    let Some(coarsest) = superblocks
+        .iter()
+        .map(|sb| sb.last_q)
+        .filter(|&l| l > low)
+        .max()
+    else {
+        return;
+    };
+    let q = refinement_q(pick, coarsest, low).min(high);
+    if coarsest <= q {
+        return;
+    }
+    let per_mb = |q: u8| i64::from(pick.bits_per_mb[usize::from(q)]);
+    let cost = (per_mb(q) - per_mb(coarsest)).max(0) + i64::from(RECODE_MB_BITS);
+    let at_coarsest: Vec<i64> = superblocks
+        .iter()
+        .filter(|sb| sb.last_q == coarsest)
+        .map(|sb| i64::from(sb.mbs))
+        .collect();
+    let kind = rng.below(3);
+    let take = if kind == 0 {
+        at_coarsest.len()
+    } else {
+        1 + rng.below(at_coarsest.len() as u64) as usize
+    };
+    let mbs: i64 = at_coarsest[..take].iter().sum();
+    pick.target = cost * mbs / 512 - i64::from(kind == 2);
+}
+
+/// Makes every superblock settled at the floor of a frame under a bitrate: nothing left to code.
+fn converged(pick: &mut Pick, superblocks: &mut [Superblock]) {
+    if let Choice::Regulate { range, .. } = pick.choice {
+        for sb in superblocks.iter_mut() {
+            sb.change = Change::Settled;
+            sb.last_q = range.0;
+        }
+    }
 }
 
 fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
@@ -145,46 +295,32 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let kernel = QuantizerPick::new(gpu, &table).unwrap();
     let out = PickOutput::new(gpu).unwrap();
     let header = gpu.alloc(256, Memory::Host).unwrap();
-    for round in 0..150 {
+    let (mut partial, mut whole, mut none, mut done) = (0, 0, 0, 0);
+    for round in 0..200 {
         let (width, height) = match round % 3 {
             0 => (1920, 1080),
             _ => (1 + rng.below(2600) as usize, 1 + rng.below(1500) as usize),
         };
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
-        let sb_cols = mi_cols.div_ceil(8);
-        let superblocks = sb_cols * mi_rows.div_ceil(8);
-        // All static, none, or each with a chance of its own.
-        let density = rng.below(5);
-        let statics: Vec<u32> = (0..superblocks)
-            .map(|_| u32::from(density == 4 || (density != 0 && rng.below(4) < density)))
-            .collect();
-        let map = StaticMap::new(gpu, width, height).unwrap();
-        let words: Vec<u8> = statics.iter().flat_map(|s| s.to_le_bytes()).collect();
-        let staging = gpu.alloc(words.len(), Memory::Host).unwrap();
-        staging.write(0, &words).unwrap();
-        let coded: u32 = statics
-            .iter()
-            .enumerate()
-            .filter(|&(_, &s)| s == 0)
-            .map(|(i, _)| {
-                let (row, col) = (i / sb_cols, i % sb_cols);
-                let cols = (mi_cols - col * 8).min(8) as u32;
-                let rows = (mi_rows - row * 8).min(8) as u32;
-                cols.div_ceil(2) * rows.div_ceil(2)
-            })
-            .sum();
-        if density == 0 {
-            assert_eq!(coded, macroblocks(width as u32, height as u32));
-        }
-
+        let mut superblocks = random_superblocks(width, height, &mut rng);
         let mut pick = random_pick(&mut rng);
-        if round % 5 == 4 {
-            // A prediction exactly at half the cap stays: only one over it moves on.
-            let q = 1 + rng.below(250) as usize;
-            let bits = (i64::from(pick.bits_per_mb[q].max(0)) * i64::from(coded)) >> 9;
-            pick.choice = Choice::Fixed(q as u8);
-            pick.cap = 2 * bits.max(200);
+        match round % 5 {
+            3 => {
+                // A prediction exactly at half the cap stays: only one over it moves on.
+                let q = 1 + rng.below(250) as u8;
+                pick.choice = Choice::Fixed(q);
+                pick.cap = 2 * (everything(&pick, &superblocks, q) >> 9).max(200);
+            }
+            4 => exact_budget(&mut pick, &mut superblocks, &mut rng),
+            _ if round % 13 == 7 => converged(&mut pick, &mut superblocks),
+            _ => {}
         }
+        let map = StaticMap::new(gpu, width, height).unwrap();
+        let kinds: Vec<u32> = superblocks.iter().map(|sb| kind(sb.change)).collect();
+        let last: Vec<u32> = superblocks.iter().map(|sb| u32::from(sb.last_q)).collect();
+        write_words(gpu, &map.statics, &kinds);
+        write_words(gpu, &map.last_q, &last);
+
         let mut before = [0u8; 256];
         for b in &mut before {
             *b = rng.below(256) as u8;
@@ -203,22 +339,65 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         };
 
         let mut batch = gpu.batch().unwrap();
-        gpu.copy(&mut batch, &staging, 0, &map.statics, 0, words.len())
-            .unwrap();
         kernel
             .record(gpu, &mut batch, &map, &pick, at, (mi_rows, mi_cols), &out)
             .unwrap();
         gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
 
         let name = gpu.name();
-        let (q, got) = out.result().unwrap();
-        assert_eq!(got, coded, "round {round} on {name}: macroblocks");
-        assert_eq!(q, pick_q(&pick, coded), "round {round} on {name}: {pick:?}");
+        let what = format!("round {round} on {name}");
+        let mut coded = vec![false; superblocks.len()];
+        let expected = pick_frame(&pick, &superblocks, &mut coded);
+        let got = out.result().unwrap();
+        assert_eq!(got, expected, "{what}: {pick:?}");
+        let q = got.q;
+        let statics = read_words(gpu, &map.statics);
+        let last_q = read_words(gpu, &map.last_q);
+        let saved_q = read_words(gpu, &map.saved_q);
+        for (i, sb) in superblocks.iter().enumerate() {
+            let code = coded[i];
+            assert_eq!(
+                statics[i],
+                kinds[i] & 2 | u32::from(!code),
+                "{what}: superblock {i} {sb:?}"
+            );
+            let after = if code { q } else { sb.last_q };
+            assert_eq!(
+                last_q[i],
+                u32::from(after),
+                "{what}: superblock {i}, last q"
+            );
+            assert_eq!(
+                saved_q[i],
+                u32::from(sb.last_q),
+                "{what}: superblock {i}, saved q"
+            );
+        }
+        let unchanged: Vec<(&Superblock, bool)> = superblocks
+            .iter()
+            .zip(coded.iter().copied())
+            .filter(|(sb, _)| sb.change != Change::Changed)
+            .collect();
+        let taken = unchanged.iter().filter(|(_, c)| *c).count();
+        let candidates = unchanged
+            .iter()
+            .filter(|(sb, _)| sb.last_q > q || (sb.last_q == q && sb.change == Change::Unsettled))
+            .count();
+        if got.pending == 0 {
+            done += 1;
+        }
+        match (taken, candidates) {
+            (0, 0) => {}
+            (0, _) => none += 1,
+            (t, c) if t == c => whole += 1,
+            _ => partial += 1,
+        }
+
         let picked = read_back(gpu, &out.picked, size_of::<Picked>());
         assert_eq!(
             picked,
             param_bytes(&table.picked[usize::from(q)]),
-            "round {round} on {name}: the table's entry"
+            "{what}: the table entry"
         );
         let mut after = [0u8; 256];
         header.read(0, &mut after).unwrap();
@@ -236,8 +415,14 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             assert_eq!(
                 bits_at(&after, bit, 1),
                 bits_at(&before, bit, 1),
-                "round {round} on {name}: bit {bit}"
+                "{what}: bit {bit}"
             );
         }
     }
+    // The rounds took refinement whole, in part and not at all, and some had nothing left.
+    assert!(
+        partial > 10 && whole > 10 && none > 10 && done > 3,
+        "{}: {partial} partial, {whole} whole, {none} none, {done} done",
+        gpu.name()
+    );
 }

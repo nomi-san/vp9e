@@ -486,7 +486,8 @@ pub mod static_sb {
         pub prev_v: u64,
         /// The previous frame's mode-info cells.
         pub prev_grid: u64,
-        /// One word per superblock in raster order: 1 where it is static, 0 elsewhere.
+        /// One word per superblock in raster order: bit 1 set where its source is unchanged, bit
+        /// 0 where it has also settled.
         pub statics: u64,
         /// One word per superblock: how many frames in a row its source has been unchanged, up to
         /// `settle_frames`. The kernel updates it, and keeps the counts it found in `saved`.
@@ -808,15 +809,23 @@ pub mod rate_pick {
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Frame {
-        /// One word per superblock in raster order: 1 where it is static.
+        /// One word per superblock in raster order: bit 1 set where its source is unchanged, bit
+        /// 0 where it has also settled; the kernel rewrites bit 0, set where the frame leaves the
+        /// superblock static.
         pub statics: u64,
+        /// One word per superblock: the quantizer index it was last coded at, which the kernel
+        /// sets for those the frame codes, keeping the values it found in `saved_q`.
+        pub last_q: u64,
+        pub saved_q: u64,
         /// 256 words: bits per macroblock at each quantizer index, scaled by 2^9.
         pub bits_per_mb: u64,
         /// A [`Picked`] for each quantizer index.
         pub table: u64,
         /// Out: the frame's [`Picked`].
         pub picked: u64,
-        /// Out, in host memory: the quantizer index, then the macroblocks coded.
+        /// Out, in host memory, [`RESULT_WORDS`] words: the quantizer index, the changed
+        /// macroblocks, the macroblocks the prediction is worth in 256ths, the unchanged
+        /// superblocks coded, the superblocks left with something to gain.
         pub result: u64,
         /// The frame's headers, in host memory, from byte `header_byte`.
         pub header: u64,
@@ -835,6 +844,8 @@ pub mod rate_pick {
         pub range_low: u32,
         pub range_high: u32,
         pub beyond_worst: u32,
+        /// What re-coding a macroblock costs before any residual, scaled by 2^9.
+        pub recode_bits: u32,
         pub header_byte: u32,
         /// The loop filter level's and the quantizer index's bits, from the headers' start.
         pub lf_bit: u32,
@@ -843,13 +854,15 @@ pub mod rate_pick {
         pub mi_cols: u32,
         pub sb_cols: u32,
         pub sb_count: u32,
-        pub pad: u32,
     }
 
-    // SAFETY: repr(C), six 8-byte addresses, two 8-byte integers, eighteen 4-byte words, no
+    // SAFETY: repr(C), eight 8-byte addresses, two 8-byte integers, eighteen 4-byte words, no
     // padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 136);
+    const _: () = assert!(size_of::<Frame>() == 152);
+
+    /// The words of a frame's result.
+    pub const RESULT_WORDS: usize = 5;
 
     /// What depends on a P frame's quantizer: `PICKED_WORDS` words.
     #[repr(C)]

@@ -1,12 +1,15 @@
 //! Static superblocks: those whose source is the previous frame's, sample for sample, in every
-//! plane, and that have settled, the previous frame having skipped every block of them, or have
-//! been unchanged for [`SETTLE_FRAMES`] frames in a row. An inter frame codes their blocks in the
-//! static segment, where blocks skip, predict from LAST with the zero vector and are not loop
-//! filtered, as libvpx's active map does for the parts of a screen that have not changed. Neither
-//! the motion search nor the mode decision spends time on them.
+//! plane, and that the frame does not code again. An inter frame codes their blocks in the static
+//! segment, where blocks skip, predict from LAST with the zero vector and are not loop filtered,
+//! as libvpx's active map does for the parts of a screen that have not changed. Neither the
+//! motion search nor the mode decision spends time on them.
 //!
-//! Until then, an unchanged superblock is coded as any other, so it keeps gaining what the mode
-//! decision finds worth its bits; a static superblock keeps the quality it reached.
+//! Change detection ([`ChangeDetector`]) finds the unchanged superblocks, and which of them have
+//! settled, the previous frame having skipped every block of them, or have been unchanged for
+//! [`SETTLE_FRAMES`] frames in a row. The frame's quantizer choice ([`crate::pick`]) then decides:
+//! an unchanged superblock last coded at a coarser quantizer is refined, one at the frame's own is
+//! coded again until it settles, and the rest stay static, keeping the quality they reached
+//! (D30, D31, D41, D45). [`StaticMap::last_q`] keeps each superblock's last quantizer.
 
 use vp9e_core::block::BlockSize;
 use vp9e_core::header::{SegmentData, SegmentFeatures, SegmentMapUpdate, Segmentation};
@@ -81,18 +84,24 @@ pub(crate) fn static_cell() -> u32 {
     cell_words(&static_block(BlockSize::B8x8))[0] & !0xf
 }
 
-/// Which superblocks of a frame are static, and how long each has been unchanged. Every key frame
-/// codes every superblock afresh, so the map must [`restart`](Self::restart) with each one, the
-/// first included.
+/// Which superblocks of a frame are static, how long each has been unchanged, and the quantizer
+/// each was last coded at. Every key frame codes every superblock afresh, so the map must
+/// [`restart`](Self::restart) with each one, the first included.
 #[derive(Debug)]
 pub struct StaticMap<B> {
-    /// One word per superblock in raster order: 1 where it is static.
+    /// One word per superblock in raster order: bit 1 set where its source is unchanged, and bit
+    /// 0, after change detection, where it has also settled; after the quantizer choice, where it
+    /// is static.
     pub statics: B,
     /// One word per superblock: how many frames in a row its source has been unchanged, up to
     /// [`SETTLE_FRAMES`].
     pub ages: B,
     /// The counts before the last frame's change detection, for a frame that is replaced.
     pub saved: B,
+    /// One word per superblock: the quantizer index it was last coded at, and the indices before
+    /// the last frame's quantizer choice, for a frame that is replaced.
+    pub last_q: B,
+    pub saved_q: B,
     /// The frame's size.
     pub width: usize,
     pub height: usize,
@@ -105,14 +114,23 @@ impl<B: GpuBuffer> StaticMap<B> {
             statics: gpu.alloc(4 * superblocks, Memory::Device)?,
             ages: gpu.alloc(4 * superblocks, Memory::Device)?,
             saved: gpu.alloc(4 * superblocks, Memory::Device)?,
+            last_q: gpu.alloc(4 * superblocks, Memory::Device)?,
+            saved_q: gpu.alloc(4 * superblocks, Memory::Device)?,
             width,
             height,
         })
     }
 
-    /// Records the restart of every superblock's count of unchanged frames, for a key frame.
-    pub fn restart<G: Gpu<Buffer = B>>(&self, gpu: &G, batch: &mut G::Batch) -> Result<(), Error> {
-        gpu.fill(batch, &self.ages, 0, self.ages.size(), 0)
+    /// Records the restart of every superblock's count of unchanged frames, and its last
+    /// quantizer, for a key frame at quantizer index `q`.
+    pub fn restart<G: Gpu<Buffer = B>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+        q: u8,
+    ) -> Result<(), Error> {
+        gpu.fill(batch, &self.ages, 0, self.ages.size(), 0)?;
+        gpu.fill(batch, &self.last_q, 0, self.last_q.size(), u32::from(q))
     }
 }
 
@@ -129,9 +147,9 @@ impl<K> ChangeDetector<K> {
         })
     }
 
-    /// Records the search for the static superblocks of `source` into `out`, with `prev` the
-    /// previous frame's source and `prev_frame` its coded blocks, all of the same size, and
-    /// updates `out`'s counts of unchanged frames.
+    /// Records the search for the unchanged and settled superblocks of `source` into `out`, with
+    /// `prev` the previous frame's source and `prev_frame` its coded blocks, all of the same size,
+    /// and updates `out`'s counts of unchanged frames.
     pub fn record<G: Gpu<Kernel = K>>(
         &self,
         gpu: &G,

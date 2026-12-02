@@ -1,11 +1,12 @@
-//! A P frame's quantizer, chosen on the GPU once the frame's static superblocks are known (D38):
-//! [`vp9e_core::rate::pick_q`] over the macroblocks the frame codes, by
+//! A P frame's quantizer, and the superblocks it codes, chosen on the GPU once change detection
+//! has classified them (D38, D41, D45): [`vp9e_core::rate::pick_frame`], by
 //! `kernels/rate_pick.slang`. The kernel writes the quantizer and its loop filter level into the
-//! frame's header, and what depends on the quantizer where the coding and filter kernels read
-//! it; the host reads the quantizer and the macroblocks back with the frame.
+//! frame's header, what depends on the quantizer where the coding and filter kernels read it, and
+//! the static superblocks and last quantizers into the [`StaticMap`]; the host reads the choice
+//! back with the frame.
 
 use vp9e_core::header::QuantizerBits;
-use vp9e_core::rate::{Choice, Pick};
+use vp9e_core::rate::{Choice, FramePick, Pick, RECODE_MB_BITS};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{param_bytes, rate_pick};
 
@@ -35,7 +36,7 @@ pub struct PickOutput<B> {
     staging: B,
     /// The frame's [`rate_pick::Picked`], in device memory.
     pub picked: B,
-    /// The quantizer index and the macroblocks coded, in host memory.
+    /// The choice, [`rate_pick::RESULT_WORDS`] words in host memory.
     result: B,
 }
 
@@ -45,18 +46,28 @@ impl<B: GpuBuffer> PickOutput<B> {
             frame: gpu.alloc(FRAME_BYTES, Memory::Device)?,
             staging: gpu.alloc(FRAME_BYTES, Memory::Host)?,
             picked: gpu.alloc(size_of::<rate_pick::Picked>(), Memory::Device)?,
-            result: gpu.alloc(8, Memory::Host)?,
+            result: gpu.alloc(4 * rate_pick::RESULT_WORDS, Memory::Host)?,
         })
     }
 
-    /// Once the frame's work is done: its quantizer index and the macroblocks it coded.
-    pub fn result(&self) -> Result<(u8, u32), Error> {
-        let mut words = [0; 8];
-        self.result.read(0, &mut words)?;
-        let [q0, q1, q2, q3, m0, m1, m2, m3] = words;
-        let q = u32::from_le_bytes([q0, q1, q2, q3]);
-        let q = u8::try_from(q).map_err(|_| Error::OutOfBounds)?;
-        Ok((q, u32::from_le_bytes([m0, m1, m2, m3])))
+    /// Once the frame's work is done: the choice it made.
+    pub fn result(&self) -> Result<FramePick, Error> {
+        let mut bytes = [0; 4 * rate_pick::RESULT_WORDS];
+        self.result.read(0, &mut bytes)?;
+        let mut words = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w));
+        let mut next = || words.next().ok_or(Error::OutOfBounds);
+        let q = u8::try_from(next()?).map_err(|_| Error::OutOfBounds)?;
+        Ok(FramePick {
+            q,
+            changed_mbs: next()?,
+            effective_mbs: next()?,
+            refined: next()?,
+            pending: next()?,
+        })
     }
 }
 
@@ -77,9 +88,10 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
         })
     }
 
-    /// Records the choice of the quantizer of a frame of `mi_rows` by `mi_cols` 8x8 blocks,
-    /// whose static superblocks `statics` holds by now, as `pick` describes it: into `out`, and
-    /// into the headers at `header`.
+    /// Records the choice of the quantizer of a frame of `mi_rows` by `mi_cols` 8x8 blocks, and
+    /// of the superblocks it codes, from the classification and last quantizers `statics` holds by
+    /// now, as `pick` describes it: into `out`, into the headers at `header`, and into
+    /// `statics`.
     ///
     /// The host writes the parameters into `out`'s staging memory now, so no earlier recording
     /// into the same `out` may still be in flight.
@@ -125,6 +137,8 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
         };
         let frame = rate_pick::Frame {
             statics: statics.statics.address(),
+            last_q: statics.last_q.address(),
+            saved_q: statics.saved_q.address(),
             bits_per_mb: at(BITS_AT)?,
             table: self.table.address(),
             picked: out.picked.address(),
@@ -142,6 +156,7 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             range_low: range.0.into(),
             range_high: range.1.into(),
             beyond_worst: beyond_worst.into(),
+            recode_bits: RECODE_MB_BITS.unsigned_abs(),
             header_byte: word(header.byte)?,
             lf_bit: word(header.bits.loop_filter_level)?,
             q_bit: word(header.bits.base_q_idx)?,
@@ -149,7 +164,6 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             mi_cols: word(mi_cols)?,
             sb_cols: word(sb_cols)?,
             sb_count: word(sb_rows * sb_cols)?,
-            pad: 0,
         };
         let mut bits = [0u8; 256 * 4];
         for (to, from) in bits

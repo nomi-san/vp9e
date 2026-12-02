@@ -25,11 +25,12 @@ use vp9e_core::header::{
 };
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
+use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{
-    Layout, Picture, encode_inter_frame, encode_key_frame, static_superblocks,
+    Layout, Picture, encode_inter_frame, encode_key_frame, superblock_changes,
 };
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{
@@ -763,7 +764,9 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
         let statics = StaticMap::new(gpu, width, height).unwrap();
         // The key frame restarts the superblocks' counts of unchanged frames.
         let mut batch = gpu.batch().unwrap();
-        statics.restart(gpu, &mut batch).unwrap();
+        statics
+            .restart(gpu, &mut batch, quantization.base_q_idx)
+            .unwrap();
         gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
         let mut ages = vec![0; width.div_ceil(64) * height.div_ceil(64)];
         let header = key_header(width, height, tiles, quantization.base_q_idx);
@@ -841,7 +844,12 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 out,
             );
             let what = format!("{what}, frame {n}");
-            let found = static_superblocks(&next, &source, &coded.grid, &mut ages, SETTLE_FRAMES);
+            // Without a quantizer choice, the settled superblocks are the static ones.
+            let found: Vec<bool> =
+                superblock_changes(&next, &source, &coded.grid, &mut ages, SETTLE_FRAMES)
+                    .into_iter()
+                    .map(|c| c == Change::Settled)
+                    .collect();
             fixed_superblocks += found.iter().filter(|&&f| f).count();
             let sb_cols = layout.mi_cols.div_ceil(8);
             for (i, block) in gpu_coded.grid.iter().enumerate() {
