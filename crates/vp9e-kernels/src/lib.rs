@@ -466,7 +466,8 @@ pub mod loop_filter {
 }
 
 /// `kernels/static_sb.slang`: whether each superblock's source is the previous frame's, sample
-/// for sample. One workgroup per superblock.
+/// for sample, and either every block of it was skipped in the previous frame or its source has
+/// been unchanged for long enough. One workgroup per superblock.
 pub mod static_sb {
     use super::{CStr, Kernel, KernelParams};
 
@@ -483,20 +484,30 @@ pub mod static_sb {
         pub prev_y: u64,
         pub prev_u: u64,
         pub prev_v: u64,
-        /// One word per superblock in raster order: 1 where it is static, 0 where it changed.
+        /// The previous frame's mode-info cells.
+        pub prev_grid: u64,
+        /// One word per superblock in raster order: 1 where it is static, 0 elsewhere.
         pub statics: u64,
+        /// One word per superblock: how many frames in a row its source has been unchanged, up to
+        /// `settle_frames`. The kernel updates it.
+        pub ages: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         /// The visible size.
         pub width: u32,
         pub height: u32,
         pub sb_cols: u32,
+        pub mi_rows: u32,
+        pub mi_cols: u32,
+        /// The unchanged frames after which a superblock is static, settled or not.
+        pub settle_frames: u32,
+        pub pad: u32,
     }
 
-    // SAFETY: repr(C), seven 8-byte addresses then four 4-byte words, no padding, the order of
+    // SAFETY: repr(C), nine 8-byte addresses then eight 4-byte words, no padding, the order of
     // the Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 72);
+    const _: () = assert!(size_of::<Params>() == 104);
 }
 
 /// `kernels/downsample.slang`: a plane at half size, each sample the rounded mean of a 2x2 square.

@@ -2,6 +2,54 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M4.5, step 4: static superblocks settle first
+
+- A superblock whose source has not changed now turns static only once coding it again gains
+  nothing: when the previous frame skipped every block of it. Until then it is coded as any other,
+  so unchanged content keeps the refinement that re-coding gives it, and freezes at that quality.
+- Some blocks never settle. Re-coding an unchanged block can bring back a little residual every
+  frame, in a two-frame cycle, with the loop filter on or off; 38 of the still screen's 510
+  superblocks did. So an unchanged superblock also turns static after 8 unchanged frames, settled
+  or not. By then the still screen has 99.6% of its refinement.
+  - The GPU keeps each superblock's count of unchanged frames. A key frame codes every superblock
+    afresh, so it restarts the counts: `StaticMap::restart`.
+- Checked:
+  - On every runtime, the GPU finds the same static superblocks as the CPU reference and counts the
+    same unchanged frames. The previous frames' superblocks each kept a block unskipped, or none,
+    and the counts start anywhere up to the limit. A restart clears the counts.
+  - Sequences that keep half of their superblocks for three frames at a time code as the CPU
+    reference does, are written as the CPU writer writes them, and decode in rusty_vp9, on every
+    runtime.
+  - Every runtime codes the same bytes for the capture, the still screen, the scroll and the pans.
+    Each frame is the CPU reference's. FFmpeg's decoder, libvpx and the hardware decoders of all
+    three GPUs return every frame as the encoder reconstructed it.
+  - 27 deliberate errors in the change detection, the settling and the counts, the search's and
+    the coder's static paths, the host's static blocks and the CPU reference each make the tests
+    fail.
+- Compared at q 100 with M4.4's encoder and step 3's, mean P frame and PSNR Y:
+
+  | Sequence | M4.4 | Step 3 | Now |
+  |---|---|---|---|
+  | Still screen, 120 frames | 5.2 KB, 38.76 dB | 131 B, 37.84 dB | 1.0 KB, 38.73 dB |
+  | Capture, 240 frames | 28.9 KB, 39.40 dB | 26.2 KB, 38.79 dB | 27.3 KB, 39.36 dB |
+  | Scroll, 4 rows a frame | 6.8 KB, 40.85 dB | 6.5 KB, 40.84 dB | 6.5 KB, 40.84 dB |
+  | Pan, 6 samples a frame | 7.8 KB, 41.51 dB | 7.7 KB, 41.51 dB | 7.7 KB, 41.51 dB |
+  | Pan by fractions | 95.0 KB, 39.16 dB | 94.9 KB, 39.15 dB | 94.9 KB, 39.15 dB |
+
+  The still screen refines for seven frames, then costs 129 bytes a frame, where M4.4 spent about
+  4.4 KB a frame on it for good.
+- GPU time of a P frame at 1080p, median (p99), without static superblocks and now:
+
+  | GPU and runtime | Still screen | Capture | Scroll |
+  |---|---|---|---|
+  | RTX 5060, CUDA | 34.1 (94.4) to 4.3 (94.4) ms | 61.8 (132.7) to 52.0 (124.5) ms | 40.9 (97.6) to 40.7 (98.8) ms |
+  | RTX 5060, Vulkan | 44.5 (114.6) to 4.2 (114.8) ms | 78.0 (163.9) to 64.6 (151.9) ms | 54.4 (120.1) to 53.4 (120.9) ms |
+  | Arc A380, Vulkan | 144.1 (315.4) to 8.6 (315.2) ms | 252.0 (491.0) to 202.4 (445.0) ms | 202.3 (375.4) to 198.5 (376.8) ms |
+  | Radeon iGPU, Vulkan | 328.0 (531.2) to 17.9 (523.6) ms | 420.8 (633.7) to 269.4 (523.6) ms | 358.2 (565.7) to 335.7 (568.4) ms |
+
+  The frames that refine the still screen after its key frame cost what they did, which keeps its
+  p99; the others take the median.
+
 ## 2026-12-02 - M4.5, step 3: static superblocks
 
 - A new kernel, `static_sb`, compares each 64x64 superblock's source with the previous frame's,

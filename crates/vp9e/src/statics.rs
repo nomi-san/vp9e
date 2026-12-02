@@ -1,8 +1,12 @@
 //! Static superblocks: those whose source is the previous frame's, sample for sample, in every
-//! plane. An inter frame codes their blocks in the static segment, where blocks skip, predict from
-//! LAST with the zero vector and are not loop filtered, as libvpx's active map does for the parts
-//! of a screen that have not changed. Neither the motion search nor the mode decision spends time
-//! on them.
+//! plane, and that have settled, the previous frame having skipped every block of them, or have
+//! been unchanged for [`SETTLE_FRAMES`] frames in a row. An inter frame codes their blocks in the
+//! static segment, where blocks skip, predict from LAST with the zero vector and are not loop
+//! filtered, as libvpx's active map does for the parts of a screen that have not changed. Neither
+//! the motion search nor the mode decision spends time on them.
+//!
+//! Until then, an unchanged superblock is coded as any other, so it keeps gaining what the mode
+//! decision finds worth its bits; a static superblock keeps the quality it reached.
 
 use vp9e_core::block::BlockSize;
 use vp9e_core::header::{SegmentData, SegmentFeatures, SegmentMapUpdate, Segmentation};
@@ -10,9 +14,14 @@ use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::static_sb;
 
-use crate::frame::cell_words;
+use crate::frame::{FrameOutput, cell_words};
 use crate::intra::word;
 use crate::source::GpuPicture;
+
+/// The unchanged frames after which a superblock is static even if it has not settled. Some
+/// blocks never settle, re-coding a little residual every frame; by the 8th unchanged frame a
+/// still screen has 99.6% of the quality re-coding gives it.
+pub const SETTLE_FRAMES: u32 = 8;
 
 /// The static segment. Every other block is in segment 0, which carries no features: AMD's
 /// D3D11VA decoder keeps applying segment 0's loop filter level once a frame turns segmentation
@@ -20,13 +29,13 @@ use crate::source::GpuPicture;
 pub const STATIC_SEGMENT: u8 = 1;
 
 /// The segment tree's probabilities. With ids 0 and 1 only, the first two bits are always 0; the
-/// last is 0 for 91% of the blocks whose id the previous map does not predict, on desktop
-/// captures, a still screen and a scroll.
+/// last is 0 for about 9 in 10 of the blocks whose id the previous map does not predict, on
+/// desktop captures, a still screen and a scroll.
 const TREE_PROBS: [u8; 7] = [255, 255, 255, 233, 255, 255, 255];
 
 /// The probabilities, out of 256, that a block's id is not the one the previous map predicts, by
-/// how many of the blocks above and to the left took theirs, measured as above: 98%, 8% and 0.04%.
-/// Segments change in regions, so a block whose neighbours kept theirs almost always keeps its own.
+/// how many of the blocks above and to the left took theirs, measured as above. Segments change in
+/// regions, so a block whose neighbours kept theirs almost always keeps its own.
 const PREDICTION_PROBS: [u8; 3] = [251, 21, 1];
 
 /// The segmentation of every inter frame: a map update predicted from the previous frame's map,
@@ -72,10 +81,16 @@ pub(crate) fn static_cell() -> u32 {
     cell_words(&static_block(BlockSize::B8x8))[0] & !0xf
 }
 
-/// Which superblocks of a frame are static: one word each in raster order, 1 where static.
+/// Which superblocks of a frame are static, and how long each has been unchanged. Every key frame
+/// codes every superblock afresh, so the map must [`restart`](Self::restart) with each one, the
+/// first included.
 #[derive(Debug)]
 pub struct StaticMap<B> {
+    /// One word per superblock in raster order: 1 where it is static.
     pub statics: B,
+    /// One word per superblock: how many frames in a row its source has been unchanged, up to
+    /// [`SETTLE_FRAMES`].
+    pub ages: B,
     /// The frame's size.
     pub width: usize,
     pub height: usize,
@@ -86,9 +101,15 @@ impl<B: GpuBuffer> StaticMap<B> {
         let superblocks = width.div_ceil(64) * height.div_ceil(64);
         Ok(Self {
             statics: gpu.alloc(4 * superblocks, Memory::Device)?,
+            ages: gpu.alloc(4 * superblocks, Memory::Device)?,
             width,
             height,
         })
+    }
+
+    /// Records the restart of every superblock's count of unchanged frames, for a key frame.
+    pub fn restart<G: Gpu<Buffer = B>>(&self, gpu: &G, batch: &mut G::Batch) -> Result<(), Error> {
+        gpu.fill(batch, &self.ages, 0, self.ages.size(), 0)
     }
 }
 
@@ -105,18 +126,22 @@ impl<K> ChangeDetector<K> {
         })
     }
 
-    /// Records the comparison of `source` with `prev`, the previous frame's source, of the same
-    /// size, into `out`.
+    /// Records the search for the static superblocks of `source` into `out`, with `prev` the
+    /// previous frame's source and `prev_frame` its coded blocks, all of the same size, and
+    /// updates `out`'s counts of unchanged frames.
     pub fn record<G: Gpu<Kernel = K>>(
         &self,
         gpu: &G,
         batch: &mut G::Batch,
         source: &GpuPicture<G::Buffer>,
         prev: &GpuPicture<G::Buffer>,
+        prev_frame: &FrameOutput<G::Buffer>,
         out: &StaticMap<G::Buffer>,
     ) -> Result<(), Error> {
         let (width, height) = (source.width, source.height);
+        let recon = &prev_frame.recon;
         if (prev.width, prev.height) != (width, height)
+            || (recon.width, recon.height) != (width, height)
             || (out.width, out.height) != (width, height)
         {
             return Err(Error::OutOfBounds);
@@ -129,11 +154,17 @@ impl<K> ChangeDetector<K> {
             prev_y: prev.planes[0].address(),
             prev_u: prev.planes[1].address(),
             prev_v: prev.planes[2].address(),
+            prev_grid: prev_frame.grid.address(),
             statics: out.statics.address(),
+            ages: out.ages.address(),
             stride_y: word(source.strides()[0])?,
             width: word(width)?,
             height: word(height)?,
             sb_cols: word(sb_cols)?,
+            mi_rows: word(height.div_ceil(8))?,
+            mi_cols: word(width.div_ceil(8))?,
+            settle_frames: SETTLE_FRAMES,
+            pad: 0,
         };
         gpu.dispatch(
             batch,

@@ -1,17 +1,21 @@
 //! GPU change detection against vp9e-ref's: on random pictures whose superblocks each change in
 //! one visible sample of one plane, or not at all, and change everywhere past the visible edges,
-//! the kernel must find the same static superblocks on every runtime. With them, the motion search
-//! in a picture moved from the previous one must give the blocks of static superblocks the zero
-//! vector and search the others as it does without.
+//! after previous frames whose superblocks each kept one block unskipped, or none, and had been
+//! unchanged for random counts of frames, the kernel must find the same static superblocks, and
+//! count the same unchanged frames, on every runtime. With them, the motion search in a picture
+//! moved from the previous one must give the blocks of static superblocks the zero vector and
+//! search the others as it does without.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
+use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
-use vp9e::statics::{ChangeDetector, StaticMap};
+use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap};
+use vp9e_core::block::BlockSize;
 use vp9e_core::header::InterpFilter;
-use vp9e_core::modes::Mv;
+use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
@@ -71,6 +75,37 @@ fn changed(prev: &Picture, rng: &mut Rng) -> Picture {
     source
 }
 
+/// A previous frame's 8x8 blocks, all skipped but, in half the superblocks, one of their blocks
+/// inside the frame.
+fn prev_grid(width: usize, height: usize, rng: &mut Rng) -> Vec<BlockInfo> {
+    let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
+    let mut grid = vec![
+        BlockInfo {
+            size: BlockSize::B8x8,
+            skip: true,
+            segment_id: 0,
+            prediction: Prediction::Inter {
+                reference: RefFrame::Last,
+                mode: InterMode::Zero,
+                mv: Mv::ZERO,
+            },
+        };
+        mi_rows * mi_cols
+    ];
+    for sb_row in 0..mi_rows.div_ceil(8) {
+        for sb_col in 0..mi_cols.div_ceil(8) {
+            if rng.below(2) == 0 {
+                let rows = (mi_rows - sb_row * 8).min(8);
+                let cols = (mi_cols - sb_col * 8).min(8);
+                let r = sb_row * 8 + rng.below(rows as u64) as usize;
+                let c = sb_col * 8 + rng.below(cols as u64) as usize;
+                grid[r * mi_cols + c].skip = false;
+            }
+        }
+    }
+    grid
+}
+
 fn words<G: Gpu>(gpu: &G, batch: &mut G::Batch, buffer: &G::Buffer) -> G::Buffer {
     let host = gpu.alloc(buffer.size(), Memory::Host).unwrap();
     gpu.copy(batch, buffer, 0, &host, 0, buffer.size()).unwrap();
@@ -88,15 +123,24 @@ fn read(host: &impl GpuBuffer) -> Vec<u32> {
         .collect()
 }
 
-/// The static superblocks the GPU finds in `source` against `prev`, and the vectors its motion
-/// search finds in `last` with them and without.
+/// The static superblocks the GPU finds in `source` against `prev`, the previous frame's `grid`
+/// and the superblocks' counts of unchanged frames `ages`, the counts it updates, and the vectors
+/// its motion search finds in `last` with the static superblocks and without.
 struct Found {
     statics: Vec<bool>,
+    ages: Vec<u32>,
     with: Vec<u32>,
     without: Vec<u32>,
 }
 
-fn find<G: Gpu>(gpu: &G, source: &Picture, prev: &Picture, last: &Picture) -> Found {
+fn find<G: Gpu>(
+    gpu: &G,
+    source: &Picture,
+    prev: &Picture,
+    grid: &[BlockInfo],
+    ages: &[u32],
+    last: &Picture,
+) -> Found {
     let (width, height) = (source.width, source.height);
     let detector = ChangeDetector::new(gpu).unwrap();
     let search = MotionSearch::new(gpu).unwrap();
@@ -113,9 +157,25 @@ fn find<G: Gpu>(gpu: &G, source: &Picture, prev: &Picture, last: &Picture) -> Fo
             keep.push(host);
         }
     }
+    let prev_frame = FrameOutput::new(gpu, width, height).unwrap();
+    let cells: Vec<u8> = grid
+        .iter()
+        .flat_map(|b| cell_words(b)[0].to_le_bytes())
+        .collect();
+    let host = gpu.alloc(cells.len(), Memory::Host).unwrap();
+    host.write(0, &cells).unwrap();
+    gpu.copy(&mut batch, &host, 0, &prev_frame.grid, 0, cells.len())
+        .unwrap();
+    keep.push(host);
+    let counts: Vec<u8> = ages.iter().flat_map(|a| a.to_le_bytes()).collect();
+    let host = gpu.alloc(counts.len(), Memory::Host).unwrap();
+    host.write(0, &counts).unwrap();
+    gpu.copy(&mut batch, &host, 0, &statics.ages, 0, counts.len())
+        .unwrap();
+    keep.push(host);
     let [source_gpu, prev_gpu, last_gpu] = &pictures;
     detector
-        .record(gpu, &mut batch, source_gpu, prev_gpu, &statics)
+        .record(gpu, &mut batch, source_gpu, prev_gpu, &prev_frame, &statics)
         .unwrap();
     let params = MotionParams {
         filter: InterpFilter::Regular,
@@ -127,11 +187,13 @@ fn find<G: Gpu>(gpu: &G, source: &Picture, prev: &Picture, last: &Picture) -> Fo
             .unwrap();
     }
     let flags = words(gpu, &mut batch, &statics.statics);
+    let counted = words(gpu, &mut batch, &statics.ages);
     let with = words(gpu, &mut batch, &outputs[0].vectors);
     let without = words(gpu, &mut batch, &outputs[1].vectors);
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
     Found {
         statics: read(&flags).into_iter().map(|f| f != 0).collect(),
+        ages: read(&counted),
         with: read(&with),
         without: read(&without),
     }
@@ -158,14 +220,32 @@ fn static_superblocks_match_the_reference<G: Gpu>(gpu: &G) {
         for _ in 0..8 {
             let prev = synthetic_picture(width, height, &mut rng);
             let source = changed(&prev, &mut rng);
+            let grid = prev_grid(width, height, &mut rng);
+            // Counts of unchanged frames, half of them one short of the limit or at it.
+            let mut ages: Vec<u32> = (0..width.div_ceil(64) * height.div_ceil(64))
+                .map(|_| {
+                    let limit = u64::from(SETTLE_FRAMES);
+                    if rng.below(2) == 0 {
+                        (limit - 1 + rng.below(2)) as u32
+                    } else {
+                        rng.below(limit + 1) as u32
+                    }
+                })
+                .collect();
             // LAST, where most blocks find a vector other than zero.
             let last = translate(&prev, Mv { row: 24, col: -40 }, InterpFilter::Regular);
-            let found = find(gpu, &source, &prev, &last);
-            let expected = static_superblocks(&source, &prev);
+            let found = find(gpu, &source, &prev, &grid, &ages, &last);
+            let expected = static_superblocks(&source, &prev, &grid, &mut ages, SETTLE_FRAMES);
             assert_eq!(
                 found.statics,
                 expected,
                 "{width}x{height} on {}: the static superblocks differ",
+                gpu.name()
+            );
+            assert_eq!(
+                found.ages,
+                ages,
+                "{width}x{height} on {}: the counts of unchanged frames differ",
                 gpu.name()
             );
             // The search's blocks, 16x16, four to a superblock's side.
@@ -178,9 +258,46 @@ fn static_superblocks_match_the_reference<G: Gpu>(gpu: &G) {
                     if fixed { 0 } else { without },
                     "{width}x{height} on {}: block ({bx}, {by}) of a {} superblock",
                     gpu.name(),
-                    if fixed { "static" } else { "changed" }
+                    if fixed { "static" } else { "coded" }
                 );
             }
         }
     }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_restart_clears_the_counts() {
+    restart_clears_the_counts(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_restart_clears_the_counts() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        restart_clears_the_counts(&instance.open(device).unwrap());
+    }
+}
+
+/// A key frame's restart zeroes every count of unchanged frames, whatever they were.
+fn restart_clears_the_counts<G: Gpu>(gpu: &G) {
+    let (width, height) = (1100, 130);
+    let statics = StaticMap::new(gpu, width, height).unwrap();
+    let full: Vec<u8> = (0..statics.ages.size() / 4)
+        .flat_map(|_| SETTLE_FRAMES.to_le_bytes())
+        .collect();
+    let host = gpu.alloc(full.len(), Memory::Host).unwrap();
+    host.write(0, &full).unwrap();
+    let mut batch = gpu.batch().unwrap();
+    gpu.copy(&mut batch, &host, 0, &statics.ages, 0, full.len())
+        .unwrap();
+    statics.restart(gpu, &mut batch).unwrap();
+    let counted = words(gpu, &mut batch, &statics.ages);
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+    assert!(
+        read(&counted).iter().all(|&a| a == 0),
+        "{}: the counts survive a restart",
+        gpu.name()
+    );
 }

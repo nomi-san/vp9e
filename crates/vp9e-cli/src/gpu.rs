@@ -16,7 +16,7 @@ use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
-use vp9e::statics::{ChangeDetector, StaticMap, segmentation, static_block};
+use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, static_block};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost;
@@ -359,6 +359,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         ];
         let motion = MotionOutput::new(&self.gpu, width, height).map_err(gpu_error)?;
         let statics = StaticMap::new(&self.gpu, width, height).map_err(gpu_error)?;
+        // The CPU's counts of unchanged frames, for the check.
+        let mut ages = vec![0; width.div_ceil(64) * height.div_ceil(64)];
         // The static blocks: the largest squares the frame's edges allow.
         let largest = partition(layout.mi_rows, layout.mi_cols, BlockSize::B64x64);
         // The loop filter's adjustments: the key frame, first, starts from the defaults.
@@ -372,6 +374,13 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             }
             let coded = match &prev {
                 None => {
+                    // The key frame restarts the superblocks' counts of unchanged frames.
+                    let gpu = &self.gpu;
+                    let mut batch = gpu.batch().map_err(gpu_error)?;
+                    statics.restart(gpu, &mut batch).map_err(gpu_error)?;
+                    gpu.wait(&gpu.submit(batch).map_err(gpu_error)?)
+                        .map_err(gpu_error)?;
+                    ages.fill(0);
                     let mut header = key_header(width, height, tiles, base_q_idx);
                     header.loop_filter = loop_filter_of(base_q_idx, true);
                     let filter = filter_params(&header, &mut deltas, tx_mode);
@@ -422,7 +431,13 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                     let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;
                     if check {
                         // Static superblocks hold static blocks, the others the 16x16 blocks.
-                        let found = static_superblocks(&source, prev_source);
+                        let found = static_superblocks(
+                            &source,
+                            prev_source,
+                            &prev.grid,
+                            &mut ages,
+                            SETTLE_FRAMES,
+                        );
                         let sb_cols = layout.mi_cols.div_ceil(8);
                         let cells = coded.grid.iter().enumerate().all(|(i, block)| {
                             let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
@@ -505,7 +520,9 @@ impl<G: Gpu> Coders<G> {
                 None
             }
             Kind::Inter(params, prev_source) => {
-                if let (Some(statics), Some(prev)) = (params.statics, prev_source) {
+                if let (Some(statics), Some(prev), Some(prev_frame)) =
+                    (params.statics, prev_source, params.prev)
+                {
                     let prev_gpu = GpuPicture::new(gpu, width, height).map_err(gpu_error)?;
                     for (plane, dst) in prev.planes.iter().zip(&prev_gpu.planes) {
                         let host = gpu.alloc(plane.len(), Memory::Host).map_err(gpu_error)?;
@@ -515,7 +532,7 @@ impl<G: Gpu> Coders<G> {
                         keep.push(host);
                     }
                     self.changes
-                        .record(gpu, &mut batch, &gpu_source, &prev_gpu, statics)
+                        .record(gpu, &mut batch, &gpu_source, &prev_gpu, prev_frame, statics)
                         .map_err(gpu_error)?;
                     keep_pictures.push(prev_gpu);
                 }

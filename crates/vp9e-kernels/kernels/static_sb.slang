@@ -1,9 +1,13 @@
-// Change detection: whether each 64x64 superblock's source is the previous frame's source, sample
-// for sample, over the visible frame and in every plane. Such a superblock is static. One 64-thread
-// workgroup per superblock: thread t compares the superblock's luma row t, and its chroma row
-// t % 32, of U for the first 32 threads and of V for the others.
+// Static superblocks: those whose source is the previous frame's source, sample for sample, over
+// the visible frame and in every plane, and that have settled, or waited long enough. Settled: every
+// block of theirs was skipped in the previous frame, which coded no residual for them. Long enough:
+// their source has been unchanged for `settle_frames` frames in a row, which `ages` counts per
+// superblock, up to `settle_frames`. One 64-thread workgroup per superblock: thread t compares the
+// superblock's luma row t, and its chroma row t % 32, of U for the first 32 threads and of V for
+// the others, and reads its cell t of the previous frame.
 //
 // Planes are 8-bit, four samples to a word. Samples past the visible edges are not compared.
+// Mode-info cells hold skip in bit 4.
 
 struct StaticParams
 {
@@ -13,17 +17,26 @@ struct StaticParams
     uint* prev_y;
     uint* prev_u;
     uint* prev_v;
-    // Per superblock in raster order: 1 where it is static, 0 where it changed.
+    // The previous frame's cells, `mi_cols` to a row.
+    uint* prev_grid;
+    // Per superblock in raster order: 1 where it is static, 0 elsewhere; and how many frames in a
+    // row its source has been unchanged, up to settle_frames, which the kernel updates.
     uint* statics;
+    uint* ages;
     // Samples per luma row, a multiple of 64; chroma rows have half as many.
     uint stride_y;
     // The visible size in luma samples.
     uint width;
     uint height;
     uint sb_cols;
+    uint mi_rows;
+    uint mi_cols;
+    uint settle_frames;
+    uint pad;
 };
 
 static groupshared uint g_changed;
+static groupshared uint g_unsettled;
 
 // Whether any of the `count` samples from (x, y) differs between planes `a` and `b`, leaving out
 // samples at or past column `width`.
@@ -50,7 +63,10 @@ void static_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform S
     uint sb_row = group.x / p.sb_cols;
     uint sb_col = group.x % p.sb_cols;
     if (t == 0)
+    {
         g_changed = 0;
+        g_unsettled = 0;
+    }
     GroupMemoryBarrierWithGroupSync();
 
     bool changed = false;
@@ -69,7 +85,16 @@ void static_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform S
     }
     if (changed)
         InterlockedOr(g_changed, 1u);
+    uint r = sb_row * 8 + t / 8;
+    uint c = sb_col * 8 + t % 8;
+    if (r < p.mi_rows && c < p.mi_cols && (p.prev_grid[r * p.mi_cols + c] & 0x10) == 0)
+        InterlockedOr(g_unsettled, 1u);
     GroupMemoryBarrierWithGroupSync();
     if (t == 0)
-        p.statics[group.x] = g_changed == 0 ? 1 : 0;
+    {
+        uint age = g_changed != 0 ? 0 : min(p.ages[group.x] + 1, p.settle_frames);
+        p.ages[group.x] = age;
+        bool fixed = g_changed == 0 && (g_unsettled == 0 || age >= p.settle_frames);
+        p.statics[group.x] = fixed ? 1 : 0;
+    }
 }

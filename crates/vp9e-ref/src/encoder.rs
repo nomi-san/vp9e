@@ -98,10 +98,27 @@ impl Picture {
 }
 
 /// Which 64x64 superblocks of `source` are static, in raster order: those whose visible samples
-/// in every plane are `prev`'s, a picture of the same size.
-pub fn static_superblocks(source: &Picture, prev: &Picture) -> Vec<bool> {
+/// in every plane are `prev`'s, a picture of the same size, and either whose blocks the previous
+/// frame's `prev_grid` all skipped, or whose source has been unchanged for `settle_frames` frames in
+/// a row. `ages` holds each superblock's count of unchanged frames, up to `settle_frames`, and is
+/// updated.
+pub fn static_superblocks(
+    source: &Picture,
+    prev: &Picture,
+    prev_grid: &[BlockInfo],
+    ages: &mut [u32],
+    settle_frames: u32,
+) -> Vec<bool> {
     let sb_cols = source.width.div_ceil(64);
-    let mut statics = vec![true; sb_cols * source.height.div_ceil(64)];
+    let superblocks = sb_cols * source.height.div_ceil(64);
+    let mut unchanged = vec![true; superblocks];
+    let mut settled = vec![true; superblocks];
+    let mi_cols = source.width.div_ceil(8);
+    for (i, block) in prev_grid.iter().enumerate() {
+        if !block.skip {
+            settled[i / mi_cols / 8 * sb_cols + i % mi_cols / 8] = false;
+        }
+    }
     for p in 0..3 {
         let (w, h) = source.plane_size(p);
         // Samples of a superblock per row and column of the plane.
@@ -110,12 +127,24 @@ pub fn static_superblocks(source: &Picture, prev: &Picture) -> Vec<bool> {
         for y in 0..h {
             for x in 0..w {
                 if source.planes[p][y * stride + x] != prev.planes[p][y * stride + x] {
-                    statics[y / span * sb_cols + x / span] = false;
+                    unchanged[y / span * sb_cols + x / span] = false;
                 }
             }
         }
     }
-    statics
+    unchanged
+        .iter()
+        .zip(&settled)
+        .zip(ages)
+        .map(|((&unchanged, &settled), age)| {
+            *age = if unchanged {
+                (*age + 1).min(settle_frames)
+            } else {
+                0
+            };
+            unchanged && (settled || *age >= settle_frames)
+        })
+        .collect()
 }
 
 /// What the frame's blocks share.

@@ -15,7 +15,7 @@ use vp9e::inter::{InterCoder, InterFrameParams};
 use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
-use vp9e::statics::{ChangeDetector, StaticMap, segmentation, static_block};
+use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, static_block};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_headers};
@@ -34,7 +34,7 @@ use vp9e_ref::encoder::{
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{
     Rng, TX_MODES, inter_header, key_header, last_only, random_gpu_inter_grid, random_inter_params,
-    random_tiles, synthetic_picture, textured_picture,
+    synthetic_picture, textured_picture,
 };
 
 struct Coders<G: Gpu> {
@@ -128,6 +128,7 @@ fn code_on_gpu<G: Gpu>(
         Kind::Inter(params) => {
             if let Some(statics) = params.statics {
                 let prev = prev_source.expect("the previous frame's source");
+                let prev_frame = params.prev.expect("the previous frame's blocks");
                 for (plane, dst) in prev.planes.iter().zip(&prev_gpu.planes) {
                     let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
                     host.write(0, plane).unwrap();
@@ -136,7 +137,7 @@ fn code_on_gpu<G: Gpu>(
                 }
                 coders
                     .changes
-                    .record(gpu, &mut batch, &gpu_source, &prev_gpu, statics)
+                    .record(gpu, &mut batch, &gpu_source, &prev_gpu, prev_frame, statics)
                     .unwrap();
             }
             if let Some(motion) = params.motion {
@@ -721,11 +722,13 @@ fn mixed(prev: &Picture, fresh: &Picture, rng: &mut Rng) -> Picture {
     out
 }
 
-/// Three P frames after a key frame, each keeping about half of the previous picture's
-/// superblocks and taking the others from a new picture, the GPU deciding their blocks with the
-/// static superblocks found. Those must hold static blocks, the largest squares the edges allow;
-/// the others, the GPU's decisions in segment 0. Every frame must be the CPU reference's, written
-/// as the CPU writer writes it against the previous segment map, and decode to its reconstruction.
+/// Six P frames after a key frame, the GPU deciding their blocks with the static superblocks it
+/// finds: the first and the fourth keep about half of the previous picture's superblocks and take
+/// the others from a new picture, and the frames after each repeat their picture, so that the
+/// unchanged superblocks settle. Static superblocks, those the CPU reference finds, must hold
+/// static blocks, the largest squares the edges allow; the others, the GPU's decisions in segment
+/// 0. Every frame must be the CPU reference's, written as the CPU writer writes it against the
+/// previous segment map, and decode to its reconstruction. Some superblocks must turn static.
 fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
     let coders = Coders::new(gpu);
     let mut rng = Rng::new(0x0073_7461_7469_6373);
@@ -745,12 +748,22 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
         (1100, 40),
         (136, 264),
     ] {
-        let tiles = random_tiles(width, &mut rng);
+        // As many tile columns as the width allows: the segment map's contexts stop at their
+        // edges.
+        let tiles = TileLayout {
+            log2_cols: tile_cols_log2_range(width as u32).1,
+            log2_rows: rng.below(3) as u8,
+        };
         let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
         let what = format!("{width}x{height} {tiles:?} on {}", gpu.name());
         let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height).unwrap());
         let motion = MotionOutput::new(gpu, width, height).unwrap();
         let statics = StaticMap::new(gpu, width, height).unwrap();
+        // The key frame restarts the superblocks' counts of unchanged frames.
+        let mut batch = gpu.batch().unwrap();
+        statics.restart(gpu, &mut batch).unwrap();
+        gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+        let mut ages = vec![0; width.div_ceil(64) * height.div_ceil(64)];
         let header = key_header(width, height, tiles, quantization.base_q_idx);
         let params = IntraFrameParams {
             policy: IntraPolicy {
@@ -789,12 +802,17 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
             })
             .collect();
         let largest = partition(layout.mi_rows, layout.mi_cols, BlockSize::B64x64);
-        for n in 1..4 {
-            let next = mixed(
-                &source,
-                &synthetic_picture(width, height, &mut rng),
-                &mut rng,
-            );
+        let mut fixed_superblocks = 0;
+        for n in 1..7 {
+            let next = if n % 3 == 1 {
+                mixed(
+                    &source,
+                    &synthetic_picture(width, height, &mut rng),
+                    &mut rng,
+                )
+            } else {
+                source.clone()
+            };
             let mut header = inter_header(width, height, tiles, quantization.base_q_idx, inter);
             header.segmentation = segmentation();
             let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
@@ -821,7 +839,8 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 out,
             );
             let what = format!("{what}, frame {n}");
-            let found = static_superblocks(&next, &source);
+            let found = static_superblocks(&next, &source, &coded.grid, &mut ages, SETTLE_FRAMES);
+            fixed_superblocks += found.iter().filter(|&&f| f).count();
             let sb_cols = layout.mi_cols.div_ceil(8);
             for (i, block) in gpu_coded.grid.iter().enumerate() {
                 let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
@@ -833,7 +852,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                         block.segment_id == 0 && block.size == blocks[i].size
                     },
                     "{what}: cell ({r}, {c}) of a {} superblock: {block:?}",
-                    if fixed { "static" } else { "changed" }
+                    if fixed { "static" } else { "coded" }
                 );
             }
             // The CPU reference codes the GPU's decisions to the same frame.
@@ -869,5 +888,6 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 );
             }
         }
+        assert!(fixed_superblocks > 0, "{what}: no superblock turned static");
     }
 }
