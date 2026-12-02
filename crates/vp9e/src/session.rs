@@ -32,9 +32,10 @@ use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 
 use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM};
-use crate::frame::FrameOutput;
+use crate::frame::{Decisions, FrameOutput};
 use crate::inter::{InterCoder, InterFrameParams};
-use crate::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
+use crate::intra::partition;
+use crate::intra::{IntraCoder, IntraFrameParams};
 use crate::loopfilter::{FilterParams, FrameFilter};
 use crate::motion::{MotionOutput, MotionParams, MotionSearch};
 use crate::source::{Converter, GpuPicture, Nv12Layout};
@@ -45,6 +46,9 @@ const TX_MODE: TxMode = TxMode::Allow32x32;
 
 /// The P frames' interpolation filter.
 const FILTER: InterpFilter = InterpFilter::Regular;
+
+/// The timestamps a frame records: before and after each of its six stages.
+const TIMESTAMPS: usize = 7;
 
 /// Why a session call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,8 +317,10 @@ pub struct Session<G: Gpu> {
     gpu: G,
     params: SessionParams,
     tiles: TileLayout,
-    /// The P frames' partition, before decisions: 16x16 blocks.
-    blocks: Vec<BlockInfo>,
+    /// The blocks frames are coded from: the key frames' 16x16 squares, and the P frames' 16x16
+    /// blocks, whose modes the GPU decides.
+    key_blocks: Decisions<G::Buffer>,
+    blocks: Decisions<G::Buffer>,
     coders: Coders<G>,
     statics: StaticMap<G::Buffer>,
     slots: Vec<Slot<G>>,
@@ -400,7 +406,7 @@ impl<G: Gpu> Session<G> {
             log2_rows: if width * height >= 1 << 20 { 2 } else { 0 },
         };
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
-        let blocks = partition(mi_rows, mi_cols, BlockSize::B16x16)
+        let blocks: Vec<BlockInfo> = partition(mi_rows, mi_cols, BlockSize::B16x16)
             .into_iter()
             .map(|size| BlockInfo {
                 size,
@@ -413,6 +419,8 @@ impl<G: Gpu> Session<G> {
                 },
             })
             .collect();
+        let blocks = Decisions::new(&gpu, width, height, &blocks)?;
+        let key_blocks = Decisions::partition(&gpu, width, height, BlockSize::B16x16)?;
         let coders = Coders {
             converter: Converter::new(&gpu)?,
             intra: IntraCoder::new(&gpu)?,
@@ -465,6 +473,7 @@ impl<G: Gpu> Session<G> {
             gpu,
             params,
             tiles,
+            key_blocks,
             blocks,
             coders,
             slots,
@@ -635,10 +644,8 @@ impl<G: Gpu> Session<G> {
             gpu.timestamp(&mut batch)?;
             gpu.timestamp(&mut batch)?;
             let params = IntraFrameParams {
-                policy: IntraPolicy {
-                    block: BlockSize::B16x16,
-                    tx_mode: TX_MODE,
-                },
+                partition: &self.key_blocks,
+                tx_mode: TX_MODE,
                 tiles: self.tiles,
                 quantization,
             };
@@ -750,7 +757,9 @@ impl<G: Gpu> Session<G> {
             return Err(Error::UnknownTicket);
         }
         self.gpu.wait(pending)?;
-        let t = self.gpu.timestamps(pending)?;
+        let mut times = [0u64; TIMESTAMPS];
+        let count = self.gpu.timestamps(pending, &mut times)?;
+        let t = times.get(..count).unwrap_or(&[]);
         let span = |i: usize| match (t.get(i), t.get(i + 1)) {
             (Some(a), Some(b)) => b.saturating_sub(*a),
             _ => 0,

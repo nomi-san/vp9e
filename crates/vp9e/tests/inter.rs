@@ -10,9 +10,9 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
-use vp9e::frame::{FrameOutput, block_info};
+use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
-use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
+use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
 use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, static_block};
@@ -83,7 +83,7 @@ fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
 /// What a frame is: a key frame and its partition policy, or an inter frame and its decisions,
 /// predicting from the previous frame.
 enum Kind<'a, B> {
-    Key(IntraFrameParams),
+    Key(IntraFrameParams<'a, B>),
     Inter(InterFrameParams<'a, B>),
 }
 
@@ -335,7 +335,8 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 BlockSize::B64x64,
             ]);
             let params = IntraFrameParams {
-                policy: IntraPolicy { block, tx_mode },
+                partition: &Decisions::partition(gpu, width, height, block).unwrap(),
+                tx_mode,
                 tiles,
                 quantization,
             };
@@ -391,7 +392,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 let header = inter_header(width, height, tiles, base_q_idx, inter);
                 let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
                 let params = InterFrameParams {
-                    decisions: &decisions,
+                    decisions: &Decisions::new(gpu, width, height, &decisions).unwrap(),
                     motion: decide.then_some(&motion),
                     statics: None,
                     last: &last.recon,
@@ -504,10 +505,8 @@ fn decided_frames<G: Gpu>(
     let motion = MotionOutput::new(gpu, width, height).unwrap();
     let header = key_header(width, height, tiles, quantization.base_q_idx);
     let params = IntraFrameParams {
-        policy: IntraPolicy {
-            block: BlockSize::B16x16,
-            tx_mode,
-        },
+        partition: &Decisions::partition(gpu, width, height, BlockSize::B16x16).unwrap(),
+        tx_mode,
         tiles,
         quantization,
     };
@@ -536,6 +535,7 @@ fn decided_frames<G: Gpu>(
             },
         })
         .collect();
+    let blocks = Decisions::new(gpu, width, height, &blocks).unwrap();
     let mut frames = Vec::new();
     for source in sources(&first.recon) {
         let params = InterFrameParams {
@@ -766,10 +766,8 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
         let mut ages = vec![0; width.div_ceil(64) * height.div_ceil(64)];
         let header = key_header(width, height, tiles, quantization.base_q_idx);
         let params = IntraFrameParams {
-            policy: IntraPolicy {
-                block: BlockSize::B16x16,
-                tx_mode,
-            },
+            partition: &Decisions::partition(gpu, width, height, BlockSize::B16x16).unwrap(),
+            tx_mode,
             tiles,
             quantization,
         };
@@ -801,6 +799,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 },
             })
             .collect();
+        let decisions = Decisions::new(gpu, width, height, &blocks).unwrap();
         let largest = partition(layout.mi_rows, layout.mi_cols, BlockSize::B64x64);
         let mut fixed_superblocks = 0;
         for n in 1..7 {
@@ -817,7 +816,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
             header.segmentation = segmentation();
             let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
             let params = InterFrameParams {
-                decisions: &blocks,
+                decisions: &decisions,
                 motion: Some(&motion),
                 statics: Some(&statics),
                 last: &last.recon,

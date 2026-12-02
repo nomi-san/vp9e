@@ -88,8 +88,8 @@ fn round_trip<G: Gpu>(gpu: &G) -> Vec<u32> {
     gpu.wait(&pending).unwrap();
     assert!(gpu.done(&pending).unwrap());
 
-    let times = gpu.timestamps(&pending).unwrap();
-    assert_eq!(times.len(), 2);
+    let mut times = [0u64; 2];
+    assert_eq!(gpu.timestamps(&pending, &mut times).unwrap(), 2);
     assert_eq!(times[0], 0);
     assert!((1..1_000_000_000).contains(&times[1]), "{times:?}");
     let mut out = vec![0; BYTES];

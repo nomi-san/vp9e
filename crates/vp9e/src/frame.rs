@@ -6,7 +6,76 @@ use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{inter_sb, intra_sb, loop_filter};
 
+use crate::intra::partition;
 use crate::source::GpuPicture;
+
+/// A frame's blocks before coding, in device memory: one mode-info cell and one motion vector per
+/// 8x8 cell in raster order, as [`cell_words`] makes them. Uploaded once, they are coded from as
+/// often as wanted: the frame coders copy them into their output on the GPU.
+#[derive(Debug)]
+pub struct Decisions<B> {
+    pub(crate) cells: B,
+    pub(crate) mvs: B,
+    /// The frame's size.
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+}
+
+impl<B: GpuBuffer> Decisions<B> {
+    /// `blocks`, one per 8x8 cell of a `width` by `height` frame in raster order, uploaded.
+    /// Waits for the upload.
+    pub fn new<G: Gpu<Buffer = B>>(
+        gpu: &G,
+        width: usize,
+        height: usize,
+        blocks: &[BlockInfo],
+    ) -> Result<Self, Error> {
+        if blocks.len() != width.div_ceil(8) * height.div_ceil(8) {
+            return Err(Error::OutOfBounds);
+        }
+        let words: Vec<[u32; 2]> = blocks.iter().map(cell_words).collect();
+        let cells: Vec<u8> = words.iter().flat_map(|w| w[0].to_le_bytes()).collect();
+        let mvs: Vec<u8> = words.iter().flat_map(|w| w[1].to_le_bytes()).collect();
+        let bytes = cells.len();
+        let staging = gpu.alloc(2 * bytes, Memory::Host)?;
+        staging.write(0, &cells)?;
+        staging.write(bytes, &mvs)?;
+        let decisions = Self {
+            cells: gpu.alloc(bytes, Memory::Device)?,
+            mvs: gpu.alloc(bytes, Memory::Device)?,
+            width,
+            height,
+        };
+        let mut batch = gpu.batch()?;
+        gpu.copy(&mut batch, &staging, 0, &decisions.cells, 0, bytes)?;
+        gpu.copy(&mut batch, &staging, bytes, &decisions.mvs, 0, bytes)?;
+        gpu.wait(&gpu.submit(batch)?)?;
+        Ok(decisions)
+    }
+
+    /// A key frame's blocks: squares of `block` where they can be coded whole, smaller ones at
+    /// the frame's edges ([`partition`]), for the kernel to decide.
+    pub fn partition<G: Gpu<Buffer = B>>(
+        gpu: &G,
+        width: usize,
+        height: usize,
+        block: BlockSize,
+    ) -> Result<Self, Error> {
+        let blocks: Vec<BlockInfo> = partition(height.div_ceil(8), width.div_ceil(8), block)
+            .into_iter()
+            .map(|size| BlockInfo {
+                size,
+                skip: false,
+                segment_id: 0,
+                prediction: Prediction::Intra {
+                    y: IntraMode::Dc,
+                    uv: IntraMode::Dc,
+                },
+            })
+            .collect();
+        Self::new(gpu, width, height, &blocks)
+    }
+}
 
 /// A frame's coded blocks, in device memory.
 #[derive(Debug)]
@@ -54,8 +123,7 @@ impl<B: GpuBuffer> FrameOutput<B> {
             grid: gpu.alloc(cells * 4, Memory::Device)?,
             mvs: gpu.alloc(cells * 4, Memory::Device)?,
             frame: gpu.alloc(params, Memory::Device)?,
-            // The parameters, then a cell and a vector per 8x8.
-            staging: gpu.alloc(params + cells * 8, Memory::Host)?,
+            staging: gpu.alloc(params, Memory::Host)?,
             filter: gpu.alloc(filter, Memory::Device)?,
             filter_staging: gpu.alloc(filter, Memory::Host)?,
         })

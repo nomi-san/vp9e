@@ -6,8 +6,9 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
+use vp9e::frame::Decisions;
 use vp9e::frame::{FrameOutput, block_info};
-use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy};
+use vp9e::intra::{IntraCoder, IntraFrameParams};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
@@ -58,7 +59,7 @@ fn code_on_gpu<G: Gpu>(
     gpu: &G,
     coders: &Coders<G>,
     source: &Picture,
-    params: &IntraFrameParams,
+    params: &IntraFrameParams<'_, G::Buffer>,
 ) -> Coded {
     let (width, height) = (source.width, source.height);
     let gpu_source = GpuPicture::new(gpu, width, height).unwrap();
@@ -81,7 +82,7 @@ fn code_on_gpu<G: Gpu>(
     let header = key_header(width, height, params.tiles, params.quantization.base_q_idx);
     let entropy = EntropyFrame {
         header: &header,
-        tx_mode: params.policy.tx_mode,
+        tx_mode: params.tx_mode,
         blocks: &out,
         prev: None,
     };
@@ -106,7 +107,7 @@ fn code_on_gpu<G: Gpu>(
         host.read(0, plane).unwrap();
     }
     let mut frame = vec![0; 1024];
-    let len = write_headers(&header, params.policy.tx_mode, &mut frame).unwrap();
+    let len = write_headers(&header, params.tx_mode, &mut frame).unwrap();
     frame.truncate(len);
     entropy_out
         .read(&mut frame)
@@ -202,7 +203,8 @@ fn key_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     delta_q_uv_ac: 0,
                 };
                 let params = IntraFrameParams {
-                    policy: IntraPolicy { block, tx_mode },
+                    partition: &Decisions::partition(gpu, width, height, block).unwrap(),
+                    tx_mode,
                     tiles,
                     quantization,
                 };

@@ -25,7 +25,9 @@ pub enum Memory {
 ///
 /// Work is recorded into a [`Gpu::Batch`] and runs in the order recorded; batches run in the
 /// order submitted. Each operation sees the complete results of everything before it. Submitting
-/// returns a [`Gpu::Pending`], which the host waits on before it reads results.
+/// returns a [`Gpu::Pending`], which the host waits on before it reads results. A batch's
+/// resources outlive it: dropping its pending result hands them back to the runtime for the next
+/// batch, so a steady stream of batches allocates nothing.
 ///
 /// Some runtimes start recorded work before the batch is submitted, so dropping a batch does not
 /// cancel it.
@@ -90,8 +92,9 @@ pub trait Gpu {
     /// Whether the submitted work has finished, without blocking.
     fn done(&self, pending: &Self::Pending) -> Result<bool, Error>;
 
-    /// The time of each timestamp, in nanoseconds after the first, once the work has finished.
-    fn timestamps(&self, pending: &Self::Pending) -> Result<Vec<u64>, Error>;
+    /// Writes the time of each timestamp, in nanoseconds after the first, into `out`, once the
+    /// work has finished, and returns how many there are; `out` must have room for them all.
+    fn timestamps(&self, pending: &Self::Pending, out: &mut [u64]) -> Result<usize, Error>;
 }
 
 /// A buffer of either kind of [`Memory`].

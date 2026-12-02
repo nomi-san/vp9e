@@ -143,20 +143,28 @@ struct Device {
     occupancy: Option<SetOccupancyPriority>,
     priority: vk::QueueGlobalPriorityKHR,
     name: String,
+    /// Commands that batches handed back once their work was done, for the next ones.
+    free: Mutex<Vec<Commands>>,
 }
 
 // SAFETY: the handles may be used from any thread; the queue, which may not be used by two at
-// once, is behind a mutex, and command pools belong to one batch each.
+// once, is behind a mutex, and command pools belong to one batch at a time.
 unsafe impl Send for Device {}
 // SAFETY: as above.
 unsafe impl Sync for Device {}
 
 impl Drop for Device {
     fn drop(&mut self) {
+        let free = core::mem::take(self.free.get_mut().unwrap_or_else(PoisonError::into_inner));
         // SAFETY: every buffer, kernel, batch and pending result holds the device, so none is
-        // left, and no work is pending once the device is idle.
+        // left, and no work is pending once the device is idle; destroying a pool frees its
+        // buffer.
         unsafe {
             let _ = self.device.device_wait_idle();
+            for commands in &free {
+                self.device.destroy_query_pool(commands.queries, None);
+                self.device.destroy_command_pool(commands.pool, None);
+            }
             self.device.destroy_semaphore(self.timeline, None);
             self.device.destroy_device(None);
         }
@@ -330,7 +338,43 @@ impl Device {
             occupancy,
             priority: priority.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM),
             name,
+            free: Mutex::new(Vec::new()),
         })
+    }
+
+    /// A new command pool and a command buffer from it.
+    fn new_commands(&self) -> Result<Commands, Error> {
+        let info = vk::CommandPoolCreateInfo::default()
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
+            .queue_family_index(self.family);
+        // SAFETY: the device is live.
+        let pool = unsafe { self.device.create_command_pool(&info, None) }?;
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: the pool is new, and this thread's alone.
+        let buffer = unsafe { self.device.allocate_command_buffers(&allocate) }
+            .ok()
+            .and_then(|buffers| buffers.first().copied());
+        let Some(buffer) = buffer else {
+            // SAFETY: the pool was created above, holds nothing in use, and is destroyed once.
+            unsafe { self.device.destroy_command_pool(pool, None) };
+            return Err(Error::NoDevice);
+        };
+        Ok(Commands {
+            pool,
+            buffer,
+            queries: vk::QueryPool::null(),
+            timestamps: 0,
+            operations: 0,
+        })
+    }
+
+    /// Takes back a batch's commands, whose work is done or was never submitted.
+    fn give_commands(&self, commands: Commands) {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        free.push(commands);
     }
 
     /// Creates the device with the features the kernels and this runtime use, its compute queue
@@ -591,28 +635,17 @@ impl Drop for VulkanKernel {
     }
 }
 
-/// A command pool, a command buffer from it, and the timestamp queries it records into.
+/// A command pool, a command buffer from it, and the timestamp queries it records into. The
+/// device keeps them from batch to batch, and destroys them with itself.
 #[derive(Debug)]
 struct Commands {
-    device: Arc<Device>,
     pool: vk::CommandPool,
     buffer: vk::CommandBuffer,
-    /// Null until the first timestamp.
+    /// Null until a batch first records a timestamp.
     queries: vk::QueryPool,
     timestamps: u32,
     /// Operations recorded, so each but the first waits behind a barrier.
     operations: u32,
-}
-
-impl Drop for Commands {
-    fn drop(&mut self) {
-        // SAFETY: the pool and queries belong to one batch, and the work that used them is done
-        // (`VulkanPending` waits before dropping them); destroying the pool frees its buffer.
-        unsafe {
-            self.device.device.destroy_query_pool(self.queries, None);
-            self.device.device.destroy_command_pool(self.pool, None);
-        }
-    }
 }
 
 impl fmt::Debug for Device {
@@ -626,20 +659,42 @@ impl fmt::Debug for Device {
 /// Work being recorded. Nothing runs until it is submitted.
 #[derive(Debug)]
 pub struct VulkanBatch {
-    commands: Commands,
+    device: Arc<Device>,
+    /// Taken by `submit`.
+    commands: Option<Commands>,
+}
+
+impl VulkanBatch {
+    fn commands(&mut self) -> Result<&mut Commands, Error> {
+        self.commands.as_mut().ok_or(Error::OutOfBounds)
+    }
+}
+
+impl Drop for VulkanBatch {
+    fn drop(&mut self) {
+        // Never submitted: nothing runs it.
+        if let Some(commands) = self.commands.take() {
+            self.device.give_commands(commands);
+        }
+    }
 }
 
 /// Submitted work, done once the timeline reaches its value.
 #[derive(Debug)]
 pub struct VulkanPending {
-    commands: Commands,
+    device: Arc<Device>,
+    /// Some while the pending result lives.
+    commands: Option<Commands>,
     value: u64,
 }
 
 impl Drop for VulkanPending {
     fn drop(&mut self) {
-        // The command buffer and its queries may be destroyed only once the work is done.
-        let _ = self.commands.device.wait_for(self.value);
+        // The command buffer and its queries may be reused only once the work is done.
+        let _ = self.device.wait_for(self.value);
+        if let Some(commands) = self.commands.take() {
+            self.device.give_commands(commands);
+        }
     }
 }
 
@@ -778,32 +833,39 @@ impl Gpu for VulkanDevice {
 
     fn batch(&self) -> Result<VulkanBatch, Error> {
         let device = &self.device.device;
-        let info = vk::CommandPoolCreateInfo::default()
-            .flags(vk::CommandPoolCreateFlags::TRANSIENT)
-            .queue_family_index(self.device.family);
-        // SAFETY: the device is live.
-        let pool = unsafe { device.create_command_pool(&info, None) }?;
-        let mut commands = Commands {
-            device: Arc::clone(&self.device),
-            pool,
-            buffer: vk::CommandBuffer::null(),
-            queries: vk::QueryPool::null(),
-            timestamps: 0,
-            operations: 0,
+        let reused = {
+            let mut free = self
+                .device
+                .free
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            free.pop()
         };
-        let allocate = vk::CommandBufferAllocateInfo::default()
-            .command_pool(pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        // SAFETY: the pool is this batch's alone.
-        commands.buffer = unsafe { device.allocate_command_buffers(&allocate) }?
-            .first()
-            .copied()
-            .ok_or(Error::NoDevice)?;
+        let commands = match reused {
+            Some(commands) => commands,
+            None => self.device.new_commands()?,
+        };
+        // From here on the commands are the batch's, handed back if it fails.
+        let mut batch = VulkanBatch {
+            device: Arc::clone(&self.device),
+            commands: Some(commands),
+        };
+        let commands = batch.commands()?;
+        commands.timestamps = 0;
+        commands.operations = 0;
+        // SAFETY: the pool's earlier work, if any, is done (its pending result waited for it
+        // before handing it back), so its buffer may be reset and recorded again.
+        unsafe { device.reset_command_pool(commands.pool, vk::CommandPoolResetFlags::empty()) }?;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
-        // SAFETY: a fresh command buffer, recorded by this batch alone.
+        // SAFETY: a reset command buffer, recorded by this batch alone.
         unsafe { device.begin_command_buffer(commands.buffer, &begin) }?;
+        if commands.queries != vk::QueryPool::null() {
+            // SAFETY: the command buffer is recording; the reset precedes every write.
+            unsafe {
+                device.cmd_reset_query_pool(commands.buffer, commands.queries, 0, MAX_TIMESTAMPS)
+            };
+        }
         if let Some(set_occupancy) = self.device.occupancy {
             let parameters = OccupancyParameters {
                 s_type: OCCUPANCY_PARAMETERS,
@@ -815,7 +877,7 @@ impl Gpu for VulkanDevice {
             // recording on a compute queue.
             unsafe { set_occupancy(commands.buffer, &parameters) };
         }
-        Ok(VulkanBatch { commands })
+        Ok(batch)
     }
 
     fn copy(
@@ -833,7 +895,8 @@ impl Gpu for VulkanDevice {
         if bytes == 0 {
             return Ok(());
         }
-        self.barrier(&mut batch.commands);
+        let commands = batch.commands()?;
+        self.barrier(commands);
         let region = vk::BufferCopy::default()
             .src_offset(from_offset as u64)
             .dst_offset(to_offset as u64)
@@ -841,12 +904,9 @@ impl Gpu for VulkanDevice {
         // SAFETY: both ranges lie inside their buffers (checked above), and the command buffer
         // is recording.
         unsafe {
-            self.device.device.cmd_copy_buffer(
-                batch.commands.buffer,
-                from.buffer,
-                to.buffer,
-                &[region],
-            );
+            self.device
+                .device
+                .cmd_copy_buffer(commands.buffer, from.buffer, to.buffer, &[region]);
         };
         Ok(())
     }
@@ -868,12 +928,13 @@ impl Gpu for VulkanDevice {
         if bytes == 0 {
             return Ok(());
         }
-        self.barrier(&mut batch.commands);
+        let commands = batch.commands()?;
+        self.barrier(commands);
         // SAFETY: the range lies inside the buffer and is word-aligned (checked above), and the
         // command buffer is recording.
         unsafe {
             self.device.device.cmd_fill_buffer(
-                batch.commands.buffer,
+                commands.buffer,
                 buffer.buffer,
                 offset as u64,
                 bytes as u64,
@@ -894,9 +955,10 @@ impl Gpu for VulkanDevice {
         if bytes.len() > PUSH_CONSTANTS as usize {
             return Err(Error::InvalidKernel);
         }
-        self.barrier(&mut batch.commands);
+        let commands = batch.commands()?;
+        self.barrier(commands);
         let device = &self.device.device;
-        let cb = batch.commands.buffer;
+        let cb = commands.buffer;
         // SAFETY: the pipeline takes up to `PUSH_CONSTANTS` bytes of push constants (checked
         // above), and the command buffer is recording.
         unsafe {
@@ -908,7 +970,7 @@ impl Gpu for VulkanDevice {
     }
 
     fn timestamp(&self, batch: &mut VulkanBatch) -> Result<(), Error> {
-        let commands = &mut batch.commands;
+        let commands = batch.commands()?;
         let device = &self.device.device;
         if self.device.timestamp_mask == 0 {
             return Err(Error::NoDevice);
@@ -941,8 +1003,8 @@ impl Gpu for VulkanDevice {
         Ok(())
     }
 
-    fn submit(&self, batch: VulkanBatch) -> Result<VulkanPending, Error> {
-        let VulkanBatch { commands } = batch;
+    fn submit(&self, mut batch: VulkanBatch) -> Result<VulkanPending, Error> {
+        let commands = batch.commands()?;
         let device = &self.device.device;
         // The host must see every write once the work is done.
         let barrier = vk::MemoryBarrier2::default()
@@ -972,10 +1034,14 @@ impl Gpu for VulkanDevice {
             .command_buffer_infos(&buffers)
             .signal_semaphore_infos(&signals);
         // SAFETY: the queue is held by this thread alone; the command buffer is complete and
-        // outlives the work (`VulkanPending` waits before freeing it).
+        // outlives the work (`VulkanPending` waits before handing it back).
         unsafe { device.queue_submit2(queue.queue, &[submit], vk::Fence::null()) }?;
         queue.submitted = value;
-        Ok(VulkanPending { commands, value })
+        Ok(VulkanPending {
+            device: Arc::clone(&self.device),
+            commands: batch.commands.take(),
+            value,
+        })
     }
 
     fn wait(&self, pending: &VulkanPending) -> Result<(), Error> {
@@ -992,28 +1058,33 @@ impl Gpu for VulkanDevice {
         Ok(value >= pending.value)
     }
 
-    fn timestamps(&self, pending: &VulkanPending) -> Result<Vec<u64>, Error> {
-        let commands = &pending.commands;
+    fn timestamps(&self, pending: &VulkanPending, out: &mut [u64]) -> Result<usize, Error> {
+        let Some(commands) = &pending.commands else {
+            return Ok(0);
+        };
         let count = usize::try_from(commands.timestamps).unwrap_or(0);
         if count == 0 {
-            return Ok(Vec::new());
+            return Ok(0);
         }
-        let mut ticks = vec![0u64; count];
+        let ticks = out.get_mut(..count).ok_or(Error::OutOfBounds)?;
         // SAFETY: the queries were written by the submitted work; the call waits for them.
         unsafe {
             self.device.device.get_query_pool_results(
                 commands.queries,
                 0,
-                &mut ticks,
+                ticks,
                 vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
             )
         }?;
         let mask = self.device.timestamp_mask;
-        let first = ticks[0] & mask;
-        Ok(ticks
-            .iter()
-            .map(|&t| ticks_to_ns((t & mask).wrapping_sub(first) & mask, self.device.tick_ns))
-            .collect())
+        let first = ticks.first().copied().unwrap_or(0) & mask;
+        for tick in ticks.iter_mut() {
+            *tick = ticks_to_ns(
+                (*tick & mask).wrapping_sub(first) & mask,
+                self.device.tick_ns,
+            );
+        }
+        Ok(count)
     }
 }
 

@@ -8,9 +8,9 @@
 //! - Sequences: raw pictures, coded by a [`Session`], each frame read back for the checks.
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
-use vp9e::frame::{FrameOutput, block_info};
+use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
-use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
+use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
 use vp9e::session::{
     Error as SessionError, Input, Picture as SessionPicture, Readback, Session, SessionParams,
@@ -99,7 +99,7 @@ struct Coders<G: Gpu> {
 
 /// A key frame and its partition policy, or an inter frame and its decisions.
 enum Kind<'a, B> {
-    Key(IntraFrameParams),
+    Key(IntraFrameParams<'a, B>),
     Inter(InterFrameParams<'a, B>),
 }
 
@@ -432,8 +432,10 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         let mut state = DecoderState::reset(layout.mi_rows * layout.mi_cols);
         let filter = filter_params(&header, &mut state.deltas, tx_mode);
         let quantization = header.quantization;
+        let partition = Decisions::partition(&self.gpu, width, height, block).map_err(gpu_error)?;
         let params = IntraFrameParams {
-            policy: IntraPolicy { block, tx_mode },
+            partition: &partition,
+            tx_mode,
             tiles: config.tiles,
             quantization,
         };
@@ -487,7 +489,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             let filter = filter_params(&header, &mut state.deltas, tx_mode);
             let (last, out) = (&outputs[i % 2], &outputs[(i + 1) % 2]);
             let params = InterFrameParams {
-                decisions: &decisions,
+                decisions: &Decisions::new(&self.gpu, width, height, &decisions)
+                    .map_err(gpu_error)?,
                 motion: None,
                 statics: None,
                 last: &last.recon,

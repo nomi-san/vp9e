@@ -6,7 +6,6 @@ use vp9e_core::bool_coder::Prob;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost;
 use vp9e_core::header::{InterpFilter, Quantization, TileLayout};
-use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
@@ -14,7 +13,7 @@ use vp9e_core::tables::mvref::{COUNTER_TO_CONTEXT, MODE_2_COUNTER, MV_REF_BLOCKS
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{KernelParams, inter_sb, mvref, param_bytes};
 
-use crate::frame::{FrameOutput, cell_words};
+use crate::frame::{Decisions, FrameOutput};
 use crate::intra::{kernel_quantizer, word};
 use crate::motion::MotionOutput;
 use crate::source::GpuPicture;
@@ -23,11 +22,11 @@ use crate::statics::{StaticMap, static_cell};
 /// What one inter frame is coded from and with.
 #[derive(Debug)]
 pub struct InterFrameParams<'a, B> {
-    /// Every block's decisions, one per 8x8 cell in raster order: square blocks of 8x8 and
-    /// larger; intra blocks with the modes DC, V, H or TM; inter blocks predicting from LAST, with
-    /// NEWMV's vector. The kernel settles the vectors of the other inter modes. A block marked
-    /// skipped keeps its prediction, without residual.
-    pub decisions: &'a [BlockInfo],
+    /// Every block's decisions: square blocks of 8x8 and larger; intra blocks with the modes DC,
+    /// V, H or TM; inter blocks predicting from LAST, with NEWMV's vector. The kernel settles the
+    /// vectors of the other inter modes. A block marked skipped keeps its prediction, without
+    /// residual.
+    pub decisions: &'a Decisions<B>,
     /// The motion search of this frame's source in LAST. When given, the kernel decides every
     /// block's modes, NEWMV's vector and skip itself, and keeps only the blocks' sizes and segment
     /// ids from `decisions`.
@@ -145,7 +144,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             || params
                 .statics
                 .is_some_and(|s| (s.width, s.height) != (width, height))
-            || params.decisions.len() != mi_rows * mi_cols
+            || (params.decisions.width, params.decisions.height) != (width, height)
         {
             return Err(Error::OutOfBounds);
         }
@@ -195,29 +194,12 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             quant_uv: kernel_quantizer(quantizer(&params.quantization, 1)),
         };
         let frame_bytes = param_bytes(&frame);
-        let words: Vec<[u32; 2]> = params.decisions.iter().map(cell_words).collect();
-        let cells: Vec<u8> = words.iter().flat_map(|w| w[0].to_le_bytes()).collect();
-        let mvs: Vec<u8> = words.iter().flat_map(|w| w[1].to_le_bytes()).collect();
         out.staging.write(0, frame_bytes)?;
-        out.staging.write(frame_bytes.len(), &cells)?;
-        out.staging.write(frame_bytes.len() + cells.len(), &mvs)?;
         gpu.copy(batch, &out.staging, 0, &out.frame, 0, frame_bytes.len())?;
-        gpu.copy(
-            batch,
-            &out.staging,
-            frame_bytes.len(),
-            &out.grid,
-            0,
-            cells.len(),
-        )?;
-        gpu.copy(
-            batch,
-            &out.staging,
-            frame_bytes.len() + cells.len(),
-            &out.mvs,
-            0,
-            mvs.len(),
-        )?;
+        let decisions = params.decisions;
+        let cells = decisions.cells.size().min(out.grid.size());
+        gpu.copy(batch, &decisions.cells, 0, &out.grid, 0, cells)?;
+        gpu.copy(batch, &decisions.mvs, 0, &out.mvs, 0, cells)?;
         for plane in out
             .recon
             .planes

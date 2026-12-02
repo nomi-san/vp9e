@@ -8,22 +8,17 @@ use vp9e_core::quant::{Quantizer, quantizer};
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
 use vp9e_kernels::{intra_sb, param_bytes};
 
-use crate::frame::FrameOutput;
+use crate::frame::{Decisions, FrameOutput};
 use crate::source::GpuPicture;
 
-/// How a key frame is partitioned and transformed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IntraPolicy {
-    /// The block size: 8x8, 16x16, 32x32 or 64x64.
-    pub block: BlockSize,
+/// What one key frame is coded with.
+#[derive(Debug)]
+pub struct IntraFrameParams<'a, B> {
+    /// The blocks: squares of 8x8 to 64x64 ([`Decisions::partition`]), whose modes the kernel
+    /// decides.
+    pub partition: &'a Decisions<B>,
     /// The largest transform. Each block uses the largest its size and this allow.
     pub tx_mode: TxMode,
-}
-
-/// What one key frame is coded with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IntraFrameParams {
-    pub policy: IntraPolicy,
     /// Prediction does not cross a tile's left edge, and the entropy coder codes each tile on
     /// its own.
     pub tiles: TileLayout,
@@ -106,15 +101,18 @@ impl<K> IntraCoder<K> {
         batch: &mut G::Batch,
         source: &GpuPicture<G::Buffer>,
         out: &FrameOutput<G::Buffer>,
-        params: &IntraFrameParams,
+        params: &IntraFrameParams<'_, G::Buffer>,
     ) -> Result<(), Error> {
         let IntraFrameParams {
-            policy,
+            partition,
+            tx_mode,
             tiles,
             quantization,
         } = *params;
         let (width, height) = (source.width, source.height);
-        if (out.recon.width, out.recon.height) != (width, height) {
+        if (out.recon.width, out.recon.height) != (width, height)
+            || (partition.width, partition.height) != (width, height)
+        {
             return Err(Error::OutOfBounds);
         }
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
@@ -138,26 +136,15 @@ impl<K> IntraCoder<K> {
             mi_cols: word(mi_cols)?,
             sb_cols: word(sb_cols)?,
             tile_cols_log2: u32::from(tiles.log2_cols),
-            tx_mode: (policy.tx_mode.largest() as u32).min(3),
+            tx_mode: (tx_mode.largest() as u32).min(3),
             quant_y: kernel_quantizer(quantizer(&quantization, 0)),
             quant_uv: kernel_quantizer(quantizer(&quantization, 1)),
         };
         let frame_bytes = param_bytes(&frame);
-        let cells: Vec<u8> = partition(mi_rows, mi_cols, policy.block)
-            .iter()
-            .flat_map(|&size| (size as u32).to_le_bytes())
-            .collect();
         out.staging.write(0, frame_bytes)?;
-        out.staging.write(frame_bytes.len(), &cells)?;
         gpu.copy(batch, &out.staging, 0, &out.frame, 0, frame_bytes.len())?;
-        gpu.copy(
-            batch,
-            &out.staging,
-            frame_bytes.len(),
-            &out.grid,
-            0,
-            cells.len(),
-        )?;
+        let cells = partition.cells.size().min(out.grid.size());
+        gpu.copy(batch, &partition.cells, 0, &out.grid, 0, cells)?;
         for plane in out
             .recon
             .planes

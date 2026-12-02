@@ -2,6 +2,24 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.1, step 2: frames without heap allocations
+
+- Once a session has coded a few frames, encoding and locking more takes nothing from the heap: P
+  frames, key frames asked for, NV12 and BGRA pictures alike.
+  - The runtimes keep each batch's resources for the next batch: a pending result hands them back
+    when it is dropped. CUDA keeps a batch's events; Vulkan its command pool, command buffer and
+    timestamp queries. A steady stream of frames creates none.
+  - `Gpu::timestamps` writes into the caller's slice instead of returning a vector.
+  - The frame coders take their blocks from `vp9e::frame::Decisions`, uploaded once and copied on
+    the GPU for each frame. `Decisions::new` holds an inter frame's decisions;
+    `Decisions::partition` holds a key frame's squares. `IntraPolicy` is gone: `IntraFrameParams`
+    takes the partition and the transform mode.
+- Checked:
+  - Under a counting allocator, the encoding thread makes no heap allocation in eight frames, two
+    of them in flight, on every runtime. An allocation planted in `encode` makes the test fail.
+  - The capture, the still screen, the scroll and the pans stay byte-identical on every runtime,
+    and every frame passes `--check`. The GPU oracle and every test pass.
+
 ## 2026-12-02 - M5.1, step 1: an encoding session
 
 - `vp9e::session::Session` encodes pictures from host memory on one GPU, the shape the SDK will

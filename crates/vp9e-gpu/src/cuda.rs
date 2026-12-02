@@ -35,6 +35,8 @@ struct Context {
     stream: CUstream,
     /// The stack each thread has: the most local memory any loaded kernel uses.
     stack: Mutex<usize>,
+    /// Event sets that batches handed back, for the next ones.
+    events: Mutex<Vec<EventSet>>,
 }
 
 // SAFETY: driver API calls are thread-safe, and every call makes the context current around
@@ -68,6 +70,37 @@ impl Context {
         })
     }
 
+    /// A set of events for a batch: one an earlier batch handed back, or a new, empty one.
+    fn take_events(&self) -> EventSet {
+        let mut free = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        free.pop().unwrap_or(EventSet {
+            marks: Vec::new(),
+            used: 0,
+            end: null_mut(),
+        })
+    }
+
+    /// Takes back a batch's events. An event may be recorded again while an earlier recording of
+    /// it is pending, so the batch's work need not be done.
+    fn give_events(&self, mut set: EventSet) {
+        set.used = 0;
+        let mut free = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        free.push(set);
+    }
+
+    /// Records `event` on the stream, creating it with `flags` first if it is null.
+    fn record(&self, event: &mut CUevent, flags: u32) -> Result<(), Error> {
+        let stream = self.stream;
+        self.run(|api| {
+            if event.is_null() {
+                // SAFETY: the driver writes one handle.
+                check(unsafe { (api.event_create)(event, flags) })?;
+            }
+            // SAFETY: the event and the stream belong to the current context.
+            check(unsafe { (api.event_record)(*event, stream) })
+        })
+    }
+
     /// Runs `f` with the context current on this thread, then restores the previous one.
     fn run<R>(&self, f: impl FnOnce(&Api) -> Result<R, CudaError>) -> Result<R, Error> {
         let api = &self.cuda.api;
@@ -86,11 +119,23 @@ impl Context {
 impl Drop for Context {
     fn drop(&mut self) {
         let api = &self.cuda.api;
+        let sets = core::mem::take(
+            self.events
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         // SAFETY: every buffer, kernel, batch and pending result holds this context, so none is
-        // left; the stream and the context are destroyed once each, the stream while the context
-        // is current.
+        // left; the events, the stream and the context are destroyed once each, the events and
+        // the stream while the context is current.
         unsafe {
             if !self.stream.is_null() && (api.ctx_push_current)(self.context) == CUDA_SUCCESS {
+                for set in &sets {
+                    for &event in set.marks.iter().chain([&set.end]) {
+                        if !event.is_null() {
+                            (api.event_destroy)(event);
+                        }
+                    }
+                }
                 (api.stream_destroy)(self.stream);
                 let mut popped: CUcontext = null_mut();
                 (api.ctx_pop_current)(&mut popped);
@@ -136,6 +181,7 @@ impl CudaDevice {
             context,
             stream: null_mut(),
             stack: Mutex::new(0),
+            events: Mutex::new(Vec::new()),
         };
         let stream = cx.run(|api| {
             let (mut least, mut greatest) = (0, 0);
@@ -274,68 +320,54 @@ impl Drop for CudaKernel {
     }
 }
 
-/// Events, destroyed on drop.
+/// A batch's events: those its timestamps record, `used` of them so far, and the one that marks
+/// its end, null until first recorded. The context keeps them from batch to batch, and destroys
+/// them with itself.
 #[derive(Debug)]
-struct Events {
-    cx: Arc<Context>,
-    events: Vec<CUevent>,
+struct EventSet {
+    marks: Vec<CUevent>,
+    used: usize,
+    end: CUevent,
 }
 
 // SAFETY: event handles may be used from any thread under their context.
-unsafe impl Send for Events {}
-
-impl Events {
-    /// Creates an event with `flags` and records it on the stream.
-    fn record(&mut self, flags: u32) -> Result<CUevent, Error> {
-        let stream = self.cx.stream;
-        let event = self.cx.run(|api| {
-            let mut event: CUevent = null_mut();
-            // SAFETY: the driver writes one handle.
-            check(unsafe { (api.event_create)(&mut event, flags) })?;
-            // SAFETY: the event and the stream belong to the current context.
-            let recorded = check(unsafe { (api.event_record)(event, stream) });
-            if let Err(error) = recorded {
-                // SAFETY: the event was created above and is destroyed once.
-                unsafe { (api.event_destroy)(event) };
-                return Err(error);
-            }
-            Ok(event)
-        })?;
-        self.events.push(event);
-        Ok(event)
-    }
-}
-
-impl Drop for Events {
-    fn drop(&mut self) {
-        let events = core::mem::take(&mut self.events);
-        let _ = self.cx.run(|api| {
-            for event in events {
-                // SAFETY: each event came from `record` and is destroyed once, in its context.
-                // The driver defers the release of an event still pending on the stream.
-                unsafe { (api.event_destroy)(event) };
-            }
-            Ok(())
-        });
-    }
-}
+unsafe impl Send for EventSet {}
 
 /// Work being recorded. Operations start on the stream as soon as they are recorded.
 #[derive(Debug)]
 pub struct CudaBatch {
-    marks: Events,
+    cx: Arc<Context>,
+    /// Taken by `submit`.
+    events: Option<EventSet>,
+}
+
+impl Drop for CudaBatch {
+    fn drop(&mut self) {
+        if let Some(set) = self.events.take() {
+            self.cx.give_events(set);
+        }
+    }
 }
 
 /// Submitted work: its timestamps and the event that marks its end.
 #[derive(Debug)]
 pub struct CudaPending {
-    marks: Events,
-    end: Events,
+    cx: Arc<Context>,
+    /// Some while the pending result lives.
+    events: Option<EventSet>,
+}
+
+impl Drop for CudaPending {
+    fn drop(&mut self) {
+        if let Some(set) = self.events.take() {
+            self.cx.give_events(set);
+        }
+    }
 }
 
 impl CudaPending {
     fn end(&self) -> CUevent {
-        self.end.events.first().copied().unwrap_or(null_mut())
+        self.events.as_ref().map_or(null_mut(), |set| set.end)
     }
 }
 
@@ -413,10 +445,8 @@ impl Gpu for CudaDevice {
 
     fn batch(&self) -> Result<CudaBatch, Error> {
         Ok(CudaBatch {
-            marks: Events {
-                cx: Arc::clone(&self.cx),
-                events: Vec::new(),
-            },
+            cx: Arc::clone(&self.cx),
+            events: Some(self.cx.take_events()),
         })
     }
 
@@ -502,20 +532,28 @@ impl Gpu for CudaDevice {
     }
 
     fn timestamp(&self, batch: &mut CudaBatch) -> Result<(), Error> {
-        batch.marks.record(CU_EVENT_DEFAULT).map(|_| ())
+        let set = batch.events.as_mut().ok_or(Error::OutOfBounds)?;
+        if set.used == set.marks.len() {
+            set.marks.push(null_mut());
+        }
+        let event = set.marks.get_mut(set.used).ok_or(Error::OutOfBounds)?;
+        self.cx.record(event, CU_EVENT_DEFAULT)?;
+        set.used += 1;
+        Ok(())
     }
 
-    fn submit(&self, batch: CudaBatch) -> Result<CudaPending, Error> {
-        let mut end = Events {
-            cx: Arc::clone(&self.cx),
-            events: Vec::new(),
-        };
+    fn submit(&self, mut batch: CudaBatch) -> Result<CudaPending, Error> {
+        let mut set = batch.events.take().ok_or(Error::OutOfBounds)?;
         // Waiting on the end blocks the thread rather than spinning: the host should not compete
         // with a game for a CPU core while the GPU works.
-        end.record(CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING)?;
+        let flags = CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING;
+        if let Err(e) = self.cx.record(&mut set.end, flags) {
+            self.cx.give_events(set);
+            return Err(e);
+        }
         Ok(CudaPending {
-            marks: batch.marks,
-            end,
+            cx: Arc::clone(&self.cx),
+            events: Some(set),
         })
     }
 
@@ -539,21 +577,23 @@ impl Gpu for CudaDevice {
         })
     }
 
-    fn timestamps(&self, pending: &CudaPending) -> Result<Vec<u64>, Error> {
-        let events = &pending.marks.events;
-        let Some(&first) = events.first() else {
-            return Ok(Vec::new());
+    fn timestamps(&self, pending: &CudaPending, out: &mut [u64]) -> Result<usize, Error> {
+        let Some(set) = &pending.events else {
+            return Ok(0);
         };
+        let marks = set.marks.get(..set.used).ok_or(Error::OutOfBounds)?;
+        let Some(&first) = marks.first() else {
+            return Ok(0);
+        };
+        let out = out.get_mut(..marks.len()).ok_or(Error::OutOfBounds)?;
         self.cx.run(|api| {
-            events
-                .iter()
-                .map(|&event| {
-                    let mut ms = 0f32;
-                    // SAFETY: both events were recorded with timing on this context's stream.
-                    check(unsafe { (api.event_elapsed_time)(&mut ms, first, event) })?;
-                    Ok(milliseconds_to_ns(ms))
-                })
-                .collect()
+            for (time, &event) in out.iter_mut().zip(marks) {
+                let mut ms = 0f32;
+                // SAFETY: both events were recorded with timing on this context's stream.
+                check(unsafe { (api.event_elapsed_time)(&mut ms, first, event) })?;
+                *time = milliseconds_to_ns(ms);
+            }
+            Ok(marks.len())
         })
     }
 }
