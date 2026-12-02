@@ -400,6 +400,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     tiles,
                     tx_mode,
                     quantization,
+                    picked: None,
                     filter: inter.interp_filter,
                     allow_high_precision_mv: inter.allow_high_precision_mv,
                 };
@@ -547,6 +548,7 @@ fn decided_frames<G: Gpu>(
             tiles,
             tx_mode,
             quantization,
+            picked: None,
             filter: inter.interp_filter,
             allow_high_precision_mv: inter.allow_high_precision_mv,
         };
@@ -824,6 +826,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 tiles,
                 tx_mode,
                 quantization,
+                picked: None,
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
             };

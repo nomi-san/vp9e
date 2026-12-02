@@ -12,6 +12,7 @@ pub mod inter;
 pub mod intra;
 pub mod loopfilter;
 pub mod motion;
+pub mod pick;
 pub mod rate;
 #[cfg(windows)]
 pub mod runtime;

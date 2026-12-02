@@ -2,6 +2,41 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.3, step 3: P frames priced by what they code, on the GPU
+
+- A P frame's quantizer is now chosen on the GPU, in the frame's own submission, once its static
+  superblocks are known: the last step of libvpx's quantizer choice over the macroblocks of the
+  superblocks that are not static, then the size cap, integer for integer as the host's
+  `vp9e_core::rate::pick_q` takes it. A new kernel, `rate_pick`, counts the macroblocks, chooses,
+  copies what depends on the quantizer from a table built when the session opens into the
+  frame's coding and loop filter parameters, and writes the quantizer and its loop filter level
+  into the header the host wrote. The session reads both back when the frame is locked, for the
+  frame's information and the rate control. Key frames keep the host's quantizer.
+- `vp9e-core` reports where a written header's quantizer fields sit (`write_headers_at`), and a
+  test checks that rewriting them gives the header written at the new values.
+- On CUDA the runtime runs work as it is recorded, so the host now writes a frame's headers
+  before recording anything for it; written after, as before, it put the provisional quantizer
+  back over the GPU's. A bitrate session test checks every frame's headers against the frame's
+  coded quantizer.
+- Checked: the kernel against the host's choice on random static maps, picks, tables and header
+  positions, on CUDA and every Vulkan device; eight deliberate faults in the kernel are each
+  caught. At q 100 the corpus codes byte for byte as before; a 10 Mbps stream codes identically
+  on every device; CBR streams match the CPU reference given the GPU's decisions, and libvpx and
+  FFmpeg decode all 28 alike.
+- Measured on 1080p60 at 10 Mbps, against step 2's pricing of the whole frame:
+  - A full change after two seconds of a still screen comes out at 77 KB with a one-frame VBV
+    and 114 KB with a one-second VBV, 3.7 and 5.5 times a frame's share, where it was 1.46 and
+    1.45 MB, 70 times. At 2 Mbps it comes out at 64 to 69 KB instead of 1.1 MB: no quantizer
+    brings a fully changed 1080p frame down to 4 KB.
+  - The animated desktop's largest frame and the frames over a one-frame VBV change little:
+    whole-frame pricing and area pricing agree where most of the screen moves.
+  - The price is the slide's quality: coded at the frame's share, it comes out at 23 dB at
+    2 Mbps and 26 dB at 10 Mbps, and stays there, where the overshooting frame had 51 to 59 dB.
+    Unchanged content refines only until its blocks skip, which a coarse quantizer makes them do
+    at once; top-off refinement is what lifts it.
+  - The pick adds about 10 us of GPU time a P frame on the RTX 5060 with CUDA, 35 us on the Arc
+    A380 and 60 us on the 5060 with Vulkan, where each extra command costs a full barrier.
+
 ## 2026-12-02 - M5.3, step 2: rate control in sessions and the C ABI
 
 - A session's parameters carry its rate control: a constant quantizer, or a constant bitrate by

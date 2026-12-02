@@ -5,7 +5,8 @@
 //! ticket it does not hold, a picture of the wrong size, parameters out of range. A frame locked
 //! raw stays locked until unlocked by its ticket, once; a frame an output holds is not. A lock
 //! gives up on a frame not done in time, which stays to be locked. Encoding and locking may run
-//! on different threads.
+//! on different threads. At a bitrate, where the GPU chooses each P frame's quantizer, every
+//! frame's header carries the quantizer and loop filter level its blocks were coded with.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -14,7 +15,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use vp9e::rate::{Rate, Vbv};
-use vp9e::session::{Error, Input, Picture, Session, SessionParams, Ticket};
+use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket};
+use vp9e_core::compressed::TxMode;
+use vp9e_core::frame::write_headers;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -103,6 +106,96 @@ fn visible(recon: [&[u8]; 3], strides: [usize; 3], width: usize, height: usize) 
             })
             .collect()
     })
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_bitrate_streams_carry_their_quantizers() {
+    bitrate_streams_carry_their_quantizers(CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_bitrate_streams_carry_their_quantizers() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        bitrate_streams_carry_their_quantizers(instance.open(device).unwrap());
+    }
+}
+
+/// A still picture for long enough that its superblocks turn static, then another, then the
+/// second with a strip of the first: the GPU's quantizer is not the host's for the whole frame,
+/// and the header the host wrote must carry the GPU's.
+fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x0062_6974_7261_7465);
+    let first = source(width, height, &mut rng);
+    let second = source(width, height, &mut rng);
+    let mut mixed = Source {
+        luma: second.luma.clone(),
+        uv: second.uv.clone(),
+        bgra: second.bgra.clone(),
+    };
+    mixed.luma[..width * 64].copy_from_slice(&first.luma[..width * 64]);
+    let mut rate = Rate::cbr(300_000, (30, 1));
+    rate.vbv = Vbv::Frames {
+        size: 4,
+        initial: 4,
+    };
+    let session = Session::new(
+        gpu,
+        SessionParams {
+            content: Content::Screen,
+            readback: true,
+            ..SessionParams::new(width, height, rate)
+        },
+    )
+    .unwrap();
+    let what = format!("{width}x{height} on {}", session.gpu().name());
+    let order: Vec<&Source> = (0..14)
+        .map(|_| &first)
+        .chain((0..4).map(|_| &second))
+        .chain((0..4).map(|_| &mixed))
+        .collect();
+    let (mut frames, mut recons, mut qs) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, source) in order.into_iter().enumerate() {
+        let input = Input {
+            // NV12 only: BGRA converts to other samples.
+            picture: Picture::Nv12 {
+                luma: &source.luma,
+                luma_pitch: width,
+                uv: &source.uv,
+                uv_pitch: 2 * width.div_ceil(2),
+            },
+            timestamp: n as u64,
+            force_key: false,
+        };
+        let ticket = session.encode(&input).unwrap();
+        let output = session.lock(ticket, Duration::MAX).unwrap();
+        let back = output.readback().unwrap().unwrap();
+        let header = back.header;
+        assert_eq!(
+            output.info().base_q_idx,
+            header.quantization.base_q_idx,
+            "{what}: frame {n}"
+        );
+        let mut written = [0u8; 1024];
+        let len = write_headers(&header, TxMode::Allow32x32, &mut written).unwrap();
+        assert_eq!(
+            &output.bytes()[..len],
+            &written[..len],
+            "{what}: frame {n}'s headers"
+        );
+        recons.push(visible(back.recon, back.strides, width, height));
+        frames.push(output.bytes().to_vec());
+        qs.push(header.quantization.base_q_idx);
+    }
+    for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+        assert!(decoded == recon, "{what}: frame {n} decodes differently");
+    }
+    qs.sort_unstable();
+    qs.dedup();
+    assert!(qs.len() > 3, "{what}: the quantizer changed little: {qs:?}");
 }
 
 #[test]

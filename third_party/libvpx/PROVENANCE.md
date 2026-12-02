@@ -62,5 +62,7 @@ upstream and regenerate what derives from them.
   `vp9/encoder/vp9_ratectrl.c` (the minimum quantizer tables, bits per macroblock, targets,
   quantizer bounds and regulation, and the post-encode update) and `adjust_frame_rate` in
   `vp9/encoder/vp9_encoder.c`.
+- `crates/vp9e-kernels/kernels/rate_pick.slang`: `vp9_rc_regulate_q` and `adjust_q_cbr`
+  (`vp9/encoder/vp9_ratectrl.c`), the port of `rate.rs`'s `pick_q` above.
 
 Each ported file says so at its top, naming the upstream files it follows.

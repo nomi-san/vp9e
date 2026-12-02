@@ -45,7 +45,21 @@ impl<K> FrameFilter<K> {
         out: &FrameOutput<G::Buffer>,
         params: &FilterParams,
     ) -> Result<(), Error> {
-        if params.levels.iter().flatten().flatten().all(|&l| l == 0) {
+        self.record_at(gpu, batch, out, params, None)
+    }
+
+    /// [`Self::record`], with the levels read from the device address `levels`, a
+    /// [`loop_filter::Levels`], instead of `params`, when given: the GPU's, for a frame whose
+    /// quantizer it chose ([`crate::pick`]).
+    pub fn record_at<G: Gpu<Kernel = K>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+        out: &FrameOutput<G::Buffer>,
+        params: &FilterParams,
+        levels: Option<u64>,
+    ) -> Result<(), Error> {
+        if levels.is_none() && params.levels.iter().flatten().flatten().all(|&l| l == 0) {
             return Ok(());
         }
         let (width, height) = (out.recon.width, out.recon.height);
@@ -57,8 +71,13 @@ impl<K> FrameFilter<K> {
             recon_u: out.recon.planes[1].address(),
             recon_v: out.recon.planes[2].address(),
             grid: out.grid.address(),
-            levels: out.filter.address()
-                + u64::try_from(frame_size).map_err(|_| Error::OutOfBounds)?,
+            levels: match levels {
+                Some(levels) => levels,
+                None => {
+                    out.filter.address()
+                        + u64::try_from(frame_size).map_err(|_| Error::OutOfBounds)?
+                }
+            },
             stride_y: word(out.recon.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,

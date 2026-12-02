@@ -1,0 +1,171 @@
+//! A P frame's quantizer, chosen on the GPU once the frame's static superblocks are known (D38):
+//! [`vp9e_core::rate::pick_q`] over the macroblocks the frame codes, by
+//! `kernels/rate_pick.slang`. The kernel writes the quantizer and its loop filter level into the
+//! frame's header, and what depends on the quantizer where the coding and filter kernels read
+//! it; the host reads the quantizer and the macroblocks back with the frame.
+
+use vp9e_core::header::QuantizerBits;
+use vp9e_core::rate::{Choice, Pick};
+use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
+use vp9e_kernels::{param_bytes, rate_pick};
+
+use crate::intra::word;
+use crate::statics::StaticMap;
+
+/// Where the bits per macroblock sit after the frame's parameters.
+const BITS_AT: usize = 256;
+const FRAME_BYTES: usize = BITS_AT + 256 * 4;
+const _: () = assert!(size_of::<rate_pick::Frame>() <= BITS_AT);
+
+/// What depends on a P frame's quantizer, at each index: [`rate_pick::Picked`].
+pub type Table = rate_pick::Table;
+
+/// The kernel, and its table in device memory.
+#[derive(Debug)]
+pub struct QuantizerPick<K, B> {
+    kernel: K,
+    table: B,
+}
+
+/// Where one frame's pick goes.
+#[derive(Debug)]
+pub struct PickOutput<B> {
+    /// The kernel's parameters and the bits per macroblock, and where the host writes them first.
+    frame: B,
+    staging: B,
+    /// The frame's [`rate_pick::Picked`], in device memory.
+    pub picked: B,
+    /// The quantizer index and the macroblocks coded, in host memory.
+    result: B,
+}
+
+impl<B: GpuBuffer> PickOutput<B> {
+    pub fn new<G: Gpu<Buffer = B>>(gpu: &G) -> Result<Self, Error> {
+        Ok(Self {
+            frame: gpu.alloc(FRAME_BYTES, Memory::Device)?,
+            staging: gpu.alloc(FRAME_BYTES, Memory::Host)?,
+            picked: gpu.alloc(size_of::<rate_pick::Picked>(), Memory::Device)?,
+            result: gpu.alloc(8, Memory::Host)?,
+        })
+    }
+
+    /// Once the frame's work is done: its quantizer index and the macroblocks it coded.
+    pub fn result(&self) -> Result<(u8, u32), Error> {
+        let mut words = [0; 8];
+        self.result.read(0, &mut words)?;
+        let [q0, q1, q2, q3, m0, m1, m2, m3] = words;
+        let q = u32::from_le_bytes([q0, q1, q2, q3]);
+        let q = u8::try_from(q).map_err(|_| Error::OutOfBounds)?;
+        Ok((q, u32::from_le_bytes([m0, m1, m2, m3])))
+    }
+}
+
+/// Where a frame's headers are: the host buffer, the byte they start at, and where their
+/// quantizer fields sit.
+#[derive(Debug, Clone, Copy)]
+pub struct HeaderAt {
+    pub address: u64,
+    pub byte: usize,
+    pub bits: QuantizerBits,
+}
+
+impl<K, B: GpuBuffer> QuantizerPick<K, B> {
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G, table: &Table) -> Result<Self, Error> {
+        Ok(Self {
+            kernel: gpu.load(&rate_pick::KERNEL)?,
+            table: crate::inter::upload(gpu, table)?,
+        })
+    }
+
+    /// Records the choice of the quantizer of a frame of `mi_rows` by `mi_cols` 8x8 blocks,
+    /// whose static superblocks `statics` holds by now, as `pick` describes it: into `out`, and
+    /// into the headers at `header`.
+    ///
+    /// The host writes the parameters into `out`'s staging memory now, so no earlier recording
+    /// into the same `out` may still be in flight.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call per frame, each argument distinct"
+    )]
+    pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+        statics: &StaticMap<B>,
+        pick: &Pick,
+        header: HeaderAt,
+        (mi_rows, mi_cols): (usize, usize),
+        out: &PickOutput<B>,
+    ) -> Result<(), Error> {
+        let (sb_rows, sb_cols) = (mi_rows.div_ceil(8), mi_cols.div_ceil(8));
+        let (fixed, fixed_q) = match pick.choice {
+            Choice::Fixed(q) => (1, u32::from(q)),
+            Choice::Regulate { .. } => (0, 0),
+        };
+        let (best, worst, window, range, beyond_worst) = match pick.choice {
+            Choice::Regulate {
+                best,
+                worst,
+                window,
+                range,
+                beyond_worst,
+            } => (best, worst, window, range, beyond_worst),
+            Choice::Fixed(_) => (0, 0, None, (0, 0), false),
+        };
+        let (window, window_low, window_high) = match window {
+            None => (0, 0, 0),
+            Some(w) => (
+                if w.overshot { 2 } else { 1 },
+                u32::from(w.low),
+                u32::from(w.high),
+            ),
+        };
+        let at = |offset: usize| -> Result<u64, Error> {
+            Ok(out.frame.address() + u64::try_from(offset).map_err(|_| Error::OutOfBounds)?)
+        };
+        let frame = rate_pick::Frame {
+            statics: statics.statics.address(),
+            bits_per_mb: at(BITS_AT)?,
+            table: self.table.address(),
+            picked: out.picked.address(),
+            result: out.result.address(),
+            header: header.address,
+            target: pick.target,
+            limit: pick.cap / 2,
+            fixed,
+            fixed_q,
+            best: best.into(),
+            worst: worst.into(),
+            window,
+            window_low,
+            window_high,
+            range_low: range.0.into(),
+            range_high: range.1.into(),
+            beyond_worst: beyond_worst.into(),
+            header_byte: word(header.byte)?,
+            lf_bit: word(header.bits.loop_filter_level)?,
+            q_bit: word(header.bits.base_q_idx)?,
+            mi_rows: word(mi_rows)?,
+            mi_cols: word(mi_cols)?,
+            sb_cols: word(sb_cols)?,
+            sb_count: word(sb_rows * sb_cols)?,
+            pad: 0,
+        };
+        let mut bits = [0u8; 256 * 4];
+        for (to, from) in bits
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&pick.bits_per_mb)
+        {
+            *to = from.to_le_bytes();
+        }
+        out.staging.write(0, param_bytes(&frame))?;
+        out.staging.write(BITS_AT, &bits)?;
+        gpu.copy(batch, &out.staging, 0, &out.frame, 0, FRAME_BYTES)?;
+        let params = rate_pick::Params {
+            frame: out.frame.address(),
+        };
+        gpu.dispatch(batch, &self.kernel, [1, 1, 1], &params)
+    }
+}

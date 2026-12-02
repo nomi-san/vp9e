@@ -248,6 +248,15 @@ fn write_profile(w: &mut BitWriter<'_>, profile: Profile) {
     );
 }
 
+/// Where the fields that follow the quantizer sit in a written uncompressed header, in bits from
+/// its start, most significant bit first: the loop filter level, 6 bits, and `base_q_idx`, 8. A
+/// coder that chooses the quantizer after the header is written writes them there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantizerBits {
+    pub loop_filter_level: usize,
+    pub base_q_idx: usize,
+}
+
 /// Writes the header of a frame that only shows the frame in `slot` again, which ends the frame.
 pub fn write_show_existing(
     w: &mut BitWriter<'_>,
@@ -266,13 +275,14 @@ pub fn write_show_existing(
 }
 
 impl FrameHeader {
-    /// Writes the header, ending with the compressed header's size. The caller then calls
-    /// `BitWriter::finish`, which pads to the byte boundary the compressed header starts at.
+    /// Writes the header, ending with the compressed header's size, and says where its quantizer
+    /// fields went. The caller then calls `BitWriter::finish`, which pads to the byte boundary the
+    /// compressed header starts at.
     pub fn write(
         &self,
         w: &mut BitWriter<'_>,
         compressed_header_size: u16,
-    ) -> Result<(), WriteError> {
+    ) -> Result<QuantizerBits, WriteError> {
         self.validate()?;
         w.write_literal(FRAME_MARKER, 2);
         write_profile(w, self.profile);
@@ -322,12 +332,17 @@ impl FrameHeader {
             w.write_bit(self.frame_parallel_decoding);
         }
         w.write_literal(u32::from(self.frame_context_idx), 2);
+        let loop_filter_level = w.bit_position();
         self.write_loop_filter(w);
+        let base_q_idx = w.bit_position();
         self.write_quantization(w);
         self.write_segmentation(w);
         self.write_tiles(w);
         w.write_literal(u32::from(compressed_header_size), 16);
-        Ok(())
+        Ok(QuantizerBits {
+            loop_filter_level,
+            base_q_idx,
+        })
     }
 
     fn validate(&self) -> Result<(), WriteError> {

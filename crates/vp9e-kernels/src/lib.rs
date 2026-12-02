@@ -779,6 +779,107 @@ pub mod gather_tiles {
     const _: () = assert!(size_of::<Params>() == 48);
 }
 
+/// `kernels/rate_pick.slang`: a P frame's quantizer, from the macroblocks of the superblocks that
+/// are not static, as `vp9e_core::rate::pick_q` chooses it, and what depends on it, into the
+/// frame's coding and filter parameters and its header. One 256-thread workgroup.
+pub mod rate_pick {
+    use super::intra_sb::Quantizer;
+    use super::loop_filter::Levels;
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("rate_pick", group = [256, 1, 1]);
+
+    /// `PickParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`Frame`].
+        pub frame: u64,
+    }
+
+    // SAFETY: repr(C), one 8-byte address, the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 8);
+
+    /// `PickFrame`, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Frame {
+        /// One word per superblock in raster order: 1 where it is static.
+        pub statics: u64,
+        /// 256 words: bits per macroblock at each quantizer index, scaled by 2^9.
+        pub bits_per_mb: u64,
+        /// A [`Picked`] for each quantizer index.
+        pub table: u64,
+        /// Out: the frame's [`Picked`].
+        pub picked: u64,
+        /// Out, in host memory: the quantizer index, then the macroblocks coded.
+        pub result: u64,
+        /// The frame's headers, in host memory, from byte `header_byte`.
+        pub header: u64,
+        /// The frame's target, and half the cap on its size, in bits.
+        pub target: i64,
+        pub limit: i64,
+        /// Nonzero: the quantizer is `fixed_q`, but for the cap.
+        pub fixed: u32,
+        pub fixed_q: u32,
+        pub best: u32,
+        pub worst: u32,
+        /// 0 none, 1 the quantizer kept in the window, 2 the same with an overshoot before.
+        pub window: u32,
+        pub window_low: u32,
+        pub window_high: u32,
+        pub range_low: u32,
+        pub range_high: u32,
+        pub beyond_worst: u32,
+        pub header_byte: u32,
+        /// The loop filter level's and the quantizer index's bits, from the headers' start.
+        pub lf_bit: u32,
+        pub q_bit: u32,
+        pub mi_rows: u32,
+        pub mi_cols: u32,
+        pub sb_cols: u32,
+        pub sb_count: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), six 8-byte addresses, two 8-byte integers, eighteen 4-byte words, no
+    // padding, the order of the Slang struct.
+    unsafe impl KernelParams for Frame {}
+    const _: () = assert!(size_of::<Frame>() == 136);
+
+    /// What depends on a P frame's quantizer: `PICKED_WORDS` words.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Picked {
+        pub quant_y: Quantizer,
+        pub quant_uv: Quantizer,
+        pub sad_per_bit: u32,
+        pub rdmult: u32,
+        /// The frame's loop filter level, which the header carries.
+        pub lf_level: u32,
+        pub pad: u32,
+        pub levels: Levels,
+    }
+
+    // SAFETY: repr(C), 4-byte words throughout, no padding; `LF_LEVEL_WORD` in the kernel is
+    // `lf_level`'s word.
+    unsafe impl KernelParams for Picked {}
+    const _: () = assert!(size_of::<Picked>() == 80 * 4);
+    const _: () = assert!(core::mem::offset_of!(Picked, lf_level) == 14 * 4);
+
+    /// A [`Picked`] for each quantizer index, read from a buffer.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Table {
+        pub picked: [Picked; 256],
+    }
+
+    // SAFETY: repr(C), an array of padding-free structs.
+    unsafe impl KernelParams for Table {}
+    const _: () = assert!(size_of::<Table>() == 256 * 80 * 4);
+}
+
 #[cfg(test)]
 mod tests {
     /// Every committed PTX module keeps the CUDA backend's driver floor: PTX ISA 8.0 (CUDA 12.0's

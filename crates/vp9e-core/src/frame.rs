@@ -5,7 +5,7 @@
 use crate::bits::BitWriter;
 use crate::bool_coder::BoolWriter;
 use crate::compressed::{CompressedHeader, InterCompressed, ReferenceMode, TxMode};
-use crate::header::{FrameHeader, FrameType, InterpFilter};
+use crate::header::{FrameHeader, FrameType, InterpFilter, QuantizerBits};
 use crate::modes::BlockInfo;
 use crate::probs::FrameContext;
 use crate::tile::{SegmentMap, TileContext, write_tile};
@@ -58,10 +58,10 @@ fn write_uncompressed(
     header: &FrameHeader,
     out: &mut [u8],
     compressed_size: u16,
-) -> Result<usize, WriteError> {
+) -> Result<(usize, QuantizerBits), WriteError> {
     let mut w = BitWriter::new(out);
-    header.write(&mut w, compressed_size)?;
-    Ok(w.finish()?)
+    let bits = header.write(&mut w, compressed_size)?;
+    Ok((w.finish()?, bits))
 }
 
 /// Writes the uncompressed and compressed headers of a frame whose blocks take transform sizes
@@ -72,6 +72,16 @@ pub fn write_headers(
     tx_mode: TxMode,
     out: &mut [u8],
 ) -> Result<usize, WriteError> {
+    write_headers_at(header, tx_mode, out).map(|(len, _)| len)
+}
+
+/// [`write_headers`], also saying where the quantizer fields sit. The compressed header does not
+/// depend on them: a lossless frame, whose would, is never rewritten to another quantizer.
+pub fn write_headers_at(
+    header: &FrameHeader,
+    tx_mode: TxMode,
+    out: &mut [u8],
+) -> Result<(usize, QuantizerBits), WriteError> {
     let h = header;
     check(
         tx_mode != TxMode::Select,
@@ -110,13 +120,13 @@ pub fn write_headers(
     // The uncompressed header ends with the compressed header's size, and its own length does
     // not depend on that size: write it once to find where the compressed header starts, then
     // again with the size.
-    let header_len = write_uncompressed(h, out, 0)?;
+    let (header_len, _) = write_uncompressed(h, out, 0)?;
     let compressed_len =
         compressed.write(out.get_mut(header_len..).ok_or(WriteError::Overflow)?)?;
     let size = u16::try_from(compressed_len)
         .map_err(|_| WriteError::OutOfRange("compressed header size"))?;
-    write_uncompressed(h, out, size)?;
-    Ok(header_len + compressed_len)
+    let (_, bits) = write_uncompressed(h, out, size)?;
+    Ok((header_len + compressed_len, bits))
 }
 
 impl Frame<'_> {
@@ -312,6 +322,48 @@ mod tests {
             }),
         };
         h
+    }
+
+    /// Writes `value` into `bits` bits of `out` from bit `at`, most significant first.
+    fn patch(out: &mut [u8], at: usize, bits: usize, value: u32) {
+        for i in 0..bits {
+            let (bit, byte) = (at + i, (at + i) / 8);
+            let mask = 0x80 >> (bit % 8);
+            if (value >> (bits - 1 - i)) & 1 != 0 {
+                out[byte] |= mask;
+            } else {
+                out[byte] &= !mask;
+            }
+        }
+    }
+
+    #[test]
+    fn headers_rewritten_at_their_quantizer_bits_are_headers_written_there() {
+        let mut rng = Rng::new(0x7175_616e_7469_7a65);
+        for &(width, height) in &SIZES {
+            for key in [true, false] {
+                let mut h = if key {
+                    header(width, height, FrameType::Key, &mut rng)
+                } else {
+                    copy_header(width, height, &mut rng)
+                };
+                h.loop_filter.deltas = (rng.below(2) == 0).then(Default::default);
+                let (q, level) = (1 + rng.below(255) as u8, rng.below(64) as u8);
+                let mut written = [0u8; 256];
+                let (len, bits) = write_headers_at(&h, TxMode::Allow32x32, &mut written).unwrap();
+                patch(&mut written, bits.loop_filter_level, 6, level.into());
+                patch(&mut written, bits.base_q_idx, 8, q.into());
+                h.quantization.base_q_idx = q;
+                h.loop_filter.level = level;
+                let mut direct = [0u8; 256];
+                let direct_len = write_headers(&h, TxMode::Allow32x32, &mut direct).unwrap();
+                assert_eq!(
+                    &written[..len],
+                    &direct[..direct_len],
+                    "{width}x{height} {key}"
+                );
+            }
+        }
     }
 
     type MakeBlock<'a> = &'a mut dyn FnMut(&mut Rng, BlockSize, usize, usize) -> BlockInfo;

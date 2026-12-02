@@ -15,7 +15,9 @@
 //! from the frame before, every block decided on the GPU from its motion search, with static
 //! superblocks ([`crate::statics`]). Each frame's quantizer comes from the session's rate control
 //! ([`crate::rate`]), which learns each frame's size when the frame is locked: a stream depends
-//! on the order of the calls that make it, never on how fast the GPU is.
+//! on the order of the calls that make it, never on how fast the GPU is. A key frame's quantizer
+//! is chosen on the host; a P frame's on the GPU, over the macroblocks of the superblocks that
+//! are not static, once the frame's change detection has found them ([`crate::pick`], D38).
 //!
 //! A session made on an application's Direct3D 11 device ([`Session::with_d3d11`]) also takes
 //! BGRA8 textures of its adapter, registered once ([`Session::register_input`]): each frame copies
@@ -31,7 +33,7 @@ use vp9e_core::WriteError;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost;
-use vp9e_core::frame::write_headers;
+use vp9e_core::frame::write_headers_at;
 use vp9e_core::header::{
     ColorConfig, ColorSpace, FrameHeader, FrameType, InterParams, InterpFilter, LoopFilter,
     LoopFilterDeltas, Profile, Quantization, RefSlot, Segmentation, TileLayout,
@@ -39,16 +41,21 @@ use vp9e_core::header::{
 };
 use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
+use vp9e_core::quant::quantizer;
 use vp9e_core::rate::{Coded, RateControl, pick_q};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
+use vp9e_kernels::loop_filter::Levels;
+use vp9e_kernels::rate_pick::Picked;
 
 use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM};
 use crate::frame::{Decisions, FrameOutput};
 use crate::inter::{InterCoder, InterFrameParams};
+use crate::intra::kernel_quantizer;
 use crate::intra::partition;
 use crate::intra::{IntraCoder, IntraFrameParams};
 use crate::loopfilter::{FilterParams, FrameFilter};
 use crate::motion::{MotionOutput, MotionParams, MotionSearch};
+use crate::pick::{HeaderAt, PickOutput, QuantizerPick, Table};
 use crate::rate::Rate;
 use crate::source::{Converter, GpuPicture, Nv12Layout};
 use crate::statics::{ChangeDetector, StaticMap, segmentation};
@@ -382,6 +389,9 @@ enum SlotState<P> {
         /// What the rate control charged the frame, and the macroblocks it codes.
         target: i64,
         coded_mbs: u32,
+        /// The GPU chose the frame's quantizer: its quantizer and macroblocks are in the slot's
+        /// pick.
+        picked: bool,
     },
     /// Locked by an [`Output`], or by [`Session::lock_raw`] until unlocked.
     Locked {
@@ -410,6 +420,7 @@ struct Slot<G: Gpu> {
     out: FrameOutput<G::Buffer>,
     motion: MotionOutput<G::Buffer>,
     entropy: EntropyOutput<G::Buffer>,
+    pick: PickOutput<G::Buffer>,
     readback: Option<ReadbackBuffers<G::Buffer>>,
     state: Mutex<SlotState<G::Pending>>,
 }
@@ -437,6 +448,7 @@ struct Coders<G: Gpu> {
     changes: ChangeDetector<G::Kernel>,
     filter: FrameFilter<G::Kernel>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
+    pick: QuantizerPick<G::Kernel, G::Buffer>,
 }
 
 /// What encoding carries from frame to frame.
@@ -477,6 +489,60 @@ impl<G: Gpu> std::fmt::Debug for Session<G> {
             .field("tiles", &self.tiles)
             .finish_non_exhaustive()
     }
+}
+
+/// A frame's loop filter at quantizer `base_q_idx`: libvpx's realtime level for it, with the
+/// default adjustments.
+fn loop_filter(base_q_idx: u8, key: bool) -> LoopFilter {
+    LoopFilter {
+        level: cost::filter_level(base_q_idx, key),
+        sharpness: 0,
+        deltas: Some(LoopFilterDeltas::default()),
+    }
+}
+
+fn quantization(base_q_idx: u8) -> Quantization {
+    Quantization {
+        base_q_idx,
+        delta_q_y_dc: 0,
+        delta_q_uv_dc: 0,
+        delta_q_uv_ac: 0,
+    }
+}
+
+/// The loop filter adjustments every P frame codes with: the defaults, which no frame changes.
+fn p_frame_deltas() -> Deltas {
+    let mut deltas = Deltas::DEFAULT;
+    deltas.update(&loop_filter(0, false));
+    deltas
+}
+
+/// What depends on a P frame's quantizer, at each index, for the GPU's choice of it: the
+/// quantizers, rate costs and loop filter levels the host would give the kernels at that index.
+fn p_frame_table() -> Box<Table> {
+    let deltas = p_frame_deltas();
+    let seg = segmentation();
+    let entry = |q: u8| {
+        let lf = loop_filter(q, false);
+        let quantization = quantization(q);
+        Picked {
+            quant_y: kernel_quantizer(quantizer(&quantization, 0)),
+            quant_uv: kernel_quantizer(quantizer(&quantization, 1)),
+            sad_per_bit: cost::sad_per_bit(q),
+            rdmult: cost::rdmult(q),
+            lf_level: lf.level.into(),
+            pad: 0,
+            levels: Levels {
+                lvl: levels(&lf, &deltas, seg.data.as_ref().filter(|_| seg.enabled))
+                    .map(|r| r.map(|m| m.map(u32::from))),
+            },
+        }
+    };
+    let mut picked = [entry(0); 256];
+    for (q, to) in (0..=u8::MAX).zip(picked.iter_mut()) {
+        *to = entry(q);
+    }
+    Box::new(Table { picked })
 }
 
 /// The NV12 layout of a picture's upload: rows padded to whole words.
@@ -604,6 +670,7 @@ impl<G: Gpu> Session<G> {
             changes: ChangeDetector::new(&gpu)?,
             filter: FrameFilter::new(&gpu)?,
             entropy: EntropyCoder::new(&gpu)?,
+            pick: QuantizerPick::new(&gpu, &p_frame_table())?,
         };
         let layout = nv12_layout(width, height);
         let upload_bytes =
@@ -643,6 +710,7 @@ impl<G: Gpu> Session<G> {
                     source: GpuPicture::new(&gpu, width, height)?,
                     motion: MotionOutput::new(&gpu, width, height)?,
                     entropy: EntropyOutput::new(&gpu, tile_count, capacity)?,
+                    pick: PickOutput::new(&gpu)?,
                     out,
                     readback,
                     state: Mutex::new(SlotState::Free),
@@ -756,17 +824,8 @@ impl<G: Gpu> Session<G> {
             refresh_frame_context: false,
             frame_parallel_decoding: true,
             frame_context_idx: 0,
-            loop_filter: LoopFilter {
-                level: cost::filter_level(base_q_idx, key),
-                sharpness: 0,
-                deltas: Some(LoopFilterDeltas::default()),
-            },
-            quantization: Quantization {
-                base_q_idx,
-                delta_q_y_dc: 0,
-                delta_q_uv_dc: 0,
-                delta_q_uv_ac: 0,
-            },
+            loop_filter: loop_filter(base_q_idx, key),
+            quantization: quantization(base_q_idx),
             segmentation: if key {
                 Segmentation::default()
             } else {
@@ -873,21 +932,28 @@ impl<G: Gpu> Session<G> {
         self.upload(&input.picture, slot)?;
 
         let key = state.key || input.force_key;
-        // The whole frame is priced, as libvpx prices it.
-        let (target, coded_mbs, base_q_idx) = {
+        // A key frame codes every macroblock, and takes the host's quantizer. A P frame's header
+        // carries it too, priced over the whole frame, until the GPU rewrites it.
+        let (plan, mbs) = {
             let mut rate = self.rate();
-            let plan = rate.plan(key, input.timestamp);
-            let mbs = rate.mbs();
-            (plan.target, mbs, pick_q(&plan.pick, mbs))
+            (rate.plan(key, input.timestamp), rate.mbs())
         };
-        let header = self.header(key, base_q_idx);
+        let header = self.header(key, pick_q(&plan.pick, mbs));
         let mut header_bytes = [0u8; HEADER_ROOM];
-        let headers = write_headers(&header, TX_MODE, &mut header_bytes)?;
+        let (headers, bits) = write_headers_at(&header, TX_MODE, &mut header_bytes)?;
+        // Before anything is recorded: CUDA runs work as it is recorded, and the GPU rewrites a P
+        // frame's quantizer fields in these bytes.
+        slot.entropy
+            .write_headers(header_bytes.get(..headers).ok_or(Error::InvalidParams)?)?;
         if key {
             state.deltas = Deltas::DEFAULT;
         }
         let mut deltas = state.deltas;
         deltas.update(&header.loop_filter);
+        debug_assert!(
+            key || deltas == p_frame_deltas(),
+            "the P frames' table holds"
+        );
         let seg = &header.segmentation;
         let filter = FilterParams {
             levels: levels(
@@ -937,6 +1003,25 @@ impl<G: Gpu> Session<G> {
                 &prev.out,
                 &self.statics,
             )?;
+            let (address, byte) = slot.entropy.headers_at(headers)?;
+            let mi = (
+                self.params.height.div_ceil(8),
+                self.params.width.div_ceil(8),
+            );
+            let at = HeaderAt {
+                address,
+                byte,
+                bits,
+            };
+            coders.pick.record(
+                gpu,
+                &mut batch,
+                &self.statics,
+                &plan.pick,
+                at,
+                mi,
+                &slot.pick,
+            )?;
             gpu.timestamp(&mut batch)?;
             let search = MotionParams {
                 filter: FILTER,
@@ -961,6 +1046,7 @@ impl<G: Gpu> Session<G> {
                 tiles: self.tiles,
                 tx_mode: TX_MODE,
                 quantization,
+                picked: Some(&slot.pick.picked),
                 filter: FILTER,
                 allow_high_precision_mv: true,
             };
@@ -969,7 +1055,16 @@ impl<G: Gpu> Session<G> {
                 .record(gpu, &mut batch, &slot.source, &params, &slot.out)?;
         }
         gpu.timestamp(&mut batch)?;
-        coders.filter.record(gpu, &mut batch, &slot.out, &filter)?;
+        let levels = if key {
+            None
+        } else {
+            let at = u64::try_from(core::mem::offset_of!(Picked, levels))
+                .map_err(|_| Error::InvalidParams)?;
+            Some(slot.pick.picked.address() + at)
+        };
+        coders
+            .filter
+            .record_at(gpu, &mut batch, &slot.out, &filter, levels)?;
         gpu.timestamp(&mut batch)?;
         let frame = EntropyFrame {
             header: &header,
@@ -977,8 +1072,6 @@ impl<G: Gpu> Session<G> {
             blocks: &slot.out,
             prev: (!key).then_some(&prev.out),
         };
-        slot.entropy
-            .write_headers(header_bytes.get(..headers).ok_or(Error::InvalidParams)?)?;
         coders
             .entropy
             .record(gpu, &mut batch, &frame, &slot.entropy)?;
@@ -1010,8 +1103,9 @@ impl<G: Gpu> Session<G> {
             },
             header,
             headers,
-            target,
-            coded_mbs,
+            target: plan.target,
+            coded_mbs: mbs,
+            picked: !key,
         };
         state.next += 1;
         state.key = false;
@@ -1084,6 +1178,7 @@ impl<G: Gpu> Session<G> {
             headers,
             target,
             coded_mbs,
+            picked,
         } = &*state
         else {
             return Err(Error::UnknownTicket);
@@ -1116,7 +1211,7 @@ impl<G: Gpu> Session<G> {
             (Some(a), Some(b)) => b.saturating_sub(*a),
             _ => 0,
         };
-        let info = FrameInfo {
+        let mut info = FrameInfo {
             times: StageTimes {
                 convert: span(0),
                 detect: span(1),
@@ -1127,7 +1222,14 @@ impl<G: Gpu> Session<G> {
             },
             ..*info
         };
-        let (header, headers, target, coded_mbs) = (*header, *headers, *target, *coded_mbs);
+        let (mut header, headers, target, mut coded_mbs) = (*header, *headers, *target, *coded_mbs);
+        if *picked {
+            let (q, coded) = slot.pick.result()?;
+            info.base_q_idx = q;
+            header.quantization.base_q_idx = q;
+            header.loop_filter.level = loop_filter(q, false).level;
+            coded_mbs = coded;
+        }
         // SAFETY: the frame's work is done, and no other is recorded into the slot until the
         // output, which borrows the bytes, drops and frees it, or until a raw lock is unlocked.
         let bytes = unsafe { slot.entropy.frame(headers) };

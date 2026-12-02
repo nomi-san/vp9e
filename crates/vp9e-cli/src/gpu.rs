@@ -510,6 +510,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 tiles: config.tiles,
                 tx_mode,
                 quantization,
+                picked: None,
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
             };

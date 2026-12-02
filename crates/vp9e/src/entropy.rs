@@ -202,6 +202,13 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         self.gathered.write(4 + at, headers)
     }
 
+    /// The device address of the host memory the headers are written into, and the byte at which
+    /// `headers` bytes of them start.
+    pub fn headers_at(&self, headers: usize) -> Result<(u64, usize), Error> {
+        let at = HEADER_ROOM.checked_sub(headers).ok_or(Error::OutOfBounds)?;
+        Ok((self.gathered.address(), 4 + at))
+    }
+
     /// Once the work recorded into this output is done: the whole frame in place, its `headers`
     /// bytes of headers ([`Self::write_headers`]) and its tiles. `None` if a tile did not fit in
     /// its slot.

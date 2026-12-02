@@ -11,7 +11,7 @@ use vp9e_core::quant::quantizer;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
 use vp9e_core::tables::mvref::{COUNTER_TO_CONTEXT, MODE_2_COUNTER, MV_REF_BLOCKS};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{KernelParams, inter_sb, mvref, param_bytes};
+use vp9e_kernels::{KernelParams, inter_sb, intra_sb, mvref, param_bytes, rate_pick};
 
 use crate::frame::{Decisions, FrameOutput};
 use crate::intra::{kernel_quantizer, word};
@@ -44,6 +44,10 @@ pub struct InterFrameParams<'a, B> {
     pub tiles: TileLayout,
     pub tx_mode: TxMode,
     pub quantization: Quantization,
+    /// The quantizer-dependent parameters as the GPU chose them ([`crate::pick`]), a
+    /// [`rate_pick::Picked`]: they replace those `quantization` gives, on the GPU, before the
+    /// frame is coded.
+    pub picked: Option<&'a B>,
     /// The frame's interpolation filter, not `Switchable`.
     pub filter: InterpFilter,
     pub allow_high_precision_mv: bool,
@@ -196,6 +200,32 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         let frame_bytes = param_bytes(&frame);
         out.staging.write(0, frame_bytes)?;
         gpu.copy(batch, &out.staging, 0, &out.frame, 0, frame_bytes.len())?;
+        if let Some(picked) = params.picked {
+            use core::mem::offset_of;
+            use inter_sb::Frame;
+            use rate_pick::Picked;
+            let quantizer = size_of::<intra_sb::Quantizer>();
+            for (from, to, bytes) in [
+                (
+                    offset_of!(Picked, quant_y),
+                    offset_of!(Frame, quant_y),
+                    quantizer,
+                ),
+                (
+                    offset_of!(Picked, quant_uv),
+                    offset_of!(Frame, quant_uv),
+                    quantizer,
+                ),
+                (
+                    offset_of!(Picked, sad_per_bit),
+                    offset_of!(Frame, sad_per_bit),
+                    4,
+                ),
+                (offset_of!(Picked, rdmult), offset_of!(Frame, rdmult), 4),
+            ] {
+                gpu.copy(batch, picked, from, &out.frame, to, bytes)?;
+            }
+        }
         let decisions = params.decisions;
         let cells = decisions.cells.size().min(out.grid.size());
         gpu.copy(batch, &decisions.cells, 0, &out.grid, 0, cells)?;
