@@ -51,6 +51,9 @@ pub enum vp9e_status {
     /// A coded frame did not fit the room the session keeps for it. The frame is lost, and so is
     /// every frame after it until a key frame.
     VP9E_ERROR_FRAME_TOO_LARGE = 8,
+    /// The session does not take this input: a texture other than BGRA8, or a texture or a
+    /// completion event in a session not made on a Direct3D 11 device.
+    VP9E_ERROR_UNSUPPORTED = 9,
 }
 
 /// Why a call failed.
@@ -72,9 +75,12 @@ impl Failure {
         match self {
             Self::Null(_) | Self::Invalid(_) | Self::Size(..) => VP9E_ERROR_INVALID_ARGUMENT,
             Self::Api(e) => match e {
-                Error::Gpu(_) => VP9E_ERROR_GPU,
+                Error::Gpu(_) | Error::Direct3d(_) => VP9E_ERROR_GPU,
                 Error::NoDevice => VP9E_ERROR_NO_DEVICE,
-                Error::InvalidParams | Error::InvalidInput => VP9E_ERROR_INVALID_ARGUMENT,
+                Error::InvalidParams | Error::InvalidInput | Error::UnknownInput => {
+                    VP9E_ERROR_INVALID_ARGUMENT
+                }
+                Error::Unsupported => VP9E_ERROR_UNSUPPORTED,
                 Error::Busy => VP9E_ERROR_BUSY,
                 Error::UnknownTicket => VP9E_ERROR_UNKNOWN_TICKET,
                 Error::Timeout => VP9E_ERROR_TIMEOUT,

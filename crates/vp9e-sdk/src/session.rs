@@ -11,13 +11,13 @@
     reason = "the header's readers get each pointer's contract in the function's own words"
 )]
 
-use std::ffi::c_char;
+use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
 use std::time::Duration;
 
 use api::runtime::{AnySession, Runtime, devices};
 use api::session::{
-    Error, FrameInfo, Input, MAX_DIMENSION, MAX_FRAMES_IN_FLIGHT, Picture, SessionParams,
+    Error, FrameInfo, Input, InputId, MAX_DIMENSION, MAX_FRAMES_IN_FLIGHT, Picture, SessionParams,
     StageTimes, Ticket,
 };
 
@@ -42,6 +42,10 @@ pub const VP9E_FORMAT_NV12: vp9e_format = 1;
 /// BGRA8: `planes[0]` holds `height` rows of `width` pixels, 4 bytes each, coded in BT.709 studio
 /// range. `planes[1]` is not read.
 pub const VP9E_FORMAT_BGRA: vp9e_format = 2;
+
+/// A BGRA8 Direct3D 11 texture registered with the session (`vp9e_register_input`): `input` names
+/// it, coded as `VP9E_FORMAT_BGRA` is. The planes and pitches are not read.
+pub const VP9E_FORMAT_D3D11_TEXTURE: vp9e_format = 3;
 
 /// `vp9e_encode_params.flags`: code the frame as a key frame.
 pub const VP9E_ENCODE_FORCE_KEY: u32 = 1;
@@ -84,9 +88,16 @@ pub struct vp9e_session_params {
     /// How many frames may be encoded and not yet unlocked at once, from 2 to the device's
     /// `max_frames_in_flight`.
     pub frames_in_flight: u32,
+    /// The application's `ID3D11Device`, or null. A session made on one opens the device of
+    /// `runtime` that it runs on, found by its adapter, whatever `device` says. It then takes
+    /// registered textures as inputs, and its frames set completion events.
+    pub d3d11_device: *mut c_void,
+    /// The application's `ID3D11Fence`, or null: created shared, on the same adapter, and
+    /// signalled once a texture input holds its picture (`vp9e_encode_params.wait_value`).
+    pub d3d11_fence: *mut c_void,
 }
 
-/// A frame to encode: a picture in host memory, of the session's size.
+/// A frame to encode: a picture of the session's size, in host memory or a registered texture.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct vp9e_encode_params {
@@ -97,11 +108,17 @@ pub struct vp9e_encode_params {
     /// The application's time for the frame, given back with its output.
     pub timestamp: u64,
     pub format: vp9e_format,
+    /// `VP9E_FORMAT_D3D11_TEXTURE`: the registered input.
+    pub input: u32,
     /// The picture's planes, as its format lays them out, and the bytes from the start of each
     /// row of a plane to the next. The last row of a plane need only be as long as its samples.
     /// The planes are read during the call only.
     pub planes: [*const u8; 2],
     pub pitches: [usize; 2],
+    /// `VP9E_FORMAT_D3D11_TEXTURE`: the value of the session's `d3d11_fence` to wait for, on the
+    /// GPU, before reading the texture; zero waits for nothing. The texture stays in use until the
+    /// frame is done.
+    pub wait_value: u64,
 }
 
 /// GPU time of each stage of a frame, in nanoseconds.
@@ -254,17 +271,26 @@ pub unsafe extern "C" fn vp9e_session_create(
         // SAFETY: `sized` checked the pointer, and the caller filled the structure.
         let params = unsafe { &*params };
         let runtime = runtime_of(params.runtime)?;
-        let opened = AnySession::open(
-            runtime,
-            index(params.device),
-            SessionParams {
-                width: index(params.width),
-                height: index(params.height),
-                base_q_idx: u8::try_from(params.base_q_idx).map_err(|_| Error::InvalidParams)?,
-                frames_in_flight: index(params.frames_in_flight),
-                readback: false,
-            },
-        )?;
+        let session_params = SessionParams {
+            width: index(params.width),
+            height: index(params.height),
+            base_q_idx: u8::try_from(params.base_q_idx).map_err(|_| Error::InvalidParams)?,
+            frames_in_flight: index(params.frames_in_flight),
+            readback: false,
+        };
+        let opened = if params.d3d11_device.is_null() {
+            AnySession::open(runtime, index(params.device), session_params)?
+        } else {
+            // SAFETY: the caller's device and fence, as the structure says they must be.
+            unsafe {
+                AnySession::open_d3d11(
+                    runtime,
+                    params.d3d11_device,
+                    params.d3d11_fence,
+                    session_params,
+                )
+            }?
+        };
         let handle = Box::into_raw(Box::new(vp9e_session(opened)));
         // SAFETY: as the caller promises.
         unsafe { session.write(handle) };
@@ -314,6 +340,10 @@ unsafe fn picture<'a>(
             // SAFETY: as the caller promises.
             pixels: unsafe { plane(first, first_pitch, height, 4 * width, "params->planes[0]") }?,
             pitch: first_pitch,
+        }),
+        VP9E_FORMAT_D3D11_TEXTURE => Ok(Picture::Texture {
+            input: InputId(params.input),
+            wait: params.wait_value,
         }),
         _ => Err(Failure::Invalid(
             "params->format is not a VP9E_FORMAT_ value",
@@ -438,6 +468,66 @@ pub unsafe extern "C" fn vp9e_lock_output(
             });
         }
         Ok(())
+    })
+}
+
+/// Registers the `ID3D11Texture2D` `texture` as an input and writes its number to `*input`: a
+/// BGRA8 texture of the session's size, created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, on
+/// the session's adapter, from any Direct3D 11 device. Other formats are `VP9E_ERROR_UNSUPPORTED`,
+/// and so is a session not made on a Direct3D 11 device.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp9e_register_input(
+    session: *mut vp9e_session,
+    texture: *mut c_void,
+    input: *mut u32,
+) -> vp9e_status {
+    call("vp9e_register_input", || {
+        // SAFETY: as the caller promises.
+        let session = unsafe { session_of(session) }?;
+        if texture.is_null() {
+            return Err(Failure::Null("texture"));
+        }
+        if input.is_null() {
+            return Err(Failure::Null("input"));
+        }
+        // SAFETY: the caller's texture, as the function's documentation says it must be.
+        let registered = unsafe { session.register_input(texture) }?;
+        // SAFETY: as the caller promises.
+        unsafe { input.write(registered.0) };
+        Ok(())
+    })
+}
+
+/// Unregisters an input, once the frames already submitted are done with it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp9e_unregister_input(
+    session: *mut vp9e_session,
+    input: u32,
+) -> vp9e_status {
+    call("vp9e_unregister_input", || {
+        // SAFETY: as the caller promises.
+        let session = unsafe { session_of(session) }?;
+        Ok(session.unregister_input(InputId(input))?)
+    })
+}
+
+/// Sets the Win32 event `event` once the frame of `ticket` is done: its picture read, its bytes
+/// ready to lock. A frame already done sets it at once. `event` stays the caller's, open until it
+/// is set or the session destroyed. Sessions made on a Direct3D 11 device only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp9e_set_completion_event(
+    session: *mut vp9e_session,
+    ticket: u64,
+    event: *mut c_void,
+) -> vp9e_status {
+    call("vp9e_set_completion_event", || {
+        // SAFETY: as the caller promises.
+        let session = unsafe { session_of(session) }?;
+        if event.is_null() {
+            return Err(Failure::Null("event"));
+        }
+        // SAFETY: the caller's event, as the function's documentation says it must be.
+        Ok(unsafe { session.completion_event(Ticket(ticket), event) }?)
     })
 }
 

@@ -14,12 +14,17 @@ int vp9e_abi_check_c(void) {
     vp9e_status (*lock_output)(vp9e_session *, uint64_t, uint32_t, vp9e_output *) =
         vp9e_lock_output;
     vp9e_status (*unlock_output)(vp9e_session *, uint64_t) = vp9e_unlock_output;
-    vp9e_status status = VP9E_OK;
+    vp9e_status (*register_input)(vp9e_session *, void *, uint32_t *) = vp9e_register_input;
+    vp9e_status (*unregister_input)(vp9e_session *, uint32_t) = vp9e_unregister_input;
+    vp9e_status (*set_completion_event)(vp9e_session *, uint64_t, void *) =
+        vp9e_set_completion_event;
+    vp9e_status status = VP9E_ERROR_UNSUPPORTED;
     vp9e_runtime runtime = VP9E_RUNTIME_CUDA + VP9E_RUNTIME_VULKAN;
-    vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA;
+    vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE;
     uint32_t flags = VP9E_ENCODE_FORCE_KEY | VP9E_FRAME_KEY;
     uint32_t timeout = VP9E_INFINITE;
     return (int)status + (get_version != 0) + (get_last_error_message != 0) + (query_caps != 0) +
            (session_create != 0) + (session_destroy != 0) + (encode != 0) + (lock_output != 0) +
-           (unlock_output != 0) + (int)(runtime + format + flags + timeout);
+           (unlock_output != 0) + (register_input != 0) + (unregister_input != 0) +
+           (set_completion_event != 0) + (int)(runtime + format + flags + timeout);
 }

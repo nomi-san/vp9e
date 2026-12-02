@@ -4,13 +4,18 @@
  *   run encode DIR    those, then on every device of each runtime the checks that need a
  *                     session, and a sequence encoded into DIR/RUNTIME-DEVICE.bin: each frame's
  *                     length as a little-endian 32-bit integer, then its bytes
+ *   run d3d11         those of `checks`, then Direct3D 11 input on the default adapter
  *
  * The first check that fails is printed with the library's message, and the program exits 1.
  */
 
 #define _CRT_SECURE_NO_WARNINGS
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
 #include "vp9e.h"
 
+#include <windows.h>
+#include <d3d11_4.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -188,8 +193,11 @@ static void misuse(vp9e_runtime runtime, uint32_t device) {
     params = session_params(runtime, device);
     CHECK(vp9e_session_create(&params, &session), VP9E_OK);
     bad = frame(1);
-    bad.format = 3;
+    bad.format = 99;
     CHECK(vp9e_encode(session, &bad, &ticket), VP9E_ERROR_INVALID_ARGUMENT);
+    /* A session not made on a Direct3D 11 device takes no texture. */
+    bad.format = VP9E_FORMAT_D3D11_TEXTURE;
+    CHECK(vp9e_encode(session, &bad, &ticket), VP9E_ERROR_UNSUPPORTED);
     bad = frame(1);
     bad.flags = 2;
     CHECK(vp9e_encode(session, &bad, &ticket), VP9E_ERROR_INVALID_ARGUMENT);
@@ -311,6 +319,155 @@ static void encode_all(const char *dir) {
     }
 }
 
+/* Direct3D 11 input, as an application on its own device gives it, with each runtime its adapter
+ * has: frames drawn into three registered textures after they are submitted, waiting for the
+ * application's fence, each with a completion event, code to the bytes the same pictures give
+ * from host memory; NV12 textures and inputs not registered are refused, and so are textures and
+ * events in a session not made on a device. */
+static void d3d11(void) {
+    static const vp9e_runtime runtimes[2] = {VP9E_RUNTIME_CUDA, VP9E_RUNTIME_VULKAN};
+    static const char *const names[2] = {"cuda", "vulkan"};
+    ID3D11Device *device = NULL;
+    ID3D11DeviceContext *context = NULL;
+    ID3D11Device5 *device5 = NULL;
+    ID3D11DeviceContext4 *context4 = NULL;
+    ID3D11Fence *fence = NULL;
+    D3D11_TEXTURE2D_DESC desc;
+    uint64_t value = 0;
+    unsigned r, opened = 0;
+
+    EXPECT(SUCCEEDED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
+                                       D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
+                                       D3D11_SDK_VERSION, &device, NULL, &context)));
+    EXPECT(SUCCEEDED(ID3D11Device_QueryInterface(device, &IID_ID3D11Device5, (void **)&device5)));
+    EXPECT(SUCCEEDED(ID3D11DeviceContext_QueryInterface(context, &IID_ID3D11DeviceContext4,
+                                                        (void **)&context4)));
+    EXPECT(SUCCEEDED(ID3D11Device5_CreateFence(device5, 0, D3D11_FENCE_FLAG_SHARED,
+                                               &IID_ID3D11Fence, (void **)&fence)));
+    memset(&desc, 0, sizeof desc);
+    desc.Width = WIDTH;
+    desc.Height = HEIGHT;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+
+    for (r = 0; r < 2; r++) {
+        vp9e_session_params params = session_params(runtimes[r], 0);
+        vp9e_session *session = NULL, *host = NULL, *plain = NULL;
+        ID3D11Texture2D *textures[3];
+        ID3D11Texture2D *nv12 = NULL;
+        D3D11_TEXTURE2D_DESC nv12_desc = desc;
+        uint32_t inputs[3], unused = 0;
+        vp9e_encode_params bad;
+        vp9e_status status;
+        HANDLE event;
+        unsigned n, k;
+
+        params.d3d11_device = device;
+        params.d3d11_fence = fence;
+        status = vp9e_session_create(&params, &session);
+        if (status == VP9E_ERROR_NO_DEVICE) {
+            printf("%s: no device on the default adapter\n", names[r]);
+            continue;
+        }
+        CHECK(status, VP9E_OK);
+        /* Host-memory frames, through a session on the same device. */
+        CHECK(vp9e_session_create(&params, &host), VP9E_OK);
+        opened++;
+        for (k = 0; k < 3; k++) {
+            EXPECT(SUCCEEDED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &textures[k])));
+            CHECK(vp9e_register_input(session, textures[k], &inputs[k]), VP9E_OK);
+        }
+        for (n = 0; n < 6; n++) {
+            vp9e_encode_params texture, picture;
+            vp9e_output output = empty_output(), reference = empty_output();
+            uint64_t ticket = 0, host_ticket = 0;
+
+            make(n);
+            memset(&texture, 0, sizeof texture);
+            texture.size = (uint32_t)sizeof texture;
+            texture.flags = n == 4 ? VP9E_ENCODE_FORCE_KEY : 0;
+            texture.format = VP9E_FORMAT_D3D11_TEXTURE;
+            texture.input = inputs[n % 3];
+            texture.wait_value = ++value;
+            picture = texture;
+            picture.format = VP9E_FORMAT_BGRA;
+            picture.planes[0] = bgra;
+            picture.pitches[0] = BGRA_PITCH;
+            picture.wait_value = 0;
+
+            /* Submitted before D3D11 draws the picture: the frame waits for the fence. */
+            CHECK(vp9e_encode(session, &texture, &ticket), VP9E_OK);
+            EXPECT(ticket == n);
+            event = CreateEventW(NULL, TRUE, FALSE, NULL);
+            EXPECT(event != NULL);
+            CHECK(vp9e_set_completion_event(session, ticket, event), VP9E_OK);
+            ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)textures[n % 3], 0,
+                                                  NULL, bgra, BGRA_PITCH, 0);
+            EXPECT(SUCCEEDED(ID3D11DeviceContext4_Signal(context4, fence, value)));
+            ID3D11DeviceContext_Flush(context);
+            EXPECT(WaitForSingleObject(event, 10000) == WAIT_OBJECT_0);
+            EXPECT(CloseHandle(event));
+            /* The event says the frame is done: a lock that only checks finds it. */
+            CHECK(vp9e_lock_output(session, ticket, 0, &output), VP9E_OK);
+
+            CHECK(vp9e_encode(host, &picture, &host_ticket), VP9E_OK);
+            CHECK(vp9e_lock_output(host, host_ticket, VP9E_INFINITE, &reference), VP9E_OK);
+            EXPECT(output.length == reference.length);
+            EXPECT(memcmp(output.data, reference.data, output.length) == 0);
+            EXPECT(((output.flags & VP9E_FRAME_KEY) != 0) == (n == 0 || n == 4));
+            CHECK(vp9e_unlock_output(session, ticket), VP9E_OK);
+            CHECK(vp9e_unlock_output(host, host_ticket), VP9E_OK);
+        }
+        printf("%s: 6 texture frames coded as from host memory\n", names[r]);
+
+        /* An NV12 texture is not taken, nor an input never registered. */
+        nv12_desc.Width = WIDTH + 1;
+        nv12_desc.Height = HEIGHT + 1;
+        nv12_desc.Format = DXGI_FORMAT_NV12;
+        EXPECT(SUCCEEDED(ID3D11Device_CreateTexture2D(device, &nv12_desc, NULL, &nv12)));
+        CHECK(vp9e_register_input(session, nv12, &unused), VP9E_ERROR_UNSUPPORTED);
+        MESSAGE("vp9e_register_input");
+        memset(&bad, 0, sizeof bad);
+        bad.size = (uint32_t)sizeof bad;
+        bad.format = VP9E_FORMAT_D3D11_TEXTURE;
+        bad.input = 99;
+        CHECK(vp9e_encode(session, &bad, &value), VP9E_ERROR_INVALID_ARGUMENT);
+        MESSAGE("vp9e_encode");
+
+        /* A session not made on a device takes neither textures nor events. */
+        CHECK(vp9e_session_create(&(vp9e_session_params){0}, &plain),
+              VP9E_ERROR_INVALID_ARGUMENT);
+        params.d3d11_device = NULL;
+        params.d3d11_fence = NULL;
+        status = vp9e_session_create(&params, &plain);
+        if (status == VP9E_OK) {
+            CHECK(vp9e_register_input(plain, textures[0], &unused), VP9E_ERROR_UNSUPPORTED);
+            CHECK(vp9e_set_completion_event(plain, 0, textures[0]), VP9E_ERROR_UNSUPPORTED);
+            vp9e_session_destroy(plain);
+        }
+
+        for (k = 0; k < 3; k++) {
+            CHECK(vp9e_unregister_input(session, inputs[k]), VP9E_OK);
+            ID3D11Texture2D_Release(textures[k]);
+        }
+        CHECK(vp9e_unregister_input(session, inputs[0]), VP9E_ERROR_INVALID_ARGUMENT);
+        ID3D11Texture2D_Release(nv12);
+        vp9e_session_destroy(host);
+        vp9e_session_destroy(session);
+    }
+    EXPECT(opened > 0);
+    ID3D11Fence_Release(fence);
+    ID3D11DeviceContext4_Release(context4);
+    ID3D11Device5_Release(device5);
+    ID3D11DeviceContext_Release(context);
+    ID3D11Device_Release(device);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "checks") == 0) {
         checks();
@@ -321,6 +478,11 @@ int main(int argc, char **argv) {
         encode_all(argv[2]);
         return 0;
     }
-    fprintf(stderr, "usage: run checks | run encode DIR\n");
+    if (argc == 2 && strcmp(argv[1], "d3d11") == 0) {
+        checks();
+        d3d11();
+        return 0;
+    }
+    fprintf(stderr, "usage: run checks | run encode DIR | run d3d11\n");
     return 2;
 }

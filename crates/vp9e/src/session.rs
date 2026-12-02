@@ -14,7 +14,14 @@
 //! The first frame, and any frame asked for, is a key frame; the others are P frames predicting
 //! from the frame before, every block decided on the GPU from its motion search, with static
 //! superblocks ([`crate::statics`]). Every frame takes the session's quantizer.
+//!
+//! A session made on an application's Direct3D 11 device ([`Session::with_d3d11`]) also takes
+//! BGRA8 textures of its adapter, registered once ([`Session::register_input`]): each frame copies
+//! its texture into device memory, after waiting on the GPU for the application's fence, and sets
+//! a fence of the session's on the device once done ([`Session::completion_event`]).
 
+#[cfg(windows)]
+use core::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -81,6 +88,13 @@ pub enum Error {
     /// A coded tile did not fit the room the session keeps for it. The frame is lost, and so is
     /// every frame after it until a key frame.
     FrameTooLarge,
+    /// The session does not take this input: a texture other than BGRA8, or a texture in a
+    /// session not made on a Direct3D 11 device.
+    Unsupported,
+    /// The input is not a texture registered with the session.
+    UnknownInput,
+    /// A Direct3D 11 call failed with this HRESULT.
+    Direct3d(i32),
 }
 
 impl std::fmt::Display for Error {
@@ -99,6 +113,13 @@ impl std::fmt::Display for Error {
             }
             Self::Timeout => f.write_str("the frame was not done in time"),
             Self::FrameTooLarge => f.write_str("a coded tile did not fit: the frame is lost"),
+            Self::Unsupported => f.write_str("the session does not take this input"),
+            Self::UnknownInput => f.write_str("no texture is registered as that input"),
+            Self::Direct3d(hr) => write!(
+                f,
+                "Direct3D 11 failed with HRESULT {:#010x}",
+                u32::from_ne_bytes(hr.to_ne_bytes())
+            ),
         }
     }
 }
@@ -145,7 +166,15 @@ pub enum Picture<'a> {
     },
     /// BGRA8, `pitch` bytes per row, converted to BT.709 studio range.
     Bgra { pixels: &'a [u8], pitch: usize },
+    /// A BGRA8 texture registered with the session ([`Session::register_input`]), converted like
+    /// `Bgra`. The session waits on the GPU for the application's fence to reach `wait` before
+    /// reading it; zero waits for nothing. The texture stays in use until the frame is done.
+    Texture { input: InputId, wait: u64 },
 }
+
+/// A texture registered with a session as an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InputId(pub u32);
 
 /// A frame to encode.
 #[derive(Debug, Clone, Copy)]
@@ -312,6 +341,9 @@ struct ReadbackBuffers<B> {
 struct Slot<G: Gpu> {
     /// The input picture, in host memory.
     upload: G::Buffer,
+    /// A texture input's picture, copied into device memory: sessions on a Direct3D 11 device
+    /// only.
+    texture_upload: Option<G::Buffer>,
     source: GpuPicture<G::Buffer>,
     out: FrameOutput<G::Buffer>,
     motion: MotionOutput<G::Buffer>,
@@ -368,6 +400,9 @@ pub struct Session<G: Gpu> {
     statics: StaticMap<G::Buffer>,
     slots: Vec<Slot<G>>,
     state: Mutex<State>,
+    /// The application's Direct3D 11 device's textures and fences, for a session made on one.
+    #[cfg(windows)]
+    d3d11: Option<crate::d3d11::Link<G>>,
 }
 
 impl<G: Gpu> std::fmt::Debug for Session<G> {
@@ -426,6 +461,34 @@ fn copy_rows<B: GpuBuffer>(
 impl<G: Gpu> Session<G> {
     /// A session on `gpu`, with every buffer it will need allocated.
     pub fn new(gpu: G, params: SessionParams) -> Result<Self, Error> {
+        Self::create(gpu, params, false)
+    }
+
+    /// A session on `gpu` that also takes BGRA8 textures of its adapter, from any Direct3D 11
+    /// device on it ([`Picture::Texture`]). Each frame sets a fence of the session's on `device`
+    /// once done ([`Session::completion_event`]). `fence`, if not null, is the application's,
+    /// which it signals once a texture holds its picture.
+    ///
+    /// # Safety
+    ///
+    /// `device` is an `ID3D11Device` on `gpu`'s adapter, and `fence` is null or an
+    /// `ID3D11Fence` created shared, on the same adapter.
+    #[cfg(windows)]
+    pub unsafe fn with_d3d11(
+        gpu: G,
+        params: SessionParams,
+        device: *mut c_void,
+        fence: *mut c_void,
+    ) -> Result<Self, Error> {
+        let mut session = Self::create(gpu, params, true)?;
+        // SAFETY: as the caller promises.
+        session.d3d11 = Some(unsafe { crate::d3d11::Link::new(&session.gpu, device, fence) }?);
+        Ok(session)
+    }
+
+    /// A session on `gpu`, with every buffer it will need allocated, room for texture inputs if
+    /// `textures`.
+    fn create(gpu: G, params: SessionParams, textures: bool) -> Result<Self, Error> {
         let SessionParams {
             width,
             height,
@@ -500,8 +563,14 @@ impl<G: Gpu> Session<G> {
                 } else {
                     None
                 };
+                let texture_upload = if textures {
+                    Some(gpu.alloc(4 * width * height, Memory::Device)?)
+                } else {
+                    None
+                };
                 Ok(Slot {
                     upload: gpu.alloc(upload_bytes, Memory::Host)?,
+                    texture_upload,
                     source: GpuPicture::new(&gpu, width, height)?,
                     motion: MotionOutput::new(&gpu, width, height)?,
                     entropy: EntropyOutput::new(&gpu, tile_count, capacity)?,
@@ -525,7 +594,48 @@ impl<G: Gpu> Session<G> {
                 key: true,
                 deltas: Deltas::DEFAULT,
             }),
+            #[cfg(windows)]
+            d3d11: None,
         })
+    }
+
+    /// Registers `texture` as an input ([`Picture::Texture`]): a BGRA8 texture of the session's
+    /// size, created shareable by NT handle, on the session's adapter. Other formats are
+    /// [`Error::Unsupported`], and so is any texture in a session not made on a Direct3D 11
+    /// device.
+    ///
+    /// # Safety
+    ///
+    /// `texture` is an `ID3D11Texture2D` on the session's adapter.
+    #[cfg(windows)]
+    pub unsafe fn register_input(&self, texture: *mut c_void) -> Result<InputId, Error> {
+        let link = self.d3d11.as_ref().ok_or(Error::Unsupported)?;
+        let (width, height) = (self.params.width, self.params.height);
+        // SAFETY: as the caller promises.
+        unsafe { link.register(&self.gpu, texture, width, height) }
+    }
+
+    /// Unregisters an input, once the frames already submitted are done with it.
+    #[cfg(windows)]
+    pub fn unregister_input(&self, input: InputId) -> Result<(), Error> {
+        self.d3d11
+            .as_ref()
+            .ok_or(Error::UnknownInput)?
+            .unregister(input)
+    }
+
+    /// Sets the Win32 event `event` once the frame of `ticket` is done, in a session made on a
+    /// Direct3D 11 device: its texture read and its bytes ready to lock. A frame already done sets
+    /// it at once.
+    ///
+    /// # Safety
+    ///
+    /// `event` is an event handle that stays open until it is set or the session is dropped.
+    #[cfg(windows)]
+    pub unsafe fn completion_event(&self, ticket: Ticket, event: *mut c_void) -> Result<(), Error> {
+        let link = self.d3d11.as_ref().ok_or(Error::Unsupported)?;
+        // SAFETY: as the caller promises.
+        unsafe { link.event_on_completion(ticket, event) }
     }
 
     /// The GPU the session runs on.
@@ -613,14 +723,17 @@ impl<G: Gpu> Session<G> {
             Picture::Bgra { pixels, pitch } => {
                 copy_rows(to, 0, 4 * width, pixels, pitch, height, 4 * width)
             }
+            Picture::Texture { .. } => Ok(()),
         }
     }
 
-    /// Records the conversion of `slot`'s upload, a picture in `picture`'s format, into its source.
+    /// Records the conversion of `slot`'s upload, a picture in `picture`'s format, into its source;
+    /// a texture input, `texture`, is first copied into device memory.
     fn convert(
         &self,
         batch: &mut G::Batch,
         picture: &Picture<'_>,
+        texture: Option<&G::Texture>,
         slot: &Slot<G>,
     ) -> Result<(), Error> {
         let (width, height) = (self.params.width, self.params.height);
@@ -632,6 +745,12 @@ impl<G: Gpu> Session<G> {
             }
             Picture::Bgra { .. } => {
                 converter.bgra(gpu, batch, &slot.upload, 4 * width, &slot.source)?;
+            }
+            Picture::Texture { .. } => {
+                let texture = texture.ok_or(Error::UnknownInput)?;
+                let upload = slot.texture_upload.as_ref().ok_or(Error::Unsupported)?;
+                gpu.copy_texture(batch, texture, upload, 0, 4 * width)?;
+                converter.bgra(gpu, batch, upload, 4 * width, &slot.source)?;
             }
         }
         Ok(())
@@ -652,6 +771,31 @@ impl<G: Gpu> Session<G> {
         if !matches!(*slot_state, SlotState::Free) {
             return Err(Error::Busy);
         }
+        // A texture input stays registered while its frame is recorded.
+        #[cfg(windows)]
+        let registry = match (&input.picture, &self.d3d11) {
+            (Picture::Texture { .. }, Some(link)) => Some(link.textures()),
+            (Picture::Texture { .. }, None) => return Err(Error::Unsupported),
+            _ => None,
+        };
+        #[cfg(windows)]
+        let texture = match (input.picture, &registry, &self.d3d11) {
+            (Picture::Texture { input: id, wait }, Some(registry), Some(link)) => {
+                // A wait needs the application's fence to wait for.
+                if wait != 0 && link.input.is_none() {
+                    return Err(Error::InvalidInput);
+                }
+                let index = usize::try_from(id.0).map_err(|_| Error::UnknownInput)?;
+                let texture = registry.get(index).and_then(Option::as_ref);
+                Some(texture.ok_or(Error::UnknownInput)?)
+            }
+            _ => None,
+        };
+        #[cfg(not(windows))]
+        let texture: Option<&G::Texture> = match input.picture {
+            Picture::Texture { .. } => return Err(Error::Unsupported),
+            _ => None,
+        };
         let key = state.key || input.force_key;
         let header = self.header(key);
         let mut header_bytes = [0u8; HEADER_ROOM];
@@ -677,8 +821,16 @@ impl<G: Gpu> Session<G> {
         let gpu = &self.gpu;
         let coders = &self.coders;
         let mut batch = gpu.batch()?;
+        // Before any work: the CUDA stream waits where the wait is recorded.
+        #[cfg(windows)]
+        if let (Picture::Texture { wait, .. }, Some(link)) = (input.picture, &self.d3d11)
+            && let Some(fence) = &link.input
+            && wait != 0
+        {
+            gpu.wait_fence(&mut batch, fence, wait)?;
+        }
         gpu.timestamp(&mut batch)?;
-        self.convert(&mut batch, &input.picture, slot)?;
+        self.convert(&mut batch, &input.picture, texture, slot)?;
         gpu.timestamp(&mut batch)?;
         let quantization = header.quantization;
         if key {
@@ -757,6 +909,10 @@ impl<G: Gpu> Session<G> {
             for (from, to) in pairs.chain([(&out.grid, &back.cells), (&out.mvs, &back.mvs)]) {
                 gpu.copy(&mut batch, from, 0, to, 0, from.size())?;
             }
+        }
+        #[cfg(windows)]
+        if let Some(link) = &self.d3d11 {
+            gpu.signal_fence(&mut batch, &link.completion_in, state.next + 1)?;
         }
         let pending = gpu.submit(batch)?;
 
@@ -856,7 +1012,17 @@ impl<G: Gpu> Session<G> {
             timeout.max(Duration::from_millis(1))
         };
         if !self.gpu.wait_timeout(pending, timeout)? {
-            return Err(Error::Timeout);
+            // A frame sets the completion fence at the end of its work, as the runtime's own end
+            // comes: once the fence has the frame, the runtime has it a moment later, and a lock
+            // after the application's event never times out.
+            #[cfg(windows)]
+            let done = self.d3d11.as_ref().is_some_and(|link| link.done(ticket));
+            #[cfg(not(windows))]
+            let done = false;
+            if !done {
+                return Err(Error::Timeout);
+            }
+            self.gpu.wait(pending)?;
         }
         let mut times = [0u64; TIMESTAMPS];
         let count = self.gpu.timestamps(pending, &mut times)?;

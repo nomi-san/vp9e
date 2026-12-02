@@ -1,0 +1,284 @@
+//! Sessions on an application's Direct3D 11 device, on every runtime. Frames drawn into
+//! registered BGRA8 textures, three in turn with two frames in flight, code to the bytes the same
+//! pictures give from host memory, a host-memory frame and a key frame asked for among them. Each
+//! frame is submitted before D3D11 draws its picture and signals the application's fence, which
+//! the frame waits for on the GPU, and sets the completion event it is given; a lock that only checks, made once the
+//! event is set, finds the frame done. What a session does not take is refused: an NV12 texture,
+//! textures of another size or not shareable, inputs not registered or no longer, a wait in a
+//! session without the application's fence, textures in a session not made on a D3D11 device.
+
+#![cfg(windows)]
+#![allow(clippy::cast_possible_truncation)]
+
+use std::time::Duration;
+
+use vp9e::session::{Error, Input, InputId, Picture, Session, SessionParams, Ticket};
+use vp9e_gpu::Gpu;
+use vp9e_gpu::cuda::CudaDevice;
+use vp9e_gpu::vulkan::VulkanInstance;
+use vp9e_sys::d3d11::{Com, D3d11, Handle, luid_bytes};
+use vp9e_sys::ffi::windows::d3d11::*;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+/// A D3D11 device and its immediate context on the adapter whose LUID is `luid`. `d3d11` must
+/// outlive them: it holds the libraries their code is in.
+fn d3d11_on(d3d11: &D3d11, luid: [u8; 8]) -> (Com<ID3D11Device>, Com<ID3D11DeviceContext>) {
+    let (adapter, _) = d3d11
+        .adapters()
+        .unwrap()
+        .into_iter()
+        .find(|(_, info)| luid_bytes(info.luid) == luid)
+        .expect("the device's adapter");
+    d3d11.create_device(&adapter).unwrap()
+}
+
+/// A texture's description: BGRA8 unless `nv12`, shareable by NT handle if `shared`.
+fn texture_desc(width: usize, height: usize, nv12: bool, shared: bool) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        Width: width as u32,
+        Height: height as u32,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: if nv12 {
+            DXGI_FORMAT_NV12
+        } else {
+            DXGI_FORMAT_B8G8R8A8_UNORM
+        },
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: if shared {
+            (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED) as u32
+        } else {
+            0
+        },
+    }
+}
+
+/// A manual-reset event, not set.
+fn event() -> Handle {
+    // SAFETY: no name or security attributes; the handle owns the event.
+    unsafe { Handle::from_raw(CreateEventW(core::ptr::null(), 1, 0, core::ptr::null())) }
+}
+
+/// Frame `n` of a moving BGRA picture, rows `4 * width` bytes apart.
+fn picture(width: usize, height: usize, n: usize) -> Vec<u8> {
+    let mut pixels = vec![0u8; 4 * width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let at = 4 * (y * width + x);
+            let v = ((x + 3 * n) * 5) ^ (y * 3);
+            pixels[at..at + 4].copy_from_slice(&[v as u8, (x + y) as u8, (y + n) as u8, 255]);
+        }
+    }
+    pixels
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_sessions_take_d3d11_textures() {
+    let luid = CudaDevice::devices().unwrap()[0].luid.unwrap();
+    sessions_take_d3d11_textures(|| CudaDevice::open(0).unwrap(), luid);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_sessions_take_d3d11_textures() {
+    let instance = VulkanInstance::new().unwrap();
+    for physical in instance.physical_devices().unwrap() {
+        let luid = instance.device_info(physical).luid.unwrap();
+        sessions_take_d3d11_textures(|| instance.open(physical).unwrap(), luid);
+    }
+}
+
+fn sessions_take_d3d11_textures<G: Gpu>(open: impl Fn() -> G, luid: [u8; 8]) {
+    let (width, height) = (333, 199);
+    let params = SessionParams {
+        width,
+        height,
+        base_q_idx: 100,
+        frames_in_flight: 2,
+        readback: false,
+    };
+    let d3d11 = D3d11::load().unwrap();
+    let (device, context) = d3d11_on(&d3d11, luid);
+    let fence = device.create_shared_fence(0).unwrap();
+    // SAFETY: the device and the fence are on the GPU's adapter, the fence created shared.
+    let session = unsafe {
+        Session::with_d3d11(
+            open(),
+            params,
+            device.as_ptr().cast(),
+            fence.as_ptr().cast(),
+        )
+    }
+    .unwrap();
+    let name = session.gpu().name().to_owned();
+    let desc = texture_desc(width, height, false, true);
+    let textures: Vec<_> = (0..3)
+        .map(|_| device.create_texture(&desc, None).unwrap())
+        .collect();
+    // SAFETY: the textures are on the session's adapter.
+    let ids: Vec<InputId> = textures
+        .iter()
+        .map(|t| unsafe { session.register_input(t.as_ptr().cast()) }.unwrap())
+        .collect();
+    let pictures: Vec<Vec<u8>> = (0..8).map(|n| picture(width, height, n)).collect();
+
+    // Frame 4 comes from host memory; frame 5 is a key frame asked for.
+    let input = |n: usize, wait: u64| Input {
+        picture: if n == 4 {
+            Picture::Bgra {
+                pixels: &pictures[n],
+                pitch: 4 * width,
+            }
+        } else {
+            Picture::Texture {
+                input: ids[n % 3],
+                wait,
+            }
+        },
+        timestamp: n as u64,
+        force_key: n == 5,
+    };
+    let mut coded = Vec::new();
+    let mut held: Option<(Ticket, Handle)> = None;
+    let mut take = |(ticket, done): (Ticket, Handle)| {
+        // SAFETY: the event is live.
+        let set = unsafe { WaitForSingleObject(done.as_raw(), 10_000) };
+        assert_eq!(
+            set, WAIT_OBJECT_0,
+            "{name}: frame {ticket:?} never completed"
+        );
+        let output = session
+            .lock(ticket, Duration::ZERO)
+            .unwrap_or_else(|e| panic!("{name}: frame {ticket:?} set its event, then {e:?}"));
+        coded.push(output.bytes().to_vec());
+    };
+    for n in 0..8 {
+        // The frame is submitted before D3D11 draws its picture: it must wait for the fence.
+        let ticket = session.encode(&input(n, n as u64 + 1)).unwrap();
+        assert_eq!(ticket, Ticket(n as u64), "{name}");
+        // The texture's last frame, three back, is done: two frames are in flight at most.
+        context
+            .update_texture(&textures[n % 3], &pictures[n], 4 * width as u32)
+            .unwrap();
+        context.signal(&fence, n as u64 + 1).unwrap();
+        context.flush().unwrap();
+        let done = event();
+        // SAFETY: the event stays open until it is waited for.
+        unsafe { session.completion_event(ticket, done.as_raw()) }.unwrap();
+        if let Some(previous) = held.replace((ticket, done)) {
+            take(previous);
+        }
+    }
+    take(held.take().unwrap());
+
+    // The same pictures from host memory, in another session on the same GPU.
+    let reference = Session::new(open(), params).unwrap();
+    for (n, coded) in coded.iter().enumerate() {
+        let input = Input {
+            picture: Picture::Bgra {
+                pixels: &pictures[n],
+                pitch: 4 * width,
+            },
+            timestamp: n as u64,
+            force_key: n == 5,
+        };
+        let ticket = reference.encode(&input).unwrap();
+        let output = reference.lock(ticket, Duration::MAX).unwrap();
+        assert!(
+            output.bytes() == coded.as_slice(),
+            "{name}: frame {n} differs"
+        );
+    }
+
+    // What the session refuses, taking no ticket.
+    let refuse = |texture: &Com<ID3D11Texture2D>| {
+        // SAFETY: the texture is on the session's adapter.
+        unsafe { session.register_input(texture.as_ptr().cast()) }.err()
+    };
+    let nv12 = device
+        .create_texture(&texture_desc(width + 1, height + 1, true, true), None)
+        .unwrap();
+    assert_eq!(refuse(&nv12), Some(Error::Unsupported), "{name}");
+    let small = device
+        .create_texture(&texture_desc(width - 1, height, false, true), None)
+        .unwrap();
+    assert_eq!(refuse(&small), Some(Error::InvalidInput), "{name}");
+    let private = device
+        .create_texture(&texture_desc(width, height, false, false), None)
+        .unwrap();
+    assert_eq!(refuse(&private), Some(Error::InvalidInput), "{name}");
+    let unknown = Input {
+        picture: Picture::Texture {
+            input: InputId(99),
+            wait: 0,
+        },
+        ..input(0, 0)
+    };
+    assert_eq!(session.encode(&unknown), Err(Error::UnknownInput), "{name}");
+    session.unregister_input(ids[0]).unwrap();
+    assert_eq!(
+        session.encode(&input(0, 0)),
+        Err(Error::UnknownInput),
+        "{name}"
+    );
+    assert_eq!(
+        session.unregister_input(ids[0]),
+        Err(Error::UnknownInput),
+        "{name}"
+    );
+    // A freed input is the next one registered.
+    // SAFETY: the texture is on the session's adapter.
+    let again = unsafe { session.register_input(textures[0].as_ptr().cast()) }.unwrap();
+    assert_eq!(again, ids[0], "{name}");
+    assert_eq!(session.encode(&input(1, 0)).unwrap(), Ticket(8), "{name}");
+
+    // A session without the application's fence takes no wait, and one not made on a D3D11
+    // device no texture.
+    let small_params = SessionParams {
+        width: 64,
+        height: 64,
+        ..params
+    };
+    let small_desc = texture_desc(64, 64, false, true);
+    let small_texture = device.create_texture(&small_desc, None).unwrap();
+    // SAFETY: as above, without a fence.
+    let unfenced = unsafe {
+        Session::with_d3d11(
+            open(),
+            small_params,
+            device.as_ptr().cast(),
+            core::ptr::null_mut(),
+        )
+    }
+    .unwrap();
+    // SAFETY: the texture is on the session's adapter.
+    let id = unsafe { unfenced.register_input(small_texture.as_ptr().cast()) }.unwrap();
+    let texture_input = |wait| Input {
+        picture: Picture::Texture { input: id, wait },
+        timestamp: 0,
+        force_key: false,
+    };
+    assert_eq!(
+        unfenced.encode(&texture_input(1)),
+        Err(Error::InvalidInput),
+        "{name}"
+    );
+    assert_eq!(unfenced.encode(&texture_input(0)), Ok(Ticket(0)), "{name}");
+    let host = Session::new(open(), small_params).unwrap();
+    // SAFETY: as above.
+    let registered = unsafe { host.register_input(small_texture.as_ptr().cast()) };
+    assert_eq!(registered, Err(Error::Unsupported), "{name}");
+    assert_eq!(
+        host.encode(&texture_input(0)),
+        Err(Error::Unsupported),
+        "{name}"
+    );
+}

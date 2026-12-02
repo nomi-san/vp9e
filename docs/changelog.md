@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.2, step 2: sessions on a Direct3D 11 device
+
+- A session made on an application's Direct3D 11 device takes BGRA8 textures of its adapter as
+  inputs, and the pixels never pass through the host:
+  - `vp9e_session_params` names the device and, optionally, the application's fence. The session
+    opens the device of the runtime asked for that the Direct3D 11 device runs on, found by its
+    adapter's LUID. An adapter that no device shares, such as a virtual display's, has none.
+  - `vp9e_register_input` takes a texture of the session's size, created shareable by NT handle,
+    from any Direct3D 11 device on the adapter. `vp9e_unregister_input` gives it back once the
+    frames that read it are done.
+  - A frame of `VP9E_FORMAT_D3D11_TEXTURE` names its input and the value of the application's
+    fence to wait for. The GPU waits for the fence, copies the texture into device memory and
+    converts it as BGRA.
+  - Each frame sets a fence of the session's on the application's device once done.
+    `vp9e_set_completion_event` arms a Win32 event on it for a ticket, and a lock made once the
+    event is set finds the frame done.
+  - NV12 textures are refused with the new `VP9E_ERROR_UNSUPPORTED`, and so are textures and
+    events in a session not made on a device.
+- The same in the Rust API: `Session::with_d3d11`, `register_input`, `unregister_input`,
+  `completion_event` and `Picture::Texture`, and `AnySession::open_d3d11`.
+- Checked, on CUDA and every Vulkan device:
+  - Frames drawn into three registered textures, each frame submitted before Direct3D 11 draws its
+    picture and signals, code to the bytes the same pictures give from host memory. Without the
+    fence wait the first frame differs.
+  - Every frame's completion event fires, and a lock that only checks then finds the frame.
+  - Texture frames take nothing from the heap.
+  - A C program drives the same through the C ABI on the default adapter, with CUDA and with
+    Vulkan.
+
 ## 2026-12-02 - M5.2, step 1: Direct3D 11 textures and fences in the runtimes
 
 - Both runtimes open what a Direct3D 11 device on the same adapter shares by NT handle:

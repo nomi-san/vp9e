@@ -151,7 +151,8 @@ mod program {
             .arg(include_dir())
             .arg(crate_dir().join("tests/c/run.c"))
             .arg("/link")
-            .arg(profile.join("vp9e.dll.lib"));
+            .arg(profile.join("vp9e.dll.lib"))
+            .args(["d3d11.lib", "dxguid.lib"]);
         let built = cl.output().expect("cl.exe runs");
         assert!(
             built.status.success(),
@@ -265,6 +266,16 @@ mod program {
     fn a_c_program_has_its_arguments_checked() {
         let dir = build_program("run-checks");
         run(&dir, &[OsStr::new("checks")]);
+    }
+
+    /// Direct3D 11 input, through the C ABI, on each runtime the default adapter has: texture
+    /// frames code as host-memory frames, completion events fire, refusals are statuses.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_c_program_encodes_d3d11_textures() {
+        let dir = build_program("run-d3d11");
+        let printed = run(&dir, &[OsStr::new("d3d11")]);
+        assert!(printed.contains("texture frames coded"), "{printed}");
     }
 
     /// On every device of each runtime: the checks that need a session, and a sequence encoded

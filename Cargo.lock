@@ -348,6 +348,8 @@ dependencies = [
  "vp9e-gpu",
  "vp9e-kernels",
  "vp9e-ref",
+ "vp9e-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

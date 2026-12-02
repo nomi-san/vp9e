@@ -4,6 +4,8 @@
 
 #![cfg_attr(test, allow(clippy::cast_possible_truncation))]
 
+#[cfg(windows)]
+mod d3d11;
 pub mod entropy;
 pub mod frame;
 pub mod inter;

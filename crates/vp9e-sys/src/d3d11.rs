@@ -85,7 +85,8 @@ impl AdapterInfo {
     }
 }
 
-/// DXGI and Direct3D 11, loaded.
+/// DXGI and Direct3D 11, loaded. The devices it creates must not outlive it, which would unload
+/// the libraries their code is in, unless the process holds those libraries itself.
 #[derive(Debug)]
 pub struct D3d11 {
     create_factory: CreateDxgiFactory1,
@@ -242,6 +243,24 @@ impl<T> Com<T> {
         check(unsafe { query(unknown, &U::IID, &mut out) })?;
         // SAFETY: as above.
         unsafe { Com::from_raw(out.cast::<U>()) }.ok_or(HresultError(E_NOINTERFACE))
+    }
+
+    /// A reference of its own to the interface `ptr`, which stays the caller's too.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` is null or a live interface pointer of type `T`.
+    pub unsafe fn from_borrowed(ptr: *mut T) -> Option<Self> {
+        let ptr = NonNull::new(ptr)?;
+        let unknown = ptr.as_ptr().cast::<IUnknown>();
+        // SAFETY: every interface's table begins with IUnknown's; the reference added is the
+        // new value's to release.
+        unsafe {
+            if let Some(add_ref) = (*(*unknown).lpVtbl).AddRef {
+                add_ref(unknown);
+            }
+        }
+        Some(Self { ptr })
     }
 
     /// Another reference to the same interface.

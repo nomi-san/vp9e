@@ -13,9 +13,16 @@ vp9e-core = { path = "../vp9e-core" }
 vp9e-gpu = { path = "../vp9e-gpu" }
 vp9e-kernels.workspace = true
 
+# Direct3D 11 input: the GPU runtimes are Windows-only.
+[target.'cfg(windows)'.dependencies]
+vp9e-sys.workspace = true
+
 [dev-dependencies]
 rusty_vp9.workspace = true
 vp9e-ref = { path = "../vp9e-ref" }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

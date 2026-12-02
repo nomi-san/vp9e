@@ -1,13 +1,17 @@
 //! Sessions on either GPU runtime, chosen when the session opens: CUDA on NVIDIA's devices, and
 //! Vulkan on any.
 
+use core::ffi::c_void;
 use std::time::Duration;
 
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::{VulkanDevice, VulkanInstance};
 use vp9e_gpu::{DeviceInfo, Gpu};
 
-use crate::session::{Error, Input, RawOutput, Session, SessionParams, Ticket};
+use vp9e_sys::d3d11::Com;
+use vp9e_sys::ffi::windows::d3d11::ID3D11Device;
+
+use crate::session::{Error, Input, InputId, RawOutput, Session, SessionParams, Ticket};
 
 /// A GPU runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +78,50 @@ impl AnySession {
         }
     }
 
+    /// Opens the device of `runtime` that the Direct3D 11 device `device` runs on, found by its
+    /// adapter's LUID, and a session on it that takes textures ([`Session::with_d3d11`]). An
+    /// adapter no device of the runtime shares, such as a virtual display's, has no device.
+    ///
+    /// # Safety
+    ///
+    /// `device` is an `ID3D11Device`, and `fence` is null or an `ID3D11Fence` created shared, on
+    /// the same adapter.
+    pub unsafe fn open_d3d11(
+        runtime: Runtime,
+        device: *mut c_void,
+        fence: *mut c_void,
+        params: SessionParams,
+    ) -> Result<Self, Error> {
+        // SAFETY: as the caller promises.
+        let d3d11 = unsafe { Com::from_borrowed(device.cast::<ID3D11Device>()) }
+            .ok_or(Error::InvalidParams)?;
+        let luid = d3d11.adapter_luid()?;
+        let listed = devices(runtime)?;
+        let index = listed
+            .iter()
+            .position(|info| info.luid == Some(luid))
+            .ok_or(Error::NoDevice)?;
+        match runtime {
+            Runtime::Cuda => {
+                let ordinal = i32::try_from(index).map_err(|_| Error::NoDevice)?;
+                let gpu = CudaDevice::open(ordinal)?;
+                // SAFETY: the GPU is on the device's adapter; the rest as the caller promises.
+                Ok(Self::Cuda(unsafe {
+                    Session::with_d3d11(gpu, params, device, fence)
+                }?))
+            }
+            Runtime::Vulkan => {
+                let instance = vulkan()?.ok_or(Error::NoDevice)?;
+                let physical = instance.physical_devices()?;
+                let gpu = instance.open(*physical.get(index).ok_or(Error::NoDevice)?)?;
+                // SAFETY: as above.
+                Ok(Self::Vulkan(unsafe {
+                    Session::with_d3d11(gpu, params, device, fence)
+                }?))
+            }
+        }
+    }
+
     /// The device's name.
     pub fn device_name(&self) -> &str {
         match self {
@@ -110,6 +158,44 @@ impl AnySession {
         match self {
             Self::Cuda(session) => session.unlock(ticket),
             Self::Vulkan(session) => session.unlock(ticket),
+        }
+    }
+
+    /// [`Session::register_input`].
+    ///
+    /// # Safety
+    ///
+    /// As there.
+    pub unsafe fn register_input(&self, texture: *mut c_void) -> Result<InputId, Error> {
+        // SAFETY: as the caller promises.
+        unsafe {
+            match self {
+                Self::Cuda(session) => session.register_input(texture),
+                Self::Vulkan(session) => session.register_input(texture),
+            }
+        }
+    }
+
+    /// [`Session::unregister_input`].
+    pub fn unregister_input(&self, input: InputId) -> Result<(), Error> {
+        match self {
+            Self::Cuda(session) => session.unregister_input(input),
+            Self::Vulkan(session) => session.unregister_input(input),
+        }
+    }
+
+    /// [`Session::completion_event`].
+    ///
+    /// # Safety
+    ///
+    /// As there.
+    pub unsafe fn completion_event(&self, ticket: Ticket, event: *mut c_void) -> Result<(), Error> {
+        // SAFETY: as the caller promises.
+        unsafe {
+            match self {
+                Self::Cuda(session) => session.completion_event(ticket, event),
+                Self::Vulkan(session) => session.completion_event(ticket, event),
+            }
         }
     }
 }

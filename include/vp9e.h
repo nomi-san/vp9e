@@ -73,6 +73,11 @@ typedef enum vp9e_status {
    * every frame after it until a key frame.
    */
   VP9E_ERROR_FRAME_TOO_LARGE = 8,
+  /**
+   * The session does not take this input: a texture other than BGRA8, or a texture or a
+   * completion event in a session not made on a Direct3D 11 device.
+   */
+  VP9E_ERROR_UNSUPPORTED = 9,
 } vp9e_status;
 
 /**
@@ -136,6 +141,17 @@ typedef struct vp9e_session_params {
    * `max_frames_in_flight`.
    */
   uint32_t frames_in_flight;
+  /**
+   * The application's `ID3D11Device`, or null. A session made on one opens the device of
+   * `runtime` that it runs on, found by its adapter, whatever `device` says. It then takes
+   * registered textures as inputs, and its frames set completion events.
+   */
+  void *d3d11_device;
+  /**
+   * The application's `ID3D11Fence`, or null: created shared, on the same adapter, and
+   * signalled once a texture input holds its picture (`vp9e_encode_params.wait_value`).
+   */
+  void *d3d11_fence;
 } vp9e_session_params;
 
 /**
@@ -144,7 +160,7 @@ typedef struct vp9e_session_params {
 typedef uint32_t vp9e_format;
 
 /**
- * A frame to encode: a picture in host memory, of the session's size.
+ * A frame to encode: a picture of the session's size, in host memory or a registered texture.
  */
 typedef struct vp9e_encode_params {
   /**
@@ -161,12 +177,22 @@ typedef struct vp9e_encode_params {
   uint64_t timestamp;
   vp9e_format format;
   /**
+   * `VP9E_FORMAT_D3D11_TEXTURE`: the registered input.
+   */
+  uint32_t input;
+  /**
    * The picture's planes, as its format lays them out, and the bytes from the start of each
    * row of a plane to the next. The last row of a plane need only be as long as its samples.
    * The planes are read during the call only.
    */
   const uint8_t *planes[2];
   size_t pitches[2];
+  /**
+   * `VP9E_FORMAT_D3D11_TEXTURE`: the value of the session's `d3d11_fence` to wait for, on the
+   * GPU, before reading the texture; zero waits for nothing. The texture stays in use until the
+   * frame is done.
+   */
+  uint64_t wait_value;
 } vp9e_encode_params;
 
 /**
@@ -251,6 +277,12 @@ typedef struct vp9e_output {
  */
 #define VP9E_FORMAT_BGRA 2
 
+/**
+ * A BGRA8 Direct3D 11 texture registered with the session (`vp9e_register_input`): `input` names
+ * it, coded as `VP9E_FORMAT_BGRA` is. The planes and pitches are not read.
+ */
+#define VP9E_FORMAT_D3D11_TEXTURE 3
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -308,6 +340,30 @@ enum vp9e_status vp9e_lock_output(struct vp9e_session *session,
                                   uint64_t ticket,
                                   uint32_t timeout_ms,
                                   struct vp9e_output *output) VP9E_NOEXCEPT;
+
+/**
+ * Registers the `ID3D11Texture2D` `texture` as an input and writes its number to `*input`: a
+ * BGRA8 texture of the session's size, created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, on
+ * the session's adapter, from any Direct3D 11 device. Other formats are `VP9E_ERROR_UNSUPPORTED`,
+ * and so is a session not made on a Direct3D 11 device.
+ */
+enum vp9e_status vp9e_register_input(struct vp9e_session *session,
+                                     void *texture,
+                                     uint32_t *input) VP9E_NOEXCEPT;
+
+/**
+ * Unregisters an input, once the frames already submitted are done with it.
+ */
+enum vp9e_status vp9e_unregister_input(struct vp9e_session *session, uint32_t input) VP9E_NOEXCEPT;
+
+/**
+ * Sets the Win32 event `event` once the frame of `ticket` is done: its picture read, its bytes
+ * ready to lock. A frame already done sets it at once. `event` stays the caller's, open until it
+ * is set or the session destroyed. Sessions made on a Direct3D 11 device only.
+ */
+enum vp9e_status vp9e_set_completion_event(struct vp9e_session *session,
+                                           uint64_t ticket,
+                                           void *event) VP9E_NOEXCEPT;
 
 /**
  * Unlocks the frame of `ticket`, locked by `vp9e_lock_output`, and frees its slot for another

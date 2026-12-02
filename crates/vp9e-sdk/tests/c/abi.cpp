@@ -10,6 +10,11 @@ static_assert(noexcept(vp9e_session_destroy(nullptr)), "vp9e_session_destroy is 
 static_assert(noexcept(vp9e_encode(nullptr, nullptr, nullptr)), "vp9e_encode is noexcept");
 static_assert(noexcept(vp9e_lock_output(nullptr, 0, 0, nullptr)), "vp9e_lock_output is noexcept");
 static_assert(noexcept(vp9e_unlock_output(nullptr, 0)), "vp9e_unlock_output is noexcept");
+static_assert(noexcept(vp9e_register_input(nullptr, nullptr, nullptr)),
+              "vp9e_register_input is noexcept");
+static_assert(noexcept(vp9e_unregister_input(nullptr, 0)), "vp9e_unregister_input is noexcept");
+static_assert(noexcept(vp9e_set_completion_event(nullptr, 0, nullptr)),
+              "vp9e_set_completion_event is noexcept");
 
 int vp9e_abi_check_cpp();
 
@@ -24,14 +29,20 @@ int vp9e_abi_check_cpp() {
     vp9e_status (*lock_output)(vp9e_session *, uint64_t, uint32_t, vp9e_output *) =
         vp9e_lock_output;
     vp9e_status (*unlock_output)(vp9e_session *, uint64_t) = vp9e_unlock_output;
-    vp9e_status status = VP9E_ERROR_INVALID_ARGUMENT;
+    vp9e_status (*register_input)(vp9e_session *, void *, uint32_t *) = vp9e_register_input;
+    vp9e_status (*unregister_input)(vp9e_session *, uint32_t) = vp9e_unregister_input;
+    vp9e_status (*set_completion_event)(vp9e_session *, uint64_t, void *) =
+        vp9e_set_completion_event;
+    vp9e_status status = VP9E_ERROR_UNSUPPORTED;
     vp9e_runtime runtime = VP9E_RUNTIME_CUDA + VP9E_RUNTIME_VULKAN;
-    vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA;
+    vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE;
     uint32_t flags = VP9E_ENCODE_FORCE_KEY | VP9E_FRAME_KEY;
     uint32_t timeout = VP9E_INFINITE;
     return static_cast<int>(status) + (get_version != nullptr) +
            (get_last_error_message != nullptr) + (query_caps != nullptr) +
            (session_create != nullptr) + (session_destroy != nullptr) + (encode != nullptr) +
            (lock_output != nullptr) + (unlock_output != nullptr) +
+           (register_input != nullptr) + (unregister_input != nullptr) +
+           (set_completion_event != nullptr) +
            static_cast<int>(runtime + format + flags + timeout);
 }
