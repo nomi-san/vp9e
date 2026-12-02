@@ -2,11 +2,14 @@
 //! loopback address only, a thread a connection. A WebSocket is taken only from this server's own
 //! page, by its Origin header: browsers let any site's page open a WebSocket to a local port, and
 //! the streams may show the desktop. The page is served cross-origin isolated (COOP and COEP),
-//! which gives it a fine-grained clock.
+//! which gives it a fine-grained clock. Connections send without delay (no Nagle), since a live
+//! frame or the answer to a ping held back until the last segment is acknowledged would count as
+//! latency.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -45,6 +48,7 @@ impl Server {
 
 /// Answers one request: the page, its script, or a WebSocket handed back to the caller.
 fn serve(stream: TcpStream, address: SocketAddr) -> io::Result<Option<WebSocket>> {
+    stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
@@ -86,7 +90,10 @@ fn serve(stream: TcpStream, address: SocketAddr) -> io::Result<Option<WebSocket>
                         accept_key(key)
                     )?;
                     reader.get_ref().set_read_timeout(None)?;
-                    Ok(Some(WebSocket { reader, writer }))
+                    Ok(Some(WebSocket {
+                        reader,
+                        writer: Writer(Arc::new(Mutex::new(writer))),
+                    }))
                 }
                 _ => respond(&mut writer, "403 Forbidden", "text/plain", "forbidden\n"),
             }
@@ -122,22 +129,45 @@ pub(crate) enum Message {
 /// The server's end of a WebSocket.
 pub(crate) struct WebSocket {
     reader: BufReader<TcpStream>,
-    writer: TcpStream,
+    writer: Writer,
 }
 
-impl WebSocket {
-    pub(crate) fn send_text(&mut self, text: &str) -> io::Result<()> {
+/// A WebSocket's sending side, which threads may share: each message goes out whole.
+#[derive(Clone)]
+pub(crate) struct Writer(Arc<Mutex<TcpStream>>);
+
+impl Writer {
+    pub(crate) fn send_text(&self, text: &str) -> io::Result<()> {
         self.send(1, text.as_bytes())
     }
 
-    pub(crate) fn send_binary(&mut self, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn send_binary(&self, data: &[u8]) -> io::Result<()> {
         self.send(2, data)
     }
 
-    fn send(&mut self, opcode: u8, payload: &[u8]) -> io::Result<()> {
-        self.writer
-            .write_all(&frame_header(opcode, payload.len()))?;
-        self.writer.write_all(payload)
+    fn send(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+        let mut stream = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("websocket: a sender panicked"))?;
+        stream.write_all(&frame_header(opcode, payload.len()))?;
+        stream.write_all(payload)
+    }
+}
+
+impl WebSocket {
+    pub(crate) fn send_text(&self, text: &str) -> io::Result<()> {
+        self.writer.send_text(text)
+    }
+
+    pub(crate) fn send_binary(&self, data: &[u8]) -> io::Result<()> {
+        self.writer.send_binary(data)
+    }
+
+    /// A sending side for other threads: the live stream's, which captures on Windows.
+    #[cfg(windows)]
+    pub(crate) fn writer(&self) -> Writer {
+        self.writer.clone()
     }
 
     /// How long `receive` waits for the page; `None` waits for ever. Set on the reader's own
@@ -154,10 +184,10 @@ impl WebSocket {
             let (fin, opcode, payload) = read_frame(&mut self.reader)?;
             match opcode {
                 0x8 => {
-                    let _ = self.send(0x8, payload.get(..2).unwrap_or(&[]));
+                    let _ = self.writer.send(0x8, payload.get(..2).unwrap_or(&[]));
                     return Ok(Message::Close);
                 }
-                0x9 => self.send(0xa, &payload)?,
+                0x9 => self.writer.send(0xa, &payload)?,
                 0xa => {}
                 0x0..=0x2 => {
                     if opcode != 0 {

@@ -3,9 +3,12 @@
 //! the session takes, since the duplication's own texture cannot be shared, and coded at once:
 //! the next frame is acquired once the last one's bytes are out, so a slow encoder skips desktop
 //! frames rather than queueing them. Each frame's timestamp is the performance counter when it was
-//! acquired, which the rate control follows the frame rate by.
+//! acquired, which the rate control follows the frame rate by. With `serve`, pages follow the
+//! stream live.
 
 use std::time::{Duration, Instant};
+
+use crate::live::Live;
 
 use vp9e::rate::Rate;
 use vp9e::runtime::{AnySession, Runtime};
@@ -27,6 +30,8 @@ pub(crate) struct CaptureSettings {
     pub rate: Rate,
     pub content: Content,
     pub frames: usize,
+    /// The port of 127.0.0.1 to serve the stream on.
+    pub serve: Option<u16>,
 }
 
 /// One coded frame, and what it cost.
@@ -53,10 +58,12 @@ pub(crate) struct Captured {
     pub height: usize,
     pub device: String,
     pub seconds: f64,
+    /// The pages that followed the stream, for their latencies.
+    pub live: Option<Live>,
 }
 
 /// The performance counter, the clock the duplication stamps presents with.
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     let mut count = 0;
     // SAFETY: the counter is written; it cannot fail on Windows XP and later.
     unsafe { QueryPerformanceCounter(&mut count) };
@@ -119,6 +126,10 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         ticks_per_second: u64::try_from(frequency).unwrap_or(0),
         ..settings.rate
     };
+    let mut live = settings
+        .serve
+        .map(|port| Live::start(port, frequency, width, height))
+        .transpose()?;
     let params = SessionParams {
         content: settings.content,
         ..SessionParams::new(width, height, rate)
@@ -185,7 +196,8 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
                 wait: value,
             },
             timestamp: u64::try_from(acquired).unwrap_or(0),
-            force_key: false,
+            // A page that joins starts at a key frame.
+            force_key: live.as_mut().is_some_and(Live::wants_key),
         };
         let ticket = session.encode(&input).map_err(|e| e.to_string())?;
         let locked = session
@@ -198,6 +210,9 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         let t = locked.info.times;
         // SAFETY: every bit pattern of the union is an integer.
         let presented = unsafe { info.LastPresentTime.QuadPart };
+        if let Some(live) = &mut live {
+            live.send(&bytes, locked.info.key, presented, done);
+        }
         frames.push(CapturedFrame {
             bytes,
             q: locked.info.base_q_idx,
@@ -218,5 +233,6 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         height,
         device: session.device_name().to_owned(),
         seconds,
+        live,
     })
 }

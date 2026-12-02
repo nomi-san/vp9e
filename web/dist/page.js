@@ -282,6 +282,143 @@ async function decode(stream, frames) {
   return result;
 }
 
+// src/live.ts
+var HEADER = 24;
+var PINGS = 50;
+var WINDOW = 60;
+function live(socket2, canvas, status2) {
+  const context = canvas.getContext("2d");
+  let offset = 0;
+  let rtt = Infinity;
+  let pings = 0;
+  let ended = false;
+  const ping = () => {
+    if (!ended && socket2.readyState === WebSocket.OPEN) socket2.send(`ping ${performance.now()}`);
+  };
+  const server = (page) => Math.round((page - offset) * 1e3);
+  const records = /* @__PURE__ */ new Map();
+  const latencies = [];
+  let drawn = 0;
+  const report = (index) => {
+    const r = records.get(index);
+    if (r === void 0) return;
+    records.delete(index);
+    const at = (t) => t === null ? "-" : String(server(t));
+    socket2.send(`frame ${index} ${r.md5} ${at(r.arrived)} ${at(r.decoded)} ${at(r.drawn)}`);
+  };
+  let newest = null;
+  let scheduled = false;
+  const draw = () => {
+    scheduled = false;
+    const frame = newest;
+    if (frame === null) return;
+    newest = null;
+    context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+    const now = performance.now();
+    const index = frame.timestamp;
+    frame.close();
+    const r = records.get(index);
+    if (r !== void 0) {
+      r.drawn = now;
+      latencies.push(now - offset - r.presented / 1e3);
+      if (latencies.length > WINDOW) latencies.shift();
+    }
+    report(index);
+    if (++drawn % 30 === 0) {
+      const sorted = [...latencies].sort((a, b) => a - b);
+      const p50 = sorted[sorted.length >> 1] ?? 0;
+      status2(
+        `frame ${index}, ${drawn} drawn: present to drawn p50 ${p50.toFixed(1)} ms over the last ${sorted.length}; clock within ${(rtt / 2).toFixed(3)} ms`
+      );
+    }
+  };
+  const decoder = new VideoDecoder({
+    output: (frame) => {
+      const r = records.get(frame.timestamp);
+      if (r !== void 0) r.decoded = performance.now();
+      if (newest !== null) {
+        report(newest.timestamp);
+        newest.close();
+      }
+      newest = frame;
+      if (!scheduled) {
+        scheduled = true;
+        requestAnimationFrame(draw);
+      }
+    },
+    error: (e) => {
+      socket2.send(`error decoder: ${String(e).replace(/\s+/g, " ")}`);
+      status2(`decoder: ${String(e)}`);
+    }
+  });
+  const end = async () => {
+    ended = true;
+    try {
+      if (decoder.state === "configured") await decoder.flush();
+    } catch (e) {
+      socket2.send(`error flush: ${String(e).replace(/\s+/g, " ")}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (newest !== null) {
+      report(newest.timestamp);
+      newest.close();
+      newest = null;
+    }
+    for (const index of [...records.keys()]) report(index);
+    socket2.send("done");
+    status2(`ended: ${drawn} frames drawn; clock within ${(rtt / 2).toFixed(3)} ms`);
+  };
+  socket2.addEventListener("open", ping);
+  socket2.onmessage = (event) => {
+    const now = performance.now();
+    if (typeof event.data === "string") {
+      const message = JSON.parse(event.data);
+      if (message.type === "pong") {
+        const trip = now - message.page;
+        if (trip < rtt) {
+          rtt = trip;
+          offset = (message.page + now) / 2 - message.server / 1e3;
+          socket2.send(`clock ${Math.round(trip * 1e3)}`);
+        }
+        if (++pings === PINGS) {
+          socket2.send("join");
+          status2("joined: waiting for a key frame");
+        }
+        setTimeout(ping, pings < PINGS ? 0 : 1e3);
+      } else if (message.type === "live") {
+        canvas.width = message.width;
+        canvas.height = message.height;
+        decoder.configure({
+          codec: "vp09.00.10.08",
+          codedWidth: message.width,
+          codedHeight: message.height,
+          optimizeForLatency: true,
+          hardwareAcceleration: "no-preference"
+        });
+      } else if (message.type === "end") {
+        void end();
+      }
+      return;
+    }
+    if (decoder.state !== "configured") return;
+    const buffer = event.data;
+    const view = new DataView(buffer);
+    const index = view.getUint32(0, true);
+    const key = (view.getUint32(4, true) & 1) !== 0;
+    const data = new Uint8Array(buffer, HEADER);
+    const r = {
+      md5: "",
+      presented: Number(view.getBigUint64(8, true)),
+      arrived: now,
+      decoded: null,
+      drawn: null
+    };
+    records.set(index, r);
+    decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: index, data }));
+    r.md5 = md5(data);
+  };
+}
+
 // src/main.ts
 var statusLine = document.getElementById("status");
 var status = (line) => {
@@ -293,8 +430,11 @@ socket.onopen = () => {
   socket.send(["hello", `isolated ${crossOriginIsolated}`, `agent ${navigator.userAgent}`].join("\n"));
 };
 socket.onclose = () => status(`${statusLine.textContent} (disconnected)`);
-if (new URLSearchParams(location.search).has("check")) {
+var mode = new URLSearchParams(location.search);
+if (mode.has("check")) {
   check(socket, status);
+} else if (mode.has("live")) {
+  live(socket, document.getElementById("picture"), status);
 } else {
-  status("no mode: open the page with ?check");
+  status("no mode: open the page with ?check or ?live");
 }

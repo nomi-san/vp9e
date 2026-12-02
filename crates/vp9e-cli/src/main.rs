@@ -8,6 +8,8 @@ mod capture;
 #[cfg(windows)]
 mod gpu;
 mod libyuv;
+#[cfg(windows)]
+mod live;
 mod serve;
 
 use std::fmt::Write as _;
@@ -29,7 +31,8 @@ use vp9e_ref::streams::{Rng, StreamConfig, TX_MODES, TestStream, test_stream};
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
        vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--frames N] [--check] INPUT OUTPUT.ivf
-       vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--frames N] OUTPUT.ivf
+       vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--frames N] [--serve PORT]
+                        OUTPUT.ivf
        vp9e-cli browsers [--chrome PATH] [--firefox PATH] [--only BROWSER] STREAM.ivf...
 
 Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
@@ -80,7 +83,11 @@ rate, for encode and capture:
 \\\\.\\DISPLAY2: duplicated on the adapter that drives it and coded live through a session on that
 adapter, with `cuda` or `vulkan`, each frame as soon as the desktop changes, --frames of them
 (default 600). It prints each frame's GPU time and its latency from the desktop to the bitstream,
-p50, p95 and p99, and the desktop frames it skipped.
+p50, p95 and p99, and the desktop frames it skipped. --serve PORT serves the stream live on that
+port of 127.0.0.1 to pages opened at http://127.0.0.1:PORT/?live: a page that joins gets a key
+frame, then every frame, which it decodes and draws. Each page's latency from the desktop to the
+bitstream, to the frame's arrival, to its decoded output and to its drawing is printed at the end,
+in the performance counter's clock, which each page maps its own to by pings.
 
 Both print the stream's bitrate, its largest frame against the VBV, the frames replaced, and
 its quantizers.
@@ -624,7 +631,7 @@ fn encode(_: &[String]) -> Result<bool, String> {
 
 #[cfg(windows)]
 fn capture(args: &[String]) -> Result<bool, String> {
-    let (mut output, mut runtime, mut frames) = (None, None, 600usize);
+    let (mut output, mut runtime, mut frames, mut serve) = (None, None, 600usize, None);
     let mut rate = RateArgs::default();
     let mut paths = Vec::new();
     let mut args = args.iter();
@@ -651,6 +658,15 @@ fn capture(args: &[String]) -> Result<bool, String> {
                     )
                 })?;
             }
+            "--serve" => {
+                serve = Some(value()?.parse().map_err(|_| {
+                    format!(
+                        "--serve needs a port
+
+{USAGE}"
+                    )
+                })?);
+            }
             flag if flag.starts_with("--") => {
                 return Err(format!(
                     "unknown option {flag}
@@ -675,6 +691,7 @@ fn capture(args: &[String]) -> Result<bool, String> {
         rate: rate.rate(),
         content: rate.content(),
         frames,
+        serve,
     };
     let captured = capture::capture(&settings)?;
     let coded: Vec<Vec<u8>> = captured.frames.iter().map(|f| f.bytes.clone()).collect();
@@ -721,6 +738,9 @@ fn capture(args: &[String]) -> Result<bool, String> {
     let qs: Vec<u8> = captured.frames.iter().map(|f| f.q).collect();
     let replaced = captured.frames.iter().filter(|f| f.replaced).count();
     rate.summarize(&sizes, &qs, replaced, captured.seconds);
+    if let Some(live) = captured.live {
+        live.finish(&coded.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    }
     Ok(true)
 }
 

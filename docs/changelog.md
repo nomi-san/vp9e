@@ -2,6 +2,31 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.4, step 2: live to Chrome and Firefox
+
+- `vp9e-cli capture --serve PORT` serves the stream live to pages opened at
+  `http://127.0.0.1:PORT/?live`. A page that joins gets a key frame, coded for it, then every
+  frame as it is coded, stamped with the desktop's present of it and the time its bytes were
+  ready, in the performance counter's clock. The page decodes each frame, draws the newest at each
+  animation frame, and reports when each frame arrived, came out of the decoder and was drawn,
+  with the MD5 of the bytes it received; the capture prints each page's latency, stage by stage.
+- Each page maps its clock to the counter's by pings, keeping the shortest round trip: within
+  0.05 ms in Chrome and 0.08 ms in Firefox. The server sends without Nagle's delay, so a small
+  frame or the answer to a ping is not held back waiting for an acknowledgement.
+- Live at 10 Mbps with a one-frame VBV: 1920x1080 on a virtual display rendered by the RTX 5060,
+  coded with CUDA at 12.8 frames a second, in Chrome 158 and Firefox 161 on screens refreshing at
+  120 Hz. Each page took about 1,150 frames, every one as sent, and decoded and drew them all. From
+  the desktop's present, p50 / p95 / p99:
+  - to the bitstream, the encoder: 86.5 / 101.8 / 122.1 ms;
+  - Chrome: on to arrival 0.43 / 0.68 / 0.90 ms, decoding 0.41 / 0.55 / 0.72 ms, drawing
+    0.34 / 0.40 / 0.52 ms; present to drawn 87.8 / 103.0 / 123.7 ms;
+  - Firefox: arrival 0.35 / 0.49 / 0.57 ms, decoding in software 3.64 / 4.10 / 5.58 ms, drawing
+    at its next refresh 3.98 / 4.52 / 5.26 ms; present to drawn 94.7 / 109.8 / 132.1 ms.
+  Chrome draws within half a millisecond of the decoder's output; Firefox waits for its next
+  refresh. Neither browser tells when the picture reaches the screen.
+- The stream decodes alike in libvpx, FFmpeg's decoder and rusty_vp9, and `vp9e-cli browsers`
+  finds both browsers decoding all 1,200 of its frames to the same pictures.
+
 ## 2026-12-02 - M5.4, step 1: frame-hash checks in Chrome and Firefox
 
 - `vp9e-cli browsers STREAM.ivf...` checks that stock Chrome and Firefox decode streams through
