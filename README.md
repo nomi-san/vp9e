@@ -17,8 +17,8 @@ level for the quantizer. Superblocks whose source has stopped changing are refin
 then skip whole, in a segment of their own, without being searched or decided: an unchanged 1080p
 frame costs about 130 bytes. An encoding session takes NV12 or BGRA pictures from host memory,
 or BGRA textures of an application's Direct3D 11 device without passing them through the host,
-through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight. Desktop
-capture and rate control are next.
+through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight, and
+`vp9e-cli capture` codes a display live through Desktop Duplication. Rate control is next.
 
 ## Requirements
 

@@ -90,6 +90,9 @@ bindgen "$work/d3d11.h" \
     `# access, and the keyed mutex.` \
     --allowlist-type 'IDXGI(Factory1|Factory6|Adapter1|Device|Resource|Resource1|KeyedMutex)' \
     --allowlist-type 'DXGI_(ADAPTER_DESC1|GPU_PREFERENCE|FORMAT|ADAPTER_FLAG)' \
+    `# Desktop duplication: an output's description, and the frames of its duplication.` \
+    --allowlist-type 'IDXGI(Output1|OutputDuplication)' \
+    --allowlist-type 'DXGI_(OUTPUT_DESC|OUTDUPL_DESC|OUTDUPL_FRAME_INFO)' \
     --allowlist-var 'DXGI_SHARED_RESOURCE_(READ|WRITE)' \
     `# The entry point resolved at run time, and the flags passed as plain integers.` \
     --allowlist-type 'PFN_D3D11_CREATE_DEVICE' \
@@ -128,7 +131,7 @@ interfaces = {
     "um/d3d11_4.h": ["ID3D11Device5", "ID3D11Multithread"],
     "shared/dxgi.h": ["IDXGIFactory1", "IDXGIAdapter1", "IDXGIDevice", "IDXGIResource",
                       "IDXGIKeyedMutex"],
-    "shared/dxgi1_2.h": ["IDXGIResource1"],
+    "shared/dxgi1_2.h": ["IDXGIResource1", "IDXGIOutput1", "IDXGIOutputDuplication"],
     "shared/dxgi1_6.h": ["IDXGIFactory6"],
 }
 

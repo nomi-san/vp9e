@@ -1,0 +1,205 @@
+//! `capture`: one display's desktop, duplicated on its adapter and coded live through a session
+//! on that adapter's Direct3D 11 device. Each desktop frame is copied on the GPU into a texture
+//! the session takes, since the duplication's own texture cannot be shared, and coded at once:
+//! the next frame is acquired once the last one's bytes are out, so a slow encoder skips desktop
+//! frames rather than queueing them.
+
+use std::time::Duration;
+
+use vp9e::runtime::{AnySession, Runtime};
+use vp9e::session::{Input, InputId, Picture, SessionParams};
+use vp9e_sys::d3d11::{Com, D3d11};
+use vp9e_sys::ffi::windows::d3d11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+    ID3D11Texture2D,
+};
+use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+/// What to capture and how to code it.
+pub(crate) struct CaptureSettings {
+    /// The display's GDI name, such as `\\.\DISPLAY2`.
+    pub output: String,
+    pub runtime: Runtime,
+    pub base_q_idx: u8,
+    pub frames: usize,
+}
+
+/// One coded frame, and what it cost.
+pub(crate) struct CapturedFrame {
+    pub bytes: Vec<u8>,
+    /// The frame's GPU time, every stage, in nanoseconds.
+    pub gpu_ns: u64,
+    /// From the duplication handing the frame over to its bytes being locked, in nanoseconds.
+    pub acquired_ns: u64,
+    /// From the desktop's present of the frame to its bytes being locked, when the duplication
+    /// says when that was.
+    pub presented_ns: Option<u64>,
+    /// Desktop frames the duplication skipped before this one.
+    pub skipped: u32,
+}
+
+/// The capture: its frames, their size, the device that coded them, and the wall time from the
+/// first frame to the last one's bytes. Fewer frames than asked if the desktop stopped changing.
+pub(crate) struct Captured {
+    pub frames: Vec<CapturedFrame>,
+    pub width: usize,
+    pub height: usize,
+    pub device: String,
+    pub seconds: f64,
+}
+
+/// The performance counter, the clock the duplication stamps presents with.
+fn now() -> i64 {
+    let mut count = 0;
+    // SAFETY: the counter is written; it cannot fail on Windows XP and later.
+    unsafe { QueryPerformanceCounter(&mut count) };
+    count
+}
+
+/// Captures `settings.frames` frames of the display `settings.output`.
+pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
+    let d3d = |e: vp9e_sys::d3d11::HresultError| format!("Direct3D 11: HRESULT {:#010x}", e.0);
+    let d3d11 = D3d11::load().map_err(|e| e.to_string())?;
+    let mut found = None;
+    let mut names = Vec::new();
+    for (adapter, info) in d3d11.adapters().map_err(d3d)? {
+        for (output, output_info) in adapter.outputs().map_err(d3d)? {
+            if output_info.name == settings.output {
+                found = Some((adapter.clone_ref(), output, info));
+            }
+            names.push(output_info.name);
+        }
+    }
+    let Some((adapter, output, adapter_info)) = found else {
+        return Err(format!(
+            "no display {}: the displays are {}",
+            settings.output,
+            names.join(", ")
+        ));
+    };
+    let (device, context) = d3d11.create_device(&adapter).map_err(d3d)?;
+    let duplication = output.duplicate(&device).map_err(d3d)?;
+    let fence = device.create_shared_fence(0).map_err(d3d)?;
+
+    // The next desktop frame; none once the desktop has not changed for three seconds.
+    let next_frame = || {
+        for _ in 0..3 {
+            if let Some(frame) = duplication.acquire_frame(1000).map_err(d3d)? {
+                return Ok(Some(frame));
+            }
+        }
+        Ok::<_, String>(None)
+    };
+    // The first frame tells the desktop's size.
+    let first = next_frame()?.ok_or(format!(
+        "the desktop of {} has not changed for three seconds",
+        settings.output
+    ))?;
+    let desc = first.0.desc().map_err(d3d)?;
+    let (width, height) = (desc.Width as usize, desc.Height as usize);
+    let params = SessionParams {
+        width,
+        height,
+        base_q_idx: settings.base_q_idx,
+        frames_in_flight: 2,
+        readback: false,
+    };
+    // SAFETY: the device and the fence are on the display's adapter, the fence created shared.
+    let session = unsafe {
+        AnySession::open_d3d11(
+            settings.runtime,
+            device.as_ptr().cast(),
+            fence.as_ptr().cast(),
+            params,
+        )
+    }
+    .map_err(|e| format!("{}: {e}", adapter_info.name()))?;
+    let shared = D3D11_TEXTURE2D_DESC {
+        Width: desc.Width,
+        Height: desc.Height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED) as u32,
+    };
+    // Two textures in turn: one frame is coded at a time, the next copied meanwhile.
+    let textures: Vec<Com<ID3D11Texture2D>> = (0..2)
+        .map(|_| device.create_texture(&shared, None))
+        .collect::<Result<_, _>>()
+        .map_err(d3d)?;
+    let inputs: Vec<InputId> = textures
+        .iter()
+        // SAFETY: the textures are on the session's adapter.
+        .map(|t| unsafe { session.register_input(t.as_ptr().cast()) })
+        .collect::<Result<_, _>>()
+        .map_err(|e| e.to_string())?;
+
+    let mut frequency = 0;
+    // SAFETY: the frequency is written; it cannot fail on Windows XP and later.
+    unsafe { QueryPerformanceFrequency(&mut frequency) };
+    let ns = |ticks: i64| {
+        u64::try_from(i128::from(ticks) * 1_000_000_000 / i128::from(frequency.max(1))).unwrap_or(0)
+    };
+    let mut frames = Vec::with_capacity(settings.frames);
+    let mut next = Some(first);
+    let start = now();
+    for n in 0..settings.frames {
+        let Some((texture, info)) = next.take().map_or_else(next_frame, |f| Ok(Some(f)))? else {
+            // The desktop stopped changing: the capture ends early.
+            break;
+        };
+        let acquired = now();
+        let k = n % textures.len();
+        let value = n as u64 + 1;
+        context.copy_texture(&textures[k], &texture).map_err(d3d)?;
+        drop(texture);
+        duplication.release_frame().map_err(d3d)?;
+        context.signal(&fence, value).map_err(d3d)?;
+        context.flush().map_err(d3d)?;
+        let input = Input {
+            picture: Picture::Texture {
+                input: inputs[k],
+                wait: value,
+            },
+            timestamp: n as u64,
+            force_key: false,
+        };
+        let ticket = session.encode(&input).map_err(|e| e.to_string())?;
+        let locked = session
+            .lock_raw(ticket, Duration::MAX)
+            .map_err(|e| e.to_string())?;
+        let done = now();
+        // SAFETY: the frame stays locked until it is unlocked below.
+        let bytes = unsafe { &*locked.bytes }.to_vec();
+        session.unlock(ticket).map_err(|e| e.to_string())?;
+        let t = locked.info.times;
+        // SAFETY: every bit pattern of the union is an integer.
+        let presented = unsafe { info.LastPresentTime.QuadPart };
+        frames.push(CapturedFrame {
+            bytes,
+            gpu_ns: t.convert + t.detect + t.search + t.code + t.filter + t.entropy,
+            acquired_ns: ns(done - acquired),
+            presented_ns: (presented != 0).then(|| ns(done - presented)),
+            skipped: info.AccumulatedFrames.saturating_sub(1),
+        });
+    }
+    let seconds = ns(now() - start) as f64 / 1e9;
+    for input in inputs {
+        session.unregister_input(input).map_err(|e| e.to_string())?;
+    }
+    Ok(Captured {
+        frames,
+        width,
+        height,
+        device: session.device_name().to_owned(),
+        seconds,
+    })
+}

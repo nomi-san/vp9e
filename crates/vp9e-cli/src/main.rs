@@ -3,6 +3,8 @@
 //! exactly the reference reconstruction, frame by frame. And it codes raw sequences on the GPU.
 
 #[cfg(windows)]
+mod capture;
+#[cfg(windows)]
 mod gpu;
 
 use std::fmt::Write as _;
@@ -20,6 +22,7 @@ use vp9e_ref::streams::{Rng, StreamConfig, TX_MODES, TestStream, test_stream};
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
        vp9e-cli encode --gpu RUNTIME --size WxH [--q Q] [--frames N] [--check] INPUT OUTPUT.ivf
+       vp9e-cli capture --output DISPLAY --gpu RUNTIME [--q Q] [--frames N] OUTPUT.ivf
 
 Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
 every decoder's output against the reference reconstruction. Each stream is a key frame with
@@ -46,7 +49,13 @@ decided on the GPU from its motion search, but for the superblocks whose source 
 which skip whole in a segment of their own. --q sets the quantizer index (default 100), --frames
 codes at most N frames, and --check checks every frame against the CPU reference encoder given the
 same decisions, and its static superblocks against the CPU's comparison of the sources. The IVF file says 60 frames a second; a .md5 file beside it holds each
-reconstruction's MD5, as oracle --keep writes them.";
+reconstruction's MD5, as oracle --keep writes them.
+
+`capture` codes the desktop of one display (Windows only), named as Windows names it, such as
+\\\\.\\DISPLAY2: duplicated on the adapter that drives it and coded live through a session on that
+adapter, with `cuda` or `vulkan`, each frame as soon as the desktop changes, --frames of them
+(default 600). It prints each frame's GPU time and its latency from the desktop to the bitstream,
+p50, p95 and p99, and the desktop frames it skipped.";
 
 const SIZES: [(usize, usize); 11] = [
     (1, 1),
@@ -80,6 +89,7 @@ fn main() -> ExitCode {
     let result = match args.first().map(String::as_str) {
         Some("oracle") => Options::parse(&args[1..]).and_then(|o| oracle(&o)),
         Some("encode") => encode(&args[1..]),
+        Some("capture") => capture(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -386,6 +396,118 @@ fn encode(args: &[String]) -> Result<bool, String> {
             } else {
                 ""
             }
+        );
+        Ok(true)
+    }
+}
+
+fn capture(args: &[String]) -> Result<bool, String> {
+    let (mut output, mut runtime, mut base_q_idx, mut frames) = (None, None, 100u8, 600usize);
+    let mut paths = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let mut value = || {
+            args.next().ok_or(format!(
+                "{arg} needs a value
+
+{USAGE}"
+            ))
+        };
+        match arg.as_str() {
+            "--output" => output = Some(value()?.clone()),
+            "--gpu" => runtime = Some(value()?.clone()),
+            "--q" => {
+                base_q_idx = value()?.parse().map_err(|_| {
+                    format!(
+                        "--q needs 1 to 255
+
+{USAGE}"
+                    )
+                })?;
+            }
+            "--frames" => {
+                frames = value()?.parse().map_err(|_| {
+                    format!(
+                        "--frames needs a count
+
+{USAGE}"
+                    )
+                })?;
+            }
+            flag if flag.starts_with("--") => {
+                return Err(format!(
+                    "unknown option {flag}
+
+{USAGE}"
+                ));
+            }
+            path => paths.push(PathBuf::from(path)),
+        }
+    }
+    let (Some(output), Some(runtime), [path]) = (output, runtime, &paths[..]) else {
+        return Err(USAGE.to_owned());
+    };
+    #[cfg(not(windows))]
+    {
+        let _ = (output, runtime, path, base_q_idx, frames);
+        Err("capture needs Windows".to_owned())
+    }
+    #[cfg(windows)]
+    {
+        let runtime = match runtime.as_str() {
+            "cuda" => vp9e::runtime::Runtime::Cuda,
+            "vulkan" => vp9e::runtime::Runtime::Vulkan,
+            other => return Err(format!("capture codes on cuda or vulkan, not {other}")),
+        };
+        let settings = capture::CaptureSettings {
+            output,
+            runtime,
+            base_q_idx,
+            frames,
+        };
+        let captured = capture::capture(&settings)?;
+        let coded: Vec<Vec<u8>> = captured.frames.iter().map(|f| f.bytes.clone()).collect();
+        write_ivf(path, &coded, captured.width, captured.height, 60)?;
+        let bytes: usize = coded.iter().map(Vec::len).sum();
+        let skipped: u32 = captured.frames.iter().map(|f| f.skipped).sum();
+        println!(
+            "{} frames of {}x{} captured and coded on {} at q {base_q_idx} in {:.1} s ({:.1} a \
+             second): {bytes} bytes; {skipped} desktop frames skipped",
+            coded.len(),
+            captured.width,
+            captured.height,
+            captured.device,
+            captured.seconds,
+            coded.len() as f64 / captured.seconds.max(1e-9),
+        );
+        let ms = |mut values: Vec<u64>| -> String {
+            if values.is_empty() {
+                return "none".to_owned();
+            }
+            values.sort_unstable();
+            let at = |q: usize| values[(values.len() - 1) * q / 100] as f64 / 1e6;
+            format!(
+                "p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
+                at(50),
+                at(95),
+                at(99)
+            )
+        };
+        println!(
+            "GPU time: {}",
+            ms(captured.frames.iter().map(|f| f.gpu_ns).collect())
+        );
+        println!(
+            "acquired to bitstream: {}",
+            ms(captured.frames.iter().map(|f| f.acquired_ns).collect())
+        );
+        println!(
+            "presented to bitstream: {}",
+            ms(captured
+                .frames
+                .iter()
+                .filter_map(|f| f.presented_ns)
+                .collect())
         );
         Ok(true)
     }

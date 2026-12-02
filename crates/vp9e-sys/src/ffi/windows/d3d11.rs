@@ -275,6 +275,18 @@ const _: () = {
 pub type HWND = *mut HWND__;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
+pub struct HMONITOR__ {
+    pub unused: ::std::os::raw::c_int,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of HMONITOR__"][::std::mem::size_of::<HMONITOR__>() - 4usize];
+    ["Alignment of HMONITOR__"][::std::mem::align_of::<HMONITOR__>() - 4usize];
+    ["Offset of field: HMONITOR__::unused"][::std::mem::offset_of!(HMONITOR__, unused) - 0usize];
+};
+pub type HMONITOR = *mut HMONITOR__;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
 pub struct tagRECT {
     pub left: LONG,
     pub top: LONG,
@@ -291,6 +303,20 @@ const _: () = {
     ["Offset of field: tagRECT::bottom"][::std::mem::offset_of!(tagRECT, bottom) - 12usize];
 };
 pub type RECT = tagRECT;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct tagPOINT {
+    pub x: LONG,
+    pub y: LONG,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of tagPOINT"][::std::mem::size_of::<tagPOINT>() - 8usize];
+    ["Alignment of tagPOINT"][::std::mem::align_of::<tagPOINT>() - 4usize];
+    ["Offset of field: tagPOINT::x"][::std::mem::offset_of!(tagPOINT, x) - 0usize];
+    ["Offset of field: tagPOINT::y"][::std::mem::offset_of!(tagPOINT, y) - 4usize];
+};
+pub type POINT = tagPOINT;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct _SECURITY_ATTRIBUTES {
@@ -499,6 +525,65 @@ pub const DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE: DXGI_FORMAT = 190
 pub const DXGI_FORMAT_A4B4G4R4_UNORM: DXGI_FORMAT = 191;
 pub const DXGI_FORMAT_FORCE_UINT: DXGI_FORMAT = -1;
 pub type DXGI_FORMAT = ::std::os::raw::c_int;
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_RGB {
+    pub Red: f32,
+    pub Green: f32,
+    pub Blue: f32,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_RGB"][::std::mem::size_of::<DXGI_RGB>() - 12usize];
+    ["Alignment of DXGI_RGB"][::std::mem::align_of::<DXGI_RGB>() - 4usize];
+    ["Offset of field: DXGI_RGB::Red"][::std::mem::offset_of!(DXGI_RGB, Red) - 0usize];
+    ["Offset of field: DXGI_RGB::Green"][::std::mem::offset_of!(DXGI_RGB, Green) - 4usize];
+    ["Offset of field: DXGI_RGB::Blue"][::std::mem::offset_of!(DXGI_RGB, Blue) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_GAMMA_CONTROL {
+    pub Scale: DXGI_RGB,
+    pub Offset: DXGI_RGB,
+    pub GammaCurve: [DXGI_RGB; 1025usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_GAMMA_CONTROL"][::std::mem::size_of::<DXGI_GAMMA_CONTROL>() - 12324usize];
+    ["Alignment of DXGI_GAMMA_CONTROL"][::std::mem::align_of::<DXGI_GAMMA_CONTROL>() - 4usize];
+    ["Offset of field: DXGI_GAMMA_CONTROL::Scale"]
+        [::std::mem::offset_of!(DXGI_GAMMA_CONTROL, Scale) - 0usize];
+    ["Offset of field: DXGI_GAMMA_CONTROL::Offset"]
+        [::std::mem::offset_of!(DXGI_GAMMA_CONTROL, Offset) - 12usize];
+    ["Offset of field: DXGI_GAMMA_CONTROL::GammaCurve"]
+        [::std::mem::offset_of!(DXGI_GAMMA_CONTROL, GammaCurve) - 24usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_GAMMA_CONTROL_CAPABILITIES {
+    pub ScaleAndOffsetSupported: BOOL,
+    pub MaxConvertedValue: f32,
+    pub MinConvertedValue: f32,
+    pub NumGammaControlPoints: UINT,
+    pub ControlPointPositions: [f32; 1025usize],
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_GAMMA_CONTROL_CAPABILITIES"]
+        [::std::mem::size_of::<DXGI_GAMMA_CONTROL_CAPABILITIES>() - 4116usize];
+    ["Alignment of DXGI_GAMMA_CONTROL_CAPABILITIES"]
+        [::std::mem::align_of::<DXGI_GAMMA_CONTROL_CAPABILITIES>() - 4usize];
+    ["Offset of field: DXGI_GAMMA_CONTROL_CAPABILITIES::ScaleAndOffsetSupported"]
+        [::std::mem::offset_of!(DXGI_GAMMA_CONTROL_CAPABILITIES, ScaleAndOffsetSupported) - 0usize];
+    ["Offset of field: DXGI_GAMMA_CONTROL_CAPABILITIES::MaxConvertedValue"]
+        [::std::mem::offset_of!(DXGI_GAMMA_CONTROL_CAPABILITIES, MaxConvertedValue) - 4usize];
+    ["Offset of field: DXGI_GAMMA_CONTROL_CAPABILITIES::MinConvertedValue"]
+        [::std::mem::offset_of!(DXGI_GAMMA_CONTROL_CAPABILITIES, MinConvertedValue) - 8usize];
+    ["Offset of field: DXGI_GAMMA_CONTROL_CAPABILITIES::NumGammaControlPoints"]
+        [::std::mem::offset_of!(DXGI_GAMMA_CONTROL_CAPABILITIES, NumGammaControlPoints) - 12usize];
+    ["Offset of field: DXGI_GAMMA_CONTROL_CAPABILITIES::ControlPointPositions"]
+        [::std::mem::offset_of!(DXGI_GAMMA_CONTROL_CAPABILITIES, ControlPointPositions) - 16usize];
+};
 pub const DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED: DXGI_MODE_SCANLINE_ORDER = 0;
 pub const DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE: DXGI_MODE_SCANLINE_ORDER = 1;
 pub const DXGI_MODE_SCANLINE_ORDER_UPPER_FIELD_FIRST: DXGI_MODE_SCANLINE_ORDER = 2;
@@ -508,6 +593,12 @@ pub const DXGI_MODE_SCALING_UNSPECIFIED: DXGI_MODE_SCALING = 0;
 pub const DXGI_MODE_SCALING_CENTERED: DXGI_MODE_SCALING = 1;
 pub const DXGI_MODE_SCALING_STRETCHED: DXGI_MODE_SCALING = 2;
 pub type DXGI_MODE_SCALING = ::std::os::raw::c_int;
+pub const DXGI_MODE_ROTATION_UNSPECIFIED: DXGI_MODE_ROTATION = 0;
+pub const DXGI_MODE_ROTATION_IDENTITY: DXGI_MODE_ROTATION = 1;
+pub const DXGI_MODE_ROTATION_ROTATE90: DXGI_MODE_ROTATION = 2;
+pub const DXGI_MODE_ROTATION_ROTATE180: DXGI_MODE_ROTATION = 3;
+pub const DXGI_MODE_ROTATION_ROTATE270: DXGI_MODE_ROTATION = 4;
+pub type DXGI_MODE_ROTATION = ::std::os::raw::c_int;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct DXGI_MODE_DESC {
@@ -536,6 +627,46 @@ const _: () = {
         [::std::mem::offset_of!(DXGI_MODE_DESC, Scaling) - 24usize];
 };
 pub type DXGI_USAGE = UINT;
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DXGI_FRAME_STATISTICS {
+    pub PresentCount: UINT,
+    pub PresentRefreshCount: UINT,
+    pub SyncRefreshCount: UINT,
+    pub SyncQPCTime: LARGE_INTEGER,
+    pub SyncGPUTime: LARGE_INTEGER,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_FRAME_STATISTICS"][::std::mem::size_of::<DXGI_FRAME_STATISTICS>() - 32usize];
+    ["Alignment of DXGI_FRAME_STATISTICS"]
+        [::std::mem::align_of::<DXGI_FRAME_STATISTICS>() - 8usize];
+    ["Offset of field: DXGI_FRAME_STATISTICS::PresentCount"]
+        [::std::mem::offset_of!(DXGI_FRAME_STATISTICS, PresentCount) - 0usize];
+    ["Offset of field: DXGI_FRAME_STATISTICS::PresentRefreshCount"]
+        [::std::mem::offset_of!(DXGI_FRAME_STATISTICS, PresentRefreshCount) - 4usize];
+    ["Offset of field: DXGI_FRAME_STATISTICS::SyncRefreshCount"]
+        [::std::mem::offset_of!(DXGI_FRAME_STATISTICS, SyncRefreshCount) - 8usize];
+    ["Offset of field: DXGI_FRAME_STATISTICS::SyncQPCTime"]
+        [::std::mem::offset_of!(DXGI_FRAME_STATISTICS, SyncQPCTime) - 16usize];
+    ["Offset of field: DXGI_FRAME_STATISTICS::SyncGPUTime"]
+        [::std::mem::offset_of!(DXGI_FRAME_STATISTICS, SyncGPUTime) - 24usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_MAPPED_RECT {
+    pub Pitch: INT,
+    pub pBits: *mut BYTE,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_MAPPED_RECT"][::std::mem::size_of::<DXGI_MAPPED_RECT>() - 16usize];
+    ["Alignment of DXGI_MAPPED_RECT"][::std::mem::align_of::<DXGI_MAPPED_RECT>() - 8usize];
+    ["Offset of field: DXGI_MAPPED_RECT::Pitch"]
+        [::std::mem::offset_of!(DXGI_MAPPED_RECT, Pitch) - 0usize];
+    ["Offset of field: DXGI_MAPPED_RECT::pBits"]
+        [::std::mem::offset_of!(DXGI_MAPPED_RECT, pBits) - 8usize];
+};
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct DXGI_ADAPTER_DESC {
@@ -571,6 +702,30 @@ const _: () = {
         [::std::mem::offset_of!(DXGI_ADAPTER_DESC, SharedSystemMemory) - 288usize];
     ["Offset of field: DXGI_ADAPTER_DESC::AdapterLuid"]
         [::std::mem::offset_of!(DXGI_ADAPTER_DESC, AdapterLuid) - 296usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_OUTPUT_DESC {
+    pub DeviceName: [WCHAR; 32usize],
+    pub DesktopCoordinates: RECT,
+    pub AttachedToDesktop: BOOL,
+    pub Rotation: DXGI_MODE_ROTATION,
+    pub Monitor: HMONITOR,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_OUTPUT_DESC"][::std::mem::size_of::<DXGI_OUTPUT_DESC>() - 96usize];
+    ["Alignment of DXGI_OUTPUT_DESC"][::std::mem::align_of::<DXGI_OUTPUT_DESC>() - 8usize];
+    ["Offset of field: DXGI_OUTPUT_DESC::DeviceName"]
+        [::std::mem::offset_of!(DXGI_OUTPUT_DESC, DeviceName) - 0usize];
+    ["Offset of field: DXGI_OUTPUT_DESC::DesktopCoordinates"]
+        [::std::mem::offset_of!(DXGI_OUTPUT_DESC, DesktopCoordinates) - 64usize];
+    ["Offset of field: DXGI_OUTPUT_DESC::AttachedToDesktop"]
+        [::std::mem::offset_of!(DXGI_OUTPUT_DESC, AttachedToDesktop) - 80usize];
+    ["Offset of field: DXGI_OUTPUT_DESC::Rotation"]
+        [::std::mem::offset_of!(DXGI_OUTPUT_DESC, Rotation) - 84usize];
+    ["Offset of field: DXGI_OUTPUT_DESC::Monitor"]
+        [::std::mem::offset_of!(DXGI_OUTPUT_DESC, Monitor) - 88usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -1304,6 +1459,258 @@ const _: () = {
     ["Offset of field: IDXGIAdapter1::lpVtbl"]
         [::std::mem::offset_of!(IDXGIAdapter1, lpVtbl) - 0usize];
 };
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_OUTDUPL_MOVE_RECT {
+    pub SourcePoint: POINT,
+    pub DestinationRect: RECT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_OUTDUPL_MOVE_RECT"][::std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>() - 24usize];
+    ["Alignment of DXGI_OUTDUPL_MOVE_RECT"]
+        [::std::mem::align_of::<DXGI_OUTDUPL_MOVE_RECT>() - 4usize];
+    ["Offset of field: DXGI_OUTDUPL_MOVE_RECT::SourcePoint"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_MOVE_RECT, SourcePoint) - 0usize];
+    ["Offset of field: DXGI_OUTDUPL_MOVE_RECT::DestinationRect"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_MOVE_RECT, DestinationRect) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_OUTDUPL_DESC {
+    pub ModeDesc: DXGI_MODE_DESC,
+    pub Rotation: DXGI_MODE_ROTATION,
+    pub DesktopImageInSystemMemory: BOOL,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_OUTDUPL_DESC"][::std::mem::size_of::<DXGI_OUTDUPL_DESC>() - 36usize];
+    ["Alignment of DXGI_OUTDUPL_DESC"][::std::mem::align_of::<DXGI_OUTDUPL_DESC>() - 4usize];
+    ["Offset of field: DXGI_OUTDUPL_DESC::ModeDesc"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_DESC, ModeDesc) - 0usize];
+    ["Offset of field: DXGI_OUTDUPL_DESC::Rotation"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_DESC, Rotation) - 28usize];
+    ["Offset of field: DXGI_OUTDUPL_DESC::DesktopImageInSystemMemory"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_DESC, DesktopImageInSystemMemory) - 32usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_OUTDUPL_POINTER_POSITION {
+    pub Position: POINT,
+    pub Visible: BOOL,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_OUTDUPL_POINTER_POSITION"]
+        [::std::mem::size_of::<DXGI_OUTDUPL_POINTER_POSITION>() - 12usize];
+    ["Alignment of DXGI_OUTDUPL_POINTER_POSITION"]
+        [::std::mem::align_of::<DXGI_OUTDUPL_POINTER_POSITION>() - 4usize];
+    ["Offset of field: DXGI_OUTDUPL_POINTER_POSITION::Position"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_POINTER_POSITION, Position) - 0usize];
+    ["Offset of field: DXGI_OUTDUPL_POINTER_POSITION::Visible"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_POINTER_POSITION, Visible) - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+    pub Type: UINT,
+    pub Width: UINT,
+    pub Height: UINT,
+    pub Pitch: UINT,
+    pub HotSpot: POINT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_OUTDUPL_POINTER_SHAPE_INFO"]
+        [::std::mem::size_of::<DXGI_OUTDUPL_POINTER_SHAPE_INFO>() - 24usize];
+    ["Alignment of DXGI_OUTDUPL_POINTER_SHAPE_INFO"]
+        [::std::mem::align_of::<DXGI_OUTDUPL_POINTER_SHAPE_INFO>() - 4usize];
+    ["Offset of field: DXGI_OUTDUPL_POINTER_SHAPE_INFO::Type"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_POINTER_SHAPE_INFO, Type) - 0usize];
+    ["Offset of field: DXGI_OUTDUPL_POINTER_SHAPE_INFO::Width"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_POINTER_SHAPE_INFO, Width) - 4usize];
+    ["Offset of field: DXGI_OUTDUPL_POINTER_SHAPE_INFO::Height"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_POINTER_SHAPE_INFO, Height) - 8usize];
+    ["Offset of field: DXGI_OUTDUPL_POINTER_SHAPE_INFO::Pitch"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_POINTER_SHAPE_INFO, Pitch) - 12usize];
+    ["Offset of field: DXGI_OUTDUPL_POINTER_SHAPE_INFO::HotSpot"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_POINTER_SHAPE_INFO, HotSpot) - 16usize];
+};
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct DXGI_OUTDUPL_FRAME_INFO {
+    pub LastPresentTime: LARGE_INTEGER,
+    pub LastMouseUpdateTime: LARGE_INTEGER,
+    pub AccumulatedFrames: UINT,
+    pub RectsCoalesced: BOOL,
+    pub ProtectedContentMaskedOut: BOOL,
+    pub PointerPosition: DXGI_OUTDUPL_POINTER_POSITION,
+    pub TotalMetadataBufferSize: UINT,
+    pub PointerShapeBufferSize: UINT,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_OUTDUPL_FRAME_INFO"][::std::mem::size_of::<DXGI_OUTDUPL_FRAME_INFO>() - 48usize];
+    ["Alignment of DXGI_OUTDUPL_FRAME_INFO"]
+        [::std::mem::align_of::<DXGI_OUTDUPL_FRAME_INFO>() - 8usize];
+    ["Offset of field: DXGI_OUTDUPL_FRAME_INFO::LastPresentTime"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_FRAME_INFO, LastPresentTime) - 0usize];
+    ["Offset of field: DXGI_OUTDUPL_FRAME_INFO::LastMouseUpdateTime"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_FRAME_INFO, LastMouseUpdateTime) - 8usize];
+    ["Offset of field: DXGI_OUTDUPL_FRAME_INFO::AccumulatedFrames"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_FRAME_INFO, AccumulatedFrames) - 16usize];
+    ["Offset of field: DXGI_OUTDUPL_FRAME_INFO::RectsCoalesced"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_FRAME_INFO, RectsCoalesced) - 20usize];
+    ["Offset of field: DXGI_OUTDUPL_FRAME_INFO::ProtectedContentMaskedOut"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_FRAME_INFO, ProtectedContentMaskedOut) - 24usize];
+    ["Offset of field: DXGI_OUTDUPL_FRAME_INFO::PointerPosition"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_FRAME_INFO, PointerPosition) - 28usize];
+    ["Offset of field: DXGI_OUTDUPL_FRAME_INFO::TotalMetadataBufferSize"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_FRAME_INFO, TotalMetadataBufferSize) - 40usize];
+    ["Offset of field: DXGI_OUTDUPL_FRAME_INFO::PointerShapeBufferSize"]
+        [::std::mem::offset_of!(DXGI_OUTDUPL_FRAME_INFO, PointerShapeBufferSize) - 44usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGIOutputDuplicationVtbl {
+    pub QueryInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            riid: *const IID,
+            ppvObject: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub AddRef:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutputDuplication) -> ULONG>,
+    pub Release:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutputDuplication) -> ULONG>,
+    pub SetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            Name: *const GUID,
+            DataSize: UINT,
+            pData: *const ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateDataInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            Name: *const GUID,
+            pUnknown: *const IUnknown,
+        ) -> HRESULT,
+    >,
+    pub GetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            Name: *const GUID,
+            pDataSize: *mut UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetParent: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            riid: *const IID,
+            ppParent: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetDesc: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutputDuplication, pDesc: *mut DXGI_OUTDUPL_DESC),
+    >,
+    pub AcquireNextFrame: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            TimeoutInMilliseconds: UINT,
+            pFrameInfo: *mut DXGI_OUTDUPL_FRAME_INFO,
+            ppDesktopResource: *mut *mut IDXGIResource,
+        ) -> HRESULT,
+    >,
+    pub GetFrameDirtyRects: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            DirtyRectsBufferSize: UINT,
+            pDirtyRectsBuffer: *mut RECT,
+            pDirtyRectsBufferSizeRequired: *mut UINT,
+        ) -> HRESULT,
+    >,
+    pub GetFrameMoveRects: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            MoveRectsBufferSize: UINT,
+            pMoveRectBuffer: *mut DXGI_OUTDUPL_MOVE_RECT,
+            pMoveRectsBufferSizeRequired: *mut UINT,
+        ) -> HRESULT,
+    >,
+    pub GetFramePointerShape: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            PointerShapeBufferSize: UINT,
+            pPointerShapeBuffer: *mut ::std::os::raw::c_void,
+            pPointerShapeBufferSizeRequired: *mut UINT,
+            pPointerShapeInfo: *mut DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        ) -> HRESULT,
+    >,
+    pub MapDesktopSurface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutputDuplication,
+            pLockedRect: *mut DXGI_MAPPED_RECT,
+        ) -> HRESULT,
+    >,
+    pub UnMapDesktopSurface:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutputDuplication) -> HRESULT>,
+    pub ReleaseFrame:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutputDuplication) -> HRESULT>,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGIOutputDuplicationVtbl"]
+        [::std::mem::size_of::<IDXGIOutputDuplicationVtbl>() - 120usize];
+    ["Alignment of IDXGIOutputDuplicationVtbl"]
+        [::std::mem::align_of::<IDXGIOutputDuplicationVtbl>() - 8usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::QueryInterface"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, QueryInterface) - 0usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::AddRef"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, AddRef) - 8usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::Release"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, Release) - 16usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::SetPrivateData"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, SetPrivateData) - 24usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::SetPrivateDataInterface"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, SetPrivateDataInterface) - 32usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::GetPrivateData"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, GetPrivateData) - 40usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::GetParent"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, GetParent) - 48usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::GetDesc"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, GetDesc) - 56usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::AcquireNextFrame"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, AcquireNextFrame) - 64usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::GetFrameDirtyRects"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, GetFrameDirtyRects) - 72usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::GetFrameMoveRects"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, GetFrameMoveRects) - 80usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::GetFramePointerShape"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, GetFramePointerShape) - 88usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::MapDesktopSurface"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, MapDesktopSurface) - 96usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::UnMapDesktopSurface"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, UnMapDesktopSurface) - 104usize];
+    ["Offset of field: IDXGIOutputDuplicationVtbl::ReleaseFrame"]
+        [::std::mem::offset_of!(IDXGIOutputDuplicationVtbl, ReleaseFrame) - 112usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGIOutputDuplication {
+    pub lpVtbl: *mut IDXGIOutputDuplicationVtbl,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGIOutputDuplication"][::std::mem::size_of::<IDXGIOutputDuplication>() - 8usize];
+    ["Alignment of IDXGIOutputDuplication"]
+        [::std::mem::align_of::<IDXGIOutputDuplication>() - 8usize];
+    ["Offset of field: IDXGIOutputDuplication::lpVtbl"]
+        [::std::mem::offset_of!(IDXGIOutputDuplication, lpVtbl) - 0usize];
+};
 pub const DXGI_ALPHA_MODE_UNSPECIFIED: DXGI_ALPHA_MODE = 0;
 pub const DXGI_ALPHA_MODE_PREMULTIPLIED: DXGI_ALPHA_MODE = 1;
 pub const DXGI_ALPHA_MODE_STRAIGHT: DXGI_ALPHA_MODE = 2;
@@ -1444,6 +1851,36 @@ const _: () = {
     ["Offset of field: IDXGIResource1::lpVtbl"]
         [::std::mem::offset_of!(IDXGIResource1, lpVtbl) - 0usize];
 };
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct DXGI_MODE_DESC1 {
+    pub Width: UINT,
+    pub Height: UINT,
+    pub RefreshRate: DXGI_RATIONAL,
+    pub Format: DXGI_FORMAT,
+    pub ScanlineOrdering: DXGI_MODE_SCANLINE_ORDER,
+    pub Scaling: DXGI_MODE_SCALING,
+    pub Stereo: BOOL,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of DXGI_MODE_DESC1"][::std::mem::size_of::<DXGI_MODE_DESC1>() - 32usize];
+    ["Alignment of DXGI_MODE_DESC1"][::std::mem::align_of::<DXGI_MODE_DESC1>() - 4usize];
+    ["Offset of field: DXGI_MODE_DESC1::Width"]
+        [::std::mem::offset_of!(DXGI_MODE_DESC1, Width) - 0usize];
+    ["Offset of field: DXGI_MODE_DESC1::Height"]
+        [::std::mem::offset_of!(DXGI_MODE_DESC1, Height) - 4usize];
+    ["Offset of field: DXGI_MODE_DESC1::RefreshRate"]
+        [::std::mem::offset_of!(DXGI_MODE_DESC1, RefreshRate) - 8usize];
+    ["Offset of field: DXGI_MODE_DESC1::Format"]
+        [::std::mem::offset_of!(DXGI_MODE_DESC1, Format) - 16usize];
+    ["Offset of field: DXGI_MODE_DESC1::ScanlineOrdering"]
+        [::std::mem::offset_of!(DXGI_MODE_DESC1, ScanlineOrdering) - 20usize];
+    ["Offset of field: DXGI_MODE_DESC1::Scaling"]
+        [::std::mem::offset_of!(DXGI_MODE_DESC1, Scaling) - 24usize];
+    ["Offset of field: DXGI_MODE_DESC1::Stereo"]
+        [::std::mem::offset_of!(DXGI_MODE_DESC1, Stereo) - 28usize];
+};
 pub const DXGI_SCALING_STRETCH: DXGI_SCALING = 0;
 pub const DXGI_SCALING_NONE: DXGI_SCALING = 1;
 pub const DXGI_SCALING_ASPECT_RATIO_STRETCH: DXGI_SCALING = 2;
@@ -1524,6 +1961,196 @@ pub struct IDXGISwapChain1 {
 const _: () = {
     ["Size of IDXGISwapChain1"][::std::mem::size_of::<IDXGISwapChain1>() - 8usize];
     ["Alignment of IDXGISwapChain1"][::std::mem::align_of::<IDXGISwapChain1>() - 8usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGIOutput1Vtbl {
+    pub QueryInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            riid: *const IID,
+            ppvObject: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub AddRef: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput1) -> ULONG>,
+    pub Release: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput1) -> ULONG>,
+    pub SetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            Name: *const GUID,
+            DataSize: UINT,
+            pData: *const ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateDataInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            Name: *const GUID,
+            pUnknown: *const IUnknown,
+        ) -> HRESULT,
+    >,
+    pub GetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            Name: *const GUID,
+            pDataSize: *mut UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetParent: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            riid: *const IID,
+            ppParent: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetDesc: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput1, pDesc: *mut DXGI_OUTPUT_DESC) -> HRESULT,
+    >,
+    pub GetDisplayModeList: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            EnumFormat: DXGI_FORMAT,
+            Flags: UINT,
+            pNumModes: *mut UINT,
+            pDesc: *mut DXGI_MODE_DESC,
+        ) -> HRESULT,
+    >,
+    pub FindClosestMatchingMode: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            pModeToMatch: *const DXGI_MODE_DESC,
+            pClosestMatch: *mut DXGI_MODE_DESC,
+            pConcernedDevice: *mut IUnknown,
+        ) -> HRESULT,
+    >,
+    pub WaitForVBlank:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput1) -> HRESULT>,
+    pub TakeOwnership: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            pDevice: *mut IUnknown,
+            Exclusive: BOOL,
+        ) -> HRESULT,
+    >,
+    pub ReleaseOwnership: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput1)>,
+    pub GetGammaControlCapabilities: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            pGammaCaps: *mut DXGI_GAMMA_CONTROL_CAPABILITIES,
+        ) -> HRESULT,
+    >,
+    pub SetGammaControl: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput1, pArray: *const DXGI_GAMMA_CONTROL) -> HRESULT,
+    >,
+    pub GetGammaControl: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput1, pArray: *mut DXGI_GAMMA_CONTROL) -> HRESULT,
+    >,
+    pub SetDisplaySurface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            pScanoutSurface: *mut IDXGISurface,
+        ) -> HRESULT,
+    >,
+    pub GetDisplaySurfaceData: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput1, pDestination: *mut IDXGISurface) -> HRESULT,
+    >,
+    pub GetFrameStatistics: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            pStats: *mut DXGI_FRAME_STATISTICS,
+        ) -> HRESULT,
+    >,
+    pub GetDisplayModeList1: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            EnumFormat: DXGI_FORMAT,
+            Flags: UINT,
+            pNumModes: *mut UINT,
+            pDesc: *mut DXGI_MODE_DESC1,
+        ) -> HRESULT,
+    >,
+    pub FindClosestMatchingMode1: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            pModeToMatch: *const DXGI_MODE_DESC1,
+            pClosestMatch: *mut DXGI_MODE_DESC1,
+            pConcernedDevice: *mut IUnknown,
+        ) -> HRESULT,
+    >,
+    pub GetDisplaySurfaceData1: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput1, pDestination: *mut IDXGIResource) -> HRESULT,
+    >,
+    pub DuplicateOutput: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput1,
+            pDevice: *mut IUnknown,
+            ppOutputDuplication: *mut *mut IDXGIOutputDuplication,
+        ) -> HRESULT,
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGIOutput1Vtbl"][::std::mem::size_of::<IDXGIOutput1Vtbl>() - 184usize];
+    ["Alignment of IDXGIOutput1Vtbl"][::std::mem::align_of::<IDXGIOutput1Vtbl>() - 8usize];
+    ["Offset of field: IDXGIOutput1Vtbl::QueryInterface"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, QueryInterface) - 0usize];
+    ["Offset of field: IDXGIOutput1Vtbl::AddRef"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, AddRef) - 8usize];
+    ["Offset of field: IDXGIOutput1Vtbl::Release"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, Release) - 16usize];
+    ["Offset of field: IDXGIOutput1Vtbl::SetPrivateData"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, SetPrivateData) - 24usize];
+    ["Offset of field: IDXGIOutput1Vtbl::SetPrivateDataInterface"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, SetPrivateDataInterface) - 32usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetPrivateData"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetPrivateData) - 40usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetParent"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetParent) - 48usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetDesc"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetDesc) - 56usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetDisplayModeList"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetDisplayModeList) - 64usize];
+    ["Offset of field: IDXGIOutput1Vtbl::FindClosestMatchingMode"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, FindClosestMatchingMode) - 72usize];
+    ["Offset of field: IDXGIOutput1Vtbl::WaitForVBlank"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, WaitForVBlank) - 80usize];
+    ["Offset of field: IDXGIOutput1Vtbl::TakeOwnership"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, TakeOwnership) - 88usize];
+    ["Offset of field: IDXGIOutput1Vtbl::ReleaseOwnership"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, ReleaseOwnership) - 96usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetGammaControlCapabilities"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetGammaControlCapabilities) - 104usize];
+    ["Offset of field: IDXGIOutput1Vtbl::SetGammaControl"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, SetGammaControl) - 112usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetGammaControl"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetGammaControl) - 120usize];
+    ["Offset of field: IDXGIOutput1Vtbl::SetDisplaySurface"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, SetDisplaySurface) - 128usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetDisplaySurfaceData"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetDisplaySurfaceData) - 136usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetFrameStatistics"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetFrameStatistics) - 144usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetDisplayModeList1"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetDisplayModeList1) - 152usize];
+    ["Offset of field: IDXGIOutput1Vtbl::FindClosestMatchingMode1"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, FindClosestMatchingMode1) - 160usize];
+    ["Offset of field: IDXGIOutput1Vtbl::GetDisplaySurfaceData1"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, GetDisplaySurfaceData1) - 168usize];
+    ["Offset of field: IDXGIOutput1Vtbl::DuplicateOutput"]
+        [::std::mem::offset_of!(IDXGIOutput1Vtbl, DuplicateOutput) - 176usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGIOutput1 {
+    pub lpVtbl: *mut IDXGIOutput1Vtbl,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGIOutput1"][::std::mem::size_of::<IDXGIOutput1>() - 8usize];
+    ["Alignment of IDXGIOutput1"][::std::mem::align_of::<IDXGIOutput1>() - 8usize];
+    ["Offset of field: IDXGIOutput1::lpVtbl"]
+        [::std::mem::offset_of!(IDXGIOutput1, lpVtbl) - 0usize];
 };
 pub const DXGI_FEATURE_PRESENT_ALLOW_TEARING: DXGI_FEATURE = 0;
 pub type DXGI_FEATURE = ::std::os::raw::c_int;

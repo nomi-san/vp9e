@@ -200,6 +200,9 @@ const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as HRESULT;
 /// `E_INVALIDARG`: data too short for the texture it fills.
 const E_INVALIDARG: HRESULT = 0x8007_0057_u32 as HRESULT;
 
+/// `DXGI_ERROR_WAIT_TIMEOUT`: no new desktop frame within the wait.
+const DXGI_ERROR_WAIT_TIMEOUT: HRESULT = 0x887A_0027_u32 as HRESULT;
+
 /// `GENERIC_ALL`, the access a shared fence's handle grants.
 const GENERIC_ALL: u32 = 0x1000_0000;
 
@@ -224,6 +227,7 @@ interfaces! {
     ID3D11Texture2D = IID_ID3D11Texture2D,
     IDXGIAdapter1 = IID_IDXGIAdapter1,
     IDXGIDevice = IID_IDXGIDevice,
+    IDXGIOutput1 = IID_IDXGIOutput1,
     IDXGIResource1 = IID_IDXGIResource1,
 }
 
@@ -313,6 +317,106 @@ pub fn luid_bytes(luid: LUID) -> [u8; 8] {
     let [a, b, c, d] = luid.LowPart.to_le_bytes();
     let [e, f, g, h] = luid.HighPart.to_le_bytes();
     [a, b, c, d, e, f, g, h]
+}
+
+/// One output of an adapter, a display, as DXGI describes it.
+#[derive(Debug, Clone)]
+pub struct OutputInfo {
+    /// The display's GDI name, such as `\\.\DISPLAY1`.
+    pub name: String,
+    /// The desktop rectangle it shows: left, top, right, bottom.
+    pub desktop: [i32; 4],
+    /// Whether it is part of the desktop.
+    pub attached: bool,
+}
+
+impl Com<IDXGIAdapter1> {
+    /// Every output of the adapter, in DXGI's order.
+    pub fn outputs(&self) -> Result<Vec<(Com<IDXGIOutput1>, OutputInfo)>, HresultError> {
+        // SAFETY: the table belongs to a live object.
+        let enum_outputs = method(unsafe { (*(*self.as_ptr()).lpVtbl).EnumOutputs })?;
+        let mut outputs = Vec::new();
+        for index in 0.. {
+            let mut output: *mut IDXGIOutput = null_mut();
+            // SAFETY: the output is written on success, with one reference.
+            let hr = unsafe { enum_outputs(self.as_ptr(), index, &mut output) };
+            if hr == DXGI_ERROR_NOT_FOUND {
+                break;
+            }
+            check(hr)?;
+            // SAFETY: as above.
+            let output = unsafe { Com::from_raw(output) }.ok_or(HresultError(E_NOINTERFACE))?;
+            let output = output.query::<IDXGIOutput1>()?;
+            // SAFETY: the table belongs to a live object.
+            let get_desc = method(unsafe { (*(*output.as_ptr()).lpVtbl).GetDesc })?;
+            // SAFETY: the description is plain data.
+            let mut desc: DXGI_OUTPUT_DESC = unsafe { core::mem::zeroed() };
+            // SAFETY: the description is written in full on success.
+            check(unsafe { get_desc(output.as_ptr(), &mut desc) })?;
+            let len = desc
+                .DeviceName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.DeviceName.len());
+            let name = String::from_utf16_lossy(desc.DeviceName.get(..len).unwrap_or_default());
+            let r = desc.DesktopCoordinates;
+            let info = OutputInfo {
+                name,
+                desktop: [r.left, r.top, r.right, r.bottom],
+                attached: desc.AttachedToDesktop != 0,
+            };
+            outputs.push((output, info));
+        }
+        Ok(outputs)
+    }
+}
+
+impl Com<IDXGIOutput1> {
+    /// Duplicates the output's desktop for `device`, a device on its adapter.
+    pub fn duplicate(
+        &self,
+        device: &Com<ID3D11Device>,
+    ) -> Result<Com<IDXGIOutputDuplication>, HresultError> {
+        // SAFETY: the table belongs to a live object.
+        let duplicate = method(unsafe { (*(*self.as_ptr()).lpVtbl).DuplicateOutput })?;
+        let mut duplication: *mut IDXGIOutputDuplication = null_mut();
+        // SAFETY: the device is live; the duplication is written on success, with one reference.
+        check(unsafe { duplicate(self.as_ptr(), device.as_ptr().cast(), &mut duplication) })?;
+        // SAFETY: as above.
+        unsafe { Com::from_raw(duplication) }.ok_or(HresultError(E_NOINTERFACE))
+    }
+}
+
+impl Com<IDXGIOutputDuplication> {
+    /// Waits up to `timeout_ms` for a new desktop frame: `None` if none came, or the frame's
+    /// texture and information. The frame is the duplication's until [`Self::release_frame`].
+    pub fn acquire_frame(
+        &self,
+        timeout_ms: u32,
+    ) -> Result<Option<(Com<ID3D11Texture2D>, DXGI_OUTDUPL_FRAME_INFO)>, HresultError> {
+        // SAFETY: the table belongs to a live object.
+        let acquire = method(unsafe { (*(*self.as_ptr()).lpVtbl).AcquireNextFrame })?;
+        // SAFETY: the information is plain data.
+        let mut info: DXGI_OUTDUPL_FRAME_INFO = unsafe { core::mem::zeroed() };
+        let mut resource: *mut IDXGIResource = null_mut();
+        // SAFETY: both are written on success, the resource with one reference.
+        let hr = unsafe { acquire(self.as_ptr(), timeout_ms, &mut info, &mut resource) };
+        if hr == DXGI_ERROR_WAIT_TIMEOUT {
+            return Ok(None);
+        }
+        check(hr)?;
+        // SAFETY: as above.
+        let resource = unsafe { Com::from_raw(resource) }.ok_or(HresultError(E_NOINTERFACE))?;
+        Ok(Some((resource.query::<ID3D11Texture2D>()?, info)))
+    }
+
+    /// Hands the frame acquired last back to the desktop.
+    pub fn release_frame(&self) -> Result<(), HresultError> {
+        // SAFETY: the table belongs to a live object.
+        let release = method(unsafe { (*(*self.as_ptr()).lpVtbl).ReleaseFrame })?;
+        // SAFETY: the duplication is live.
+        check(unsafe { release(self.as_ptr()) })
+    }
 }
 
 /// The bytes a BGRA8 texture's contents take at `pitch` bytes a row. `None` for other formats.
@@ -514,6 +618,19 @@ impl Com<ID3D11DeviceContext> {
         check(unsafe { signal(context.as_ptr(), fence.as_ptr(), value) })
     }
 
+    /// Copies `from` into `to`, a texture of the same size and format, on the GPU.
+    pub fn copy_texture(
+        &self,
+        to: &Com<ID3D11Texture2D>,
+        from: &Com<ID3D11Texture2D>,
+    ) -> Result<(), HresultError> {
+        // SAFETY: the table belongs to a live object.
+        let copy = method(unsafe { (*(*self.as_ptr()).lpVtbl).CopyResource })?;
+        // SAFETY: both textures are live; the runtime checks that they match.
+        unsafe { copy(self.as_ptr(), to.as_ptr().cast(), from.as_ptr().cast()) };
+        Ok(())
+    }
+
     /// Sends the work recorded so far to the GPU.
     pub fn flush(&self) -> Result<(), HresultError> {
         // SAFETY: the table belongs to a live object.
@@ -541,9 +658,9 @@ mod tests {
         }
     }
 
-    /// On every hardware adapter: the device names its adapter's LUID, fences and BGRA8
-    /// textures give NT handles, data too short for a texture is refused, and a fence the context
-    /// signals sets a Win32 event.
+    /// On every hardware adapter: its outputs list with their display names, the device names
+    /// its adapter's LUID, fences and BGRA8 textures give NT handles, data too short for a texture
+    /// is refused, and a fence the context signals sets a Win32 event. Nothing is captured.
     #[test]
     fn hardware_adapters_share_fences_and_textures() {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
@@ -557,6 +674,9 @@ mod tests {
             .filter(|(_, i)| !i.software)
         {
             let name = info.name();
+            for (_, output) in adapter.outputs().unwrap() {
+                assert!(output.name.starts_with(r"\\.\"), "{name}: {}", output.name);
+            }
             let (device, context) = d3d11.create_device(adapter).unwrap();
             assert_eq!(
                 device.adapter_luid().unwrap(),

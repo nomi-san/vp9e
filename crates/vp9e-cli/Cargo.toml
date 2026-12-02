@@ -14,10 +14,12 @@ vp9e-ref = { path = "../vp9e-ref" }
 # The in-process decoder oracle. A testing tool's dependency: nothing the SDK ships links it.
 rusty_vp9.workspace = true
 
-# `--gpu`: the GPU runtimes are Windows-only.
+# `--gpu` and `capture`: the GPU runtimes and desktop duplication are Windows-only.
 [target.'cfg(windows)'.dependencies]
 vp9e = { path = "../vp9e" }
 vp9e-gpu = { path = "../vp9e-gpu" }
+vp9e-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_Performance"] }
 
 [lints]
 workspace = true
