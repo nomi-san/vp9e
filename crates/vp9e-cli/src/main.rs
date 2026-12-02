@@ -703,11 +703,7 @@ fn capture(args: &[String]) -> Result<bool, String> {
     );
     println!(
         "presented to bitstream: {}",
-        ms(captured
-            .frames
-            .iter()
-            .filter_map(|f| f.presented_ns)
-            .collect())
+        ms(captured.frames.iter().map(|f| f.presented_ns).collect())
     );
     let sizes: Vec<usize> = coded.iter().map(Vec::len).collect();
     let qs: Vec<u8> = captured.frames.iter().map(|f| f.q).collect();

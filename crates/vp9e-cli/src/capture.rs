@@ -5,7 +5,7 @@
 //! frames rather than queueing them. Each frame's timestamp is the performance counter when it was
 //! acquired, which the rate control follows the frame rate by.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use vp9e::rate::Rate;
 use vp9e::runtime::{AnySession, Runtime};
@@ -39,9 +39,8 @@ pub(crate) struct CapturedFrame {
     pub gpu_ns: u64,
     /// From the duplication handing the frame over to its bytes being locked, in nanoseconds.
     pub acquired_ns: u64,
-    /// From the desktop's present of the frame to its bytes being locked, when the duplication
-    /// says when that was.
-    pub presented_ns: Option<u64>,
+    /// From the desktop's present of the frame to its bytes being locked, in nanoseconds.
+    pub presented_ns: u64,
     /// Desktop frames the duplication skipped before this one.
     pub skipped: u32,
 }
@@ -89,11 +88,19 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
     let duplication = output.duplicate(&device).map_err(d3d)?;
     let fence = device.create_shared_fence(0).map_err(d3d)?;
 
-    // The next desktop frame; none once the desktop has not changed for three seconds.
+    // The next desktop frame; none once the desktop has not changed for three seconds. A frame
+    // the desktop did not present carries only the pointer, and its texture holds no new
+    // picture, a black one before the first present: it is passed over.
     let next_frame = || {
-        for _ in 0..3 {
-            if let Some(frame) = duplication.acquire_frame(1000).map_err(d3d)? {
-                return Ok(Some(frame));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some((texture, info)) = duplication.acquire_frame(1000).map_err(d3d)? {
+                // SAFETY: every bit pattern of the union is an integer.
+                if unsafe { info.LastPresentTime.QuadPart } != 0 {
+                    return Ok(Some((texture, info)));
+                }
+                drop(texture);
+                duplication.release_frame().map_err(d3d)?;
             }
         }
         Ok::<_, String>(None)
@@ -197,7 +204,7 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
             replaced: locked.info.replaced,
             gpu_ns: t.convert + t.detect + t.search + t.code + t.filter + t.entropy,
             acquired_ns: ns(done - acquired),
-            presented_ns: (presented != 0).then(|| ns(done - presented)),
+            presented_ns: ns(done - presented),
             skipped: info.AccumulatedFrames.saturating_sub(1),
         });
     }

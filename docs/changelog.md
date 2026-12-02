@@ -2,6 +2,42 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.3, step 5: rate control live on three GPUs
+
+- The rate control's optimal buffer level leaves room for a frame's share at the frame rate the
+  timestamps give, no longer at the configured one. An encoder slower than the configured rate
+  gives each frame a larger share, and aimed at a level set for the configured rate, each fill
+  overflowed the buffer: a one-second VBV ran 14% under its bitrate at 2 frames a second and 20%
+  under at 1.5 (a new closed-loop test). The level is still 5/6 of the buffer where that leaves
+  the room.
+- `vp9e-cli capture` codes the first desktop frame the system presents. The duplication's first
+  frame often carries only the pointer, and its picture is black: streams began with a black key
+  frame and coded the whole desktop in their first P frame. Frames without a present are passed
+  over.
+- Checked live at 10 Mbps, 1920x1080, with the screen-content hint, while an animation panned a
+  detailed picture across half the screen: on a display driven by the Arc A380, and on virtual
+  displays rendered on the RTX 5060 and the Radeon iGPU.
+  - One-second VBV: the RTX 5060 held 9.99 Mbps with CUDA (7.6 frames a second) and 9.82 Mbps
+    with Vulkan (6.2), over 1,200 frames, no frame above 62% of the VBV. The Radeon (1.4 frames
+    a second, 150 frames) and the Arc (1.7, 240 frames) came to 8.2 and 7.5 Mbps: after the
+    first key frame the quantizer comes down at the pace libvpx allows, about 50 frames, and from
+    there to the end it sat at 1 to 3, where this content gave about a frame's share on the
+    Radeon and 0.6 to 1.1 times it on the Arc.
+  - One-frame VBV, 20,833 bytes at the configured 60 frames a second: a frame may take no more
+    than the buffer holds, so an encoder that codes 2.6 to 13.8 frames a second sends about that
+    much a frame, 0.44 to 2.37 Mbps. Frames averaged 3 to 4% over the VBV; since the target is
+    the whole buffer and the model errs both ways, 39 to 53% of them were over it, the largest
+    3.4 to 4.1 times.
+  - GPU time per frame, p50: RTX 5060 72 ms with CUDA and 80 ms with Vulkan at a one-frame VBV,
+    134 and 165 ms at a one-second one, whose frames are eight times larger; Arc 272 and 566 ms;
+    Radeon 386 and 759 ms. From acquisition to bytes takes under 2 ms more. The desktop's
+    picture was already 39 to 127 ms old when acquired with Vulkan on the RTX 5060 and the Arc,
+    against 6 to 8 ms with CUDA on the RTX 5060 and on the Radeon: from the desktop's present to
+    the bytes, p50, Vulkan on the RTX 5060 at a one-second VBV took 285 ms, the Arc 694 ms.
+  - Every stream decodes alike in libvpx and FFmpeg's decoder and, every frame, in hardware:
+    D3D11VA on the RTX 5060, the Arc A380 and the Radeon iGPU, NVDEC, NVIDIA's Vulkan decoder and
+    QSV. No frame was replaced.
+
 ## 2026-12-02 - M5.3, step 4: no frame over the size cap
 
 - No frame comes out larger than the session's cap: the smaller of a percentage of the raw 4:2:0

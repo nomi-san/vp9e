@@ -253,18 +253,6 @@ impl RateControl {
             }
         };
         let mbs = macroblocks(config.width, config.height);
-        // libvpx's model has an optimal level besides the size and the start: 5/6 of the size,
-        // vpxenc's ratio, but no higher than the size less a frame's share. A buffer on target
-        // holds that much before each frame's fill; aimed any higher, the fill overflows the size
-        // every frame and the stream runs under its bitrate, by a quarter at a one-frame VBV.
-        let share = match config.mode {
-            Mode::Cbr { bitrate } => {
-                let (num, den) = config.frame_rate;
-                i64::try_from(bitrate * u64::from(den) / u64::from(num)).unwrap_or(i64::MAX)
-            }
-            Mode::ConstantQ(_) => 0,
-        };
-        let optimal = (vbv * 5 / 6).min(vbv - share).max(0);
         let mut rc = Self {
             config,
             mbs,
@@ -274,7 +262,7 @@ impl RateControl {
             frame_rate: 0.0,
             avg_frame_bandwidth: 0,
             max_frame_bandwidth: (i64::from(mbs) * MAX_MB_RATE).max(MAXRATE_1080P),
-            optimal,
+            optimal: 0,
             maximum: vbv,
             starting: vbv_initial,
             bits_off_target: vbv_initial,
@@ -399,7 +387,8 @@ impl RateControl {
         self.factors.get(key).clamp(MIN_FACTOR, MAX_FACTOR)
     }
 
-    /// vp9_new_framerate and vp9_rc_update_framerate.
+    /// vp9_new_framerate and vp9_rc_update_framerate, and the optimal level the frame's share
+    /// leaves.
     fn set_frame_rate(&mut self, rate: f64) {
         self.frame_rate = if rate < 0.1 { 30.0 } else { rate };
         if let Mode::Cbr { bitrate } = self.config.mode {
@@ -410,6 +399,15 @@ impl RateControl {
             let share = bitrate as f64 / self.frame_rate;
             self.avg_frame_bandwidth = saturate_int(round(share));
         }
+        // libvpx's model has an optimal level besides the size and the start: 5/6 of the size,
+        // vpxenc's ratio, but no higher than the size less a frame's share at the frame rate the
+        // timestamps give. A buffer on target holds that much before each frame's fill; aimed
+        // any higher, the fill overflows the size every frame and the stream runs under its
+        // bitrate: by a quarter at a one-frame VBV, by a fifth when a one-second VBV takes
+        // frames 1.5 times a second.
+        self.optimal = (self.maximum * 5 / 6)
+            .min(self.maximum - self.avg_frame_bandwidth)
+            .max(0);
     }
 
     /// libvpx's `adjust_frame_rate`: a step to the rate of this frame's duration when it differs
@@ -1028,19 +1026,21 @@ mod tests {
         }
     }
 
-    /// Runs `frames` frames of `coded` macroblocks each (all of them when `None`), the first a key
-    /// frame, locking each before the next; returns the bits sent and every frame's quantizer.
+    /// Runs `frames` frames of `coded` macroblocks each (all of them when `None`) at `timestamp`,
+    /// the first a key frame, locking each before the next; returns the bits sent and every
+    /// frame's quantizer.
     fn run(
         rc: &mut RateControl,
         encoder: &mut Synthetic,
         frames: usize,
         coded: impl Fn(usize) -> Option<u32>,
+        timestamp: impl Fn(usize) -> u64,
     ) -> (u64, Vec<u8>) {
         let mut total = 0;
         let mut qs = Vec::new();
         for i in 0..frames {
             let key = i == 0;
-            let plan = rc.plan(key, 0);
+            let plan = rc.plan(key, timestamp(i));
             let level = rc.buffer_level() + plan.target;
             // The VBV bound: never a target over what the buffer held after the fill.
             assert!(plan.target <= level.max(FRAME_OVERHEAD_BITS), "frame {i}");
@@ -1087,8 +1087,8 @@ mod tests {
                         // libvpx then spends a quarter under its share until the buffer is back
                         // at its optimal level: eight seconds at six times its model's bits.
                         let frames = fps as usize;
-                        run(&mut rc, &mut encoder, 10 * frames, |_| None);
-                        let (bits, qs) = run(&mut rc, &mut encoder, 20 * frames, |_| None);
+                        run(&mut rc, &mut encoder, 10 * frames, |_| None, |_| 0);
+                        let (bits, qs) = run(&mut rc, &mut encoder, 20 * frames, |_| None, |_| 0);
                         // Rates the encoder cannot come down to: frames at q 255 cost more than
                         // a frame's share, and q stays there.
                         let floor = estimate_bits(false, 255, rc.mbs(), 1.0) as f64 * scale;
@@ -1120,6 +1120,37 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_loop_holds_its_bitrate_below_its_frame_rate() {
+        // An encoder slower than the frame rate configured: the timestamps give each frame a
+        // larger share, and the buffer's optimal level must leave room for that share's fill, or
+        // the fill overflows the buffer every frame and the stream runs under its bitrate: by a
+        // fifth at 1.5 frames a second against a one-second VBV.
+        let ticks = 1_000_000;
+        for step in [ticks / 2, ticks * 2 / 3] {
+            let mut config = cbr(1920, 1080, 10_000_000, 60);
+            config.ticks_per_second = ticks;
+            config.vbv = 10_000_000;
+            config.vbv_initial = config.vbv;
+            let mut rc = RateControl::new(config).unwrap();
+            let mut encoder = Synthetic {
+                scale: 2.0,
+                state: 5,
+            };
+            run(&mut rc, &mut encoder, 30, |_| None, |i| i as u64 * step);
+            let (bits, _) = run(
+                &mut rc,
+                &mut encoder,
+                60,
+                |_| None,
+                |i| (30 + i as u64) * step,
+            );
+            let rate = bits as f64 / (60 * step) as f64 * ticks as f64;
+            let error = (rate - 10_000_000.0).abs() / 10_000_000.0;
+            assert!(error < 0.1, "a frame every {step} us: {rate:.0} bps");
+        }
+    }
+
+    #[test]
     fn a_slide_change_after_a_still_screen_is_priced_by_its_area() {
         // A still screen codes nothing; one priced by the area it codes keeps its correction
         // factor, while one priced by the whole frame learns 131 bytes for a frame of 8160
@@ -1133,7 +1164,7 @@ mod tests {
                 scale: 2.0,
                 state: 3,
             };
-            run(&mut rc, &mut encoder, 120, |_| None);
+            run(&mut rc, &mut encoder, 120, |_| None, |_| 0);
             for _ in 0..120 {
                 let plan = rc.plan(false, 0);
                 let mbs = if whole_frame { rc.mbs() } else { 0 };
