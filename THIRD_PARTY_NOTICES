@@ -27,3 +27,14 @@ Licence:   each header carries its own permission notice (NVIDIA Corporation for
            dynlink_loader.h). The notices are reproduced in the files themselves, unmodified.
 Derived:   crates/vp9e-sys/src/ffi/windows/{cuda,nvenc,nvenc_guids,nvenc_versions}.rs are
            generated from these headers by scripts/gen-nvidia-bindings.sh.
+
+
+libyuv
+------
+Location:  third_party/libyuv/ (LICENSE)
+Upstream:  https://chromium.googlesource.com/libyuv/libyuv, version 1989, commit
+           8aca34a98df00659add505a4997f83c8475a19fb
+Licence:   BSD-3-Clause, Copyright 2011 The LibYuv Project Authors. The full text is
+           third_party/libyuv/LICENSE.
+Derived:   crates/vp9e-cli/src/libyuv.rs ports one YUV to RGB conversion of
+           source/row_common.cc; third_party/libyuv/PROVENANCE.md says which.

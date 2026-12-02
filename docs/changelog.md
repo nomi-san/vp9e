@@ -2,6 +2,30 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.4, step 1: frame-hash checks in Chrome and Firefox
+
+- `vp9e-cli browsers STREAM.ivf...` checks that stock Chrome and Firefox decode streams through
+  WebCodecs to the pictures rusty_vp9 decodes, frame by frame. Each browser starts headless with
+  a profile of its own, opens a page `vp9e-cli` serves on 127.0.0.1, and receives the streams
+  over a WebSocket; the page decodes every frame and returns its MD5. A stream's `.md5` file, when
+  there is one, must match rusty_vp9 first.
+- The page is TypeScript in `web/`, bundled by esbuild into `web/dist/page.js`, which is
+  committed and embedded in `vp9e-cli`: running the checks needs no Node.
+- The server is HTTP and WebSocket (RFC 6455) over the standard library, a thread a connection.
+  It takes a WebSocket only from its own page, by the Origin header, because a browser lets any
+  site's page open one to a local port. It serves the page cross-origin isolated, which gives it
+  a fine-grained clock for live latency.
+- Firefox hands out every VP9 picture as BGRX, converted from the decoder's YUV with libyuv's
+  integer BT.709 limited-range conversion and point-sampled chroma. `vp9e-cli` ports that
+  conversion and compares Firefox's pictures with the reference picture converted the same way,
+  so both browsers are checked bit for bit. Chrome hands out NV12 where it decodes in hardware
+  and I420 in software, as it does for pictures under 128 pixels a side.
+- Every frame matched in Chrome 158 and Firefox 161: 55 oracle streams (220 frames, 1x1 to
+  1920x1080, quantizers 0 to 255), the two streams with replaced frames from M5.3 step 4
+  (180 frames, a grey key frame and one-byte repeats), and 1,200 frames of a live 1080p desktop.
+  A wrong YUV reference fails every Chrome frame; one conversion constant off by one fails 203
+  of Firefox's 220.
+
 ## 2026-12-02 - M5.3, step 5: rate control live on three GPUs
 
 - The rate control's optimal buffer level leaves room for a frame's share at the frame rate the

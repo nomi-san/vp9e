@@ -2,10 +2,13 @@
 //! with the CPU reference encoder or on the GPU, and checks that every available decoder outputs
 //! exactly the reference reconstruction, frame by frame. And it codes raw sequences on the GPU.
 
+mod browsers;
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod gpu;
+mod libyuv;
+mod serve;
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -27,6 +30,7 @@ const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
        vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--frames N] [--check] INPUT OUTPUT.ivf
        vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--frames N] OUTPUT.ivf
+       vp9e-cli browsers [--chrome PATH] [--firefox PATH] [--only BROWSER] STREAM.ivf...
 
 Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
 every decoder's output against the reference reconstruction. Each stream is a key frame with
@@ -79,7 +83,14 @@ adapter, with `cuda` or `vulkan`, each frame as soon as the desktop changes, --f
 p50, p95 and p99, and the desktop frames it skipped.
 
 Both print the stream's bitrate, its largest frame against the VBV, the frames replaced, and
-its quantizers.";
+its quantizers.
+
+`browsers` checks that Chrome and Firefox decode IVF streams through WebCodecs to the pictures
+rusty_vp9 decodes, which must match the .md5 file beside a stream when there is one. Each browser
+starts headless with a profile of its own and opens the page this tool serves on 127.0.0.1, which
+decodes every frame and returns its MD5: of the YUV where the browser hands out YUV, of libyuv's
+BT.709 conversion to RGB where it hands out RGB, as Firefox does. --chrome and --firefox name
+the executables, and --only chrome or --only firefox runs one.";
 
 const SIZES: [(usize, usize); 11] = [
     (1, 1),
@@ -114,6 +125,7 @@ fn main() -> ExitCode {
         Some("oracle") => Options::parse(&args[1..]).and_then(|o| oracle(&o)),
         Some("encode") => encode(&args[1..]),
         Some("capture") => capture(&args[1..]),
+        Some("browsers") => browsers::browsers(&args[1..]),
         _ => Err(USAGE.to_owned()),
     };
     match result {
