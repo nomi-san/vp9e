@@ -13,7 +13,9 @@
 //!
 //! The first frame, and any frame asked for, is a key frame; the others are P frames predicting
 //! from the frame before, every block decided on the GPU from its motion search, with static
-//! superblocks ([`crate::statics`]). Every frame takes the session's quantizer.
+//! superblocks ([`crate::statics`]). Each frame's quantizer comes from the session's rate control
+//! ([`crate::rate`]), which learns each frame's size when the frame is locked: a stream depends
+//! on the order of the calls that make it, never on how fast the GPU is.
 //!
 //! A session made on an application's Direct3D 11 device ([`Session::with_d3d11`]) also takes
 //! BGRA8 textures of its adapter, registered once ([`Session::register_input`]): each frame copies
@@ -37,6 +39,7 @@ use vp9e_core::header::{
 };
 use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
+use vp9e_core::rate::{Coded, RateControl, pick_q};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 
 use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM};
@@ -46,6 +49,7 @@ use crate::intra::partition;
 use crate::intra::{IntraCoder, IntraFrameParams};
 use crate::loopfilter::{FilterParams, FrameFilter};
 use crate::motion::{MotionOutput, MotionParams, MotionSearch};
+use crate::rate::Rate;
 use crate::source::{Converter, GpuPicture, Nv12Layout};
 use crate::statics::{ChangeDetector, StaticMap, segmentation};
 
@@ -142,13 +146,66 @@ pub struct SessionParams {
     /// The frame size, 1 to [`MAX_DIMENSION`] each way.
     pub width: usize,
     pub height: usize,
-    /// Every frame's quantizer index, 1 to 255: lossless coding is not supported.
-    pub base_q_idx: u8,
+    /// How frames get their quantizer; lossless coding is not supported.
+    pub rate: Rate,
+    pub preset: Preset,
+    pub tuning: Tuning,
+    pub content: Content,
     /// How many frames may be encoded and not yet dropped at once, 2 to [`MAX_FRAMES_IN_FLIGHT`].
     pub frames_in_flight: usize,
     /// Read every frame's reconstruction and blocks back with it, for checks
     /// ([`Output::readback`]). It costs a copy of each, and host memory to hold it.
     pub readback: bool,
+}
+
+impl SessionParams {
+    /// Frames of `width` by `height` at `rate`, with the default preset, tuning and content, two
+    /// frames in flight and nothing read back.
+    pub fn new(width: usize, height: usize, rate: Rate) -> Self {
+        Self {
+            width,
+            height,
+            rate,
+            preset: Preset::default(),
+            tuning: Tuning::default(),
+            content: Content::default(),
+            frames_in_flight: 2,
+            readback: false,
+        }
+    }
+}
+
+/// Speed against quality, NVENC's way: P1 the fastest to P7 the best (D8). It changes nothing yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Preset {
+    P1,
+    P2,
+    P3,
+    #[default]
+    P4,
+    P5,
+    P6,
+    P7,
+}
+
+/// The latency a session is tuned for, NVENC's tuning (D8). It changes nothing yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Tuning {
+    LowLatency,
+    #[default]
+    UltraLowLatency,
+}
+
+/// What the frames show (D8): screen content takes libvpx's rate control for screen content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Content {
+    /// Games and video.
+    #[default]
+    Default,
+    Screen,
 }
 
 /// A picture in host memory, of the session's size.
@@ -180,7 +237,9 @@ pub struct InputId(pub u32);
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
     pub picture: Picture<'a>,
-    /// The application's time for the frame, given back with its output.
+    /// The application's time for the frame, given back with its output. In ticks of the rate
+    /// control's `ticks_per_second`, when that is set: the rate control follows the frame rate by
+    /// it.
     pub timestamp: u64,
     /// Code a key frame.
     pub force_key: bool,
@@ -320,6 +379,9 @@ enum SlotState<P> {
         header: FrameHeader,
         /// The headers' length, before the tiles.
         headers: usize,
+        /// What the rate control charged the frame, and the macroblocks it codes.
+        target: i64,
+        coded_mbs: u32,
     },
     /// Locked by an [`Output`], or by [`Session::lock_raw`] until unlocked.
     Locked {
@@ -400,6 +462,8 @@ pub struct Session<G: Gpu> {
     statics: StaticMap<G::Buffer>,
     slots: Vec<Slot<G>>,
     state: Mutex<State>,
+    /// Taken last, after the state and a slot, and held for nothing else.
+    rate: Mutex<RateControl>,
     /// The application's Direct3D 11 device's textures and fences, for a session made on one.
     #[cfg(windows)]
     d3d11: Option<crate::d3d11::Link<G>>,
@@ -492,17 +556,22 @@ impl<G: Gpu> Session<G> {
         let SessionParams {
             width,
             height,
-            base_q_idx,
+            rate,
+            content,
             frames_in_flight,
             readback,
+            ..
         } = params;
         if !(1..=MAX_DIMENSION).contains(&width)
             || !(1..=MAX_DIMENSION).contains(&height)
-            || base_q_idx == 0
             || !(2..=MAX_FRAMES_IN_FLIGHT).contains(&frames_in_flight)
         {
             return Err(Error::InvalidParams);
         }
+        let config = rate
+            .config(width, height, content == Content::Screen)
+            .ok_or(Error::InvalidParams)?;
+        let rate = RateControl::new(config).map_err(|_| Error::InvalidParams)?;
         // As many tile columns as the width allows, up to four, and four tile rows from a
         // megapixel on: one GPU thread codes each tile.
         let (_, max_cols) =
@@ -594,6 +663,7 @@ impl<G: Gpu> Session<G> {
                 key: true,
                 deltas: Deltas::DEFAULT,
             }),
+            rate: Mutex::new(rate),
             #[cfg(windows)]
             d3d11: None,
         })
@@ -647,11 +717,15 @@ impl<G: Gpu> Session<G> {
         &self.params
     }
 
-    /// The header of a frame of the session: profile 0 in BT.709 studio range, shown, coded with
-    /// the default probabilities and refreshing none, loop filtered at libvpx's realtime level
-    /// for the quantizer with the default adjustments; P frames predict from LAST, store
-    /// themselves in its slot, and carry the static segment.
-    fn header(&self, key: bool) -> FrameHeader {
+    fn rate(&self) -> MutexGuard<'_, RateControl> {
+        self.rate.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The header of a frame of the session at quantizer `base_q_idx`: profile 0 in BT.709
+    /// studio range, shown, coded with the default probabilities and refreshing none, loop
+    /// filtered at libvpx's realtime level for the quantizer with the default adjustments; P
+    /// frames predict from LAST, store themselves in its slot, and carry the static segment.
+    fn header(&self, key: bool, base_q_idx: u8) -> FrameHeader {
         let frame_type = if key {
             FrameType::Key
         } else {
@@ -666,7 +740,6 @@ impl<G: Gpu> Session<G> {
                 interp_filter: FILTER,
             })
         };
-        let base_q_idx = self.params.base_q_idx;
         FrameHeader {
             profile: Profile::Zero,
             frame_type,
@@ -796,8 +869,18 @@ impl<G: Gpu> Session<G> {
             Picture::Texture { .. } => return Err(Error::Unsupported),
             _ => None,
         };
+        // Before the rate control plans a frame that a picture it refuses would not make.
+        self.upload(&input.picture, slot)?;
+
         let key = state.key || input.force_key;
-        let header = self.header(key);
+        // The whole frame is priced, as libvpx prices it.
+        let (target, coded_mbs, base_q_idx) = {
+            let mut rate = self.rate();
+            let plan = rate.plan(key, input.timestamp);
+            let mbs = rate.mbs();
+            (plan.target, mbs, pick_q(&plan.pick, mbs))
+        };
+        let header = self.header(key, base_q_idx);
         let mut header_bytes = [0u8; HEADER_ROOM];
         let headers = write_headers(&header, TX_MODE, &mut header_bytes)?;
         if key {
@@ -815,8 +898,6 @@ impl<G: Gpu> Session<G> {
             sharpness: header.loop_filter.sharpness,
             tx_mode: TX_MODE,
         };
-
-        self.upload(&input.picture, slot)?;
 
         let gpu = &self.gpu;
         let coders = &self.coders;
@@ -929,6 +1010,8 @@ impl<G: Gpu> Session<G> {
             },
             header,
             headers,
+            target,
+            coded_mbs,
         };
         state.next += 1;
         state.key = false;
@@ -999,6 +1082,8 @@ impl<G: Gpu> Session<G> {
             info,
             header,
             headers,
+            target,
+            coded_mbs,
         } = &*state
         else {
             return Err(Error::UnknownTicket);
@@ -1042,10 +1127,24 @@ impl<G: Gpu> Session<G> {
             },
             ..*info
         };
-        let (header, headers) = (*header, *headers);
+        let (header, headers, target, coded_mbs) = (*header, *headers, *target, *coded_mbs);
         // SAFETY: the frame's work is done, and no other is recorded into the slot until the
         // output, which borrows the bytes, drops and frees it, or until a raw lock is unlocked.
         let bytes = unsafe { slot.entropy.frame(headers) };
+        // The frame's size reaches the rate control. A frame lost to a tile that overflowed sent
+        // nothing, and teaches the model nothing.
+        let sent = match &bytes {
+            Ok(Some(bytes)) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            _ => 0,
+        };
+        self.rate().update(&Coded {
+            key: info.key,
+            q: info.base_q_idx,
+            coded_mbs: if sent > 0 { coded_mbs } else { 0 },
+            coded_bytes: sent,
+            sent_bytes: sent,
+            target,
+        });
         match bytes {
             Ok(Some(bytes)) => {
                 *state = SlotState::Locked {

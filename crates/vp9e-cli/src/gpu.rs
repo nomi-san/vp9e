@@ -14,8 +14,10 @@ use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
 use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
+use vp9e::rate::Rate;
 use vp9e::session::{
-    Error as SessionError, Input, Picture as SessionPicture, Readback, Session, SessionParams,
+    Content, Error as SessionError, Input, Picture as SessionPicture, Readback, Session,
+    SessionParams,
 };
 use vp9e::source::GpuPicture;
 use vp9e::statics::{SETTLE_FRAMES, static_block};
@@ -48,18 +50,23 @@ struct Coded {
     frame: Vec<u8>,
 }
 
-/// How `vp9e-cli encode` codes a sequence.
+/// How `vp9e-cli encode` codes a sequence. Frame `n`'s timestamp is `n`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct EncodeSettings {
     pub width: usize,
     pub height: usize,
-    pub base_q_idx: u8,
+    pub rate: Rate,
+    pub content: Content,
     /// Check every frame against the CPU reference encoder given the same decisions.
     pub check: bool,
 }
 
-/// A frame's bytes, and the MD5 of its reconstruction's visible samples.
-pub(crate) type Encoded = (Vec<u8>, [u8; 16]);
+/// A frame: its bytes, its quantizer index, and the MD5 of its reconstruction's visible samples.
+pub(crate) struct Encoded {
+    pub bytes: Vec<u8>,
+    pub q: u8,
+    pub md5: [u8; 16],
+}
 
 /// The GPU's coders on one device.
 pub(crate) trait GpuCoders {
@@ -198,15 +205,14 @@ fn encode_on<G: Gpu>(
     let &EncodeSettings {
         width,
         height,
-        base_q_idx,
+        rate,
+        content,
         check,
     } = settings;
     let params = SessionParams {
-        width,
-        height,
-        base_q_idx,
-        frames_in_flight: 2,
+        content,
         readback: true,
+        ..SessionParams::new(width, height, rate)
     };
     let session = Session::new(gpu, params).map_err(session_error)?;
     let name = session.gpu().name().to_owned();
@@ -246,7 +252,11 @@ fn encode_on<G: Gpu>(
                 .check(&source, &coded, back.header)
                 .map_err(|e| format!("frame {n}: {e}"))?;
         }
-        frames.push((coded.frame.clone(), coded.recon.md5()));
+        frames.push(Encoded {
+            bytes: coded.frame.clone(),
+            q: output.info().base_q_idx,
+            md5: coded.recon.md5(),
+        });
     }
     Ok((frames, name))
 }

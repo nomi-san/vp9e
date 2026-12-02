@@ -13,6 +13,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use vp9e::rate::{Rate, Vbv};
 use vp9e::session::{Error, Input, Picture, Session, SessionParams, Ticket};
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
@@ -127,11 +128,9 @@ fn sessions_code_streams<G: Gpu>(open: impl Fn() -> G) {
         let session = Session::new(
             open(),
             SessionParams {
-                width,
-                height,
-                base_q_idx: 120,
                 frames_in_flight: in_flight,
                 readback: true,
+                ..SessionParams::new(width, height, Rate::constant_q(120))
             },
         )
         .unwrap();
@@ -215,16 +214,43 @@ fn vulkan_sessions_refuse_what_they_cannot_take() {
 }
 
 fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
-    let params = SessionParams {
-        width: 64,
-        height: 64,
-        base_q_idx: 100,
-        frames_in_flight: 2,
-        readback: false,
-    };
+    let params = SessionParams::new(64, 64, Rate::constant_q(100));
+    let cbr = Rate::cbr(1_000_000, (30, 1));
     for bad in [
         SessionParams {
-            base_q_idx: 0,
+            rate: Rate::constant_q(0),
+            ..params
+        },
+        SessionParams {
+            rate: Rate::cbr(0, (30, 1)),
+            ..params
+        },
+        SessionParams {
+            rate: Rate::cbr(1_000_000, (0, 1)),
+            ..params
+        },
+        SessionParams {
+            rate: Rate {
+                q_range: (0, 255),
+                ..cbr
+            },
+            ..params
+        },
+        SessionParams {
+            rate: Rate {
+                vbv: Vbv::Millis {
+                    size: 100,
+                    initial: 101,
+                },
+                ..cbr
+            },
+            ..params
+        },
+        SessionParams {
+            rate: Rate {
+                max_frame_percent: 0,
+                ..cbr
+            },
             ..params
         },
         SessionParams {
@@ -295,13 +321,7 @@ fn sessions_encode_and_lock_on_different_threads() {
     let (width, height) = (192, 128);
     let session = Session::new(
         CudaDevice::open(0).unwrap(),
-        SessionParams {
-            width,
-            height,
-            base_q_idx: 100,
-            frames_in_flight: 2,
-            readback: false,
-        },
+        SessionParams::new(width, height, Rate::constant_q(100)),
     )
     .unwrap();
     let mut rng = Rng::new(0x7468_7265_6164);
@@ -360,17 +380,8 @@ fn vulkan_locks_give_up_in_time() {
 /// frame still pending waits for it.
 fn locks_give_up_in_time<G: Gpu>(gpu: G) {
     let (width, height) = (1920, 1080);
-    let session = Session::new(
-        gpu,
-        SessionParams {
-            width,
-            height,
-            base_q_idx: 40,
-            frames_in_flight: 2,
-            readback: false,
-        },
-    )
-    .unwrap();
+    let session =
+        Session::new(gpu, SessionParams::new(width, height, Rate::constant_q(40))).unwrap();
     let name = session.gpu().name().to_owned();
     let mut rng = Rng::new(0x0074_696d_656f_7574);
     let source = source(width, height, &mut rng);

@@ -18,7 +18,8 @@ then skip whole, in a segment of their own, without being searched or decided: a
 frame costs about 130 bytes. An encoding session takes NV12 or BGRA pictures from host memory,
 or BGRA textures of an application's Direct3D 11 device without passing them through the host,
 through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight, and
-`vp9e-cli capture` codes a display live through Desktop Duplication. Rate control is next.
+`vp9e-cli capture` codes a display live through Desktop Duplication. Sessions code at a constant
+quantizer or a constant bitrate, by libvpx's one-pass CBR.
 
 ## Requirements
 

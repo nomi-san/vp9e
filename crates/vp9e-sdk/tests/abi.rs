@@ -90,6 +90,7 @@ mod program {
     use std::process::Command;
     use std::time::Duration;
 
+    use api::rate::Rate;
     use api::runtime::{AnySession, Runtime, devices};
     use api::session::{Input, Picture, SessionParams};
 
@@ -207,11 +208,8 @@ mod program {
     /// The sequence encoded through the Rust API on `device` of `runtime`, a frame at a time.
     fn encode_in_rust(runtime: Runtime, device: usize) -> Vec<Vec<u8>> {
         let params = SessionParams {
-            width: WIDTH,
-            height: HEIGHT,
-            base_q_idx: Q,
             frames_in_flight: IN_FLIGHT,
-            readback: false,
+            ..SessionParams::new(WIDTH, HEIGHT, Rate::constant_q(Q))
         };
         let session = AnySession::open(runtime, device, params).expect("the session opens");
         (0..FRAMES)

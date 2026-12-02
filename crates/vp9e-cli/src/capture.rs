@@ -2,12 +2,14 @@
 //! on that adapter's Direct3D 11 device. Each desktop frame is copied on the GPU into a texture
 //! the session takes, since the duplication's own texture cannot be shared, and coded at once:
 //! the next frame is acquired once the last one's bytes are out, so a slow encoder skips desktop
-//! frames rather than queueing them.
+//! frames rather than queueing them. Each frame's timestamp is the performance counter when it was
+//! acquired, which the rate control follows the frame rate by.
 
 use std::time::Duration;
 
+use vp9e::rate::Rate;
 use vp9e::runtime::{AnySession, Runtime};
-use vp9e::session::{Input, InputId, Picture, SessionParams};
+use vp9e::session::{Content, Input, InputId, Picture, SessionParams};
 use vp9e_sys::d3d11::{Com, D3d11};
 use vp9e_sys::ffi::windows::d3d11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
@@ -21,13 +23,16 @@ pub(crate) struct CaptureSettings {
     /// The display's GDI name, such as `\\.\DISPLAY2`.
     pub output: String,
     pub runtime: Runtime,
-    pub base_q_idx: u8,
+    /// The rate control; its ticks are the performance counter's.
+    pub rate: Rate,
+    pub content: Content,
     pub frames: usize,
 }
 
 /// One coded frame, and what it cost.
 pub(crate) struct CapturedFrame {
     pub bytes: Vec<u8>,
+    pub q: u8,
     /// The frame's GPU time, every stage, in nanoseconds.
     pub gpu_ns: u64,
     /// From the duplication handing the frame over to its bytes being locked, in nanoseconds.
@@ -98,12 +103,16 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
     ))?;
     let desc = first.0.desc().map_err(d3d)?;
     let (width, height) = (desc.Width as usize, desc.Height as usize);
+    let mut frequency = 0;
+    // SAFETY: the frequency is written; it cannot fail on Windows XP and later.
+    unsafe { QueryPerformanceFrequency(&mut frequency) };
+    let rate = Rate {
+        ticks_per_second: u64::try_from(frequency).unwrap_or(0),
+        ..settings.rate
+    };
     let params = SessionParams {
-        width,
-        height,
-        base_q_idx: settings.base_q_idx,
-        frames_in_flight: 2,
-        readback: false,
+        content: settings.content,
+        ..SessionParams::new(width, height, rate)
     };
     // SAFETY: the device and the fence are on the display's adapter, the fence created shared.
     let session = unsafe {
@@ -142,9 +151,6 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         .collect::<Result<_, _>>()
         .map_err(|e| e.to_string())?;
 
-    let mut frequency = 0;
-    // SAFETY: the frequency is written; it cannot fail on Windows XP and later.
-    unsafe { QueryPerformanceFrequency(&mut frequency) };
     let ns = |ticks: i64| {
         u64::try_from(i128::from(ticks) * 1_000_000_000 / i128::from(frequency.max(1))).unwrap_or(0)
     };
@@ -169,7 +175,7 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
                 input: inputs[k],
                 wait: value,
             },
-            timestamp: n as u64,
+            timestamp: u64::try_from(acquired).unwrap_or(0),
             force_key: false,
         };
         let ticket = session.encode(&input).map_err(|e| e.to_string())?;
@@ -185,6 +191,7 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         let presented = unsafe { info.LastPresentTime.QuadPart };
         frames.push(CapturedFrame {
             bytes,
+            q: locked.info.base_q_idx,
             gpu_ns: t.convert + t.detect + t.search + t.code + t.filter + t.entropy,
             acquired_ns: ns(done - acquired),
             presented_ns: (presented != 0).then(|| ns(done - presented)),

@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use vp9e::rate::Rate;
 use vp9e::session::{Error, Input, InputId, Picture, Session, SessionParams, Ticket};
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
@@ -98,13 +99,7 @@ fn vulkan_sessions_take_d3d11_textures() {
 
 fn sessions_take_d3d11_textures<G: Gpu>(open: impl Fn() -> G, luid: [u8; 8]) {
     let (width, height) = (333, 199);
-    let params = SessionParams {
-        width,
-        height,
-        base_q_idx: 100,
-        frames_in_flight: 2,
-        readback: false,
-    };
+    let params = SessionParams::new(width, height, Rate::constant_q(100));
     let d3d11 = D3d11::load().unwrap();
     let (device, context) = d3d11_on(&d3d11, luid);
     let fence = device.create_shared_fence(0).unwrap();

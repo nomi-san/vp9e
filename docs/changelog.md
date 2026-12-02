@@ -2,6 +2,38 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.3, step 2: rate control in sessions and the C ABI
+
+- A session's parameters carry its rate control: a constant quantizer, or a constant bitrate by
+  libvpx's one-pass CBR; the frame rate to start from, and the ticks per second of the inputs'
+  timestamps, by which the rate control follows the frame rate from there; the VBV, in frames or
+  milliseconds, one frame by default; the quantizer range; and the largest frame, in percent of
+  the raw picture, 75 by default.
+- Presets P1 to P7, a tuning (low or ultra-low latency) and a content hint (default or screen) are
+  in the parameters too. The content hint gives screen content libvpx's rate control for it;
+  presets and tunings change nothing yet.
+- The C ABI has them all in `vp9e_session_params`, zero meaning the default wherever a default
+  exists, with `VP9E_RATE_`, `VP9E_VBV_`, `VP9E_PRESET_`, `VP9E_TUNING_` and `VP9E_CONTENT_` values.
+  `vp9e_encode_params.timestamp` is in ticks of the session's `timestamp_frequency` when that is
+  set.
+- Each frame's quantizer comes from the rate control, and each frame's size reaches it when the
+  frame is locked. A stream depends on the order of the calls that make it, never on how fast the
+  GPU is, and every runtime and device codes the same stream from the same calls. For now every
+  frame is priced over the whole frame, as libvpx prices it.
+- `vp9e-cli encode` and `capture` take `--bitrate`, `--fps`, `--vbv`, `--vbv-ms`, `--min-q`,
+  `--max-q` and `--content`, and print the stream's bitrate, its largest frame against the VBV and
+  its quantizers. `capture` stamps each frame with the performance counter.
+- Checked: at q 100 the corpus codes byte for byte as before. A 10 Mbps stream codes
+  byte-identically on the RTX 5060 with CUDA and with Vulkan, on the Arc A380 and on the Radeon
+  iGPU; streams checked against the CPU reference given the GPU's decisions match with the
+  quantizer changing every frame; libvpx and FFmpeg decode every stream of the CBR runs alike. A
+  CBR session allocates nothing per frame.
+- Measured on 1080p60 captures over 4 s: 2 Mbps comes out at 2.3 (the animated desktop costs more
+  than 4.2 KB a frame even at q 255), 10 Mbps at 9.0 to 10.8 and 50 Mbps at 39 to 49, where
+  mostly unchanged screens cannot spend more even at q 1. A full change after two seconds of a
+  still screen comes out at 1.1 to 1.5 MB, 70 to 270 times a frame's share at 10 and 2 Mbps:
+  libvpx's pricing of the whole frame, which the next step replaces.
+
 ## 2026-12-02 - M5.3, step 1: libvpx's one-pass CBR rate control
 
 - `vp9e-core` has a rate control: libvpx's one-pass CBR, as its realtime wrapper drives it for

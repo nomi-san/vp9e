@@ -23,8 +23,14 @@ int vp9e_abi_check_c(void) {
     vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE;
     uint32_t flags = VP9E_ENCODE_FORCE_KEY | VP9E_FRAME_KEY;
     uint32_t timeout = VP9E_INFINITE;
+    vp9e_rate_mode rate_mode = VP9E_RATE_CONSTANT_Q + VP9E_RATE_CBR;
+    vp9e_vbv_unit vbv_unit = VP9E_VBV_FRAMES + VP9E_VBV_MILLISECONDS;
+    vp9e_preset preset = VP9E_PRESET_DEFAULT + VP9E_PRESET_P1 + VP9E_PRESET_P2 + VP9E_PRESET_P3 +
+                         VP9E_PRESET_P4 + VP9E_PRESET_P5 + VP9E_PRESET_P6 + VP9E_PRESET_P7;
+    vp9e_tuning tuning = VP9E_TUNING_ULTRA_LOW_LATENCY + VP9E_TUNING_LOW_LATENCY;
+    vp9e_content content = VP9E_CONTENT_DEFAULT + VP9E_CONTENT_SCREEN;
     return (int)status + (get_version != 0) + (get_last_error_message != 0) + (query_caps != 0) +
            (session_create != 0) + (session_destroy != 0) + (encode != 0) + (lock_output != 0) +
            (unlock_output != 0) + (register_input != 0) + (unregister_input != 0) +
-           (set_completion_event != 0) + (int)(runtime + format + flags + timeout);
+           (set_completion_event != 0) + (int)(runtime + format + flags + timeout + rate_mode + vbv_unit + preset + tuning + content);
 }

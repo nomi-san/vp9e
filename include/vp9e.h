@@ -115,6 +115,31 @@ typedef struct vp9e_caps {
 } vp9e_caps;
 
 /**
+ * How a session's frames get their quantizer: a `VP9E_RATE_` value.
+ */
+typedef uint32_t vp9e_rate_mode;
+
+/**
+ * The unit of a VBV's size and fullness: a `VP9E_VBV_` value.
+ */
+typedef uint32_t vp9e_vbv_unit;
+
+/**
+ * Speed against quality, NVENC's way: a `VP9E_PRESET_` value. Presets change nothing yet.
+ */
+typedef uint32_t vp9e_preset;
+
+/**
+ * The latency a session is tuned for: a `VP9E_TUNING_` value. Tunings change nothing yet.
+ */
+typedef uint32_t vp9e_tuning;
+
+/**
+ * What the frames show: a `VP9E_CONTENT_` value.
+ */
+typedef uint32_t vp9e_content;
+
+/**
  * A session's parameters, fixed for its life.
  */
 typedef struct vp9e_session_params {
@@ -133,9 +158,48 @@ typedef struct vp9e_session_params {
   uint32_t width;
   uint32_t height;
   /**
-   * Every frame's quantizer index, 1 to 255.
+   * How frames get their quantizer.
+   */
+  vp9e_rate_mode rate_mode;
+  /**
+   * `VP9E_RATE_CONSTANT_Q`: every frame's quantizer index, 1 to 255.
    */
   uint32_t base_q_idx;
+  /**
+   * `VP9E_RATE_CBR`: the bitrate, in bits per second.
+   */
+  uint32_t bitrate;
+  /**
+   * The frame rate a bitrate is shared out by, to start with, in frames per second:
+   * `frame_rate_num / frame_rate_den`; 0 / 0 is 60.
+   */
+  uint32_t frame_rate_num;
+  uint32_t frame_rate_den;
+  /**
+   * Ticks per second of `vp9e_encode_params.timestamp`, by which the rate control follows the
+   * frame rate from there; zero when the timestamps carry no time, and the rate stays.
+   */
+  uint64_t timestamp_frequency;
+  /**
+   * The VBV: its size, and its fullness at the start, in `vbv_unit`. A zero size is one frame,
+   * and a zero fullness is full.
+   */
+  vp9e_vbv_unit vbv_unit;
+  uint32_t vbv_size;
+  uint32_t vbv_initial;
+  /**
+   * The best and worst quantizer index a bitrate may choose, 1 to 255; zero is 1 and 255.
+   */
+  uint32_t min_q;
+  uint32_t max_q;
+  /**
+   * The largest frame, in percent of the raw 4:2:0 picture; zero is 75, under every hardware
+   * decoder's limit found.
+   */
+  uint32_t max_frame_percent;
+  vp9e_preset preset;
+  vp9e_tuning tuning;
+  vp9e_content content;
   /**
    * How many frames may be encoded and not yet unlocked at once, from 2 to the device's
    * `max_frames_in_flight`.
@@ -172,7 +236,8 @@ typedef struct vp9e_encode_params {
    */
   uint32_t flags;
   /**
-   * The application's time for the frame, given back with its output.
+   * The application's time for the frame, given back with its output. In ticks of the session's
+   * `timestamp_frequency`, when that is set: the rate control follows the frame rate by it.
    */
   uint64_t timestamp;
   vp9e_format format;
@@ -264,6 +329,71 @@ typedef struct vp9e_output {
  * Vulkan, on any device.
  */
 #define VP9E_RUNTIME_VULKAN 2
+
+/**
+ * Every frame at `base_q_idx`, unless the size cap needs a coarser one.
+ */
+#define VP9E_RATE_CONSTANT_Q 1
+
+/**
+ * A constant bitrate, `bitrate` bits per second: libvpx's one-pass CBR.
+ */
+#define VP9E_RATE_CBR 2
+
+/**
+ * Frames at the starting frame rate.
+ */
+#define VP9E_VBV_FRAMES 0
+
+/**
+ * Milliseconds.
+ */
+#define VP9E_VBV_MILLISECONDS 1
+
+/**
+ * The default preset, P4.
+ */
+#define VP9E_PRESET_DEFAULT 0
+
+/**
+ * The fastest preset.
+ */
+#define VP9E_PRESET_P1 1
+
+#define VP9E_PRESET_P2 2
+
+#define VP9E_PRESET_P3 3
+
+#define VP9E_PRESET_P4 4
+
+#define VP9E_PRESET_P5 5
+
+#define VP9E_PRESET_P6 6
+
+/**
+ * The best preset.
+ */
+#define VP9E_PRESET_P7 7
+
+/**
+ * Ultra-low latency, the default.
+ */
+#define VP9E_TUNING_ULTRA_LOW_LATENCY 0
+
+/**
+ * Low latency.
+ */
+#define VP9E_TUNING_LOW_LATENCY 1
+
+/**
+ * Games and video, the default.
+ */
+#define VP9E_CONTENT_DEFAULT 0
+
+/**
+ * Screen content, which takes libvpx's rate control for screen content.
+ */
+#define VP9E_CONTENT_SCREEN 1
 
 /**
  * NV12: `planes[0]` holds `height` rows of `width` luma samples; `planes[1]` holds

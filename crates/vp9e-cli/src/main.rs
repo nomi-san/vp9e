@@ -11,6 +11,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
+#[cfg(windows)]
+use vp9e::rate::{Rate, Vbv};
+#[cfg(windows)]
+use vp9e::session::Content;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::header::{TileLayout, tile_cols_log2_range};
@@ -21,8 +25,8 @@ use vp9e_ref::streams::{Rng, StreamConfig, TX_MODES, TestStream, test_stream};
 
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
-       vp9e-cli encode --gpu RUNTIME --size WxH [--q Q] [--frames N] [--check] INPUT OUTPUT.ivf
-       vp9e-cli capture --output DISPLAY --gpu RUNTIME [--q Q] [--frames N] OUTPUT.ivf
+       vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--frames N] [--check] INPUT OUTPUT.ivf
+       vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--frames N] OUTPUT.ivf
 
 Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
 every decoder's output against the reference reconstruction. Each stream is a key frame with
@@ -46,16 +50,30 @@ options:
 `encode` codes raw I420 frames (Windows only) on `cuda` or `vulkan:N`: the first as a key frame in
 16x16 blocks, the others as P frames of 16x16 blocks predicting from the frame before, their modes
 decided on the GPU from its motion search, but for the superblocks whose source has not changed,
-which skip whole in a segment of their own. --q sets the quantizer index (default 100), --frames
-codes at most N frames, and --check checks every frame against the CPU reference encoder given the
-same decisions, and its static superblocks against the CPU's comparison of the sources. The IVF file says 60 frames a second; a .md5 file beside it holds each
-reconstruction's MD5, as oracle --keep writes them.
+which skip whole in a segment of their own. --frames codes at most N frames, and --check checks
+every frame against the CPU reference encoder given the same decisions, and its static superblocks
+against the CPU's comparison of the sources. The frames are --fps a second, which the IVF file
+says; a .md5 file beside it holds each reconstruction's MD5, as oracle --keep writes them.
+
+rate, for encode and capture:
+  --q Q            every frame's quantizer index, 1 to 255 (default 100)
+  --bitrate RATE   a constant bitrate instead, in bits per second, with k or M for thousands or
+                   millions: libvpx's one-pass CBR
+  --fps N          the frame rate a bitrate is shared out by (default 60); capture follows the
+                   desktop's from there
+  --vbv N          the VBV, N frames at that rate (default 1), full at the start
+  --vbv-ms N       the VBV in milliseconds instead
+  --min-q Q        the best and worst quantizer index a bitrate may choose (default 1 and 255)
+  --max-q Q
+  --content KIND   default or screen: screen content takes libvpx's screen rate control
 
 `capture` codes the desktop of one display (Windows only), named as Windows names it, such as
 \\\\.\\DISPLAY2: duplicated on the adapter that drives it and coded live through a session on that
 adapter, with `cuda` or `vulkan`, each frame as soon as the desktop changes, --frames of them
 (default 600). It prints each frame's GPU time and its latency from the desktop to the bitstream,
-p50, p95 and p99, and the desktop frames it skipped.";
+p50, p95 and p99, and the desktop frames it skipped.
+
+Both print the stream's bitrate, its largest frame against the VBV, and its quantizers.";
 
 const SIZES: [(usize, usize); 11] = [
     (1, 1),
@@ -326,27 +344,191 @@ fn read_frame(
     Ok(Some(picture))
 }
 
+/// What the rate options set (see the usage).
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct RateArgs {
+    q: u8,
+    bitrate: Option<u32>,
+    fps: u32,
+    vbv: Option<Vbv>,
+    q_range: (u8, u8),
+    screen: bool,
+}
+
+#[cfg(windows)]
+impl Default for RateArgs {
+    fn default() -> Self {
+        Self {
+            q: 100,
+            bitrate: None,
+            fps: 60,
+            vbv: None,
+            q_range: (1, 255),
+            screen: false,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl RateArgs {
+    /// Takes `flag`, and its value from `value`, if it is a rate option; false if it is not.
+    fn take(
+        &mut self,
+        flag: &str,
+        value: &mut dyn FnMut() -> Result<String, String>,
+    ) -> Result<bool, String> {
+        fn number<T: std::str::FromStr>(flag: &str, text: &str, what: &str) -> Result<T, String> {
+            text.parse()
+                .map_err(|_| format!("{flag} needs {what}, not {text}\n\n{USAGE}"))
+        }
+        match flag {
+            "--q" => self.q = number(flag, &value()?, "1 to 255")?,
+            "--bitrate" => {
+                let text = value()?;
+                let (digits, scale) = match text.strip_suffix(['k', 'K']) {
+                    Some(digits) => (digits, 1_000),
+                    None => match text.strip_suffix('M') {
+                        Some(digits) => (digits, 1_000_000),
+                        None => (text.as_str(), 1),
+                    },
+                };
+                let rate: u64 = number(flag, digits, "bits per second")?;
+                self.bitrate = Some(
+                    u32::try_from(rate * scale)
+                        .map_err(|_| format!("--bitrate {text} is too high"))?,
+                );
+            }
+            "--fps" => self.fps = number(flag, &value()?, "a frame rate")?,
+            "--vbv" => {
+                let size = number(flag, &value()?, "a count of frames")?;
+                self.vbv = Some(Vbv::Frames {
+                    size,
+                    initial: size,
+                });
+            }
+            "--vbv-ms" => {
+                let size = number(flag, &value()?, "milliseconds")?;
+                self.vbv = Some(Vbv::Millis {
+                    size,
+                    initial: size,
+                });
+            }
+            "--min-q" => self.q_range.0 = number(flag, &value()?, "1 to 255")?,
+            "--max-q" => self.q_range.1 = number(flag, &value()?, "1 to 255")?,
+            "--content" => {
+                self.screen = match value()?.as_str() {
+                    "screen" => true,
+                    "default" => false,
+                    other => return Err(format!("--content is default or screen, not {other}")),
+                };
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn rate(&self) -> Rate {
+        let mut rate = match self.bitrate {
+            Some(bitrate) => Rate::cbr(bitrate, (self.fps, 1)),
+            None => Rate::constant_q(self.q),
+        };
+        rate.frame_rate = (self.fps, 1);
+        rate.q_range = self.q_range;
+        if let Some(vbv) = self.vbv {
+            rate.vbv = vbv;
+        }
+        rate
+    }
+
+    fn content(&self) -> Content {
+        if self.screen {
+            Content::Screen
+        } else {
+            Content::Default
+        }
+    }
+
+    /// The rate control, for the summary line.
+    fn describe(&self) -> String {
+        match self.bitrate {
+            Some(bitrate) => format!("{:.2} Mbps", f64::from(bitrate) / 1e6),
+            None => format!("q {}", self.q),
+        }
+    }
+
+    /// The VBV's size in bits, at a bitrate.
+    fn vbv_bits(&self) -> Option<u64> {
+        let bitrate = u64::from(self.bitrate?);
+        match self.vbv.unwrap_or(Vbv::ONE_FRAME) {
+            Vbv::Millis { size, .. } => Some(u64::from(size) * bitrate / 1000),
+            Vbv::Frames { size, .. } => {
+                Some(u64::from(size) * bitrate / u64::from(self.fps.max(1)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Prints the stream's bitrate over `seconds`, its largest frame against the VBV, and its
+    /// quantizers.
+    fn summarize(&self, sizes: &[usize], qs: &[u8], seconds: f64) {
+        if sizes.is_empty() {
+            return;
+        }
+        let bits: usize = sizes.iter().map(|size| 8 * size).sum();
+        let rate = bits as f64 / seconds.max(1e-9) / 1e6;
+        match self.bitrate {
+            Some(bitrate) => println!(
+                "bitrate: {rate:.3} Mbps for {:.3} Mbps",
+                f64::from(bitrate) / 1e6
+            ),
+            None => println!("bitrate: {rate:.3} Mbps"),
+        }
+        let largest = sizes.iter().max().copied().unwrap_or(0);
+        if let Some(vbv) = self.vbv_bits() {
+            let over = sizes.iter().filter(|&&size| 8 * size as u64 > vbv).count();
+            println!(
+                "frames: the largest {largest} bytes, {:.0}% of the VBV's {} bytes; {over} over it",
+                800.0 * largest as f64 / vbv.max(1) as f64,
+                vbv / 8
+            );
+        } else {
+            println!("frames: the largest {largest} bytes");
+        }
+        let mean = qs.iter().map(|&q| f64::from(q)).sum::<f64>() / qs.len().max(1) as f64;
+        println!(
+            "q: {} to {}, mean {mean:.1}",
+            qs.iter().min().copied().unwrap_or(0),
+            qs.iter().max().copied().unwrap_or(0)
+        );
+    }
+}
+
 /// `vp9e-cli encode`; returns whether it succeeded.
+#[cfg(windows)]
 fn encode(args: &[String]) -> Result<bool, String> {
-    let (mut runtime, mut base_q_idx, mut limit, mut check) = (None, 100u8, usize::MAX, false);
+    let (mut runtime, mut limit, mut check) = (None, usize::MAX, false);
+    let mut rate = RateArgs::default();
     let mut size: Option<(usize, usize)> = None;
     let mut paths = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
-        let mut value = || args.next().ok_or(format!("{arg} needs a value\n\n{USAGE}"));
+        let mut value = || {
+            args.next()
+                .cloned()
+                .ok_or(format!("{arg} needs a value\n\n{USAGE}"))
+        };
+        if rate.take(arg, &mut value)? {
+            continue;
+        }
         match arg.as_str() {
-            "--gpu" => runtime = Some(value()?.clone()),
+            "--gpu" => runtime = Some(value()?),
             "--size" => {
                 let text = value()?;
                 let parsed = text
                     .split_once('x')
                     .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
                 size = Some(parsed.ok_or(format!("--size needs WxH, not {text}"))?);
-            }
-            "--q" => {
-                base_q_idx = value()?
-                    .parse()
-                    .map_err(|_| format!("--q needs 0 to 255\n\n{USAGE}"))?;
             }
             "--frames" => {
                 limit = value()?
@@ -364,67 +546,63 @@ fn encode(args: &[String]) -> Result<bool, String> {
     else {
         return Err(USAGE.to_owned());
     };
-    #[cfg(not(windows))]
-    {
-        let _ = (
-            runtime, width, height, input, output, base_q_idx, limit, check,
-        );
-        Err("encode needs Windows".to_owned())
-    }
-    #[cfg(windows)]
-    {
-        let file = std::fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
-        let mut reader = std::io::BufReader::new(file);
-        let mut sources =
-            std::iter::from_fn(|| read_frame(&mut reader, width, height).transpose()).take(limit);
-        let settings = gpu::EncodeSettings {
-            width,
-            height,
-            base_q_idx,
-            check,
-        };
-        let (encoded, name) = gpu::encode(&runtime, &settings, &mut sources)?;
-        let (frames, md5s): (Vec<_>, Vec<_>) = encoded.into_iter().unzip();
-        write_ivf(output, &frames, width, height, 60)?;
-        write_md5(&output.with_extension("md5"), md5s.into_iter())?;
-        let bytes: usize = frames.iter().map(Vec::len).sum();
-        println!(
-            "{} frames coded on {name} at q {base_q_idx}: {bytes} bytes{}",
-            frames.len(),
-            if check {
-                ", each as the CPU reference codes it"
-            } else {
-                ""
-            }
-        );
-        Ok(true)
-    }
+    let file = std::fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut sources =
+        std::iter::from_fn(|| read_frame(&mut reader, width, height).transpose()).take(limit);
+    let settings = gpu::EncodeSettings {
+        width,
+        height,
+        rate: rate.rate(),
+        content: rate.content(),
+        check,
+    };
+    let (encoded, name) = gpu::encode(&runtime, &settings, &mut sources)?;
+    let frames: Vec<Vec<u8>> = encoded.iter().map(|e| e.bytes.clone()).collect();
+    write_ivf(output, &frames, width, height, rate.fps)?;
+    write_md5(&output.with_extension("md5"), encoded.iter().map(|e| e.md5))?;
+    let bytes: usize = frames.iter().map(Vec::len).sum();
+    println!(
+        "{} frames coded on {name} at {}: {bytes} bytes{}",
+        frames.len(),
+        rate.describe(),
+        if check {
+            ", each as the CPU reference codes it"
+        } else {
+            ""
+        }
+    );
+    let sizes: Vec<usize> = frames.iter().map(Vec::len).collect();
+    let qs: Vec<u8> = encoded.iter().map(|e| e.q).collect();
+    rate.summarize(&sizes, &qs, sizes.len() as f64 / f64::from(rate.fps.max(1)));
+    Ok(true)
 }
 
+#[cfg(not(windows))]
+fn encode(_: &[String]) -> Result<bool, String> {
+    Err("encode needs Windows".to_owned())
+}
+
+#[cfg(windows)]
 fn capture(args: &[String]) -> Result<bool, String> {
-    let (mut output, mut runtime, mut base_q_idx, mut frames) = (None, None, 100u8, 600usize);
+    let (mut output, mut runtime, mut frames) = (None, None, 600usize);
+    let mut rate = RateArgs::default();
     let mut paths = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || {
-            args.next().ok_or(format!(
+            args.next().cloned().ok_or(format!(
                 "{arg} needs a value
 
 {USAGE}"
             ))
         };
+        if rate.take(arg, &mut value)? {
+            continue;
+        }
         match arg.as_str() {
-            "--output" => output = Some(value()?.clone()),
-            "--gpu" => runtime = Some(value()?.clone()),
-            "--q" => {
-                base_q_idx = value()?.parse().map_err(|_| {
-                    format!(
-                        "--q needs 1 to 255
-
-{USAGE}"
-                    )
-                })?;
-            }
+            "--output" => output = Some(value()?),
+            "--gpu" => runtime = Some(value()?),
             "--frames" => {
                 frames = value()?.parse().map_err(|_| {
                     format!(
@@ -447,70 +625,72 @@ fn capture(args: &[String]) -> Result<bool, String> {
     let (Some(output), Some(runtime), [path]) = (output, runtime, &paths[..]) else {
         return Err(USAGE.to_owned());
     };
-    #[cfg(not(windows))]
-    {
-        let _ = (output, runtime, path, base_q_idx, frames);
-        Err("capture needs Windows".to_owned())
-    }
-    #[cfg(windows)]
-    {
-        let runtime = match runtime.as_str() {
-            "cuda" => vp9e::runtime::Runtime::Cuda,
-            "vulkan" => vp9e::runtime::Runtime::Vulkan,
-            other => return Err(format!("capture codes on cuda or vulkan, not {other}")),
-        };
-        let settings = capture::CaptureSettings {
-            output,
-            runtime,
-            base_q_idx,
-            frames,
-        };
-        let captured = capture::capture(&settings)?;
-        let coded: Vec<Vec<u8>> = captured.frames.iter().map(|f| f.bytes.clone()).collect();
-        write_ivf(path, &coded, captured.width, captured.height, 60)?;
-        let bytes: usize = coded.iter().map(Vec::len).sum();
-        let skipped: u32 = captured.frames.iter().map(|f| f.skipped).sum();
-        println!(
-            "{} frames of {}x{} captured and coded on {} at q {base_q_idx} in {:.1} s ({:.1} a \
-             second): {bytes} bytes; {skipped} desktop frames skipped",
-            coded.len(),
-            captured.width,
-            captured.height,
-            captured.device,
-            captured.seconds,
-            coded.len() as f64 / captured.seconds.max(1e-9),
-        );
-        let ms = |mut values: Vec<u64>| -> String {
-            if values.is_empty() {
-                return "none".to_owned();
-            }
-            values.sort_unstable();
-            let at = |q: usize| values[(values.len() - 1) * q / 100] as f64 / 1e6;
-            format!(
-                "p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
-                at(50),
-                at(95),
-                at(99)
-            )
-        };
-        println!(
-            "GPU time: {}",
-            ms(captured.frames.iter().map(|f| f.gpu_ns).collect())
-        );
-        println!(
-            "acquired to bitstream: {}",
-            ms(captured.frames.iter().map(|f| f.acquired_ns).collect())
-        );
-        println!(
-            "presented to bitstream: {}",
-            ms(captured
-                .frames
-                .iter()
-                .filter_map(|f| f.presented_ns)
-                .collect())
-        );
-        Ok(true)
-    }
+    let runtime = match runtime.as_str() {
+        "cuda" => vp9e::runtime::Runtime::Cuda,
+        "vulkan" => vp9e::runtime::Runtime::Vulkan,
+        other => return Err(format!("capture codes on cuda or vulkan, not {other}")),
+    };
+    let settings = capture::CaptureSettings {
+        output,
+        runtime,
+        rate: rate.rate(),
+        content: rate.content(),
+        frames,
+    };
+    let captured = capture::capture(&settings)?;
+    let coded: Vec<Vec<u8>> = captured.frames.iter().map(|f| f.bytes.clone()).collect();
+    write_ivf(path, &coded, captured.width, captured.height, 60)?;
+    let bytes: usize = coded.iter().map(Vec::len).sum();
+    let skipped: u32 = captured.frames.iter().map(|f| f.skipped).sum();
+    println!(
+        "{} frames of {}x{} captured and coded on {} at {} in {:.1} s ({:.1} a second): \
+         {bytes} bytes; {skipped} desktop frames skipped",
+        coded.len(),
+        captured.width,
+        captured.height,
+        captured.device,
+        rate.describe(),
+        captured.seconds,
+        coded.len() as f64 / captured.seconds.max(1e-9),
+    );
+    let ms = |mut values: Vec<u64>| -> String {
+        if values.is_empty() {
+            return "none".to_owned();
+        }
+        values.sort_unstable();
+        let at = |q: usize| values[(values.len() - 1) * q / 100] as f64 / 1e6;
+        format!(
+            "p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms",
+            at(50),
+            at(95),
+            at(99)
+        )
+    };
+    println!(
+        "GPU time: {}",
+        ms(captured.frames.iter().map(|f| f.gpu_ns).collect())
+    );
+    println!(
+        "acquired to bitstream: {}",
+        ms(captured.frames.iter().map(|f| f.acquired_ns).collect())
+    );
+    println!(
+        "presented to bitstream: {}",
+        ms(captured
+            .frames
+            .iter()
+            .filter_map(|f| f.presented_ns)
+            .collect())
+    );
+    let sizes: Vec<usize> = coded.iter().map(Vec::len).collect();
+    let qs: Vec<u8> = captured.frames.iter().map(|f| f.q).collect();
+    rate.summarize(&sizes, &qs, captured.seconds);
+    Ok(true)
+}
+
+#[cfg(not(windows))]
+fn capture(_: &[String]) -> Result<bool, String> {
+    Err("capture needs Windows".to_owned())
 }
 
 fn ffmpeg_works(ffmpeg: &Path) -> bool {

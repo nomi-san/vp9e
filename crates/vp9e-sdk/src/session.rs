@@ -15,10 +15,11 @@ use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
 use std::time::Duration;
 
+use api::rate::{Rate, RateMode, Vbv};
 use api::runtime::{AnySession, Runtime, devices};
 use api::session::{
-    Error, FrameInfo, Input, InputId, MAX_DIMENSION, MAX_FRAMES_IN_FLIGHT, Picture, SessionParams,
-    StageTimes, Ticket,
+    Content, Error, FrameInfo, Input, InputId, MAX_DIMENSION, MAX_FRAMES_IN_FLIGHT, Picture,
+    Preset, SessionParams, StageTimes, Ticket, Tuning,
 };
 
 use crate::{Failure, call, guard, vp9e_status};
@@ -31,6 +32,59 @@ pub const VP9E_RUNTIME_CUDA: vp9e_runtime = 1;
 
 /// Vulkan, on any device.
 pub const VP9E_RUNTIME_VULKAN: vp9e_runtime = 2;
+
+/// How a session's frames get their quantizer: a `VP9E_RATE_` value.
+pub type vp9e_rate_mode = u32;
+
+/// Every frame at `base_q_idx`, unless the size cap needs a coarser one.
+pub const VP9E_RATE_CONSTANT_Q: vp9e_rate_mode = 1;
+
+/// A constant bitrate, `bitrate` bits per second: libvpx's one-pass CBR.
+pub const VP9E_RATE_CBR: vp9e_rate_mode = 2;
+
+/// The unit of a VBV's size and fullness: a `VP9E_VBV_` value.
+pub type vp9e_vbv_unit = u32;
+
+/// Frames at the starting frame rate.
+pub const VP9E_VBV_FRAMES: vp9e_vbv_unit = 0;
+
+/// Milliseconds.
+pub const VP9E_VBV_MILLISECONDS: vp9e_vbv_unit = 1;
+
+/// Speed against quality, NVENC's way: a `VP9E_PRESET_` value. Presets change nothing yet.
+pub type vp9e_preset = u32;
+
+/// The default preset, P4.
+pub const VP9E_PRESET_DEFAULT: vp9e_preset = 0;
+
+/// The fastest preset.
+pub const VP9E_PRESET_P1: vp9e_preset = 1;
+pub const VP9E_PRESET_P2: vp9e_preset = 2;
+pub const VP9E_PRESET_P3: vp9e_preset = 3;
+pub const VP9E_PRESET_P4: vp9e_preset = 4;
+pub const VP9E_PRESET_P5: vp9e_preset = 5;
+pub const VP9E_PRESET_P6: vp9e_preset = 6;
+
+/// The best preset.
+pub const VP9E_PRESET_P7: vp9e_preset = 7;
+
+/// The latency a session is tuned for: a `VP9E_TUNING_` value. Tunings change nothing yet.
+pub type vp9e_tuning = u32;
+
+/// Ultra-low latency, the default.
+pub const VP9E_TUNING_ULTRA_LOW_LATENCY: vp9e_tuning = 0;
+
+/// Low latency.
+pub const VP9E_TUNING_LOW_LATENCY: vp9e_tuning = 1;
+
+/// What the frames show: a `VP9E_CONTENT_` value.
+pub type vp9e_content = u32;
+
+/// Games and video, the default.
+pub const VP9E_CONTENT_DEFAULT: vp9e_content = 0;
+
+/// Screen content, which takes libvpx's rate control for screen content.
+pub const VP9E_CONTENT_SCREEN: vp9e_content = 1;
 
 /// A picture format: a `VP9E_FORMAT_` value.
 pub type vp9e_format = u32;
@@ -83,8 +137,33 @@ pub struct vp9e_session_params {
     /// The frame size, from 1 to the device's `max_width` and `max_height`.
     pub width: u32,
     pub height: u32,
-    /// Every frame's quantizer index, 1 to 255.
+    /// How frames get their quantizer.
+    pub rate_mode: vp9e_rate_mode,
+    /// `VP9E_RATE_CONSTANT_Q`: every frame's quantizer index, 1 to 255.
     pub base_q_idx: u32,
+    /// `VP9E_RATE_CBR`: the bitrate, in bits per second.
+    pub bitrate: u32,
+    /// The frame rate a bitrate is shared out by, to start with, in frames per second:
+    /// `frame_rate_num / frame_rate_den`; 0 / 0 is 60.
+    pub frame_rate_num: u32,
+    pub frame_rate_den: u32,
+    /// Ticks per second of `vp9e_encode_params.timestamp`, by which the rate control follows the
+    /// frame rate from there; zero when the timestamps carry no time, and the rate stays.
+    pub timestamp_frequency: u64,
+    /// The VBV: its size, and its fullness at the start, in `vbv_unit`. A zero size is one frame,
+    /// and a zero fullness is full.
+    pub vbv_unit: vp9e_vbv_unit,
+    pub vbv_size: u32,
+    pub vbv_initial: u32,
+    /// The best and worst quantizer index a bitrate may choose, 1 to 255; zero is 1 and 255.
+    pub min_q: u32,
+    pub max_q: u32,
+    /// The largest frame, in percent of the raw 4:2:0 picture; zero is 75, under every hardware
+    /// decoder's limit found.
+    pub max_frame_percent: u32,
+    pub preset: vp9e_preset,
+    pub tuning: vp9e_tuning,
+    pub content: vp9e_content,
     /// How many frames may be encoded and not yet unlocked at once, from 2 to the device's
     /// `max_frames_in_flight`.
     pub frames_in_flight: u32,
@@ -105,7 +184,8 @@ pub struct vp9e_encode_params {
     pub size: u32,
     /// `VP9E_ENCODE_` flags.
     pub flags: u32,
-    /// The application's time for the frame, given back with its output.
+    /// The application's time for the frame, given back with its output. In ticks of the session's
+    /// `timestamp_frequency`, when that is set: the rate control follows the frame rate by it.
     pub timestamp: u64,
     pub format: vp9e_format,
     /// `VP9E_FORMAT_D3D11_TEXTURE`: the registered input.
@@ -207,6 +287,95 @@ fn runtime_of(runtime: vp9e_runtime) -> Result<Runtime, Failure> {
     }
 }
 
+/// The session parameters `params` gives, but for the device.
+fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure> {
+    let q = |value: u32, unset: u8| match value {
+        0 => Ok(unset),
+        q => u8::try_from(q).map_err(|_| Failure::from(Error::InvalidParams)),
+    };
+    let mode = match params.rate_mode {
+        VP9E_RATE_CONSTANT_Q => {
+            RateMode::ConstantQ(u8::try_from(params.base_q_idx).map_err(|_| Error::InvalidParams)?)
+        }
+        VP9E_RATE_CBR => RateMode::Cbr {
+            bitrate: params.bitrate,
+        },
+        _ => {
+            return Err(Failure::Invalid(
+                "params->rate_mode is not a VP9E_RATE_ value",
+            ));
+        }
+    };
+    let size = params.vbv_size;
+    let initial = match params.vbv_initial {
+        0 => size,
+        initial => initial,
+    };
+    let vbv = match params.vbv_unit {
+        _ if size == 0 => Vbv::ONE_FRAME,
+        VP9E_VBV_FRAMES => Vbv::Frames { size, initial },
+        VP9E_VBV_MILLISECONDS => Vbv::Millis { size, initial },
+        _ => {
+            return Err(Failure::Invalid(
+                "params->vbv_unit is not a VP9E_VBV_ value",
+            ));
+        }
+    };
+    let preset = match params.preset {
+        VP9E_PRESET_P1 => Preset::P1,
+        VP9E_PRESET_P2 => Preset::P2,
+        VP9E_PRESET_P3 => Preset::P3,
+        VP9E_PRESET_DEFAULT | VP9E_PRESET_P4 => Preset::P4,
+        VP9E_PRESET_P5 => Preset::P5,
+        VP9E_PRESET_P6 => Preset::P6,
+        VP9E_PRESET_P7 => Preset::P7,
+        _ => {
+            return Err(Failure::Invalid(
+                "params->preset is not a VP9E_PRESET_ value",
+            ));
+        }
+    };
+    let tuning = match params.tuning {
+        VP9E_TUNING_ULTRA_LOW_LATENCY => Tuning::UltraLowLatency,
+        VP9E_TUNING_LOW_LATENCY => Tuning::LowLatency,
+        _ => {
+            return Err(Failure::Invalid(
+                "params->tuning is not a VP9E_TUNING_ value",
+            ));
+        }
+    };
+    let content = match params.content {
+        VP9E_CONTENT_DEFAULT => Content::Default,
+        VP9E_CONTENT_SCREEN => Content::Screen,
+        _ => {
+            return Err(Failure::Invalid(
+                "params->content is not a VP9E_CONTENT_ value",
+            ));
+        }
+    };
+    let rate = Rate {
+        mode,
+        frame_rate: match (params.frame_rate_num, params.frame_rate_den) {
+            (0, 0) => (60, 1),
+            rate => rate,
+        },
+        ticks_per_second: params.timestamp_frequency,
+        vbv,
+        q_range: (q(params.min_q, 1)?, q(params.max_q, 255)?),
+        max_frame_percent: match params.max_frame_percent {
+            0 => 75,
+            percent => percent,
+        },
+    };
+    Ok(SessionParams {
+        preset,
+        tuning,
+        content,
+        frames_in_flight: index(params.frames_in_flight),
+        ..SessionParams::new(index(params.width), index(params.height), rate)
+    })
+}
+
 /// A 32-bit count or index as a `usize`.
 fn index(n: u32) -> usize {
     usize::try_from(n).unwrap_or(usize::MAX)
@@ -271,13 +440,7 @@ pub unsafe extern "C" fn vp9e_session_create(
         // SAFETY: `sized` checked the pointer, and the caller filled the structure.
         let params = unsafe { &*params };
         let runtime = runtime_of(params.runtime)?;
-        let session_params = SessionParams {
-            width: index(params.width),
-            height: index(params.height),
-            base_q_idx: u8::try_from(params.base_q_idx).map_err(|_| Error::InvalidParams)?,
-            frames_in_flight: index(params.frames_in_flight),
-            readback: false,
-        };
+        let session_params = session_params(params)?;
         let opened = if params.d3d11_device.is_null() {
             AnySession::open(runtime, index(params.device), session_params)?
         } else {
