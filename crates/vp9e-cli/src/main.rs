@@ -66,6 +66,11 @@ rate, for encode and capture:
   --min-q Q        the best and worst quantizer index a bitrate may choose (default 1 and 255)
   --max-q Q
   --content KIND   default or screen: screen content takes libvpx's screen rate control
+  --max-frame P    the largest frame, P percent of the raw picture (default 75); a frame that
+                   would be larger is replaced by one showing the frame before, or a grey key
+                   frame
+  --max-frame-bytes N
+                   and N bytes at most (default 6000000)
 
 `capture` codes the desktop of one display (Windows only), named as Windows names it, such as
 \\\\.\\DISPLAY2: duplicated on the adapter that drives it and coded live through a session on that
@@ -73,7 +78,8 @@ adapter, with `cuda` or `vulkan`, each frame as soon as the desktop changes, --f
 (default 600). It prints each frame's GPU time and its latency from the desktop to the bitstream,
 p50, p95 and p99, and the desktop frames it skipped.
 
-Both print the stream's bitrate, its largest frame against the VBV, and its quantizers.";
+Both print the stream's bitrate, its largest frame against the VBV, the frames replaced, and
+its quantizers.";
 
 const SIZES: [(usize, usize); 11] = [
     (1, 1),
@@ -354,6 +360,8 @@ struct RateArgs {
     vbv: Option<Vbv>,
     q_range: (u8, u8),
     screen: bool,
+    max_frame: Option<u32>,
+    max_frame_bytes: Option<u64>,
 }
 
 #[cfg(windows)]
@@ -366,6 +374,8 @@ impl Default for RateArgs {
             vbv: None,
             q_range: (1, 255),
             screen: false,
+            max_frame: None,
+            max_frame_bytes: None,
         }
     }
 }
@@ -414,6 +424,10 @@ impl RateArgs {
                     initial: size,
                 });
             }
+            "--max-frame" => self.max_frame = Some(number(flag, &value()?, "a percentage")?),
+            "--max-frame-bytes" => {
+                self.max_frame_bytes = Some(number(flag, &value()?, "a count of bytes")?);
+            }
             "--min-q" => self.q_range.0 = number(flag, &value()?, "1 to 255")?,
             "--max-q" => self.q_range.1 = number(flag, &value()?, "1 to 255")?,
             "--content" => {
@@ -437,6 +451,12 @@ impl RateArgs {
         rate.q_range = self.q_range;
         if let Some(vbv) = self.vbv {
             rate.vbv = vbv;
+        }
+        if let Some(percent) = self.max_frame {
+            rate.max_frame_percent = percent;
+        }
+        if let Some(bytes) = self.max_frame_bytes {
+            rate.max_frame_bytes = bytes;
         }
         rate
     }
@@ -469,9 +489,9 @@ impl RateArgs {
         }
     }
 
-    /// Prints the stream's bitrate over `seconds`, its largest frame against the VBV, and its
-    /// quantizers.
-    fn summarize(&self, sizes: &[usize], qs: &[u8], seconds: f64) {
+    /// Prints the stream's bitrate over `seconds`, its largest frame against the VBV, the frames
+    /// replaced, and its quantizers.
+    fn summarize(&self, sizes: &[usize], qs: &[u8], replaced: usize, seconds: f64) {
         if sizes.is_empty() {
             return;
         }
@@ -495,6 +515,7 @@ impl RateArgs {
         } else {
             println!("frames: the largest {largest} bytes");
         }
+        println!("replaced over the cap: {replaced}");
         let mean = qs.iter().map(|&q| f64::from(q)).sum::<f64>() / qs.len().max(1) as f64;
         println!(
             "q: {} to {}, mean {mean:.1}",
@@ -574,7 +595,13 @@ fn encode(args: &[String]) -> Result<bool, String> {
     );
     let sizes: Vec<usize> = frames.iter().map(Vec::len).collect();
     let qs: Vec<u8> = encoded.iter().map(|e| e.q).collect();
-    rate.summarize(&sizes, &qs, sizes.len() as f64 / f64::from(rate.fps.max(1)));
+    let replaced = encoded.iter().filter(|e| e.replaced).count();
+    rate.summarize(
+        &sizes,
+        &qs,
+        replaced,
+        sizes.len() as f64 / f64::from(rate.fps.max(1)),
+    );
     Ok(true)
 }
 
@@ -684,7 +711,8 @@ fn capture(args: &[String]) -> Result<bool, String> {
     );
     let sizes: Vec<usize> = coded.iter().map(Vec::len).collect();
     let qs: Vec<u8> = captured.frames.iter().map(|f| f.q).collect();
-    rate.summarize(&sizes, &qs, captured.seconds);
+    let replaced = captured.frames.iter().filter(|f| f.replaced).count();
+    rate.summarize(&sizes, &qs, replaced, captured.seconds);
     Ok(true)
 }
 

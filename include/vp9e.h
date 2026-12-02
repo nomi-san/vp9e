@@ -29,6 +29,14 @@
 #define VP9E_FRAME_KEY 1
 
 /**
+ * `vp9e_output.flags`: the frame came out over the session's cap on frame size
+ * (`max_frame_percent`, `max_frame_bytes`), and its bytes are its replacement: a frame that shows
+ * the previous one again, or, for a key frame, a flat grey key frame. The rest of the output
+ * describes the frame as coded.
+ */
+#define VP9E_FRAME_REPLACED 2
+
+/**
  * A timeout that waits as long as it takes.
  */
 #define VP9E_INFINITE UINT32_MAX
@@ -68,11 +76,6 @@ typedef enum vp9e_status {
    * The frame was not done in time. It may be locked again.
    */
   VP9E_ERROR_TIMEOUT = 7,
-  /**
-   * A coded frame did not fit the room the session keeps for it. The frame is lost, and so is
-   * every frame after it until a key frame.
-   */
-  VP9E_ERROR_FRAME_TOO_LARGE = 8,
   /**
    * The session does not take this input: a texture other than BGRA8, or a texture or a
    * completion event in a session not made on a Direct3D 11 device.
@@ -193,10 +196,12 @@ typedef struct vp9e_session_params {
   uint32_t min_q;
   uint32_t max_q;
   /**
-   * The largest frame, in percent of the raw 4:2:0 picture; zero is 75, under every hardware
-   * decoder's limit found.
+   * The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
+   * bytes; zero is 75% and 6,000,000 bytes, under every hardware decoder's limit found. A
+   * frame that would be larger is replaced (`VP9E_FRAME_REPLACED`).
    */
   uint32_t max_frame_percent;
+  uint64_t max_frame_bytes;
   vp9e_preset preset;
   vp9e_tuning tuning;
   vp9e_content content;

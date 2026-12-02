@@ -489,8 +489,9 @@ pub mod static_sb {
         /// One word per superblock in raster order: 1 where it is static, 0 elsewhere.
         pub statics: u64,
         /// One word per superblock: how many frames in a row its source has been unchanged, up to
-        /// `settle_frames`. The kernel updates it.
+        /// `settle_frames`. The kernel updates it, and keeps the counts it found in `saved`.
         pub ages: u64,
+        pub saved: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         /// The visible size.
@@ -504,10 +505,10 @@ pub mod static_sb {
         pub pad: u32,
     }
 
-    // SAFETY: repr(C), nine 8-byte addresses then eight 4-byte words, no padding, the order of
+    // SAFETY: repr(C), ten 8-byte addresses then eight 4-byte words, no padding, the order of
     // the Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 104);
+    const _: () = assert!(size_of::<Params>() == 112);
 }
 
 /// `kernels/downsample.slang`: a plane at half size, each sample the rounded mean of a 2x2 square.
@@ -764,13 +765,15 @@ pub mod gather_tiles {
         pub slots: u64,
         pub sizes: u64,
         pub out: u64,
-        /// One word: the output's length in bytes, or `u32::MAX` if a tile overflowed.
+        /// One word: the output's length in bytes; with the top bit set, the frame was not
+        /// gathered, its tiles over `limit` or one over its slot, and the rest is their length.
         pub length: u64,
         pub tiles: u32,
         pub capacity: u32,
         /// The threads dispatched.
         pub threads: u32,
-        pub pad: u32,
+        /// The most bytes the tiles may take.
+        pub limit: u32,
     }
 
     // SAFETY: repr(C), four 8-byte addresses then four 4-byte words, no padding, the order of
@@ -878,6 +881,45 @@ pub mod rate_pick {
     // SAFETY: repr(C), an array of padding-free structs.
     unsafe impl KernelParams for Table {}
     const _: () = assert!(size_of::<Table>() == 256 * 80 * 4);
+}
+
+/// `kernels/replace_frame.slang`: the state behind a frame over the size cap put back as it was,
+/// range by range, when the gather marked the frame. One 256-thread workgroup.
+pub mod replace_frame {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("replace_frame", group = [256, 1, 1]);
+
+    /// `ReplaceParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// The gather's length word, in host memory.
+        pub length: u64,
+        /// Device address of `count` [`Range`]s.
+        pub ranges: u64,
+        pub count: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), two 8-byte addresses then two 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 24);
+
+    /// `Range`: `words` words copied from `from` to `to`, or filled with `fill` when it is not 0.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Range {
+        pub from: u64,
+        pub to: u64,
+        pub words: u32,
+        pub fill: u32,
+    }
+
+    // SAFETY: repr(C), two 8-byte addresses then two 4-byte words, no padding.
+    unsafe impl KernelParams for Range {}
+    const _: () = assert!(size_of::<Range>() == 24);
 }
 
 #[cfg(test)]

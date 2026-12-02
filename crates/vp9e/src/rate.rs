@@ -42,9 +42,11 @@ pub struct Rate {
     pub vbv: Vbv,
     /// The quantizer indices a bitrate may choose from, best first.
     pub q_range: (u8, u8),
-    /// The largest frame, in percent of the raw 4:2:0 picture: 75 by default, under every
-    /// hardware decoder's limit found (D39).
+    /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
+    /// bytes, 75% and 6,000,000 by default, under every hardware decoder's limit found (D39, D42).
+    /// A frame that would be larger is replaced.
     pub max_frame_percent: u32,
+    pub max_frame_bytes: u64,
 }
 
 impl Rate {
@@ -57,6 +59,7 @@ impl Rate {
             vbv: Vbv::ONE_FRAME,
             q_range: (1, 255),
             max_frame_percent: 75,
+            max_frame_bytes: 6_000_000,
         }
     }
 
@@ -70,8 +73,11 @@ impl Rate {
     }
 
     /// The rate control's configuration for frames of `width` by `height`, of screen content if
-    /// `screen`; `None` when a size overflows.
+    /// `screen`; `None` when a size overflows or the cap is none at all.
     pub(crate) fn config(&self, width: usize, height: usize, screen: bool) -> Option<Config> {
+        if self.max_frame_percent == 0 || self.max_frame_bytes == 0 {
+            return None;
+        }
         let (num, den) = self.frame_rate;
         let mode = match self.mode {
             RateMode::ConstantQ(q) => Mode::ConstantQ(q),
@@ -111,7 +117,35 @@ impl Rate {
             vbv_initial: bits(initial)?,
             q_range: self.q_range,
             screen,
-            cap: raw.checked_mul(self.max_frame_percent.into())? / 100,
+            cap: (raw.checked_mul(self.max_frame_percent.into())? / 100).min(self.max_frame_bytes),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cap_is_the_smaller_of_its_two_limits() {
+        let rate = Rate::cbr(10_000_000, (60, 1));
+        let cap = |w, h| rate.config(w, h, false).unwrap().cap;
+        // 75% of 1080p's raw 3,110,400 bytes; 4K's 75% is over 6 MB.
+        assert_eq!(cap(1920, 1080), 2_332_800);
+        assert_eq!(cap(3840, 2160), 6_000_000);
+        // Odd sizes count their chroma rounded up.
+        assert_eq!(cap(3, 3), (9 + 2 * 4) * 75 / 100);
+        for zero in [
+            Rate {
+                max_frame_percent: 0,
+                ..rate
+            },
+            Rate {
+                max_frame_bytes: 0,
+                ..rate
+            },
+        ] {
+            assert!(zero.config(1920, 1080, false).is_none());
+        }
     }
 }

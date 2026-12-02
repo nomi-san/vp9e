@@ -107,6 +107,12 @@ pub const VP9E_ENCODE_FORCE_KEY: u32 = 1;
 /// `vp9e_output.flags`: the frame is a key frame.
 pub const VP9E_FRAME_KEY: u32 = 1;
 
+/// `vp9e_output.flags`: the frame came out over the session's cap on frame size
+/// (`max_frame_percent`, `max_frame_bytes`), and its bytes are its replacement: a frame that shows
+/// the previous one again, or, for a key frame, a flat grey key frame. The rest of the output
+/// describes the frame as coded.
+pub const VP9E_FRAME_REPLACED: u32 = 2;
+
 /// A timeout that waits as long as it takes.
 pub const VP9E_INFINITE: u32 = u32::MAX;
 
@@ -158,9 +164,11 @@ pub struct vp9e_session_params {
     /// The best and worst quantizer index a bitrate may choose, 1 to 255; zero is 1 and 255.
     pub min_q: u32,
     pub max_q: u32,
-    /// The largest frame, in percent of the raw 4:2:0 picture; zero is 75, under every hardware
-    /// decoder's limit found.
+    /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
+    /// bytes; zero is 75% and 6,000,000 bytes, under every hardware decoder's limit found. A
+    /// frame that would be larger is replaced (`VP9E_FRAME_REPLACED`).
     pub max_frame_percent: u32,
+    pub max_frame_bytes: u64,
     pub preset: vp9e_preset,
     pub tuning: vp9e_tuning,
     pub content: vp9e_content,
@@ -365,6 +373,10 @@ fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure
         max_frame_percent: match params.max_frame_percent {
             0 => 75,
             percent => percent,
+        },
+        max_frame_bytes: match params.max_frame_bytes {
+            0 => 6_000_000,
+            bytes => bytes,
         },
     };
     Ok(SessionParams {
@@ -599,6 +611,7 @@ pub unsafe extern "C" fn vp9e_lock_output(
             ticket,
             key,
             base_q_idx,
+            replaced,
             timestamp,
             times,
         } = locked.info;
@@ -614,7 +627,8 @@ pub unsafe extern "C" fn vp9e_lock_output(
         unsafe {
             output.write(vp9e_output {
                 size,
-                flags: if key { VP9E_FRAME_KEY } else { 0 },
+                flags: (if key { VP9E_FRAME_KEY } else { 0 })
+                    | (if replaced { VP9E_FRAME_REPLACED } else { 0 }),
                 ticket: ticket.0,
                 timestamp,
                 data: locked.bytes.cast(),

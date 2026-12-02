@@ -20,9 +20,11 @@ struct StaticParams
     // The previous frame's cells, `mi_cols` to a row.
     uint* prev_grid;
     // Per superblock in raster order: 1 where it is static, 0 elsewhere; and how many frames in a
-    // row its source has been unchanged, up to settle_frames, which the kernel updates.
+    // row its source has been unchanged, up to settle_frames, which the kernel updates, keeping
+    // the counts it found in `saved` for a frame that is replaced and rolled back.
     uint* statics;
     uint* ages;
+    uint* saved;
     // Samples per luma row, a multiple of 64; chroma rows have half as many.
     uint stride_y;
     // The visible size in luma samples.
@@ -92,6 +94,7 @@ void static_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform S
     GroupMemoryBarrierWithGroupSync();
     if (t == 0)
     {
+        p.saved[group.x] = p.ages[group.x];
         uint age = g_changed != 0 ? 0 : min(p.ages[group.x] + 1, p.settle_frames);
         p.ages[group.x] = age;
         bool fixed = g_changed == 0 && (g_unsettled == 0 || age >= p.settle_frames);

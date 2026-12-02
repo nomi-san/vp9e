@@ -14,6 +14,7 @@ pub mod loopfilter;
 pub mod motion;
 pub mod pick;
 pub mod rate;
+pub mod replace;
 #[cfg(windows)]
 pub mod runtime;
 pub mod session;

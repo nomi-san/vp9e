@@ -225,12 +225,35 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         unsafe { self.gathered.host_bytes(4 + at, headers + length) }.map(Some)
     }
 
-    /// The gathered tiles' length, or `None` if a tile overflowed.
-    fn tiles_length(&self) -> Result<Option<usize>, Error> {
+    /// Once the work recorded into this output is done: `None` if the frame's tiles were
+    /// gathered, otherwise their length, at least, the frame being over its limit or a tile over
+    /// its slot.
+    pub fn over(&self) -> Result<Option<usize>, Error> {
+        let length = self.length_word()?;
+        if length >> 31 == 0 {
+            return Ok(None);
+        }
+        usize::try_from(length & 0x7fff_ffff)
+            .map(Some)
+            .map_err(|_| Error::OutOfBounds)
+    }
+
+    /// The device address of the gathered length word, in host memory, whose top bit marks a
+    /// frame not gathered.
+    pub fn length_address(&self) -> u64 {
+        self.gathered.address()
+    }
+
+    fn length_word(&self) -> Result<u32, Error> {
         let mut length = [0; 4];
         self.gathered.read(0, &mut length)?;
-        let length = u32::from_le_bytes(length);
-        if length == u32::MAX {
+        Ok(u32::from_le_bytes(length))
+    }
+
+    /// The gathered tiles' length, or `None` if they were not gathered.
+    fn tiles_length(&self) -> Result<Option<usize>, Error> {
+        let length = self.length_word()?;
+        if length >> 31 != 0 {
             return Ok(None);
         }
         usize::try_from(length)
@@ -291,6 +314,19 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         batch: &mut G::Batch,
         frame: &EntropyFrame<'_, B>,
         out: &EntropyOutput<B>,
+    ) -> Result<(), Error> {
+        self.record_within(gpu, batch, frame, out, u32::MAX)
+    }
+
+    /// [`Self::record`], the tiles gathered only if they take at most `limit` bytes; a frame
+    /// whose tiles take more is marked instead ([`EntropyOutput::over`]).
+    pub fn record_within<G: Gpu<Kernel = K, Buffer = B>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+        frame: &EntropyFrame<'_, B>,
+        out: &EntropyOutput<B>,
+        limit: u32,
     ) -> Result<(), Error> {
         let tiles = frame.header.tiles;
         let count = 1usize << (tiles.log2_cols + tiles.log2_rows);
@@ -355,7 +391,7 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             tiles: count,
             capacity,
             threads: GATHER_GROUPS * gather_tiles::KERNEL.group[0],
-            pad: 0,
+            limit,
         };
         gpu.dispatch(batch, &self.gather, [GATHER_GROUPS, 1, 1], &gather)
     }

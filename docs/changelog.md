@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.3, step 4: no frame over the size cap
+
+- No frame comes out larger than the session's cap: the smaller of a percentage of the raw 4:2:0
+  picture, 75 by default, and a number of bytes, 6,000,000 by default (`max_frame_percent` and
+  `max_frame_bytes`, zero for the defaults in the C ABI). The quantizer choice keeps a frame's
+  predicted size within half the cap; a frame that still comes out over it is replaced in its
+  own submission:
+  - a P frame by a one-byte frame that shows the previous frame again;
+  - a key frame by a flat grey key frame, written when the session opens.
+- The GPU then puts back what later frames read of the replaced one, as the decoder has it: the
+  frame before's source, reconstruction, blocks and counts of unchanged frames, or the grey
+  frame's. Frames already in flight stay right, no frame is lost and no key frame is forced. The
+  rate control learns from the size the frame had.
+- The gather takes the most bytes the tiles may take and marks a frame over it, and a tile over
+  its slot now marks the frame the same way. `VP9E_ERROR_FRAME_TOO_LARGE` is gone; outputs carry
+  `VP9E_FRAME_REPLACED`, and `vp9e-cli` takes `--max-frame` and `--max-frame-bytes` and counts
+  the frames replaced.
+- Why 6 MB: AMD's D3D11VA decoder refuses frames over a buffer of its own, not over a fraction of
+  the picture. It took a 2.53 MB frame at 1080p and refused 2.58 MB; at 1440p it took 6.55 MB and
+  refused 7.24 MB; at 4K it took 6.78 MB and refused 7.18 MB, 0.58 of the raw picture, so 75% of
+  it alone would be refused. NVIDIA's decoder takes up to about the raw size, Intel's more.
+- Checked: streams with replaced key and P frames decode, every frame as expected, in libvpx and
+  FFmpeg's decoder and in hardware: D3D11VA on the RTX 5060, the Arc A380 and the Radeon iGPU,
+  NVDEC, NVIDIA's Vulkan decoder and QSV. No frame passes the cap; the frames after a replaced
+  one code byte for byte as if it had never been coded; deliberate faults in the restore are each
+  caught, on CUDA and every Vulkan device.
+- The dispatch every frame records costs, when no frame is over the cap, 7.5 us of GPU time on
+  the RTX 5060 with CUDA, which reads the marker from host memory, and 0.7 to 3.3 us with Vulkan.
+
 ## 2026-12-02 - M5.3, step 3: P frames priced by what they code, on the GPU
 
 - A P frame's quantizer is now chosen on the GPU, in the frame's own submission, once its static

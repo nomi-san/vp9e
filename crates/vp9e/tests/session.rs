@@ -6,7 +6,9 @@
 //! raw stays locked until unlocked by its ticket, once; a frame an output holds is not. A lock
 //! gives up on a frame not done in time, which stays to be locked. Encoding and locking may run
 //! on different threads. At a bitrate, where the GPU chooses each P frame's quantizer, every
-//! frame's header carries the quantizer and loop filter level its blocks were coded with.
+//! frame's header carries the quantizer and loop filter level its blocks were coded with. A frame
+//! over the size cap is replaced, a key frame by a flat grey one, a P frame by one showing the
+//! frame before again, and the frames after it code as if it had never been coded.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -16,6 +18,7 @@ use std::time::Duration;
 
 use vp9e::rate::{Rate, Vbv};
 use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket};
+use vp9e::statics::STATIC_SEGMENT;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::write_headers;
 use vp9e_gpu::Gpu;
@@ -106,6 +109,211 @@ fn visible(recon: [&[u8]; 3], strides: [usize; 3], width: usize, height: usize) 
             })
             .collect()
     })
+}
+
+/// A picture of noise, which no quantizer codes small.
+fn noise(width: usize, height: usize, rng: &mut Rng) -> Source {
+    let mut bytes = |len: usize| (0..len).map(|_| rng.below(256) as u8).collect::<Vec<_>>();
+    Source {
+        luma: bytes(width * height),
+        uv: bytes(2 * width.div_ceil(2) * height.div_ceil(2)),
+        bgra: bytes(4 * width * height),
+    }
+}
+
+/// A flat picture of luma `y`, which every quantizer codes small.
+fn flat(width: usize, height: usize, y: u8) -> Source {
+    Source {
+        luma: vec![y; width * height],
+        uv: vec![128; 2 * width.div_ceil(2) * height.div_ceil(2)],
+        bgra: vec![y; 4 * width * height],
+    }
+}
+
+fn nv12<'a>(source: &'a Source, width: usize) -> Picture<'a> {
+    Picture::Nv12 {
+        luma: &source.luma,
+        luma_pitch: width,
+        uv: &source.uv,
+        uv_pitch: 2 * width.div_ceil(2),
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_frames_over_the_cap_are_replaced() {
+    frames_over_the_cap_are_replaced(|| CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_frames_over_the_cap_are_replaced() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        frames_over_the_cap_are_replaced(|| instance.open(device).unwrap());
+    }
+}
+
+/// A frame's bytes, whether it was replaced, and its read-back reconstruction unless it was.
+type Coded = (Vec<u8>, bool, Option<[Vec<u8>; 3]>);
+
+/// Codes `order`, each `(picture, force_key)`, one frame at a time.
+fn code<G: Gpu>(session: &Session<G>, order: &[(&Source, bool)]) -> Vec<Coded> {
+    let SessionParams { width, height, .. } = *session.params();
+    order
+        .iter()
+        .enumerate()
+        .map(|(n, &(source, force_key))| {
+            let input = Input {
+                picture: nv12(source, width),
+                timestamp: n as u64,
+                force_key,
+            };
+            let ticket = session.encode(&input).unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
+            let replaced = output.info().replaced;
+            let recon = output
+                .readback()
+                .unwrap()
+                .map(|back| visible(back.recon, back.strides, width, height));
+            assert_eq!(recon.is_none(), replaced, "frame {n}");
+            (output.bytes().to_vec(), replaced, recon)
+        })
+        .collect()
+}
+
+/// Every frame decodes as its read-back reconstruction, a replaced P frame as the frame before,
+/// and a replaced key frame as flat grey.
+fn decodes_as_coded(frames: &[Coded], what: &str) {
+    let bytes: Vec<Vec<u8>> = frames.iter().map(|f| f.0.clone()).collect();
+    let decoded = decode(&bytes);
+    for (n, ((_, replaced, recon), picture)) in frames.iter().zip(&decoded).enumerate() {
+        match recon {
+            Some(recon) => assert!(picture == recon, "{what}: frame {n} decodes differently"),
+            None if n > 0 && decoded[n - 1] == *picture => {}
+            None => {
+                assert!(*replaced, "{what}: frame {n}");
+                assert!(
+                    picture.iter().flatten().all(|&s| s == 128),
+                    "{what}: frame {n} is neither the frame before nor grey"
+                );
+            }
+        }
+    }
+}
+
+/// Noise against a cap of 5% of the raw picture: the key frame comes out grey, P frames come out
+/// as the frame before, until the quantizer, which the cap raises, brings them under it; a key
+/// frame asked for midway is replaced too. No frame is larger than the cap.
+fn frames_over_the_cap_are_replaced<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x6361_7070_6564);
+    let sources: Vec<Source> = (0..4).map(|_| noise(width, height, &mut rng)).collect();
+    let mut rate = Rate::constant_q(1);
+    rate.max_frame_percent = 5;
+    let session = Session::new(
+        open(),
+        SessionParams {
+            readback: true,
+            ..SessionParams::new(width, height, rate)
+        },
+    )
+    .unwrap();
+    let what = format!("{width}x{height} on {}", session.gpu().name());
+    let order: Vec<(&Source, bool)> = (0..10)
+        .map(|n| (&sources[n % sources.len()], n == 6))
+        .collect();
+    let frames = code(&session, &order);
+    let cap = width * height * 3 / 2 * 5 / 100;
+    for (n, (bytes, ..)) in frames.iter().enumerate() {
+        assert!(
+            bytes.len() <= cap,
+            "{what}: frame {n} is {} bytes",
+            bytes.len()
+        );
+    }
+    assert!(
+        frames[0].1 && frames[6].1,
+        "{what}: the key frames came out"
+    );
+    assert_eq!(frames[1].0, [0x88], "{what}: frame 1 shows LAST again");
+    decodes_as_coded(&frames, &what);
+
+    // After a grey key frame, a grey picture has nothing to code: every superblock is unchanged
+    // and settled, its blocks all skipped, and goes into the static segment.
+    let grey = flat(width, height, 128);
+    let after = code(&session, &[(&sources[0], true)]);
+    assert!(after[0].1, "{what}: the key frame came out");
+    let input = Input {
+        picture: nv12(&grey, width),
+        timestamp: 99,
+        force_key: false,
+    };
+    let output = session
+        .lock(session.encode(&input).unwrap(), Duration::MAX)
+        .unwrap();
+    let back = output.readback().unwrap().unwrap();
+    let cells = back.cells.as_chunks::<4>().0;
+    assert!(
+        cells
+            .iter()
+            .all(|c| (u32::from_le_bytes(*c) >> 16) & 7 == u32::from(STATIC_SEGMENT)),
+        "{what}: a grey picture after the grey frame is static"
+    );
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_a_replaced_frame_leaves_no_trace() {
+    a_replaced_frame_leaves_no_trace(|| CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_a_replaced_frame_leaves_no_trace() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        a_replaced_frame_leaves_no_trace(|| instance.open(device).unwrap());
+    }
+}
+
+/// Flat pictures, still long enough for their superblocks to turn static, then noise, which the
+/// cap replaces, then the flat picture again: the frames after the noise must code byte for byte
+/// as those of a stream that never had it, and decode as their reconstructions.
+fn a_replaced_frame_leaves_no_trace<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x0074_7261_6365);
+    let (first, second) = (flat(width, height, 60), flat(width, height, 160));
+    let hiss = noise(width, height, &mut rng);
+    let mut rate = Rate::constant_q(100);
+    rate.max_frame_percent = 3;
+    let params = SessionParams {
+        readback: true,
+        ..SessionParams::new(width, height, rate)
+    };
+    let mut with: Vec<(&Source, bool)> = vec![(&first, false)];
+    with.extend((0..10).map(|_| (&second, false)));
+    let without = with.clone();
+    with.push((&hiss, false));
+    with.extend((0..3).map(|_| (&second, false)));
+    let mut without = without;
+    without.extend((0..3).map(|_| (&second, false)));
+
+    let session = Session::new(open(), params).unwrap();
+    let what = format!("{width}x{height} on {}", session.gpu().name());
+    let replaced = code(&session, &with);
+    assert!(replaced[11].1, "{what}: the noise came out");
+    assert!(replaced.iter().filter(|f| f.1).count() == 1, "{what}");
+    decodes_as_coded(&replaced, &what);
+    let reference = code(&Session::new(open(), params).unwrap(), &without);
+    for n in 0..3 {
+        assert_eq!(
+            replaced[12 + n].0,
+            reference[11 + n].0,
+            "{what}: frame {} after the noise",
+            n + 1
+        );
+    }
 }
 
 #[test]

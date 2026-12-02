@@ -33,6 +33,8 @@ pub(crate) struct CaptureSettings {
 pub(crate) struct CapturedFrame {
     pub bytes: Vec<u8>,
     pub q: u8,
+    /// Over the cap, and replaced.
+    pub replaced: bool,
     /// The frame's GPU time, every stage, in nanoseconds.
     pub gpu_ns: u64,
     /// From the duplication handing the frame over to its bytes being locked, in nanoseconds.
@@ -192,6 +194,7 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         frames.push(CapturedFrame {
             bytes,
             q: locked.info.base_q_idx,
+            replaced: locked.info.replaced,
             gpu_ns: t.convert + t.detect + t.search + t.code + t.filter + t.entropy,
             acquired_ns: ns(done - acquired),
             presented_ns: (presented != 0).then(|| ns(done - presented)),

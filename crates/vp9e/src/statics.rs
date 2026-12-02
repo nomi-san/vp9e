@@ -91,6 +91,8 @@ pub struct StaticMap<B> {
     /// One word per superblock: how many frames in a row its source has been unchanged, up to
     /// [`SETTLE_FRAMES`].
     pub ages: B,
+    /// The counts before the last frame's change detection, for a frame that is replaced.
+    pub saved: B,
     /// The frame's size.
     pub width: usize,
     pub height: usize,
@@ -102,6 +104,7 @@ impl<B: GpuBuffer> StaticMap<B> {
         Ok(Self {
             statics: gpu.alloc(4 * superblocks, Memory::Device)?,
             ages: gpu.alloc(4 * superblocks, Memory::Device)?,
+            saved: gpu.alloc(4 * superblocks, Memory::Device)?,
             width,
             height,
         })
@@ -157,6 +160,7 @@ impl<K> ChangeDetector<K> {
             prev_grid: prev_frame.grid.address(),
             statics: out.statics.address(),
             ages: out.ages.address(),
+            saved: out.saved.address(),
             stride_y: word(source.strides()[0])?,
             width: word(width)?,
             height: word(height)?,

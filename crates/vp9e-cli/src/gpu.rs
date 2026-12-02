@@ -61,11 +61,22 @@ pub(crate) struct EncodeSettings {
     pub check: bool,
 }
 
-/// A frame: its bytes, its quantizer index, and the MD5 of its reconstruction's visible samples.
+/// A frame: its bytes, its quantizer index, the MD5 of the picture a decoder shows for it, and
+/// whether it came out over the cap and was replaced.
 pub(crate) struct Encoded {
     pub bytes: Vec<u8>,
     pub q: u8,
     pub md5: [u8; 16],
+    pub replaced: bool,
+}
+
+/// The MD5 of a flat grey picture's visible samples: a replaced key frame's.
+fn grey_md5(width: usize, height: usize) -> [u8; 16] {
+    let mut picture = Picture::new(width, height, 0);
+    for plane in &mut picture.planes {
+        plane.fill(128);
+    }
+    picture.md5()
 }
 
 /// The GPU's coders on one device.
@@ -242,6 +253,26 @@ fn encode_on<G: Gpu>(
         };
         let ticket = session.encode(&input).map_err(session_error)?;
         let output = session.lock(ticket, Duration::MAX).map_err(session_error)?;
+        let info = *output.info();
+        if info.replaced {
+            // A P frame's replacement shows the frame before again, and the session's state is
+            // that frame's, as the checker's still is. A key frame's is a grey frame, whose state
+            // the checker does not model.
+            let md5 = match frames.last() {
+                Some(Encoded { md5, .. }) if !info.key => *md5,
+                _ => grey_md5(width, height),
+            };
+            if info.key && checker.take().is_some() {
+                eprintln!("frame {n}: a key frame over the cap was replaced; the checks end");
+            }
+            frames.push(Encoded {
+                bytes: output.bytes().to_vec(),
+                q: info.base_q_idx,
+                md5,
+                replaced: true,
+            });
+            continue;
+        }
         let back = output
             .readback()
             .map_err(session_error)?
@@ -254,8 +285,9 @@ fn encode_on<G: Gpu>(
         }
         frames.push(Encoded {
             bytes: coded.frame.clone(),
-            q: output.info().base_q_idx,
+            q: info.base_q_idx,
             md5: coded.recon.md5(),
+            replaced: false,
         });
     }
     Ok((frames, name))

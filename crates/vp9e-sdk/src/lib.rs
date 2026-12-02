@@ -48,9 +48,6 @@ pub enum vp9e_status {
     VP9E_ERROR_UNKNOWN_TICKET = 6,
     /// The frame was not done in time. It may be locked again.
     VP9E_ERROR_TIMEOUT = 7,
-    /// A coded frame did not fit the room the session keeps for it. The frame is lost, and so is
-    /// every frame after it until a key frame.
-    VP9E_ERROR_FRAME_TOO_LARGE = 8,
     /// The session does not take this input: a texture other than BGRA8, or a texture or a
     /// completion event in a session not made on a Direct3D 11 device.
     VP9E_ERROR_UNSUPPORTED = 9,
@@ -84,7 +81,6 @@ impl Failure {
                 Error::Busy => VP9E_ERROR_BUSY,
                 Error::UnknownTicket => VP9E_ERROR_UNKNOWN_TICKET,
                 Error::Timeout => VP9E_ERROR_TIMEOUT,
-                Error::FrameTooLarge => VP9E_ERROR_FRAME_TOO_LARGE,
                 _ => VP9E_ERROR_INTERNAL,
             },
         }

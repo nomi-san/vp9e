@@ -2,7 +2,9 @@
 // each tile but the last preceded by its size as a 4-byte big-endian integer. The buffer is
 // normally host memory, so the result needs no further copy. The host cannot know the length
 // when it dispatches, so each thread makes every `threads`th 32-bit word of the output. The
-// length goes into `length`, or 0xffffffff if any tile overflowed.
+// length goes into `length`; a frame whose tiles take more than `limit` bytes, or whose tile
+// overflowed its slot, is not gathered, and its length goes in with the top bit set, the
+// overflowing tile counted at its slot's capacity.
 
 struct GatherParams
 {
@@ -15,7 +17,8 @@ struct GatherParams
     uint capacity;
     // The threads dispatched.
     uint threads;
-    uint pad;
+    // The most bytes the tiles may take.
+    uint limit;
 };
 
 uint slot_byte(GatherParams p, uint tile, uint i)
@@ -32,12 +35,14 @@ void gather_tiles(uint3 id: SV_DispatchThreadID, uniform GatherParams p)
     bool overflow = false;
     for (uint t = 0; t < p.tiles; t++)
     {
-        overflow = overflow || p.sizes[t] == 0xffffffffu;
-        total += (t + 1 < p.tiles ? 4 : 0) + (overflow ? 0 : p.sizes[t]);
+        uint size = p.sizes[t];
+        overflow = overflow || size == 0xffffffffu;
+        total += (t + 1 < p.tiles ? 4 : 0) + (size == 0xffffffffu ? p.capacity : size);
     }
+    bool over = overflow || total > p.limit;
     if (id.x == 0)
-        p.length[0] = overflow ? 0xffffffffu : total;
-    if (overflow)
+        p.length[0] = over ? 0x80000000u | min(total, 0x7fffffffu) : total;
+    if (over)
         return;
 
     for (uint i = id.x; i * 4 < total; i += p.threads)
