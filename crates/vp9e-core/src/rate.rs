@@ -1,0 +1,1347 @@
+//! Rate control: libvpx's one-pass CBR, ported from libvpx v1.17.0 (`vp9/encoder/vp9_ratectrl.c`,
+//! and `adjust_frame_rate` in `vp9/encoder/vp9_encoder.c`; BSD licence, see `THIRD_PARTY_NOTICES`)
+//! as its realtime wrapper (`vp9/ratectrl_rtc.cc`) drives it for one layer: no cyclic refresh,
+//! golden frames, scene detection or frame dropping.
+//!
+//! It departs from libvpx where an encoder that records a frame before coding it needs to:
+//!
+//! - The last step of the quantizer choice, `vp9_rc_regulate_q`, is [`pick_q`]: a pure function
+//!   of a per-quantizer table, the frame's target and the macroblocks the frame codes, which the
+//!   GPU runs once it knows which superblocks changed. The correction factors are normalized by
+//!   those macroblocks rather than the whole frame's, and a frame that codes none leaves them and
+//!   the quantizer averages alone.
+//! - Frames may be in flight: a planned frame is charged its target at once, and its size
+//!   corrects the buffer when it is known ([`RateControl::update`]).
+//! - The buffer is a VBV: a frame's target never exceeds what the buffer holds after its fill,
+//!   and the buffer never falls below minus its size.
+//! - The frame rate follows the timestamps by `adjust_frame_rate`, each timestamp read as the end
+//!   of its frame and the one before as its start.
+//! - The chosen quantizer keeps the frame's predicted size within half of a cap on frame size.
+//!
+//! Sizes are in bits, as libvpx keeps them. Floating point is libvpx's, on the CPU only: the GPU
+//! reads the integer table [`Pick::bits_per_mb`].
+
+use core::f64::consts::{LN_2, LN_10};
+use core::fmt;
+
+use crate::tables::quant::AC_QLOOKUP;
+
+/// libvpx's floor under a frame's estimated size (`FRAME_OVERHEAD_BITS`).
+const FRAME_OVERHEAD_BITS: i64 = 200;
+/// Bits per macroblock are kept scaled by 2^9 (`BPER_MB_NORMBITS`).
+const BPER_MB_NORMBITS: u32 = 9;
+/// The correction factor's range (`MIN_BPB_FACTOR`, `MAX_BPB_FACTOR`).
+const MIN_FACTOR: f64 = 0.005;
+const MAX_FACTOR: f64 = 50.0;
+/// The largest frame target: 250 bits a macroblock, and never under 4 Mbit (`MAX_MB_RATE`,
+/// `MAXRATE_1080P`).
+const MAX_MB_RATE: i64 = 250;
+const MAXRATE_1080P: i64 = 4_000_000;
+/// The key frame boost a key frame's best quantizer is read at (`DEFAULT_KF_BOOST`), between the
+/// boosts of the low- and high-motion tables (`kf_low`, `kf_high`).
+const KF_BOOST: i32 = 2000;
+const KF_LOW: i32 = 300;
+const KF_HIGH: i32 = 4800;
+/// How far a buffer off its optimal level moves a P frame's target, in percent: libvpx's
+/// defaults for `rc_undershoot_pct` and `rc_overshoot_pct`.
+const UNDERSHOOT_PCT: i64 = 50;
+const OVERSHOOT_PCT: i64 = 50;
+/// The frames from the first whose ambient quantizer also weighs the key frame's.
+const KEY_WEIGHT_FRAMES: u64 = 5;
+
+/// How a session's frames get their quantizer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Mode {
+    /// Every frame at this quantizer index, 1 to 255, unless the size cap needs a coarser one.
+    ConstantQ(u8),
+    /// A constant bitrate, in bits per second, at most `u32::MAX`.
+    Cbr { bitrate: u64 },
+}
+
+/// What a session's rate control works to, fixed for its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    pub mode: Mode,
+    /// The frame size, in pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The frame rate to start from, in frames per second: `frame_rate.0 / frame_rate.1`.
+    pub frame_rate: (u32, u32),
+    /// Ticks per second of the frames' timestamps, or zero when they carry no time and the frame
+    /// rate stays where it started.
+    pub ticks_per_second: u64,
+    /// The VBV's size, and its fullness when the stream starts, in bits. Unused at constant q.
+    pub vbv: u64,
+    pub vbv_initial: u64,
+    /// The quantizer indices the bitrate may choose from, best first.
+    pub q_range: (u8, u8),
+    /// Screen content: a full buffer lowers the quantizer less (libvpx's `VP9E_CONTENT_SCREEN`).
+    pub screen: bool,
+    /// The largest frame, in bytes.
+    pub cap: u64,
+}
+
+/// A [`Config`] the rate control cannot work to: the field it names is out of range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigError(pub &'static str);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "rate control: {} out of range", self.0)
+    }
+}
+
+impl core::error::Error for ConfigError {}
+
+/// libvpx's guard against resonance (`adjust_q_cbr`): after the last two frames missed their
+/// targets on opposite sides, the quantizer stays between theirs, or rises halfway past after an
+/// overshoot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    pub low: u8,
+    pub high: u8,
+    /// The last frame overshot.
+    pub overshot: bool,
+}
+
+/// How [`pick_q`] chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// libvpx's `vp9_rc_regulate_q`: the first quantizer from `best` to `worst` whose bits per
+    /// macroblock meet the target, then the window, then `range`, and no coarser than `worst`
+    /// unless `beyond_worst` (the target is at the largest a frame may have).
+    Regulate {
+        best: u8,
+        worst: u8,
+        window: Option<Window>,
+        range: (u8, u8),
+        beyond_worst: bool,
+    },
+    /// This quantizer.
+    Fixed(u8),
+}
+
+/// What choosing a frame's quantizer takes besides the macroblocks the frame codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pick {
+    /// Bits per macroblock at each quantizer index, scaled by 2^9, at the frame's correction
+    /// factor (libvpx's `vp9_rc_bits_per_mb`).
+    pub bits_per_mb: [i32; 256],
+    /// The frame's target, in bits.
+    pub target: i64,
+    pub choice: Choice,
+    /// The largest frame, in bits.
+    pub cap: i64,
+}
+
+/// A frame's plan: what it is charged, and how its quantizer is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Plan {
+    pub key: bool,
+    /// The bits the frame is charged until its size is known: its target, zero at constant q.
+    pub target: i64,
+    pub pick: Pick,
+}
+
+/// A frame as it came out, for [`RateControl::update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Coded {
+    pub key: bool,
+    pub q: u8,
+    /// The macroblocks coded: all of a key frame's, a P frame's in the superblocks that changed.
+    pub coded_mbs: u32,
+    /// The frame's size as coded and as sent, in bytes: they differ when a frame over the cap
+    /// was replaced.
+    pub coded_bytes: u64,
+    pub sent_bytes: u64,
+    /// What its plan charged.
+    pub target: i64,
+}
+
+/// One value for key frames and one for P frames.
+#[derive(Debug, Clone, Copy)]
+struct PerKind<T> {
+    key: T,
+    inter: T,
+}
+
+impl<T: Copy> PerKind<T> {
+    fn get(&self, key: bool) -> T {
+        if key { self.key } else { self.inter }
+    }
+
+    fn set(&mut self, key: bool, value: T) {
+        if key {
+            self.key = value;
+        } else {
+            self.inter = value;
+        }
+    }
+}
+
+/// The macroblocks libvpx counts in a frame (`cm->MBs`): 16x16 blocks of its 8x8 grid, rounded
+/// up. A superblock of 64x64 holds at most 16 of them.
+pub fn macroblocks(width: u32, height: u32) -> u32 {
+    let mbs = |pixels: u32| pixels.div_ceil(8).div_ceil(2);
+    mbs(width).saturating_mul(mbs(height))
+}
+
+/// One pass of libvpx's CBR rate control (see the module's documentation).
+#[derive(Debug, Clone)]
+pub struct RateControl {
+    config: Config,
+    mbs: u32,
+    kf_low_minq: [u8; 256],
+    kf_high_minq: [u8; 256],
+    rtc_minq: [u8; 256],
+    frame_rate: f64,
+    avg_frame_bandwidth: i64,
+    max_frame_bandwidth: i64,
+    optimal: i64,
+    maximum: i64,
+    starting: i64,
+    /// The buffer's level (libvpx's `bits_off_target`), less the targets of frames in flight.
+    bits_off_target: i64,
+    avg_q: PerKind<u8>,
+    factors: PerKind<f64>,
+    /// libvpx keeps one flag for the first update of every kind (its `rf_level` is 0 in one pass).
+    damped: bool,
+    q_1: u8,
+    q_2: u8,
+    rc_1: i8,
+    rc_2: i8,
+    frames: u64,
+    since_key: u64,
+    first_time: Option<u64>,
+    last_time: Option<u64>,
+    last_duration: Option<u64>,
+}
+
+impl RateControl {
+    pub fn new(config: Config) -> Result<Self, ConfigError> {
+        let (best, worst) = config.q_range;
+        if config.width == 0 || config.height == 0 {
+            return Err(ConfigError("size"));
+        }
+        if config.frame_rate.0 == 0 || config.frame_rate.1 == 0 {
+            return Err(ConfigError("frame_rate"));
+        }
+        if best == 0 || best > worst {
+            return Err(ConfigError("q_range"));
+        }
+        if config.cap == 0 {
+            return Err(ConfigError("cap"));
+        }
+        let (vbv, vbv_initial) = match config.mode {
+            Mode::ConstantQ(0) => return Err(ConfigError("q")),
+            Mode::ConstantQ(_) => (0, 0),
+            Mode::Cbr { bitrate } => {
+                if bitrate == 0 || bitrate > u64::from(u32::MAX) {
+                    return Err(ConfigError("bitrate"));
+                }
+                // Far beyond any frame's bits, and room for the arithmetic on it.
+                let vbv = i64::try_from(config.vbv)
+                    .ok()
+                    .filter(|&v| v > 0 && v <= 1 << 40)
+                    .ok_or(ConfigError("vbv"))?;
+                let initial = i64::try_from(config.vbv_initial)
+                    .ok()
+                    .filter(|&v| v <= vbv)
+                    .ok_or(ConfigError("vbv_initial"))?;
+                (vbv, initial)
+            }
+        };
+        let mbs = macroblocks(config.width, config.height);
+        // libvpx's model has an optimal level besides the size and the start: 5/6 of the size,
+        // vpxenc's ratio, but no higher than the size less a frame's share. A buffer on target
+        // holds that much before each frame's fill; aimed any higher, the fill overflows the size
+        // every frame and the stream runs under its bitrate, by a quarter at a one-frame VBV.
+        let share = match config.mode {
+            Mode::Cbr { bitrate } => {
+                let (num, den) = config.frame_rate;
+                i64::try_from(bitrate * u64::from(den) / u64::from(num)).unwrap_or(i64::MAX)
+            }
+            Mode::ConstantQ(_) => 0,
+        };
+        let optimal = (vbv * 5 / 6).min(vbv - share).max(0);
+        let mut rc = Self {
+            config,
+            mbs,
+            kf_low_minq: minq_table(0.000001, -0.0004, 0.150),
+            kf_high_minq: minq_table(0.0000021, -0.00125, 0.45),
+            rtc_minq: minq_table(0.00000271, -0.00113, 0.70),
+            frame_rate: 0.0,
+            avg_frame_bandwidth: 0,
+            max_frame_bandwidth: (i64::from(mbs) * MAX_MB_RATE).max(MAXRATE_1080P),
+            optimal,
+            maximum: vbv,
+            starting: vbv_initial,
+            bits_off_target: vbv_initial,
+            avg_q: PerKind {
+                key: worst,
+                inter: worst,
+            },
+            factors: PerKind {
+                key: 1.0,
+                inter: 1.0,
+            },
+            damped: false,
+            q_1: 0,
+            q_2: 0,
+            rc_1: 0,
+            rc_2: 0,
+            frames: 0,
+            // libvpx's "sensible default for first frame".
+            since_key: 8,
+            first_time: None,
+            last_time: None,
+            last_duration: None,
+        };
+        let (num, den) = config.frame_rate;
+        rc.set_frame_rate(f64::from(num) / f64::from(den));
+        Ok(rc)
+    }
+
+    /// The frame rate the bitrate is shared out by, in frames per second.
+    pub fn frame_rate(&self) -> f64 {
+        self.frame_rate
+    }
+
+    /// The buffer's level in bits, less the targets of frames planned and not yet updated.
+    pub fn buffer_level(&self) -> i64 {
+        self.bits_off_target
+    }
+
+    /// The macroblocks in a frame of the session.
+    pub fn mbs(&self) -> u32 {
+        self.mbs
+    }
+
+    /// Plans the next frame, coded at `timestamp`: libvpx's `ComputeQP` up to the quantizer,
+    /// which [`pick_q`] chooses from the plan. The frame is charged its target until
+    /// [`RateControl::update`] has its size.
+    pub fn plan(&mut self, key: bool, timestamp: u64) -> Plan {
+        self.follow(timestamp);
+        let bits_per_mb = table(key, self.factor(key));
+        let (target, choice) = match self.config.mode {
+            Mode::ConstantQ(q) => (0, Choice::Fixed(q)),
+            Mode::Cbr { .. } => {
+                let target = if key {
+                    self.iframe_target()
+                } else {
+                    self.pframe_target()
+                };
+                // vp9_update_buffer_level_preencode.
+                self.bits_off_target =
+                    (self.bits_off_target + self.avg_frame_bandwidth).min(self.maximum);
+                let level = self.bits_off_target;
+                let target = target.min(level.max(FRAME_OVERHEAD_BITS));
+                let (best, worst) = self.bounds(key, level);
+                let window = (i32::from(self.rc_1) * i32::from(self.rc_2) == -1
+                    && self.q_1 != self.q_2)
+                    .then(|| Window {
+                        low: self.q_1.min(self.q_2),
+                        high: self.q_1.max(self.q_2),
+                        overshot: self.rc_1 == -1,
+                    });
+                let choice = Choice::Regulate {
+                    best,
+                    worst,
+                    window,
+                    range: self.config.q_range,
+                    beyond_worst: target >= self.max_frame_bandwidth,
+                };
+                self.bits_off_target = (level - target).max(-self.maximum);
+                (target, choice)
+            }
+        };
+        if key {
+            self.since_key = 0;
+        }
+        self.since_key = self.since_key.saturating_add(1);
+        self.frames = self.frames.saturating_add(1);
+        Plan {
+            key,
+            target,
+            pick: Pick {
+                bits_per_mb,
+                target,
+                choice,
+                cap: i64::try_from(self.config.cap.saturating_mul(8)).unwrap_or(i64::MAX),
+            },
+        }
+    }
+
+    /// Takes a frame's size, coded at `coded.q`: the buffer's correction for the target it was
+    /// charged, and libvpx's `vp9_rc_postencode_update` for the correction factors and the
+    /// quantizer averages, unless the frame coded nothing.
+    pub fn update(&mut self, coded: &Coded) {
+        let bits = |bytes: u64| i64::try_from(bytes.saturating_mul(8)).unwrap_or(i64::MAX);
+        if let Mode::Cbr { .. } = self.config.mode {
+            // update_buffer_level_postencode, with the floor libvpx keeps for screen content.
+            self.bits_off_target = (self.bits_off_target + coded.target - bits(coded.sent_bytes))
+                .clamp(-self.maximum, self.maximum);
+        }
+        if coded.coded_mbs == 0 {
+            return;
+        }
+        self.update_factor(coded.key, coded.q, coded.coded_mbs, bits(coded.coded_bytes));
+        let average = u32::from(self.avg_q.get(coded.key));
+        // ROUND_POWER_OF_TWO(3 * avg + q, 2).
+        let average = (3 * average + u32::from(coded.q) + 2) >> 2;
+        self.avg_q
+            .set(coded.key, u8::try_from(average).unwrap_or(u8::MAX));
+    }
+
+    /// The correction factor for a kind of frame (`get_rate_correction_factor`).
+    fn factor(&self, key: bool) -> f64 {
+        self.factors.get(key).clamp(MIN_FACTOR, MAX_FACTOR)
+    }
+
+    /// vp9_new_framerate and vp9_rc_update_framerate.
+    fn set_frame_rate(&mut self, rate: f64) {
+        self.frame_rate = if rate < 0.1 { 30.0 } else { rate };
+        if let Mode::Cbr { bitrate } = self.config.mode {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "libvpx divides the bitrate as a double"
+            )]
+            let share = bitrate as f64 / self.frame_rate;
+            self.avg_frame_bandwidth = saturate_int(round(share));
+        }
+    }
+
+    /// libvpx's `adjust_frame_rate`: a step to the rate of this frame's duration when it differs
+    /// from the last one's by a tenth or more, otherwise that rate averaged in over the last
+    /// second.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "libvpx computes the rate from timestamps as doubles"
+    )]
+    fn follow(&mut self, timestamp: u64) {
+        let ticks = self.config.ticks_per_second;
+        if ticks == 0 {
+            return;
+        }
+        let (Some(first), Some(last)) = (self.first_time, self.last_time) else {
+            self.first_time = Some(timestamp);
+            self.last_time = Some(timestamp);
+            return;
+        };
+        let Some(this) = timestamp.checked_sub(last).filter(|&d| d > 0) else {
+            return;
+        };
+        let step = self.last_duration.is_none_or(|last_duration| {
+            (i128::from(this) - i128::from(last_duration)) * 10 / i128::from(last_duration) != 0
+        });
+        let ticks_f = ticks as f64;
+        let rate = if step {
+            ticks_f / this as f64
+        } else {
+            let interval = ((timestamp - first) as f64).min(ticks_f);
+            let mut duration = ticks_f / self.frame_rate;
+            duration *= interval - duration + this as f64;
+            duration /= interval;
+            ticks_f / duration
+        };
+        self.set_frame_rate(rate);
+        self.last_duration = Some(this);
+        self.last_time = Some(timestamp);
+    }
+
+    /// vp9_calc_pframe_target_size_one_pass_cbr, from the level before the frame's fill.
+    fn pframe_target(&self) -> i64 {
+        let diff = self.optimal - self.bits_off_target;
+        let one_pct_bits = 1 + self.optimal / 100;
+        let min_frame_target = (self.avg_frame_bandwidth >> 4).max(FRAME_OVERHEAD_BITS);
+        let mut target = self.avg_frame_bandwidth;
+        if diff > 0 {
+            let pct_low = (diff / one_pct_bits).min(UNDERSHOOT_PCT);
+            target -= target * pct_low / 200;
+        } else if diff < 0 {
+            let pct_high = (-diff / one_pct_bits).min(OVERSHOOT_PCT);
+            target += target * pct_high / 200;
+        }
+        target.min(i64::from(i32::MAX)).max(min_frame_target)
+    }
+
+    /// vp9_calc_iframe_target_size_one_pass_cbr and vp9_rc_clamp_iframe_target_size.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "libvpx compares the frame count with half the frame rate as doubles"
+    )]
+    fn iframe_target(&self) -> i64 {
+        let target = if self.frames == 0 {
+            self.starting / 2
+        } else {
+            let rate = self.frame_rate;
+            let mut boost = round(2.0 * rate - 16.0).max(32);
+            let since = self.since_key as f64;
+            if since < rate / 2.0 {
+                boost = round(boost as f64 * since / (rate / 2.0));
+            }
+            ((16 + boost) * self.avg_frame_bandwidth) >> 4
+        };
+        target
+            .min(i64::from(i32::MAX))
+            .min(self.max_frame_bandwidth)
+    }
+
+    /// The best and worst quantizer a frame may take: rc_pick_q_and_bounds_one_pass_cbr's
+    /// bounds, at the buffer's `level` after the frame's fill.
+    fn bounds(&self, key: bool, level: i64) -> (u8, u8) {
+        let (best_q, worst_q) = self.config.q_range;
+        let worst = if key {
+            i64::from(worst_q)
+        } else {
+            self.active_worst(level)
+        };
+        let best = if key {
+            if self.frames > 0 {
+                let best = active_quality(
+                    self.avg_q.key,
+                    KF_BOOST,
+                    KF_LOW,
+                    KF_HIGH,
+                    &self.kf_low_minq,
+                    &self.kf_high_minq,
+                );
+                // A somewhat lower best quantizer for key frames of small formats.
+                let factor =
+                    if u64::from(self.config.width) * u64::from(self.config.height) <= 352 * 288 {
+                        0.75
+                    } else {
+                        1.0
+                    };
+                let q = q_value(best);
+                i64::from(best) + i64::from(compute_qdelta(best_q, worst_q, q, q * factor))
+            } else {
+                i64::from(best_q)
+            }
+        } else {
+            let basis = if self.frames > 1 {
+                self.avg_q.inter
+            } else {
+                self.avg_q.key
+            };
+            let index = i64::from(basis).min(worst);
+            i64::from(lookup(&self.rtc_minq, index))
+        };
+        let best = best.clamp(i64::from(best_q), i64::from(worst_q));
+        let worst = worst.clamp(best, i64::from(worst_q));
+        (clamp_q(best), clamp_q(worst))
+    }
+
+    /// calc_active_worst_quality_one_pass_cbr for a P frame: from the ambient quantizer, lower
+    /// when the buffer is above its optimal level, up to the worst when below.
+    fn active_worst(&self, level: i64) -> i64 {
+        let worst_q = i64::from(self.config.q_range.1);
+        let critical = self.optimal >> 3;
+        let ambient = i64::from(if self.frames < KEY_WEIGHT_FRAMES {
+            self.avg_q.inter.min(self.avg_q.key)
+        } else {
+            self.avg_q.inter
+        });
+        let mut worst = worst_q.min((ambient * 5) >> 2);
+        if level > self.optimal {
+            let max_down = if self.config.screen {
+                worst >> 3
+            } else {
+                worst / 3
+            };
+            if max_down != 0 {
+                let step = (self.maximum - self.optimal) / max_down;
+                if step != 0 {
+                    worst -= (level - self.optimal) / step;
+                }
+            }
+        } else if level > critical {
+            if critical != 0 {
+                let step = self.optimal - critical;
+                if step != 0 {
+                    worst = ambient + (worst_q - ambient) * (self.optimal - level) / step;
+                }
+            }
+        } else {
+            worst = worst_q;
+        }
+        worst
+    }
+
+    /// vp9_rc_update_rate_correction_factors, with the projected size taken over the macroblocks
+    /// coded.
+    fn update_factor(&mut self, key: bool, q: u8, mbs: u32, bits: i64) {
+        let mut factor = self.factor(key);
+        let projected = estimate_bits(key, q, mbs, factor);
+        let mut correction = 100;
+        if projected > FRAME_OVERHEAD_BITS {
+            correction = bits.saturating_mul(100) / projected;
+        }
+        let limit = if self.damped {
+            0.25 + 0.5 * log_ratio(correction)
+        } else {
+            self.damped = true;
+            1.0
+        };
+        self.q_2 = self.q_1;
+        self.q_1 = q;
+        self.rc_2 = self.rc_1;
+        self.rc_1 = if correction > 110 {
+            -1
+        } else if correction < 90 {
+            1
+        } else {
+            0
+        };
+        // No resonance guard after a massive overshoot.
+        if self.rc_1 == -1 && self.rc_2 == 1 && correction > 1000 {
+            self.rc_2 = 0;
+        }
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "libvpx scales the factor by an int percentage as a double"
+        )]
+        if correction > 102 {
+            let step = trunc(100.0 + (correction - 100) as f64 * limit);
+            factor = (factor * step as f64 / 100.0).min(MAX_FACTOR);
+        } else if correction < 99 {
+            let step = trunc(100.0 - (100 - correction) as f64 * limit);
+            factor = (factor * step as f64 / 100.0).max(MIN_FACTOR);
+        }
+        self.factors.set(key, factor.clamp(MIN_FACTOR, MAX_FACTOR));
+    }
+}
+
+/// The quantizer for a frame that codes `coded_mbs` macroblocks (libvpx's `vp9_rc_regulate_q`
+/// and `adjust_q_cbr`, then the size cap). The GPU runs the same steps on the same integers.
+pub fn pick_q(pick: &Pick, coded_mbs: u32) -> u8 {
+    let bits_per_mb = |q: u8| i64::from(lookup_i32(&pick.bits_per_mb, q));
+    let mut q = match pick.choice {
+        Choice::Fixed(q) => q,
+        // Nothing coded: the quantizer changes no bits, and the worst disturbs nothing.
+        Choice::Regulate { worst, .. } if coded_mbs == 0 => worst,
+        Choice::Regulate {
+            best,
+            worst,
+            window,
+            range,
+            beyond_worst,
+        } => {
+            let target = u64::try_from(pick.target).unwrap_or(0);
+            let per_mb = (target << BPER_MB_NORMBITS) / u64::from(coded_mbs);
+            let per_mb = i64::try_from(per_mb)
+                .unwrap_or(i64::MAX)
+                .min(i64::from(i32::MAX));
+            let mut q = worst;
+            let mut last_error = i64::from(i32::MAX);
+            for i in best..=worst {
+                let at_q = bits_per_mb(i);
+                let diff = (per_mb - at_q).clamp(-i64::from(i32::MAX), i64::from(i32::MAX));
+                if at_q <= per_mb {
+                    q = if diff <= last_error {
+                        i
+                    } else {
+                        i.saturating_sub(1)
+                    };
+                    break;
+                }
+                last_error = -diff;
+            }
+            if let Some(window) = window {
+                let clamped = q.clamp(window.low, window.high);
+                q = if window.overshot && q > clamped {
+                    u8::try_from((u16::from(q) + u16::from(clamped)) >> 1).unwrap_or(q)
+                } else {
+                    clamped
+                };
+            }
+            q = q.clamp(range.0, range.1);
+            if q > worst && !beyond_worst {
+                q = worst;
+            }
+            q
+        }
+    };
+    // The size cap: the predicted size within half of it, so a frame takes the replacement only
+    // when the model is out by twice or more.
+    let predicted = |q: u8| {
+        ((bits_per_mb(q).max(0) * i64::from(coded_mbs)) >> BPER_MB_NORMBITS)
+            .max(FRAME_OVERHEAD_BITS)
+    };
+    while q < u8::MAX && predicted(q) > pick.cap / 2 {
+        q += 1;
+    }
+    q
+}
+
+/// libvpx's `vp9_convert_qindex_to_q` at 8 bits.
+fn q_value(q: u8) -> f64 {
+    f64::from(AC_QLOOKUP.get(usize::from(q)).copied().unwrap_or(4)) / 4.0
+}
+
+/// libvpx's `vp9_rc_bits_per_mb`.
+fn bits_per_mb(key: bool, q: u8, factor: f64) -> i32 {
+    let q = q_value(q);
+    let mut enumerator: i64 = if key { 2_700_000 } else { 1_800_000 };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the enumerator is under 2^22, exact as a double"
+    )]
+    let scaled = trunc(enumerator as f64 * q) >> 12;
+    enumerator += scaled;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the enumerator is under 2^22, exact as a double"
+    )]
+    let bits = trunc(enumerator as f64 * factor / q);
+    saturate_i32(bits)
+}
+
+/// Bits per macroblock at every quantizer index, for one kind of frame at `factor`.
+fn table(key: bool, factor: f64) -> [i32; 256] {
+    let mut table = [0; 256];
+    for (q, bits) in (0..=u8::MAX).zip(table.iter_mut()) {
+        *bits = bits_per_mb(key, q, factor);
+    }
+    table
+}
+
+/// libvpx's `vp9_estimate_bits_at_q`.
+fn estimate_bits(key: bool, q: u8, mbs: u32, factor: f64) -> i64 {
+    let per_mb = i64::from(bits_per_mb(key, q, factor).max(0));
+    ((per_mb * i64::from(mbs)) >> BPER_MB_NORMBITS).max(FRAME_OVERHEAD_BITS)
+}
+
+/// libvpx's `get_minq_index`: the best quantizer index for a worst quantizer `maxq`, by a cubic.
+fn minq_index(maxq: f64, x3: f64, x2: f64, x1: f64) -> u8 {
+    let target = (((x3 * maxq + x2) * maxq + x1) * maxq).min(maxq);
+    // The step from q 2.0 down to lossless, q 1.0.
+    if target <= 2.0 {
+        return 0;
+    }
+    (0..=u8::MAX)
+        .find(|&i| target <= q_value(i))
+        .unwrap_or(u8::MAX)
+}
+
+/// One of libvpx's minimum quantizer tables (`init_minq_luts`), by worst quantizer index.
+fn minq_table(x3: f64, x2: f64, x1: f64) -> [u8; 256] {
+    let mut table = [0; 256];
+    for (q, minq) in (0..=u8::MAX).zip(table.iter_mut()) {
+        *minq = minq_index(q_value(q), x3, x2, x1);
+    }
+    table
+}
+
+/// libvpx's `get_active_quality`: the best quantizer at worst `q`, between the low- and
+/// high-motion tables by the boost.
+fn active_quality(
+    q: u8,
+    boost: i32,
+    low: i32,
+    high: i32,
+    low_motion: &[u8; 256],
+    high_motion: &[u8; 256],
+) -> u8 {
+    let low_q = lookup(low_motion, i64::from(q));
+    let high_q = lookup(high_motion, i64::from(q));
+    if boost > high {
+        low_q
+    } else if boost < low {
+        high_q
+    } else {
+        let gap = high - low;
+        let offset = high - boost;
+        let qdiff = i32::from(high_q) - i32::from(low_q);
+        let adjustment = (offset * qdiff + (gap >> 1)) / gap;
+        u8::try_from(i32::from(low_q) + adjustment).unwrap_or(u8::MAX)
+    }
+}
+
+/// libvpx's `vp9_compute_qdelta`: the index step from quantizer `start` to `target`, searched in
+/// `best..worst`.
+fn compute_qdelta(best: u8, worst: u8, start: f64, target: f64) -> i32 {
+    let index = |value: f64| {
+        let mut index = worst;
+        for i in best..worst {
+            index = i;
+            if q_value(i) >= value {
+                break;
+            }
+        }
+        i32::from(index)
+    };
+    index(target) - index(start)
+}
+
+/// min(1, |log10(correction / 100)|), libvpx's damping for a correction in percent.
+fn log_ratio(correction: i64) -> f64 {
+    if !(11..1000).contains(&correction) {
+        return 1.0;
+    }
+    #[expect(clippy::cast_precision_loss, reason = "under 1000, exact")]
+    let ratio = log10(correction as f64) - 2.0;
+    if ratio < 0.0 { -ratio } else { ratio }
+}
+
+/// log10 of `x` >= 1, to within a few ulps: `core` has none. x = m 2^e with m in [1, 2), and
+/// ln(m) = 2 atanh((m - 1) / (m + 1)) by its series.
+fn log10(x: f64) -> f64 {
+    let mut m = x;
+    let mut e = 0;
+    while m >= 2.0 {
+        m /= 2.0;
+        e += 1;
+    }
+    let s = (m - 1.0) / (m + 1.0);
+    let s2 = s * s;
+    let mut term = s;
+    let mut sum = 0.0;
+    let mut k = 1.0;
+    // s < 1/3, so 30 terms leave under 1e-29.
+    for _ in 0..30 {
+        sum += term / k;
+        term *= s2;
+        k += 2.0;
+    }
+    (f64::from(e) * LN_2 + 2.0 * sum) / LN_10
+}
+
+/// `x` truncated toward zero, as C's `(int)` cast; saturated where C's would be undefined.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "C's cast, which the port follows"
+)]
+fn trunc(x: f64) -> i64 {
+    x as i64
+}
+
+/// C's `round`: halves away from zero.
+fn round(x: f64) -> i64 {
+    let t = trunc(x);
+    #[expect(clippy::cast_precision_loss, reason = "the fraction of x, exact")]
+    let fraction = x - t as f64;
+    if fraction >= 0.5 {
+        t + 1
+    } else if fraction <= -0.5 {
+        t - 1
+    } else {
+        t
+    }
+}
+
+/// libvpx's `saturate_cast_double_to_int` after its `round`.
+fn saturate_int(x: i64) -> i64 {
+    x.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+}
+
+fn saturate_i32(x: i64) -> i32 {
+    i32::try_from(x).unwrap_or(if x < 0 { i32::MIN } else { i32::MAX })
+}
+
+fn clamp_q(q: i64) -> u8 {
+    u8::try_from(q.clamp(0, 255)).unwrap_or(u8::MAX)
+}
+
+fn lookup(table: &[u8; 256], index: i64) -> u8 {
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| table.get(i))
+        .copied()
+        .unwrap_or(0)
+}
+
+fn lookup_i32(table: &[i32; 256], q: u8) -> i32 {
+    table.get(usize::from(q)).copied().unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::vec;
+    use std::vec::Vec;
+
+    /// The table at the indices the oracle samples, and its sum weighted by index + 1. The
+    /// expected values were printed by libvpx v1.17.0's own functions, copied into a C program.
+    fn sampled<T: Copy + Into<i64>>(table: &[T; 256]) -> (Vec<i64>, i64) {
+        let samples = [0, 5, 17, 50, 100, 150, 200, 255]
+            .iter()
+            .map(|&i| table[i].into())
+            .collect();
+        let sum = table
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as i64 + 1) * v.into())
+            .sum();
+        (samples, sum)
+    }
+
+    #[test]
+    fn minimum_quantizer_tables_match_libvpx() {
+        let rc = RateControl::new(cbr(1920, 1080, 10_000_000, 60)).unwrap();
+        assert_eq!(
+            sampled(&rc.kf_low_minq),
+            (vec![0, 0, 0, 2, 9, 26, 65, 163], 1_930_204)
+        );
+        assert_eq!(
+            sampled(&rc.kf_high_minq),
+            (vec![0, 0, 4, 18, 40, 90, 135, 195], 3_580_600)
+        );
+        assert_eq!(
+            sampled(&rc.rtc_minq),
+            (vec![0, 2, 10, 33, 69, 124, 172, 241], 4_755_971)
+        );
+        let mut kf_active = [0u8; 256];
+        for (q, best) in (0..=255).zip(kf_active.iter_mut()) {
+            *best = active_quality(
+                q,
+                KF_BOOST,
+                KF_LOW,
+                KF_HIGH,
+                &rc.kf_low_minq,
+                &rc.kf_high_minq,
+            );
+        }
+        assert_eq!(
+            sampled(&kf_active),
+            (vec![0, 0, 2, 12, 28, 66, 109, 183], 2_956_745)
+        );
+    }
+
+    #[test]
+    fn bits_per_macroblock_match_libvpx() {
+        assert_eq!(
+            sampled(&table(true, 1.0)),
+            (
+                vec![2700659, 900659, 450659, 190132, 97087, 43012, 17560, 6567],
+                1_700_275_899
+            )
+        );
+        assert_eq!(
+            sampled(&table(false, 1.0)),
+            (
+                vec![1800439, 600439, 300439, 126755, 64725, 28674, 11707, 4378],
+                1_133_510_906
+            )
+        );
+        assert_eq!(
+            sampled(&table(false, 0.37)),
+            (
+                vec![666162, 222162, 111162, 46899, 23948, 10609, 4331, 1619],
+                419_388_896
+            )
+        );
+        assert_eq!(
+            sampled(&table(true, 7.5)),
+            (
+                vec![
+                    20254942, 6754942, 3379943, 1425996, 728158, 322590, 131704, 49254
+                ],
+                12_752_173_314
+            )
+        );
+        let mut estimate = [0i64; 256];
+        for (q, bits) in (0..=255).zip(estimate.iter_mut()) {
+            *bits = estimate_bits(false, q, 8160, 1.0);
+        }
+        assert_eq!(
+            sampled(&estimate),
+            (
+                vec![
+                    28694496, 9569496, 4788246, 2020157, 1031554, 456991, 186580, 69774
+                ],
+                18_065_313_803
+            )
+        );
+        assert_eq!(macroblocks(1920, 1080), 8160);
+    }
+
+    #[test]
+    fn small_format_key_delta_matches_libvpx() {
+        let mut delta = [0i32; 256];
+        for (q, d) in (0..=255).zip(delta.iter_mut()) {
+            let value = q_value(q);
+            *d = compute_qdelta(1, 255, value, value * 0.75);
+        }
+        let sampled = [0, 5, 17, 50, 100, 150, 200, 255].map(|i| delta[i]);
+        let sum: i64 = delta
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (i as i64 + 1) * i64::from(v))
+            .sum();
+        assert_eq!(sampled, [0, -3, -6, -14, -23, -16, -15, -13]);
+        assert_eq!(sum, -522_175);
+    }
+
+    #[test]
+    fn damping_matches_libvpx() {
+        // fabs(log10(0.01 * n)) from the oracle, n = 11, 18, 25 and 991, 998.
+        let expected = [
+            (11, 0.958_607_314_841_775),
+            (18, 0.744_727_494_896_694),
+            (25, 0.602_059_991_327_962_4),
+            (991, 0.996_073_654_485_275_3),
+            (998, 0.999_130_541_287_371_1),
+        ];
+        for (n, value) in expected {
+            assert!((log_ratio(n) - value).abs() < 1e-14, "{n}");
+        }
+        assert!((log_ratio(100)).abs() < 1e-15);
+        for n in [-5, 0, 10, 1000, 5000] {
+            assert!((log_ratio(n) - 1.0).abs() < 1e-15, "{n}");
+        }
+    }
+
+    fn cbr(width: u32, height: u32, bitrate: u64, fps: u32) -> Config {
+        let frame = bitrate / u64::from(fps);
+        Config {
+            mode: Mode::Cbr { bitrate },
+            width,
+            height,
+            frame_rate: (fps, 1),
+            ticks_per_second: 0,
+            vbv: frame,
+            vbv_initial: frame,
+            q_range: (1, 255),
+            screen: true,
+            cap: u64::from(width) * u64::from(height) * 3 / 2 * 3 / 4,
+        }
+    }
+
+    /// An encoder whose frames cost `scale` times libvpx's model at q, over the macroblocks
+    /// coded, with a deterministic wobble of up to a quarter either way.
+    struct Synthetic {
+        scale: f64,
+        state: u64,
+    }
+
+    impl Synthetic {
+        fn bytes(&mut self, key: bool, q: u8, mbs: u32) -> u64 {
+            self.state = self
+                .state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let wobble = 0.75 + 0.5 * ((self.state >> 33) as f64 / (1u64 << 31) as f64);
+            let bits = estimate_bits(key, q, mbs, 1.0) as f64 * self.scale * wobble;
+            u64::try_from(trunc(bits / 8.0)).unwrap() + 20
+        }
+    }
+
+    /// Runs `frames` frames of `coded` macroblocks each (all of them when `None`), the first a key
+    /// frame, locking each before the next; returns the bits sent and every frame's quantizer.
+    fn run(
+        rc: &mut RateControl,
+        encoder: &mut Synthetic,
+        frames: usize,
+        coded: impl Fn(usize) -> Option<u32>,
+    ) -> (u64, Vec<u8>) {
+        let mut total = 0;
+        let mut qs = Vec::new();
+        for i in 0..frames {
+            let key = i == 0;
+            let plan = rc.plan(key, 0);
+            let level = rc.buffer_level() + plan.target;
+            // The VBV bound: never a target over what the buffer held after the fill.
+            assert!(plan.target <= level.max(FRAME_OVERHEAD_BITS), "frame {i}");
+            let mbs = if key {
+                rc.mbs()
+            } else {
+                coded(i).unwrap_or(rc.mbs())
+            };
+            let q = pick_q(&plan.pick, mbs);
+            let bytes = if mbs == 0 {
+                131
+            } else {
+                encoder.bytes(key, q, mbs)
+            };
+            rc.update(&Coded {
+                key,
+                q,
+                coded_mbs: mbs,
+                coded_bytes: bytes,
+                sent_bytes: bytes,
+                target: plan.target,
+            });
+            total += bytes * 8;
+            qs.push(q);
+        }
+        (total, qs)
+    }
+
+    #[test]
+    fn a_closed_loop_holds_its_bitrate() {
+        let formats = [(1920, 1080, 60), (1280, 720, 30)];
+        let mut held = 0;
+        for (width, height, fps) in formats {
+            for bitrate in [2_000_000u64, 10_000_000, 50_000_000, 100_000_000] {
+                for vbv_frames in [1, 60] {
+                    for scale in [0.5, 2.0, 6.0] {
+                        let mut config = cbr(width, height, bitrate, fps);
+                        config.vbv *= vbv_frames;
+                        config.vbv_initial = config.vbv;
+                        let mut rc = RateControl::new(config).unwrap();
+                        let mut encoder = Synthetic { scale, state: 7 };
+                        // Settle for ten seconds, then measure twenty. The first key frame, at a
+                        // correction factor not yet learned, can overdraw a two-second VBV, and
+                        // libvpx then spends a quarter under its share until the buffer is back
+                        // at its optimal level: eight seconds at six times its model's bits.
+                        let frames = fps as usize;
+                        run(&mut rc, &mut encoder, 10 * frames, |_| None);
+                        let (bits, qs) = run(&mut rc, &mut encoder, 20 * frames, |_| None);
+                        // Rates the encoder cannot come down to: frames at q 255 cost more than
+                        // a frame's share, and q stays there.
+                        let floor = estimate_bits(false, 255, rc.mbs(), 1.0) as f64 * scale;
+                        let share = (bitrate / u64::from(fps)) as f64;
+                        if floor > share {
+                            let mean =
+                                qs.iter().map(|&q| f64::from(q)).sum::<f64>() / qs.len() as f64;
+                            assert!(mean > 250.0, "{width}x{height} {bitrate} {scale}: {mean}");
+                            continue;
+                        }
+                        // Or up to: frames at q 1 cost little more than a frame's share.
+                        let ceiling = estimate_bits(false, 1, rc.mbs(), 1.0) as f64 * scale;
+                        if floor > 0.6 * share || ceiling < 1.4 * share {
+                            continue;
+                        }
+                        let rate = bits as f64 / 20.0;
+                        let error = (rate - bitrate as f64).abs() / bitrate as f64;
+                        assert!(
+                            error < 0.1,
+                            "{width}x{height}@{fps} {bitrate} bps, vbv {vbv_frames}, \
+                             scale {scale}: {rate:.0} bps"
+                        );
+                        held += 1;
+                    }
+                }
+            }
+        }
+        assert!(held >= 24, "{held}");
+    }
+
+    #[test]
+    fn a_slide_change_after_a_still_screen_is_priced_by_its_area() {
+        // A still screen codes nothing; one priced by the area it codes keeps its correction
+        // factor, while one priced by the whole frame learns 131 bytes for a frame of 8160
+        // macroblocks and codes the change far over target.
+        let overshoot = |whole_frame: bool| {
+            let mut config = cbr(1920, 1080, 10_000_000, 60);
+            config.vbv *= 60;
+            config.vbv_initial = config.vbv;
+            let mut rc = RateControl::new(config).unwrap();
+            let mut encoder = Synthetic {
+                scale: 2.0,
+                state: 3,
+            };
+            run(&mut rc, &mut encoder, 120, |_| None);
+            for _ in 0..120 {
+                let plan = rc.plan(false, 0);
+                let mbs = if whole_frame { rc.mbs() } else { 0 };
+                let q = pick_q(&plan.pick, mbs);
+                rc.update(&Coded {
+                    key: false,
+                    q,
+                    coded_mbs: mbs,
+                    coded_bytes: 131,
+                    sent_bytes: 131,
+                    target: plan.target,
+                });
+            }
+            let plan = rc.plan(false, 0);
+            let q = pick_q(&plan.pick, rc.mbs());
+            let bits = encoder.bytes(false, q, rc.mbs()) * 8;
+            bits as f64 / plan.target as f64
+        };
+        let by_area = overshoot(false);
+        let by_frame = overshoot(true);
+        assert!(by_area < 2.5, "priced by area: {by_area:.1}x the target");
+        assert!(
+            by_frame > 10.0,
+            "priced by the frame: {by_frame:.1}x the target"
+        );
+    }
+
+    #[test]
+    fn the_frame_rate_follows_timestamps_as_libvpx_does() {
+        let ticks = 10_000_000;
+        let mut config = cbr(640, 360, 3_000_000, 30);
+        config.ticks_per_second = ticks;
+        let mut rc = RateControl::new(config).unwrap();
+        let mut t = 0;
+        let frame = |rc: &mut RateControl, t: u64| {
+            let plan = rc.plan(false, t);
+            rc.update(&Coded {
+                key: false,
+                q: 100,
+                coded_mbs: rc.mbs(),
+                coded_bytes: 1000,
+                sent_bytes: 1000,
+                target: plan.target,
+            });
+        };
+        frame(&mut rc, t);
+        assert!((rc.frame_rate() - 30.0).abs() < 1e-9);
+        // The first interval is taken at once: 60 frames a second.
+        for _ in 0..10 {
+            t += ticks / 60;
+            frame(&mut rc, t);
+        }
+        assert!((rc.frame_rate() - 60.0).abs() < 0.01, "{}", rc.frame_rate());
+        assert_eq!(rc.avg_frame_bandwidth, 50_000);
+        // Halved: a step to the rate of that duration.
+        t += ticks / 30;
+        frame(&mut rc, t);
+        let rate = ticks as f64 / (ticks / 30) as f64;
+        assert!((rc.frame_rate() - rate).abs() < 1e-9, "{}", rc.frame_rate());
+        // Within a tenth: averaged over the last second, by libvpx's arithmetic.
+        let before = rc.frame_rate();
+        let jitter = ticks / 30 + ticks / 30 / 20;
+        t += jitter;
+        frame(&mut rc, t);
+        let interval = (ticks as f64).min(t as f64);
+        let mut duration = ticks as f64 / before;
+        duration *= interval - duration + jitter as f64;
+        duration /= interval;
+        assert!((rc.frame_rate() - ticks as f64 / duration).abs() < 1e-9);
+        // A timestamp that does not move on changes nothing.
+        let held = rc.frame_rate();
+        frame(&mut rc, t);
+        frame(&mut rc, t - 5);
+        assert!((rc.frame_rate() - held).abs() < 1e-12);
+    }
+
+    #[test]
+    fn timestamps_without_ticks_leave_the_rate() {
+        let mut rc = RateControl::new(cbr(640, 360, 3_000_000, 30)).unwrap();
+        for t in [0, 1, 1000, 7, 5_000_000] {
+            rc.plan(false, t);
+        }
+        assert!((rc.frame_rate() - 30.0).abs() < 1e-12);
+        assert_eq!(rc.avg_frame_bandwidth, 100_000);
+    }
+
+    #[test]
+    fn the_pick_regulates_as_libvpx_and_respects_the_cap() {
+        let mut bits_per_mb = [0; 256];
+        for (q, bits) in (0..=255u8).zip(bits_per_mb.iter_mut()) {
+            *bits = 100_000 - 300 * i32::from(q);
+        }
+        let mut pick = Pick {
+            bits_per_mb,
+            target: 0,
+            choice: Choice::Regulate {
+                best: 10,
+                worst: 200,
+                window: None,
+                range: (1, 255),
+                beyond_worst: false,
+            },
+            cap: i64::MAX,
+        };
+        // 1000 macroblocks. libvpx takes the first q whose bits per macroblock meet the target,
+        // or the one before it when that one misses by less: 69_900 a macroblock is met first at
+        // q 101 (69_700) and missed by 100 at q 100; 69_750 by 50 at q 101 and 250 at q 100.
+        pick.target = 136_524;
+        assert_eq!((pick.target << 9) / 1000, 69_900);
+        assert_eq!(pick_q(&pick, 1000), 100);
+        pick.target = 136_231;
+        assert_eq!((pick.target << 9) / 1000, 69_750);
+        assert_eq!(pick_q(&pick, 1000), 101);
+        // Nothing meets a tiny target: the worst.
+        pick.target = 1;
+        assert_eq!(pick_q(&pick, 1000), 200);
+        // Everything meets a huge one: the best.
+        pick.target = 1 << 40;
+        assert_eq!(pick_q(&pick, 1000), 10);
+        // The window keeps q between the last two, or halfway past after an overshoot.
+        pick.target = 1;
+        pick.choice = Choice::Regulate {
+            best: 10,
+            worst: 200,
+            window: Some(Window {
+                low: 50,
+                high: 60,
+                overshot: false,
+            }),
+            range: (1, 255),
+            beyond_worst: false,
+        };
+        assert_eq!(pick_q(&pick, 1000), 60);
+        if let Choice::Regulate { window, .. } = &mut pick.choice {
+            *window = Some(Window {
+                low: 50,
+                high: 60,
+                overshot: true,
+            });
+        }
+        assert_eq!(pick_q(&pick, 1000), 130);
+        // The cap: the predicted size within half of it, or q 255.
+        pick.target = 1 << 40;
+        pick.choice = Choice::Fixed(10);
+        pick.cap = 2 * ((i64::from(bits_per_mb[150]) * 1000) >> 9);
+        assert_eq!(pick_q(&pick, 1000), 150);
+        pick.cap = 0;
+        assert_eq!(pick_q(&pick, 1000), 255);
+        // Nothing coded: the worst, which no cap moves.
+        pick.choice = Choice::Regulate {
+            best: 10,
+            worst: 200,
+            window: None,
+            range: (1, 255),
+            beyond_worst: false,
+        };
+        pick.cap = 1000;
+        assert_eq!(pick_q(&pick, 0), 200);
+    }
+
+    #[test]
+    fn frames_in_flight_charge_their_targets() {
+        let config = cbr(1280, 720, 5_000_000, 60);
+        let mut rc = RateControl::new(config).unwrap();
+        let start = rc.buffer_level();
+        let first = rc.plan(true, 0);
+        let second = rc.plan(false, 0);
+        let fill = rc.avg_frame_bandwidth;
+        let after = (start + fill - first.target).max(-rc.maximum);
+        let after = ((after + fill).min(rc.maximum) - second.target).max(-rc.maximum);
+        assert_eq!(rc.buffer_level(), after);
+        // A size that matches the charge leaves the level alone.
+        rc.update(&Coded {
+            key: true,
+            q: 100,
+            coded_mbs: rc.mbs(),
+            coded_bytes: u64::try_from(first.target / 8).unwrap(),
+            sent_bytes: u64::try_from(first.target / 8).unwrap(),
+            target: first.target,
+        });
+        assert!((rc.buffer_level() - after).abs() < 8);
+    }
+
+    #[test]
+    fn configurations_out_of_range_are_refused() {
+        let good = cbr(64, 64, 1_000_000, 30);
+        assert!(RateControl::new(good).is_ok());
+        type Change = fn(&mut Config);
+        let cases: [(&str, Change); 8] = [
+            ("size", |c| c.width = 0),
+            ("frame_rate", |c| c.frame_rate = (30, 0)),
+            ("q_range", |c| c.q_range = (0, 255)),
+            ("q_range", |c| c.q_range = (100, 99)),
+            ("cap", |c| c.cap = 0),
+            ("bitrate", |c| c.mode = Mode::Cbr { bitrate: 0 }),
+            ("vbv", |c| c.vbv = 0),
+            ("vbv_initial", |c| c.vbv_initial = c.vbv + 1),
+        ];
+        for (field, change) in cases {
+            let mut config = good;
+            change(&mut config);
+            assert_eq!(RateControl::new(config).unwrap_err(), ConfigError(field));
+        }
+        let mut config = good;
+        config.mode = Mode::ConstantQ(0);
+        assert_eq!(RateControl::new(config).unwrap_err(), ConfigError("q"));
+        config.mode = Mode::ConstantQ(100);
+        config.vbv = 0;
+        assert!(RateControl::new(config).is_ok());
+    }
+}

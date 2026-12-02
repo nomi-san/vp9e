@@ -58,5 +58,9 @@ upstream and regenerate what derives from them.
   and `mv.rs` above.
 - `crates/vp9e-kernels/kernels/lib/mvref.slang`: motion vector prediction, the port of `mvref.rs`
   above.
+- `crates/vp9e-core/src/rate.rs`: the one-pass CBR rate control, ported from
+  `vp9/encoder/vp9_ratectrl.c` (the minimum quantizer tables, bits per macroblock, targets,
+  quantizer bounds and regulation, and the post-encode update) and `adjust_frame_rate` in
+  `vp9/encoder/vp9_encoder.c`.
 
 Each ported file says so at its top, naming the upstream files it follows.

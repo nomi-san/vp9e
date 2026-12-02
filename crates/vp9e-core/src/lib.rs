@@ -45,6 +45,7 @@ mod mv;
 pub mod mvref;
 pub mod probs;
 pub mod quant;
+pub mod rate;
 pub mod tables;
 mod tile;
 pub mod tokens;

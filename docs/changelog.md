@@ -2,6 +2,32 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.3, step 1: libvpx's one-pass CBR rate control
+
+- `vp9e-core` has a rate control: libvpx's one-pass CBR, as its realtime wrapper drives it for
+  one layer, ported from libvpx v1.17.0. It keeps libvpx's buffer, frame targets, quantizer
+  bounds, regulation and correction factors, and libvpx's way of following the frame rate from
+  timestamps. Constant q runs through it too, for the size cap.
+- It departs from libvpx where an encoder that records a frame before coding it needs to:
+  - The last step of the quantizer choice is a pure function of a per-quantizer table, the
+    frame's target and the macroblocks the frame codes, so that the GPU can take it once it knows
+    which superblocks changed. The correction factors are learned over the macroblocks coded, and
+    a frame that codes none leaves them alone.
+  - Several frames may be in flight: a planned frame is charged its target, and its size corrects
+    the buffer when it is locked.
+  - The buffer is a VBV: no frame is given more than the buffer holds after its fill, and it never
+    falls below minus its size.
+  - The optimal buffer level is held at most a frame's share below the buffer's size. libvpx's
+    5/6 of the size is above what a one-frame buffer can hold before a frame, and such a stream
+    ran a quarter under its bitrate.
+  - The chosen quantizer keeps a frame's predicted size within half of a cap on frame size.
+- Checked against libvpx's own code, compiled from its sources: the minimum quantizer tables, bits
+  per macroblock, the small-format key frame step and the damping, to the value. In a closed loop
+  on a model encoder costing 0.5 to 6 times libvpx's estimate, 1080p60 and 720p30 streams at 2 to
+  100 Mbps hold their bitrate within 10% at one-frame and two-second buffers, wherever a
+  quantizer can reach it. After two seconds of a still screen, a full change priced by its area
+  comes out at 1.14 times its target; priced by the whole frame, as libvpx does, at 135 times.
+
 ## 2026-12-02 - M5.2, step 3: live desktop capture in `vp9e-cli`
 
 - `vp9e-cli capture --output DISPLAY --gpu cuda|vulkan` codes one display's desktop live. Desktop
