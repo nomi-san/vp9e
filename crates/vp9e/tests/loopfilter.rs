@@ -8,12 +8,13 @@
 use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
 use vp9e_core::header::{LoopFilter, SegmentData, SegmentFeatures};
+use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::BlockInfo;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, blocks_in_order};
-use vp9e_ref::loopfilter::{Deltas, levels, loop_filter};
+use vp9e_ref::loopfilter::loop_filter;
 use vp9e_ref::streams::{Rng, TX_MODES, random_inter_grid, random_loop_filter, synthetic_picture};
 
 /// Small and odd sizes, with right and bottom edges inside superblocks and across chroma's last

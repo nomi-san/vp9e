@@ -5,27 +5,24 @@
 //!
 //! - Test streams: the key frame on decisions of the GPU's own, the P frames on random decisions
 //!   of the host's; the last P frame, which repeats its reference, is the CPU's.
-//! - Sequences: raw pictures, the key frame in 16x16 blocks, the P frames in 16x16 blocks whose
-//!   modes the GPU decides from its motion search, but for the superblocks whose source has not
-//!   changed: those are static blocks in the static segment.
+//! - Sequences: raw pictures, coded by a [`Session`], each frame read back for the checks.
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
 use vp9e::frame::{FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
 use vp9e::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
-use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
+use vp9e::session::{
+    Error as SessionError, Input, Picture as SessionPicture, Readback, Session, SessionParams,
+};
 use vp9e::source::GpuPicture;
-use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, static_block};
+use vp9e::statics::{SETTLE_FRAMES, static_block};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
-use vp9e_core::cost;
 use vp9e_core::frame::{Frame, Levels, write_headers};
-use vp9e_core::header::{
-    FrameHeader, InterpFilter, LoopFilter, LoopFilterDeltas, Quantization, TileLayout,
-    tile_cols_log2_range,
-};
-use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
+use vp9e_core::header::{FrameHeader, FrameType};
+use vp9e_core::loopfilter::{Deltas, levels};
+use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -33,11 +30,11 @@ use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{
     Layout, Picture, encode_inter_frame, encode_key_frame, static_superblocks,
 };
-use vp9e_ref::loopfilter::{Deltas, levels, loop_filter};
+use vp9e_ref::loopfilter::loop_filter;
 use vp9e_ref::streams::{
     DecoderState, GPU_INTRA_MODES, Rng, StreamConfig, TestStream, assign_segments, copy_frame,
-    inter_header, key_header, last_only, random_gpu_inter_grid, random_gpu_segmentation,
-    random_inter_params, random_loop_filter, synthetic_picture,
+    inter_header, key_header, random_gpu_inter_grid, random_gpu_segmentation, random_inter_params,
+    random_loop_filter, synthetic_picture,
 };
 
 /// What the GPU made of a frame, read back.
@@ -66,14 +63,6 @@ pub(crate) type Encoded = (Vec<u8>, [u8; 16]);
 pub(crate) trait GpuCoders {
     /// The test stream of `config`, its key frame in squares of `block`.
     fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<TestStream, String>;
-
-    /// Codes `sources`, the first as a key frame in 16x16 blocks, the others as P frames whose
-    /// blocks, 16x16 too, the GPU decides from its motion search.
-    fn encode(
-        &self,
-        settings: &EncodeSettings,
-        sources: &mut dyn Iterator<Item = Result<Picture, String>>,
-    ) -> Result<Vec<Encoded>, String>;
 }
 
 /// The coders on `runtime`, `cuda` or `vulkan:N` for the loader's Nth Vulkan device, and the
@@ -104,17 +93,14 @@ struct Coders<G: Gpu> {
     gpu: G,
     intra: IntraCoder<G::Kernel>,
     inter: InterCoder<G::Kernel, G::Buffer>,
-    motion: MotionSearch<G::Kernel, G::Buffer>,
-    changes: ChangeDetector<G::Kernel>,
     filter: FrameFilter<G::Kernel>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
 }
 
-/// A key frame and its partition policy, or an inter frame, its decisions, and with static
-/// superblocks the previous frame's source, against which they are found.
+/// A key frame and its partition policy, or an inter frame and its decisions.
 enum Kind<'a, B> {
     Key(IntraFrameParams),
-    Inter(InterFrameParams<'a, B>, Option<&'a Picture>),
+    Inter(InterFrameParams<'a, B>),
 }
 
 fn gpu_error(e: Error) -> String {
@@ -132,17 +118,6 @@ fn filter_params(header: &FrameHeader, deltas: &mut Deltas, tx_mode: TxMode) -> 
         levels: levels(lf, deltas, segments),
         sharpness: lf.sharpness,
         tx_mode,
-    }
-}
-
-/// A sequence frame's loop filter, as libvpx's realtime mode sets it: the level from the
-/// quantizer ([`cost::filter_level`]), sharpness 0, and the default adjustments by reference
-/// and mode, unchanged.
-fn loop_filter_of(base_q_idx: u8, key_frame: bool) -> LoopFilter {
-    LoopFilter {
-        level: cost::filter_level(base_q_idx, key_frame),
-        sharpness: 0,
-        deltas: Some(LoopFilterDeltas::default()),
     }
 }
 
@@ -181,13 +156,254 @@ fn cpu_bytes(
     Ok(bytes)
 }
 
+/// Codes `sources` through a session on `runtime`, `cuda` or `vulkan:N`, and returns each frame
+/// with its reconstruction's MD5, and the device's name.
+pub(crate) fn encode(
+    runtime: &str,
+    settings: &EncodeSettings,
+    sources: &mut dyn Iterator<Item = Result<Picture, String>>,
+) -> Result<(Vec<Encoded>, String), String> {
+    match runtime.split_once(':') {
+        None if runtime == "cuda" => {
+            encode_on(CudaDevice::open(0).map_err(gpu_error)?, settings, sources)
+        }
+        Some(("vulkan", index)) => {
+            let index: usize = index
+                .parse()
+                .map_err(|_| format!("no Vulkan device {index}"))?;
+            let instance = VulkanInstance::new().map_err(gpu_error)?;
+            let physical = instance.physical_devices().map_err(gpu_error)?;
+            let device = *physical
+                .get(index)
+                .ok_or(format!("no Vulkan device {index}"))?;
+            encode_on(instance.open(device).map_err(gpu_error)?, settings, sources)
+        }
+        _ => Err(format!("unknown GPU runtime {runtime}")),
+    }
+}
+
+fn session_error(e: SessionError) -> String {
+    format!("session: {e:?}")
+}
+
+/// [`encode`] on `gpu`: the session's NV12 input is the picture's luma as it is and its chroma
+/// interleaved, and each frame is read back.
+fn encode_on<G: Gpu>(
+    gpu: G,
+    settings: &EncodeSettings,
+    sources: &mut dyn Iterator<Item = Result<Picture, String>>,
+) -> Result<(Vec<Encoded>, String), String> {
+    let &EncodeSettings {
+        width,
+        height,
+        base_q_idx,
+        check,
+    } = settings;
+    let params = SessionParams {
+        width,
+        height,
+        base_q_idx,
+        frames_in_flight: 2,
+        readback: true,
+    };
+    let session = Session::new(gpu, params).map_err(session_error)?;
+    let name = session.gpu().name().to_owned();
+    let mut checker = check.then(|| Checker::new(width, height));
+    let mut frames = Vec::new();
+    for (n, source) in (0u64..).zip(sources) {
+        let source = source?;
+        if (source.width, source.height) != (width, height) {
+            return Err(format!("frame {n} is not {width}x{height}"));
+        }
+        let (cw, ch) = source.plane_size(1);
+        let mut uv = Vec::with_capacity(2 * cw * ch);
+        for row in 0..ch {
+            let start = row * source.strides[1];
+            let (u, v) = (&source.planes[1][start..], &source.planes[2][start..]);
+            uv.extend(u.iter().zip(v).take(cw).flat_map(|(&u, &v)| [u, v]));
+        }
+        let input = Input {
+            picture: SessionPicture::Nv12 {
+                luma: &source.planes[0],
+                luma_pitch: source.strides[0],
+                uv: &uv,
+                uv_pitch: 2 * cw,
+            },
+            timestamp: n,
+            force_key: false,
+        };
+        let ticket = session.encode(&input).map_err(session_error)?;
+        let output = session.lock(ticket).map_err(session_error)?;
+        let back = output
+            .readback()
+            .map_err(session_error)?
+            .ok_or("the session read nothing back")?;
+        let coded = coded_of(&back, width, height, output.bytes())?;
+        if let Some(checker) = &mut checker {
+            checker
+                .check(&source, &coded, back.header)
+                .map_err(|e| format!("frame {n}: {e}"))?;
+        }
+        frames.push((coded.frame.clone(), coded.recon.md5()));
+    }
+    Ok((frames, name))
+}
+
+/// A frame as the session read it back.
+fn coded_of(
+    back: &Readback<'_>,
+    width: usize,
+    height: usize,
+    frame: &[u8],
+) -> Result<Coded, String> {
+    let words = |bytes: &[u8]| -> Vec<u32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect()
+    };
+    let mut recon = Picture::new(width, height, 0);
+    for (plane, from) in recon.planes.iter_mut().zip(back.recon) {
+        let len = plane.len();
+        plane.copy_from_slice(from.get(..len).ok_or("a short reconstruction")?);
+    }
+    let levels = back
+        .levels
+        .map(|l| words(l).into_iter().map(u32::cast_signed).collect());
+    let grid = words(back.cells)
+        .into_iter()
+        .zip(words(back.mvs))
+        .map(|(cell, mv)| block_info(cell, mv).ok_or("a malformed mode-info cell"))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Coded {
+        recon,
+        levels,
+        grid,
+        frame: frame.to_vec(),
+    })
+}
+
+/// What `encode --check` keeps from frame to frame: the CPU's view of the decoder's state and of
+/// the session's.
+struct Checker {
+    width: usize,
+    height: usize,
+    /// The loop filter's adjustments.
+    deltas: Deltas,
+    /// Each superblock's count of unchanged frames.
+    ages: Vec<u32>,
+    /// The P frames' blocks before decisions, and the static blocks.
+    blocks: Vec<BlockSize>,
+    largest: Vec<BlockSize>,
+    /// The previous frame as the GPU coded it, and its source.
+    prev: Option<(Coded, Picture)>,
+}
+
+impl Checker {
+    fn new(width: usize, height: usize) -> Self {
+        let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
+        Self {
+            width,
+            height,
+            deltas: Deltas::DEFAULT,
+            ages: vec![0; width.div_ceil(64) * height.div_ceil(64)],
+            blocks: partition(mi_rows, mi_cols, BlockSize::B16x16),
+            largest: partition(mi_rows, mi_cols, BlockSize::B64x64),
+            prev: None,
+        }
+    }
+
+    /// Checks that the CPU reference codes the GPU's decisions for `source` into `coded`, frame
+    /// and bytes, and that the static superblocks are those it finds.
+    fn check(
+        &mut self,
+        source: &Picture,
+        coded: &Coded,
+        header: FrameHeader,
+    ) -> Result<(), String> {
+        let tx_mode = TxMode::Allow32x32;
+        let layout = Layout::new(self.width, self.height, header.tiles.log2_cols, tx_mode);
+        let quantization = header.quantization;
+        let key = matches!(header.frame_type, FrameType::Key);
+        if key {
+            self.deltas = Deltas::DEFAULT;
+            self.ages.fill(0);
+        }
+        let filter = filter_params(&header, &mut self.deltas, tx_mode);
+        let mut grid = coded.grid.clone();
+        let (mut cpu, bytes) = match (&self.prev, key) {
+            (Some((prev, prev_source)), false) => {
+                let FrameType::Inter(inter) = header.frame_type else {
+                    return Err("a P frame without inter parameters".into());
+                };
+                // Static superblocks hold static blocks, the others the 16x16 blocks.
+                let found = static_superblocks(
+                    source,
+                    prev_source,
+                    &prev.grid,
+                    &mut self.ages,
+                    SETTLE_FRAMES,
+                );
+                let sb_cols = layout.mi_cols.div_ceil(8);
+                let cells = coded.grid.iter().enumerate().all(|(i, block)| {
+                    let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
+                    if found[r / 8 * sb_cols + c / 8] {
+                        *block == static_block(self.largest[i])
+                    } else {
+                        block.segment_id == 0 && block.size == self.blocks[i]
+                    }
+                });
+                if !cells {
+                    return Err("the static superblocks differ".into());
+                }
+                let cpu = encode_inter_frame(
+                    source,
+                    &mut grid,
+                    &layout,
+                    &quantization,
+                    &inter,
+                    &prev.recon,
+                    Some(&prev.grid),
+                );
+                // Every P frame updates the segment map, the key frame clears it.
+                let map: Vec<u8> = prev.grid.iter().map(|b| b.segment_id).collect();
+                (
+                    cpu,
+                    cpu_bytes(header, tx_mode, coded, Some(&prev.grid), Some(&map))?,
+                )
+            }
+            _ => (
+                encode_key_frame(source, &mut grid, &layout, &quantization),
+                cpu_bytes(header, tx_mode, coded, None, None)?,
+            ),
+        };
+        cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
+        if grid != coded.grid || cpu.levels != coded.levels || cpu.recon != coded.recon {
+            return Err("the frame differs from the CPU reference's".into());
+        }
+        if bytes != coded.frame {
+            return Err("the bytes differ from the CPU writer's".into());
+        }
+        self.prev = Some((
+            Coded {
+                recon: coded.recon.clone(),
+                levels: coded.levels.clone(),
+                grid: coded.grid.clone(),
+                frame: Vec::new(),
+            },
+            source.clone(),
+        ));
+        Ok(())
+    }
+}
+
 impl<G: Gpu> Coders<G> {
     fn new(gpu: G) -> Result<Self, String> {
         Ok(Self {
             intra: IntraCoder::new(&gpu).map_err(gpu_error)?,
             inter: InterCoder::new(&gpu).map_err(gpu_error)?,
-            motion: MotionSearch::new(&gpu).map_err(gpu_error)?,
-            changes: ChangeDetector::new(&gpu).map_err(gpu_error)?,
             filter: FrameFilter::new(&gpu).map_err(gpu_error)?,
             entropy: EntropyCoder::new(&gpu).map_err(gpu_error)?,
             gpu,
@@ -282,7 +498,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
             };
-            let kind = Kind::Inter(params, None);
+            let kind = Kind::Inter(params);
             let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;
             let mut grid = decisions;
             let mut cpu = encode_inter_frame(
@@ -311,176 +527,6 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         }
         Ok(stream)
     }
-
-    fn encode(
-        &self,
-        settings: &EncodeSettings,
-        sources: &mut dyn Iterator<Item = Result<Picture, String>>,
-    ) -> Result<Vec<Encoded>, String> {
-        let &EncodeSettings {
-            width,
-            height,
-            base_q_idx,
-            check,
-        } = settings;
-        let tx_mode = TxMode::Allow32x32;
-        // As many tile columns as the width allows, up to four, and four tile rows from a
-        // megapixel on: one GPU thread codes each tile.
-        let (_, max_cols) = tile_cols_log2_range(u32::try_from(width).unwrap_or(u32::MAX));
-        let tiles = TileLayout {
-            log2_cols: max_cols.min(2),
-            log2_rows: if width * height >= 1 << 20 { 2 } else { 0 },
-        };
-        let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
-        let quantization = Quantization {
-            base_q_idx,
-            delta_q_y_dc: 0,
-            delta_q_uv_dc: 0,
-            delta_q_uv_ac: 0,
-        };
-        // The partition: the kernel decides each block's modes and skip.
-        let blocks: Vec<BlockInfo> = partition(layout.mi_rows, layout.mi_cols, BlockSize::B16x16)
-            .into_iter()
-            .map(|size| BlockInfo {
-                size,
-                skip: false,
-                segment_id: 0,
-                prediction: Prediction::Inter {
-                    reference: RefFrame::Last,
-                    mode: InterMode::Zero,
-                    mv: Mv::ZERO,
-                },
-            })
-            .collect();
-        let inter = last_only(InterpFilter::Regular, true);
-        let outputs = [
-            FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
-            FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
-        ];
-        let motion = MotionOutput::new(&self.gpu, width, height).map_err(gpu_error)?;
-        let statics = StaticMap::new(&self.gpu, width, height).map_err(gpu_error)?;
-        // The CPU's counts of unchanged frames, for the check.
-        let mut ages = vec![0; width.div_ceil(64) * height.div_ceil(64)];
-        // The static blocks: the largest squares the frame's edges allow.
-        let largest = partition(layout.mi_rows, layout.mi_cols, BlockSize::B64x64);
-        // The loop filter's adjustments: the key frame, first, starts from the defaults.
-        let mut deltas = Deltas::DEFAULT;
-        let mut frames = Vec::new();
-        let mut prev: Option<(Coded, Picture)> = None;
-        for (n, source) in sources.enumerate() {
-            let source = source?;
-            if (source.width, source.height) != (width, height) {
-                return Err(format!("frame {n} is not {width}x{height}"));
-            }
-            let coded = match &prev {
-                None => {
-                    // The key frame restarts the superblocks' counts of unchanged frames.
-                    let gpu = &self.gpu;
-                    let mut batch = gpu.batch().map_err(gpu_error)?;
-                    statics.restart(gpu, &mut batch).map_err(gpu_error)?;
-                    gpu.wait(&gpu.submit(batch).map_err(gpu_error)?)
-                        .map_err(gpu_error)?;
-                    ages.fill(0);
-                    let mut header = key_header(width, height, tiles, base_q_idx);
-                    header.loop_filter = loop_filter_of(base_q_idx, true);
-                    let filter = filter_params(&header, &mut deltas, tx_mode);
-                    let params = IntraFrameParams {
-                        policy: IntraPolicy {
-                            block: BlockSize::B16x16,
-                            tx_mode,
-                        },
-                        tiles,
-                        quantization,
-                    };
-                    let kind = Kind::Key(params);
-                    let coded =
-                        self.code(&source, &header, tx_mode, &kind, &filter, &outputs[0])?;
-                    if check {
-                        let mut grid = coded.grid.clone();
-                        let mut cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
-                        cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
-                        if grid != coded.grid
-                            || cpu.levels != coded.levels
-                            || cpu.recon != coded.recon
-                            || coded.frame != cpu_bytes(header, tx_mode, &coded, None, None)?
-                        {
-                            return Err("frame 0 differs from the CPU reference's".into());
-                        }
-                    }
-                    coded
-                }
-                Some((prev, prev_source)) => {
-                    let mut header = inter_header(width, height, tiles, base_q_idx, inter);
-                    header.loop_filter = loop_filter_of(base_q_idx, false);
-                    header.segmentation = segmentation();
-                    let filter = filter_params(&header, &mut deltas, tx_mode);
-                    let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
-                    let params = InterFrameParams {
-                        decisions: &blocks,
-                        motion: Some(&motion),
-                        statics: Some(&statics),
-                        last: &last.recon,
-                        prev: Some(last),
-                        tiles,
-                        tx_mode,
-                        quantization,
-                        filter: inter.interp_filter,
-                        allow_high_precision_mv: inter.allow_high_precision_mv,
-                    };
-                    let kind = Kind::Inter(params, Some(prev_source));
-                    let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;
-                    if check {
-                        // Static superblocks hold static blocks, the others the 16x16 blocks.
-                        let found = static_superblocks(
-                            &source,
-                            prev_source,
-                            &prev.grid,
-                            &mut ages,
-                            SETTLE_FRAMES,
-                        );
-                        let sb_cols = layout.mi_cols.div_ceil(8);
-                        let cells = coded.grid.iter().enumerate().all(|(i, block)| {
-                            let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
-                            if found[r / 8 * sb_cols + c / 8] {
-                                *block == static_block(largest[i])
-                            } else {
-                                block.segment_id == 0 && block.size == blocks[i].size
-                            }
-                        });
-                        if !cells {
-                            return Err(format!("frame {n}'s static superblocks differ"));
-                        }
-                        // The GPU's decisions, which the CPU must code to the same frame.
-                        let mut grid = coded.grid.clone();
-                        let mut cpu = encode_inter_frame(
-                            &source,
-                            &mut grid,
-                            &layout,
-                            &quantization,
-                            &inter,
-                            &prev.recon,
-                            Some(&prev.grid),
-                        );
-                        cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
-                        // Every P frame updates the segment map, the key frame clears it.
-                        let map: Vec<u8> = prev.grid.iter().map(|b| b.segment_id).collect();
-                        if grid != coded.grid
-                            || cpu.levels != coded.levels
-                            || cpu.recon != coded.recon
-                            || coded.frame
-                                != cpu_bytes(header, tx_mode, &coded, Some(&prev.grid), Some(&map))?
-                        {
-                            return Err(format!("frame {n} differs from the CPU reference's"));
-                        }
-                    }
-                    coded
-                }
-            };
-            frames.push((coded.frame.clone(), coded.recon.md5()));
-            prev = Some((coded, source));
-        }
-        Ok(frames)
-    }
 }
 
 impl<G: Gpu> Coders<G> {
@@ -504,7 +550,6 @@ impl<G: Gpu> Coders<G> {
         let tile_out = EntropyOutput::new(gpu, tiles, capacity).map_err(gpu_error)?;
         let mut batch = gpu.batch().map_err(gpu_error)?;
         let mut keep = Vec::new();
-        let mut keep_pictures = Vec::new();
         for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
             let host = gpu.alloc(plane.len(), Memory::Host).map_err(gpu_error)?;
             host.write(0, plane).map_err(gpu_error)?;
@@ -519,40 +564,7 @@ impl<G: Gpu> Coders<G> {
                     .map_err(gpu_error)?;
                 None
             }
-            Kind::Inter(params, prev_source) => {
-                if let (Some(statics), Some(prev), Some(prev_frame)) =
-                    (params.statics, prev_source, params.prev)
-                {
-                    let prev_gpu = GpuPicture::new(gpu, width, height).map_err(gpu_error)?;
-                    for (plane, dst) in prev.planes.iter().zip(&prev_gpu.planes) {
-                        let host = gpu.alloc(plane.len(), Memory::Host).map_err(gpu_error)?;
-                        host.write(0, plane).map_err(gpu_error)?;
-                        gpu.copy(&mut batch, &host, 0, dst, 0, plane.len())
-                            .map_err(gpu_error)?;
-                        keep.push(host);
-                    }
-                    self.changes
-                        .record(gpu, &mut batch, &gpu_source, &prev_gpu, prev_frame, statics)
-                        .map_err(gpu_error)?;
-                    keep_pictures.push(prev_gpu);
-                }
-                if let Some(motion) = params.motion {
-                    let search = MotionParams {
-                        filter: params.filter,
-                        allow_high_precision_mv: params.allow_high_precision_mv,
-                    };
-                    self.motion
-                        .record(
-                            gpu,
-                            &mut batch,
-                            &gpu_source,
-                            params.last,
-                            &search,
-                            params.statics,
-                            motion,
-                        )
-                        .map_err(gpu_error)?;
-                }
+            Kind::Inter(params) => {
                 self.inter
                     .record(gpu, &mut batch, &gpu_source, params, out)
                     .map_err(gpu_error)?;

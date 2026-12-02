@@ -10,6 +10,7 @@ pub mod inter;
 pub mod intra;
 pub mod loopfilter;
 pub mod motion;
+pub mod session;
 pub mod source;
 pub mod statics;
 

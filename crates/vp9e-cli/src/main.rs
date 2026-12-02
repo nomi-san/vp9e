@@ -363,7 +363,6 @@ fn encode(args: &[String]) -> Result<bool, String> {
     }
     #[cfg(windows)]
     {
-        let (coders, name) = gpu::coders(&runtime)?;
         let file = std::fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
         let mut reader = std::io::BufReader::new(file);
         let mut sources =
@@ -374,8 +373,8 @@ fn encode(args: &[String]) -> Result<bool, String> {
             base_q_idx,
             check,
         };
-        let (frames, md5s): (Vec<_>, Vec<_>) =
-            coders.encode(&settings, &mut sources)?.into_iter().unzip();
+        let (encoded, name) = gpu::encode(&runtime, &settings, &mut sources)?;
+        let (frames, md5s): (Vec<_>, Vec<_>) = encoded.into_iter().unzip();
         write_ivf(output, &frames, width, height, 60)?;
         write_md5(&output.with_extension("md5"), md5s.into_iter())?;
         let bytes: usize = frames.iter().map(Vec::len).sum();

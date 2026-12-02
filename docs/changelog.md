@@ -2,6 +2,37 @@
 
 Working log, newest first.
 
+## 2026-12-02 - M5.1, step 1: an encoding session
+
+- `vp9e::session::Session` encodes pictures from host memory on one GPU, the shape the SDK will
+  have:
+  - `Session::new` allocates everything up front: one slot per frame in flight, 2 to 16. Each slot
+    owns what its frame writes, its upload, source, coded blocks, motion search and tiles, and the
+    staging memory their parameters pass through. A frame reads only the previous slot's.
+  - `encode` takes an NV12 or BGRA8 picture, copies it into its slot, records the whole frame in
+    one submission and returns a ticket without waiting. The first frame, and any asked for, is a
+    key frame; the others are P frames, as `vp9e-cli encode` coded them.
+  - `lock` waits for a ticket's frame and gives its bytes in place. The headers are written into
+    the slot's host-visible memory so that they end where the GPU gathers the tiles, and the frame
+    needs no copy. The slot stays taken until the output is dropped; encoding while every slot is
+    taken returns `Busy`.
+  - Each frame's info gives its ticket, kind, quantizer, timestamp and the GPU time of each stage.
+  - An opt-in readback gives each frame's reconstruction, levels and blocks, for checks.
+  - Encoding and locking may run on different threads.
+- The loop filter's level table moved from the reference crate into `vp9e-core`
+  (`vp9e_core::loopfilter`), where the session can use it.
+- `GpuBuffer::host_bytes` gives host memory's bytes in place.
+- `vp9e-cli encode` runs on the session, its `--check` on the session's readback.
+- Checked:
+  - On CUDA, and on Vulkan on all three GPUs, the capture, the still screen, the scroll and the
+    pans come out byte-identical to M4.5's, reconstructions included, and every frame passes
+    `--check`.
+  - Session tests on every runtime: NV12 and BGRA pictures, a key frame asked for midway, two and
+    three frames in flight, each stream decoded by rusty_vp9 to the session's reconstructions.
+    The session refuses a frame beyond its slots, a ticket it does not hold, a picture that does
+    not fit its slices, and parameters out of range. One thread encodes while another locks.
+  - The CPU and GPU oracles, with the level table moved.
+
 ## 2026-12-02 - M4.5, step 4: static superblocks settle first
 
 - A superblock whose source has not changed now turns static only once coding it again gains

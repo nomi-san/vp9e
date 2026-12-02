@@ -110,6 +110,13 @@ pub trait GpuBuffer {
     /// Copies a host buffer's bytes at `offset` into `out`. No GPU work in flight may write the
     /// range.
     fn read(&self, offset: usize, out: &mut [u8]) -> Result<(), Error>;
+
+    /// A host buffer's `len` bytes at `offset`, in place, without a copy.
+    ///
+    /// # Safety
+    ///
+    /// No GPU work in flight, nor any later, may write the range while the slice lives.
+    unsafe fn host_bytes(&self, offset: usize, len: usize) -> Result<&[u8], Error>;
 }
 
 /// Whether `offset + bytes` fits in `size`.

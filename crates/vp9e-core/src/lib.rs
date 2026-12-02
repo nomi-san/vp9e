@@ -39,6 +39,7 @@ pub mod cost;
 pub mod frame;
 pub mod header;
 pub mod ivf;
+pub mod loopfilter;
 pub mod modes;
 mod mv;
 pub mod mvref;

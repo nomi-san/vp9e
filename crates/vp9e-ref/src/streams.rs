@@ -11,13 +11,14 @@ use vp9e_core::header::{
     LoopFilterDeltas, MAX_SEGMENTS, Profile, Quantization, RefSlot, SegmentData, SegmentFeatures,
     SegmentMapUpdate, Segmentation, TileLayout, tile_cols_log2_range,
 };
+use vp9e_core::loopfilter::{Deltas, levels as filter_levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 
 use crate::encoder::{
     CodedFrame, Layout, Picture, blocks_in_order, encode_inter_frame, encode_key_frame,
 };
-use crate::loopfilter::{Deltas, levels as filter_levels, loop_filter};
+use crate::loopfilter::loop_filter;
 
 /// A small deterministic generator: xorshift64*.
 #[derive(Debug, Clone)]

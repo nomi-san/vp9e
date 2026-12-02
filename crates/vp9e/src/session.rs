@@ -1,0 +1,793 @@
+//! An encoding session: pictures in, VP9 frames out, on one GPU.
+//!
+//! [`Session::encode`] takes a picture in host memory, records the whole frame for the GPU in one
+//! submission and returns a [`Ticket`] at once. [`Session::lock`] waits for that frame and gives
+//! its bytes in place, in host-visible memory the session owns; they stay there, and the frame's
+//! slot stays taken, until the [`Output`] is dropped. A session has a fixed number of slots, the
+//! frames in flight: encoding while every slot is taken fails with [`Error::Busy`].
+//!
+//! Encoding and locking may run on different threads. Each slot owns everything its frame writes:
+//! its upload, source picture, coded blocks, motion search, coded tiles and the staging memory
+//! their parameters go through. A frame reads only the previous slot's source, reconstruction and
+//! blocks, which the GPU, running submissions in order, has finished before it starts.
+//!
+//! The first frame, and any frame asked for, is a key frame; the others are P frames predicting
+//! from the frame before, every block decided on the GPU from its motion search, with static
+//! superblocks ([`crate::statics`]). Every frame takes the session's quantizer.
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use vp9e_core::WriteError;
+use vp9e_core::block::BlockSize;
+use vp9e_core::compressed::TxMode;
+use vp9e_core::cost;
+use vp9e_core::frame::write_headers;
+use vp9e_core::header::{
+    ColorConfig, ColorSpace, FrameHeader, FrameType, InterParams, InterpFilter, LoopFilter,
+    LoopFilterDeltas, Profile, Quantization, RefSlot, Segmentation, TileLayout,
+    tile_cols_log2_range,
+};
+use vp9e_core::loopfilter::{Deltas, levels};
+use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
+use vp9e_gpu::{Gpu, GpuBuffer, Memory};
+
+use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM};
+use crate::frame::FrameOutput;
+use crate::inter::{InterCoder, InterFrameParams};
+use crate::intra::{IntraCoder, IntraFrameParams, IntraPolicy, partition};
+use crate::loopfilter::{FilterParams, FrameFilter};
+use crate::motion::{MotionOutput, MotionParams, MotionSearch};
+use crate::source::{Converter, GpuPicture, Nv12Layout};
+use crate::statics::{ChangeDetector, StaticMap, segmentation};
+
+/// The largest transform every frame allows.
+const TX_MODE: TxMode = TxMode::Allow32x32;
+
+/// The P frames' interpolation filter.
+const FILTER: InterpFilter = InterpFilter::Regular;
+
+/// Why a session call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Error {
+    /// The GPU failed.
+    Gpu(vp9e_gpu::Error),
+    /// A header could not be written.
+    Header(WriteError),
+    /// The session's parameters are out of range ([`SessionParams`]).
+    InvalidParams,
+    /// The picture is not of the session's size, or its rows do not fit its slices.
+    InvalidInput,
+    /// Every slot holds a frame not yet locked and dropped.
+    Busy,
+    /// The ticket is not a frame waiting to be locked.
+    UnknownTicket,
+    /// A coded tile did not fit the room the session keeps for it. The frame is lost, and so is
+    /// every frame after it until a key frame.
+    FrameTooLarge,
+}
+
+impl From<vp9e_gpu::Error> for Error {
+    fn from(e: vp9e_gpu::Error) -> Self {
+        Self::Gpu(e)
+    }
+}
+
+impl From<WriteError> for Error {
+    fn from(e: WriteError) -> Self {
+        Self::Header(e)
+    }
+}
+
+/// What a session codes, fixed for its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionParams {
+    /// The frame size, 1 to 65536 each way.
+    pub width: usize,
+    pub height: usize,
+    /// Every frame's quantizer index, 1 to 255: lossless coding is not supported.
+    pub base_q_idx: u8,
+    /// How many frames may be encoded and not yet dropped at once, 2 to 16.
+    pub frames_in_flight: usize,
+    /// Read every frame's reconstruction and blocks back with it, for checks
+    /// ([`Output::readback`]). It costs a copy of each, and host memory to hold it.
+    pub readback: bool,
+}
+
+/// A picture in host memory, of the session's size.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum Picture<'a> {
+    /// NV12: rows of luma, `luma_pitch` bytes apart, then rows of interleaved U and V samples,
+    /// one pair per two luma samples, `uv_pitch` bytes apart. The last row of each need only be
+    /// as long as its samples.
+    Nv12 {
+        luma: &'a [u8],
+        luma_pitch: usize,
+        uv: &'a [u8],
+        uv_pitch: usize,
+    },
+    /// BGRA8, `pitch` bytes per row, converted to BT.709 studio range.
+    Bgra { pixels: &'a [u8], pitch: usize },
+}
+
+/// A frame to encode.
+#[derive(Debug, Clone, Copy)]
+pub struct Input<'a> {
+    pub picture: Picture<'a>,
+    /// The application's time for the frame, given back with its output.
+    pub timestamp: u64,
+    /// Code a key frame.
+    pub force_key: bool,
+}
+
+/// An encoded frame, by the order it was encoded in from 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Ticket(pub u64);
+
+/// GPU time of each stage of a frame, in nanoseconds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StageTimes {
+    /// The picture's conversion into the source.
+    pub convert: u64,
+    /// The search for static superblocks.
+    pub detect: u64,
+    pub search: u64,
+    /// Mode decision, prediction and residual coding.
+    pub code: u64,
+    pub filter: u64,
+    /// Entropy coding and gathering the tiles.
+    pub entropy: u64,
+}
+
+/// What a frame is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameInfo {
+    pub ticket: Ticket,
+    pub key: bool,
+    pub base_q_idx: u8,
+    /// The input's timestamp.
+    pub timestamp: u64,
+    pub times: StageTimes,
+}
+
+/// A frame's reconstruction and blocks as the GPU left them, for checks.
+#[derive(Debug, Clone, Copy)]
+pub struct Readback<'a> {
+    /// The frame's header.
+    pub header: FrameHeader,
+    /// The loop filtered reconstruction's planes, padded to 64 luma samples, `strides[p]` bytes
+    /// a row.
+    pub recon: [&'a [u8]; 3],
+    pub strides: [usize; 3],
+    /// Each plane's coefficient levels, a little-endian 32-bit integer per sample position.
+    pub levels: [&'a [u8]; 3],
+    /// The mode-info cells and their motion vectors, a little-endian 32-bit word each per 8x8,
+    /// as [`crate::frame::block_info`] reads them.
+    pub cells: &'a [u8],
+    pub mvs: &'a [u8],
+}
+
+/// An encoded frame, held in its slot until dropped.
+pub struct Output<'a, G: Gpu> {
+    session: &'a Session<G>,
+    slot: usize,
+    info: FrameInfo,
+    bytes: &'a [u8],
+}
+
+impl<G: Gpu> std::fmt::Debug for Output<'_, G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Output")
+            .field("info", &self.info)
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<G: Gpu> Output<'_, G> {
+    /// The frame, as a decoder takes it.
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes
+    }
+
+    pub fn info(&self) -> &FrameInfo {
+        &self.info
+    }
+
+    /// The frame's reconstruction and blocks, if the session reads them back.
+    pub fn readback<'s>(&'s self) -> Result<Option<Readback<'s>>, Error> {
+        let Some(slot) = self.session.slots.get(self.slot) else {
+            return Err(Error::UnknownTicket);
+        };
+        let (Some(buffers), Some(header)) = (&slot.readback, slot.header()) else {
+            return Ok(None);
+        };
+        // SAFETY: the slot is locked, so no GPU work in flight or recorded writes its buffers
+        // while the output, and so the slices, live.
+        let view = |b: &'s G::Buffer| -> Result<&'s [u8], vp9e_gpu::Error> {
+            unsafe { b.host_bytes(0, b.size()) }
+        };
+        Ok(Some(Readback {
+            header,
+            recon: [
+                view(&buffers.recon[0])?,
+                view(&buffers.recon[1])?,
+                view(&buffers.recon[2])?,
+            ],
+            strides: slot.out.recon.strides(),
+            levels: [
+                view(&buffers.levels[0])?,
+                view(&buffers.levels[1])?,
+                view(&buffers.levels[2])?,
+            ],
+            cells: view(&buffers.cells)?,
+            mvs: view(&buffers.mvs)?,
+        }))
+    }
+}
+
+impl<G: Gpu> Drop for Output<'_, G> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.session.slots.get(self.slot) {
+            *slot.state() = SlotState::Free;
+        }
+    }
+}
+
+/// Where a slot's frame is.
+enum SlotState<P> {
+    Free,
+    /// Submitted to the GPU, not yet locked.
+    Pending {
+        ticket: Ticket,
+        pending: P,
+        info: FrameInfo,
+        header: FrameHeader,
+        /// The headers' length, before the tiles.
+        headers: usize,
+    },
+    /// Locked by an [`Output`].
+    Locked {
+        header: FrameHeader,
+    },
+}
+
+/// Host copies of a frame's reconstruction and blocks.
+struct ReadbackBuffers<B> {
+    recon: [B; 3],
+    levels: [B; 3],
+    cells: B,
+    mvs: B,
+}
+
+/// What one frame in flight writes.
+struct Slot<G: Gpu> {
+    /// The input picture, in host memory.
+    upload: G::Buffer,
+    source: GpuPicture<G::Buffer>,
+    out: FrameOutput<G::Buffer>,
+    motion: MotionOutput<G::Buffer>,
+    entropy: EntropyOutput<G::Buffer>,
+    readback: Option<ReadbackBuffers<G::Buffer>>,
+    state: Mutex<SlotState<G::Pending>>,
+}
+
+impl<G: Gpu> Slot<G> {
+    fn state(&self) -> MutexGuard<'_, SlotState<G::Pending>> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The header of the slot's frame, once locked.
+    fn header(&self) -> Option<FrameHeader> {
+        match &*self.state() {
+            SlotState::Locked { header } => Some(*header),
+            _ => None,
+        }
+    }
+}
+
+/// The kernels and their tables.
+struct Coders<G: Gpu> {
+    converter: Converter<G::Kernel>,
+    intra: IntraCoder<G::Kernel>,
+    inter: InterCoder<G::Kernel, G::Buffer>,
+    motion: MotionSearch<G::Kernel, G::Buffer>,
+    changes: ChangeDetector<G::Kernel>,
+    filter: FrameFilter<G::Kernel>,
+    entropy: EntropyCoder<G::Kernel, G::Buffer>,
+}
+
+/// What encoding carries from frame to frame.
+struct State {
+    /// The next frame's ticket.
+    next: u64,
+    /// The next frame must be a key frame.
+    key: bool,
+    /// The decoder's loop filter adjustments.
+    deltas: Deltas,
+}
+
+/// An encoding session on one GPU (see the module's documentation).
+pub struct Session<G: Gpu> {
+    gpu: G,
+    params: SessionParams,
+    tiles: TileLayout,
+    /// The P frames' partition, before decisions: 16x16 blocks.
+    blocks: Vec<BlockInfo>,
+    coders: Coders<G>,
+    statics: StaticMap<G::Buffer>,
+    slots: Vec<Slot<G>>,
+    state: Mutex<State>,
+}
+
+impl<G: Gpu> std::fmt::Debug for Session<G> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("gpu", &self.gpu.name())
+            .field("params", &self.params)
+            .field("tiles", &self.tiles)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The NV12 layout of a picture's upload: rows padded to whole words.
+fn nv12_layout(width: usize, height: usize) -> Nv12Layout {
+    let luma_pitch = width.next_multiple_of(4);
+    Nv12Layout {
+        luma_offset: 0,
+        luma_pitch,
+        uv_offset: luma_pitch * height,
+        uv_pitch: (2 * width.div_ceil(2)).next_multiple_of(4),
+    }
+}
+
+/// The room a tile's coded bytes get: four times its share of the raw picture, by its largest
+/// tile, which no tile has come near; at the highest quality, frames reach 1.4 times the raw size.
+fn tile_capacity(width: usize, height: usize, tiles: TileLayout) -> usize {
+    let (sb_cols, sb_rows) = (width.div_ceil(64), height.div_ceil(64));
+    let widest = sb_cols.div_ceil(1 << tiles.log2_cols);
+    let tallest = sb_rows.div_ceil(1 << tiles.log2_rows);
+    4 * (widest * 64) * (tallest * 64) * 3 / 2
+}
+
+/// Copies `rows` rows of `row_bytes` from `data`, `pitch` apart, into `to` at `offset`, `to_pitch`
+/// apart.
+fn copy_rows<B: GpuBuffer>(
+    to: &B,
+    offset: usize,
+    to_pitch: usize,
+    data: &[u8],
+    pitch: usize,
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), Error> {
+    if pitch < row_bytes {
+        return Err(Error::InvalidInput);
+    }
+    for row in 0..rows {
+        let start = row.checked_mul(pitch).ok_or(Error::InvalidInput)?;
+        let end = start.checked_add(row_bytes).ok_or(Error::InvalidInput)?;
+        let bytes = data.get(start..end).ok_or(Error::InvalidInput)?;
+        to.write(offset + row * to_pitch, bytes)?;
+    }
+    Ok(())
+}
+
+impl<G: Gpu> Session<G> {
+    /// A session on `gpu`, with every buffer it will need allocated.
+    pub fn new(gpu: G, params: SessionParams) -> Result<Self, Error> {
+        let SessionParams {
+            width,
+            height,
+            base_q_idx,
+            frames_in_flight,
+            readback,
+        } = params;
+        if !(1..=65536).contains(&width)
+            || !(1..=65536).contains(&height)
+            || base_q_idx == 0
+            || !(2..=16).contains(&frames_in_flight)
+        {
+            return Err(Error::InvalidParams);
+        }
+        // As many tile columns as the width allows, up to four, and four tile rows from a
+        // megapixel on: one GPU thread codes each tile.
+        let (_, max_cols) =
+            tile_cols_log2_range(u32::try_from(width).map_err(|_| Error::InvalidParams)?);
+        let tiles = TileLayout {
+            log2_cols: max_cols.min(2),
+            log2_rows: if width * height >= 1 << 20 { 2 } else { 0 },
+        };
+        let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
+        let blocks = partition(mi_rows, mi_cols, BlockSize::B16x16)
+            .into_iter()
+            .map(|size| BlockInfo {
+                size,
+                skip: false,
+                segment_id: 0,
+                prediction: Prediction::Inter {
+                    reference: RefFrame::Last,
+                    mode: InterMode::Zero,
+                    mv: Mv::ZERO,
+                },
+            })
+            .collect();
+        let coders = Coders {
+            converter: Converter::new(&gpu)?,
+            intra: IntraCoder::new(&gpu)?,
+            inter: InterCoder::new(&gpu)?,
+            motion: MotionSearch::new(&gpu)?,
+            changes: ChangeDetector::new(&gpu)?,
+            filter: FrameFilter::new(&gpu)?,
+            entropy: EntropyCoder::new(&gpu)?,
+        };
+        let layout = nv12_layout(width, height);
+        let upload_bytes =
+            (4 * width * height).max(layout.uv_offset + layout.uv_pitch * height.div_ceil(2));
+        let tile_count = 1 << (tiles.log2_cols + tiles.log2_rows);
+        let capacity = tile_capacity(width, height, tiles);
+        let slots = (0..frames_in_flight)
+            .map(|_| {
+                let out = FrameOutput::new(&gpu, width, height)?;
+                let readback = if readback {
+                    let host = |b: &G::Buffer| gpu.alloc(b.size(), Memory::Host);
+                    Some(ReadbackBuffers {
+                        recon: [
+                            host(&out.recon.planes[0])?,
+                            host(&out.recon.planes[1])?,
+                            host(&out.recon.planes[2])?,
+                        ],
+                        levels: [
+                            host(&out.levels[0])?,
+                            host(&out.levels[1])?,
+                            host(&out.levels[2])?,
+                        ],
+                        cells: host(&out.grid)?,
+                        mvs: host(&out.mvs)?,
+                    })
+                } else {
+                    None
+                };
+                Ok(Slot {
+                    upload: gpu.alloc(upload_bytes, Memory::Host)?,
+                    source: GpuPicture::new(&gpu, width, height)?,
+                    motion: MotionOutput::new(&gpu, width, height)?,
+                    entropy: EntropyOutput::new(&gpu, tile_count, capacity)?,
+                    out,
+                    readback,
+                    state: Mutex::new(SlotState::Free),
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        Ok(Self {
+            statics: StaticMap::new(&gpu, width, height)?,
+            gpu,
+            params,
+            tiles,
+            blocks,
+            coders,
+            slots,
+            state: Mutex::new(State {
+                next: 0,
+                key: true,
+                deltas: Deltas::DEFAULT,
+            }),
+        })
+    }
+
+    /// The GPU the session runs on.
+    pub fn gpu(&self) -> &G {
+        &self.gpu
+    }
+
+    pub fn params(&self) -> &SessionParams {
+        &self.params
+    }
+
+    /// The header of a frame of the session: profile 0 in BT.709 studio range, shown, coded with
+    /// the default probabilities and refreshing none, loop filtered at libvpx's realtime level
+    /// for the quantizer with the default adjustments; P frames predict from LAST, store
+    /// themselves in its slot, and carry the static segment.
+    fn header(&self, key: bool) -> FrameHeader {
+        let frame_type = if key {
+            FrameType::Key
+        } else {
+            FrameType::Inter(InterParams {
+                refresh: 1,
+                refs: [0, 1, 2].map(|slot| RefSlot {
+                    slot,
+                    sign_bias: false,
+                }),
+                size_from_ref: Some(0),
+                allow_high_precision_mv: true,
+                interp_filter: FILTER,
+            })
+        };
+        let base_q_idx = self.params.base_q_idx;
+        FrameHeader {
+            profile: Profile::Zero,
+            frame_type,
+            show_frame: true,
+            error_resilient: false,
+            color: ColorConfig {
+                space: ColorSpace::Bt709,
+                full_range: false,
+            },
+            width: u32::try_from(self.params.width).unwrap_or(u32::MAX),
+            height: u32::try_from(self.params.height).unwrap_or(u32::MAX),
+            render_size: None,
+            reset_frame_context: 0,
+            refresh_frame_context: false,
+            frame_parallel_decoding: true,
+            frame_context_idx: 0,
+            loop_filter: LoopFilter {
+                level: cost::filter_level(base_q_idx, key),
+                sharpness: 0,
+                deltas: Some(LoopFilterDeltas::default()),
+            },
+            quantization: Quantization {
+                base_q_idx,
+                delta_q_y_dc: 0,
+                delta_q_uv_dc: 0,
+                delta_q_uv_ac: 0,
+            },
+            segmentation: if key {
+                Segmentation::default()
+            } else {
+                segmentation()
+            },
+            tiles: self.tiles,
+        }
+    }
+
+    /// Copies `picture` into `slot`'s upload, checking that it fits.
+    fn upload(&self, picture: &Picture<'_>, slot: &Slot<G>) -> Result<(), Error> {
+        let (width, height) = (self.params.width, self.params.height);
+        let to = &slot.upload;
+        match *picture {
+            Picture::Nv12 {
+                luma,
+                luma_pitch,
+                uv,
+                uv_pitch,
+            } => {
+                let layout = nv12_layout(width, height);
+                copy_rows(to, 0, layout.luma_pitch, luma, luma_pitch, height, width)?;
+                let (rows, row_bytes) = (height.div_ceil(2), 2 * width.div_ceil(2));
+                let at = layout.uv_offset;
+                copy_rows(to, at, layout.uv_pitch, uv, uv_pitch, rows, row_bytes)
+            }
+            Picture::Bgra { pixels, pitch } => {
+                copy_rows(to, 0, 4 * width, pixels, pitch, height, 4 * width)
+            }
+        }
+    }
+
+    /// Records the conversion of `slot`'s upload, a picture in `picture`'s format, into its source.
+    fn convert(
+        &self,
+        batch: &mut G::Batch,
+        picture: &Picture<'_>,
+        slot: &Slot<G>,
+    ) -> Result<(), Error> {
+        let (width, height) = (self.params.width, self.params.height);
+        let (gpu, converter) = (&self.gpu, &self.coders.converter);
+        match picture {
+            Picture::Nv12 { .. } => {
+                let layout = nv12_layout(width, height);
+                converter.nv12(gpu, batch, &slot.upload, layout, &slot.source)?;
+            }
+            Picture::Bgra { .. } => {
+                converter.bgra(gpu, batch, &slot.upload, 4 * width, &slot.source)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes `input`: records the frame into the next slot and submits it, without waiting.
+    pub fn encode(&self, input: &Input<'_>) -> Result<Ticket, Error> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = self.slots.len();
+        let index = usize::try_from(state.next % slots as u64).map_err(|_| Error::Busy)?;
+        let (Some(slot), Some(prev)) = (
+            self.slots.get(index),
+            self.slots.get((index + slots - 1) % slots),
+        ) else {
+            return Err(Error::Busy);
+        };
+        let mut slot_state = slot.state();
+        if !matches!(*slot_state, SlotState::Free) {
+            return Err(Error::Busy);
+        }
+        let key = state.key || input.force_key;
+        let header = self.header(key);
+        let mut header_bytes = [0u8; HEADER_ROOM];
+        let headers = write_headers(&header, TX_MODE, &mut header_bytes)?;
+        if key {
+            state.deltas = Deltas::DEFAULT;
+        }
+        let mut deltas = state.deltas;
+        deltas.update(&header.loop_filter);
+        let seg = &header.segmentation;
+        let filter = FilterParams {
+            levels: levels(
+                &header.loop_filter,
+                &deltas,
+                seg.data.as_ref().filter(|_| seg.enabled),
+            ),
+            sharpness: header.loop_filter.sharpness,
+            tx_mode: TX_MODE,
+        };
+
+        self.upload(&input.picture, slot)?;
+
+        let gpu = &self.gpu;
+        let coders = &self.coders;
+        let mut batch = gpu.batch()?;
+        gpu.timestamp(&mut batch)?;
+        self.convert(&mut batch, &input.picture, slot)?;
+        gpu.timestamp(&mut batch)?;
+        let quantization = header.quantization;
+        if key {
+            // A key frame codes every superblock afresh.
+            self.statics.restart(gpu, &mut batch)?;
+            gpu.timestamp(&mut batch)?;
+            gpu.timestamp(&mut batch)?;
+            let params = IntraFrameParams {
+                policy: IntraPolicy {
+                    block: BlockSize::B16x16,
+                    tx_mode: TX_MODE,
+                },
+                tiles: self.tiles,
+                quantization,
+            };
+            coders
+                .intra
+                .record(gpu, &mut batch, &slot.source, &slot.out, &params)?;
+        } else {
+            coders.changes.record(
+                gpu,
+                &mut batch,
+                &slot.source,
+                &prev.source,
+                &prev.out,
+                &self.statics,
+            )?;
+            gpu.timestamp(&mut batch)?;
+            let search = MotionParams {
+                filter: FILTER,
+                allow_high_precision_mv: true,
+            };
+            coders.motion.record(
+                gpu,
+                &mut batch,
+                &slot.source,
+                &prev.out.recon,
+                &search,
+                Some(&self.statics),
+                &slot.motion,
+            )?;
+            gpu.timestamp(&mut batch)?;
+            let params = InterFrameParams {
+                decisions: &self.blocks,
+                motion: Some(&slot.motion),
+                statics: Some(&self.statics),
+                last: &prev.out.recon,
+                prev: Some(&prev.out),
+                tiles: self.tiles,
+                tx_mode: TX_MODE,
+                quantization,
+                filter: FILTER,
+                allow_high_precision_mv: true,
+            };
+            coders
+                .inter
+                .record(gpu, &mut batch, &slot.source, &params, &slot.out)?;
+        }
+        gpu.timestamp(&mut batch)?;
+        coders.filter.record(gpu, &mut batch, &slot.out, &filter)?;
+        gpu.timestamp(&mut batch)?;
+        let frame = EntropyFrame {
+            header: &header,
+            tx_mode: TX_MODE,
+            blocks: &slot.out,
+            prev: (!key).then_some(&prev.out),
+        };
+        slot.entropy
+            .write_headers(header_bytes.get(..headers).ok_or(Error::InvalidParams)?)?;
+        coders
+            .entropy
+            .record(gpu, &mut batch, &frame, &slot.entropy)?;
+        gpu.timestamp(&mut batch)?;
+        if let Some(back) = &slot.readback {
+            let out = &slot.out;
+            let pairs = out.recon.planes.iter().zip(&back.recon);
+            let pairs = pairs.chain(out.levels.iter().zip(&back.levels));
+            for (from, to) in pairs.chain([(&out.grid, &back.cells), (&out.mvs, &back.mvs)]) {
+                gpu.copy(&mut batch, from, 0, to, 0, from.size())?;
+            }
+        }
+        let pending = gpu.submit(batch)?;
+
+        let ticket = Ticket(state.next);
+        *slot_state = SlotState::Pending {
+            ticket,
+            pending,
+            info: FrameInfo {
+                ticket,
+                key,
+                base_q_idx: quantization.base_q_idx,
+                timestamp: input.timestamp,
+                times: StageTimes::default(),
+            },
+            header,
+            headers,
+        };
+        state.next += 1;
+        state.key = false;
+        state.deltas = deltas;
+        Ok(ticket)
+    }
+
+    /// Waits for the frame of `ticket` and locks it in its slot until the output is dropped.
+    pub fn lock(&self, ticket: Ticket) -> Result<Output<'_, G>, Error> {
+        let slots = self.slots.len() as u64;
+        let index = usize::try_from(ticket.0 % slots).map_err(|_| Error::UnknownTicket)?;
+        let slot = self.slots.get(index).ok_or(Error::UnknownTicket)?;
+        let mut state = slot.state();
+        let SlotState::Pending {
+            ticket: pending_ticket,
+            pending,
+            info,
+            header,
+            headers,
+        } = &*state
+        else {
+            return Err(Error::UnknownTicket);
+        };
+        if *pending_ticket != ticket {
+            return Err(Error::UnknownTicket);
+        }
+        self.gpu.wait(pending)?;
+        let t = self.gpu.timestamps(pending)?;
+        let span = |i: usize| match (t.get(i), t.get(i + 1)) {
+            (Some(a), Some(b)) => b.saturating_sub(*a),
+            _ => 0,
+        };
+        let info = FrameInfo {
+            times: StageTimes {
+                convert: span(0),
+                detect: span(1),
+                search: span(2),
+                code: span(3),
+                filter: span(4),
+                entropy: span(5),
+            },
+            ..*info
+        };
+        let (header, headers) = (*header, *headers);
+        // SAFETY: the frame's work is done, and no other is recorded into the slot until the
+        // output, which borrows the bytes, drops and frees it.
+        let bytes = unsafe { slot.entropy.frame(headers) };
+        match bytes {
+            Ok(Some(bytes)) => {
+                *state = SlotState::Locked { header };
+                Ok(Output {
+                    session: self,
+                    slot: index,
+                    info,
+                    bytes,
+                })
+            }
+            Ok(None) => {
+                *state = SlotState::Free;
+                Err(Error::FrameTooLarge)
+            }
+            Err(e) => {
+                *state = SlotState::Free;
+                Err(Error::Gpu(e))
+            }
+        }
+    }
+}

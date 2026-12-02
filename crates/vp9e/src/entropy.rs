@@ -145,6 +145,9 @@ pub struct EntropyFrame<'a, B> {
     pub prev: Option<&'a FrameOutput<B>>,
 }
 
+/// Room for a frame's headers in [`EntropyOutput`]'s host memory, before its tiles.
+pub const HEADER_ROOM: usize = 1024;
+
 /// Where one frame's tiles are coded, and gathered for the host.
 #[derive(Debug)]
 pub struct EntropyOutput<B> {
@@ -152,7 +155,8 @@ pub struct EntropyOutput<B> {
     slots: B,
     /// Each tile's coded size, one word each.
     sizes: B,
-    /// In host memory: the gathered length in the first word, then the tiles.
+    /// In host memory: the gathered length in the first word, then [`HEADER_ROOM`] bytes whose
+    /// end the host fills with the frame's headers, then the tiles.
     gathered: B,
     /// The tile kernel's frame parameters, and where the host writes them first.
     frame: B,
@@ -168,7 +172,7 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         Ok(Self {
             slots: gpu.alloc(tiles * capacity, Memory::Device)?,
             sizes: gpu.alloc(tiles * 4, Memory::Device)?,
-            gathered: gpu.alloc(4 + tiles * (capacity + 4), Memory::Host)?,
+            gathered: gpu.alloc(4 + HEADER_ROOM + tiles * (capacity + 4), Memory::Host)?,
             frame: gpu.alloc(PARAMS, Memory::Device)?,
             staging: gpu.alloc(PARAMS, Memory::Host)?,
             tiles,
@@ -180,17 +184,51 @@ impl<B: GpuBuffer> EntropyOutput<B> {
     /// carries them after its headers, and returns their length. `None`, with nothing appended,
     /// if a tile did not fit in its slot.
     pub fn read(&self, out: &mut Vec<u8>) -> Result<Option<usize>, Error> {
+        let Some(length) = self.tiles_length()? else {
+            return Ok(None);
+        };
+        let start = out.len();
+        out.resize(start + length, 0);
+        self.gathered.read(4 + HEADER_ROOM, &mut out[start..])?;
+        Ok(Some(length))
+    }
+
+    /// Writes a frame's headers where they end at its tiles, so that [`Self::frame`] needs no
+    /// copy. No work recorded into this output may be in flight.
+    pub fn write_headers(&self, headers: &[u8]) -> Result<(), Error> {
+        let at = HEADER_ROOM
+            .checked_sub(headers.len())
+            .ok_or(Error::OutOfBounds)?;
+        self.gathered.write(4 + at, headers)
+    }
+
+    /// Once the work recorded into this output is done: the whole frame in place, its `headers`
+    /// bytes of headers ([`Self::write_headers`]) and its tiles. `None` if a tile did not fit in
+    /// its slot.
+    ///
+    /// # Safety
+    ///
+    /// No work recorded into this output may be in flight, or recorded, while the slice lives.
+    pub unsafe fn frame(&self, headers: usize) -> Result<Option<&[u8]>, Error> {
+        let Some(length) = self.tiles_length()? else {
+            return Ok(None);
+        };
+        let at = HEADER_ROOM.checked_sub(headers).ok_or(Error::OutOfBounds)?;
+        // SAFETY: nothing writes this output while the slice lives (the caller's contract).
+        unsafe { self.gathered.host_bytes(4 + at, headers + length) }.map(Some)
+    }
+
+    /// The gathered tiles' length, or `None` if a tile overflowed.
+    fn tiles_length(&self) -> Result<Option<usize>, Error> {
         let mut length = [0; 4];
         self.gathered.read(0, &mut length)?;
         let length = u32::from_le_bytes(length);
         if length == u32::MAX {
             return Ok(None);
         }
-        let length = usize::try_from(length).map_err(|_| Error::OutOfBounds)?;
-        let start = out.len();
-        out.resize(start + length, 0);
-        self.gathered.read(4, &mut out[start..])?;
-        Ok(Some(length))
+        usize::try_from(length)
+            .map(Some)
+            .map_err(|_| Error::OutOfBounds)
     }
 }
 
@@ -304,7 +342,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         let gather = gather_tiles::Params {
             slots: out.slots.address(),
             sizes: out.sizes.address(),
-            out: out.gathered.address() + 4,
+            out: out.gathered.address()
+                + u64::try_from(4 + HEADER_ROOM).map_err(|_| Error::OutOfBounds)?,
             length: out.gathered.address(),
             tiles: count,
             capacity,

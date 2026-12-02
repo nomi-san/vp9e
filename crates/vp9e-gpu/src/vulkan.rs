@@ -533,6 +533,18 @@ impl GpuBuffer for VulkanBuffer {
         };
         Ok(())
     }
+
+    unsafe fn host_bytes(&self, offset: usize, len: usize) -> Result<&[u8], Error> {
+        if self.mapped.is_null() {
+            return Err(Error::NotHostMemory);
+        }
+        if !fits(offset, len, self.size) {
+            return Err(Error::OutOfBounds);
+        }
+        // SAFETY: the range lies inside the coherent mapping (checked above), which lives as long
+        // as `self`, and nothing writes it while the slice lives (the caller's contract).
+        Ok(unsafe { core::slice::from_raw_parts(self.mapped.add(offset), len) })
+    }
 }
 
 impl Drop for VulkanBuffer {
