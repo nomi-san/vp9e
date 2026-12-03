@@ -104,6 +104,12 @@ struct EntropyFrame
     uint* output;
     // Each tile's size in bytes, or 0xffffffff where its slot overflowed.
     uint* sizes;
+    // Each superblock's kind after the quantizer choice, raster order over the frame: 0 changed,
+    // 2 unchanged and coded (refined), 3 static. Read when has_statics is set; without, every
+    // superblock counts as changed.
+    uint* statics;
+    // Per tile, two words: the bits of its changed superblocks, and of its refined ones.
+    uint* parts;
     // Samples per luma row of the level planes, a multiple of 64.
     uint stride_y;
     uint mi_rows;
@@ -117,6 +123,8 @@ struct EntropyFrame
     uint inter;
     uint allow_hp;
     uint use_prev;
+    uint has_statics;
+    uint pad;
 };
 
 struct EntropyParams
@@ -777,10 +785,16 @@ void tile_entropy(uint3 group: SV_GroupID, uniform EntropyParams params)
     // The marker bit every decoder checks.
     w.write(false, 128);
 
+    // Each superblock's bits are the bits its symbols shifted into the coder: the difference of
+    // the coder's positions, bytes written times 8 plus the bits waiting in the interval.
+    uint sb_cols = (f.mi_cols + 7) / 8;
+    uint changed = 0;
+    uint refined = 0;
     for (uint sb_row = row_start; sb_row < row_end; sb_row += 8)
     {
         for (uint sb_col = col_start; sb_col < col_end; sb_col += 8)
         {
+            uint start = w.pos * 8 + w.bits;
             // The partition tree, depth first: children pushed last to first.
             uint stack[16];
             uint top = 0;
@@ -857,8 +871,16 @@ void tile_entropy(uint3 group: SV_GroupID, uniform EntropyParams params)
                         write_intra_frame_block(w, f, br, bc, col_start);
                 }
             }
+            uint bits = w.pos * 8 + w.bits - start;
+            uint kind = f.has_statics != 0 ? f.statics[(sb_row / 8) * sb_cols + sb_col / 8] : 0;
+            if (kind == 0)
+                changed += bits;
+            else if (kind == 2)
+                refined += bits;
         }
     }
     uint size = w.finish();
     f.sizes[tile] = w.overflow ? 0xffffffffu : size;
+    f.parts[tile * 2] = changed;
+    f.parts[tile * 2 + 1] = refined;
 }

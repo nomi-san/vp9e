@@ -74,13 +74,16 @@ pub(crate) struct SegmentMap<'a> {
     pub(crate) prev: &'a [u8],
 }
 
-/// Writes the tile covering mi rows `rows` and mi columns `cols`.
+/// Writes the tile covering mi rows `rows` and mi columns `cols`, and each of its superblocks'
+/// bits ([`BoolWriter::position`]) into `bits`, raster order over the frame, where it has room.
 pub(crate) fn write_tile(
     w: &mut BoolWriter<'_>,
     cx: &TileContext<'_>,
     rows: Range<usize>,
     cols: Range<usize>,
+    bits: &mut [u32],
 ) -> Result<(), WriteError> {
+    let sb_cols = cx.mi_cols.div_ceil(8);
     let mut tile = Tile {
         w,
         cx,
@@ -89,7 +92,11 @@ pub(crate) fn write_tile(
     };
     for mi_row in rows.step_by(8) {
         for mi_col in cols.clone().step_by(8) {
+            let start = tile.w.position();
             tile.write_partition(mi_row, mi_col, 3)?;
+            if let Some(slot) = bits.get_mut(mi_row / 8 * sb_cols + mi_col / 8) {
+                *slot = u32::try_from(tile.w.position() - start).unwrap_or(u32::MAX);
+            }
         }
     }
     Ok(())

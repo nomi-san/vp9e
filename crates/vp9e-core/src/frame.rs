@@ -132,6 +132,13 @@ pub fn write_headers_at(
 impl Frame<'_> {
     /// Writes the frame into `out` and returns its size.
     pub fn write(&self, out: &mut [u8]) -> Result<usize, WriteError> {
+        self.write_counting(out, &mut [])
+    }
+
+    /// [`Self::write`], and each superblock's bits, raster order over the frame, into `bits`
+    /// where it has room: the bool coder's bits from the superblock's first symbol to its last
+    /// ([`BoolWriter::position`]).
+    pub fn write_counting(&self, out: &mut [u8], bits: &mut [u32]) -> Result<usize, WriteError> {
         let h = &self.header;
         let (mi_rows, mi_cols) = (mi_count(h.height), mi_count(h.width));
         check(
@@ -205,7 +212,7 @@ impl Frame<'_> {
                 let size_len = if last { 0 } else { 4 };
                 let mut w =
                     BoolWriter::new(out.get_mut(len + size_len..).ok_or(WriteError::Overflow)?);
-                write_tile(&mut w, &cx, rows.clone(), cols)?;
+                write_tile(&mut w, &cx, rows.clone(), cols, bits)?;
                 let tile_len = w.finish()?;
                 if !last {
                     let size =
@@ -549,6 +556,43 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn superblock_bits_add_up_to_their_tiles() {
+        let mut rng = Rng::new(0x7362_6269_7473);
+        for (width, height) in SIZES {
+            for _ in 0..3 {
+                let (h, grid) = key_frame(width, height, &mut rng, any_mode);
+                let sbs = mi_count(height).div_ceil(8) * mi_count(width).div_ceil(8);
+                let mut bits = vec![u32::MAX; sbs];
+                let mut out = vec![0; 4096 + grid.cells.len() * 4];
+                let no_map = vec![0u8; grid.cells.len()];
+                let len = Frame {
+                    header: h,
+                    tx_mode: TxMode::Allow32x32,
+                    probs: &FrameContext::DEFAULT,
+                    blocks: &grid.cells,
+                    levels: None,
+                    prev_blocks: None,
+                    prev_segment_ids: Some(&no_map),
+                }
+                .write_counting(&mut out, &mut bits)
+                .unwrap();
+                let headers = write_headers(&h, TxMode::Allow32x32, &mut [0; 4096]).unwrap();
+                let tiles = 1i64 << (h.tiles.log2_rows + h.tiles.log2_cols);
+                let tile_bits = (len - headers) as i64 * 8 - 32 * (tiles - 1);
+                assert!(bits.iter().all(|&b| b != u32::MAX), "{width}x{height}");
+                let sum: i64 = bits.iter().map(|&b| i64::from(b)).sum();
+                // Each tile adds its marker bit, and the end's flush of up to 32 bits and a byte
+                // of padding, to its superblocks' bits, less up to 23 bits left in the interval.
+                assert!(
+                    (tile_bits - 41 * tiles..=tile_bits + 22 * tiles).contains(&sum),
+                    "{width}x{height}, {:?}: {sum} bits in superblocks, {tile_bits} in tiles",
+                    h.tiles
+                );
+            }
+        }
     }
 
     #[test]

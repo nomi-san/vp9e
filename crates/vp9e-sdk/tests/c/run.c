@@ -220,12 +220,14 @@ static void misuse(vp9e_runtime runtime, uint32_t device) {
     params.content = VP9E_CONTENT_SCREEN + 1;
     CHECK(vp9e_session_create(&params, &session), VP9E_ERROR_INVALID_ARGUMENT);
     EXPECT(session == NULL);
-    /* A bitrate session, with every other field set. */
+    /* A bitrate session, with every other field set; a worst quantizer finer than the default
+       best takes the best along. */
     params.content = VP9E_CONTENT_SCREEN;
     params.frame_rate_num = 30000;
     params.frame_rate_den = 1001;
     params.timestamp_frequency = 1000;
     params.max_frame_percent = 50;
+    params.max_q = 30;
     CHECK(vp9e_session_create(&params, &session), VP9E_OK);
     vp9e_session_destroy(session);
     session = NULL;

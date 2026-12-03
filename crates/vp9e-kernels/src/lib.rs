@@ -646,6 +646,12 @@ pub mod tile_entropy {
         pub output: u64,
         /// Each tile's size in bytes, or `u32::MAX` where its slot overflowed.
         pub sizes: u64,
+        /// Each superblock's kind after the quantizer choice, raster order over the frame: 0
+        /// changed, 2 unchanged and coded (refined), 3 static. Read when `has_statics` is set;
+        /// without, every superblock counts as changed.
+        pub statics: u64,
+        /// Per tile, two words: the bits of its changed superblocks, and of its refined ones.
+        pub parts: u64,
         /// Samples per luma row of the level planes.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -660,12 +666,14 @@ pub mod tile_entropy {
         pub inter: u32,
         pub allow_hp: u32,
         pub use_prev: u32,
+        pub has_statics: u32,
+        pub pad: u32,
     }
 
-    // SAFETY: repr(C), sixteen 8-byte addresses then ten 4-byte words, no padding, the order of
-    // the Slang struct.
+    // SAFETY: repr(C), eighteen 8-byte addresses then twelve 4-byte words, no padding, the order
+    // of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 168);
+    const _: () = assert!(size_of::<Frame>() == 192);
 
     /// `Segments`: the frame's segmentation, read from a buffer.
     #[repr(C)]
@@ -766,9 +774,12 @@ pub mod gather_tiles {
         pub slots: u64,
         pub sizes: u64,
         pub out: u64,
-        /// One word: the output's length in bytes; with the top bit set, the frame was not
-        /// gathered, its tiles over `limit` or one over its slot, and the rest is their length.
+        /// Three words: the output's length in bytes, with the top bit set where the frame was
+        /// not gathered, its tiles over `limit` or one over its slot, and the rest is their
+        /// length; then the bits of the frame's changed superblocks and of its refined ones.
         pub length: u64,
+        /// Per tile, the bits of its changed superblocks and of its refined ones.
+        pub parts: u64,
         pub tiles: u32,
         pub capacity: u32,
         /// The threads dispatched.
@@ -777,10 +788,10 @@ pub mod gather_tiles {
         pub limit: u32,
     }
 
-    // SAFETY: repr(C), four 8-byte addresses then four 4-byte words, no padding, the order of
+    // SAFETY: repr(C), five 8-byte addresses then four 4-byte words, no padding, the order of
     // the Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 48);
+    const _: () = assert!(size_of::<Params>() == 56);
 }
 
 /// `kernels/rate_pick.slang`: a P frame's quantizer, from the macroblocks of the superblocks that
@@ -819,13 +830,17 @@ pub mod rate_pick {
         pub saved_q: u64,
         /// 256 words: bits per macroblock at each quantizer index, scaled by 2^9.
         pub bits_per_mb: u64,
+        /// The same for refinement, at its own correction factor.
+        pub refine_bits_per_mb: u64,
         /// A [`Picked`] for each quantizer index.
         pub table: u64,
         /// Out: the frame's [`Picked`].
         pub picked: u64,
         /// Out, in host memory, [`RESULT_WORDS`] words: the quantizer index, the changed
-        /// macroblocks, the macroblocks the prediction is worth in 256ths, the unchanged
-        /// superblocks coded, the superblocks left with something to gain.
+        /// macroblocks, the refinement's bits that scale with its factor in 256ths of a
+        /// macroblock of refinement at the quantizer, the unchanged superblocks coded, the
+        /// superblocks left with something to gain, the macroblocks refined from a coarser
+        /// quantizer.
         pub result: u64,
         /// The frame's headers, in host memory, from byte `header_byte`.
         pub header: u64,
@@ -856,13 +871,13 @@ pub mod rate_pick {
         pub sb_count: u32,
     }
 
-    // SAFETY: repr(C), eight 8-byte addresses, two 8-byte integers, eighteen 4-byte words, no
+    // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, eighteen 4-byte words, no
     // padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 152);
+    const _: () = assert!(size_of::<Frame>() == 160);
 
     /// The words of a frame's result.
-    pub const RESULT_WORDS: usize = 5;
+    pub const RESULT_WORDS: usize = 6;
 
     /// What depends on a P frame's quantizer: `PICKED_WORDS` words.
     #[repr(C)]

@@ -131,8 +131,9 @@ fn segments(seg: &Segmentation) -> tile_entropy::Segments {
 }
 
 /// A frame for the entropy coder: the header the host writes and the transform mode, which the
-/// tiles must agree with, the frame's coded blocks, and the previous frame's blocks where motion
-/// vector prediction reads them (see [`crate::inter::InterFrameParams::prev`]).
+/// tiles must agree with, the frame's coded blocks, the previous frame's blocks where motion
+/// vector prediction reads them (see [`crate::inter::InterFrameParams::prev`]), and the static map
+/// its superblocks' bits are counted by ([`EntropyOutput::parts`]).
 ///
 /// An inter frame with segmentation predicts its blocks' segment ids from `prev`'s cells, which
 /// must hold the decoder's segment map: they do when every frame with segmentation updates the
@@ -143,10 +144,17 @@ pub struct EntropyFrame<'a, B> {
     pub tx_mode: TxMode,
     pub blocks: &'a FrameOutput<B>,
     pub prev: Option<&'a FrameOutput<B>>,
+    /// The frame's [`crate::statics::StaticMap::statics`] after its quantizer choice; without
+    /// one, every superblock counts as changed.
+    pub statics: Option<&'a B>,
 }
 
 /// Room for a frame's headers in [`EntropyOutput`]'s host memory, before its tiles.
 pub const HEADER_ROOM: usize = 1024;
+
+/// The words before the headers' room in [`EntropyOutput`]'s host memory: the gathered length,
+/// then the bits of the frame's changed superblocks and of its refined ones.
+const HEAD: usize = 12;
 
 /// Where one frame's tiles are coded, and gathered for the host.
 #[derive(Debug)]
@@ -155,8 +163,11 @@ pub struct EntropyOutput<B> {
     slots: B,
     /// Each tile's coded size, one word each.
     sizes: B,
-    /// In host memory: the gathered length in the first word, then [`HEADER_ROOM`] bytes whose
-    /// end the host fills with the frame's headers, then the tiles.
+    /// Each tile's bits of changed superblocks and of refined ones, two words each.
+    parts: B,
+    /// In host memory: the gathered length in the first word and the parts' bits in the next two,
+    /// then [`HEADER_ROOM`] bytes whose end the host fills with the frame's headers, then the
+    /// tiles.
     gathered: B,
     /// The tile kernel's frame parameters, and where the host writes them first.
     frame: B,
@@ -172,7 +183,8 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         Ok(Self {
             slots: gpu.alloc(tiles * capacity, Memory::Device)?,
             sizes: gpu.alloc(tiles * 4, Memory::Device)?,
-            gathered: gpu.alloc(4 + HEADER_ROOM + tiles * (capacity + 4), Memory::Host)?,
+            parts: gpu.alloc(tiles * 8, Memory::Device)?,
+            gathered: gpu.alloc(HEAD + HEADER_ROOM + tiles * (capacity + 4), Memory::Host)?,
             frame: gpu.alloc(PARAMS, Memory::Device)?,
             staging: gpu.alloc(PARAMS, Memory::Host)?,
             tiles,
@@ -189,7 +201,7 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         };
         let start = out.len();
         out.resize(start + length, 0);
-        self.gathered.read(4 + HEADER_ROOM, &mut out[start..])?;
+        self.gathered.read(HEAD + HEADER_ROOM, &mut out[start..])?;
         Ok(Some(length))
     }
 
@@ -199,14 +211,14 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         let at = HEADER_ROOM
             .checked_sub(headers.len())
             .ok_or(Error::OutOfBounds)?;
-        self.gathered.write(4 + at, headers)
+        self.gathered.write(HEAD + at, headers)
     }
 
     /// The device address of the host memory the headers are written into, and the byte at which
     /// `headers` bytes of them start.
     pub fn headers_at(&self, headers: usize) -> Result<(u64, usize), Error> {
         let at = HEADER_ROOM.checked_sub(headers).ok_or(Error::OutOfBounds)?;
-        Ok((self.gathered.address(), 4 + at))
+        Ok((self.gathered.address(), HEAD + at))
     }
 
     /// Once the work recorded into this output is done: the whole frame in place, its `headers`
@@ -222,7 +234,7 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         };
         let at = HEADER_ROOM.checked_sub(headers).ok_or(Error::OutOfBounds)?;
         // SAFETY: nothing writes this output while the slice lives (the caller's contract).
-        unsafe { self.gathered.host_bytes(4 + at, headers + length) }.map(Some)
+        unsafe { self.gathered.host_bytes(HEAD + at, headers + length) }.map(Some)
     }
 
     /// Once the work recorded into this output is done: `None` if the frame's tiles were
@@ -236,6 +248,18 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         usize::try_from(length & 0x7fff_ffff)
             .map(Some)
             .map_err(|_| Error::OutOfBounds)
+    }
+
+    /// Once the work recorded into this output is done: the bits of the frame's changed
+    /// superblocks and of its refined ones, gathered or not (D47).
+    pub fn parts(&self) -> Result<[u32; 2], Error> {
+        let mut words = [0; 8];
+        self.gathered.read(4, &mut words)?;
+        let [a, b, c, d, e, f, g, h] = words;
+        Ok([
+            u32::from_le_bytes([a, b, c, d]),
+            u32::from_le_bytes([e, f, g, h]),
+        ])
     }
 
     /// The device address of the gathered length word, in host memory, whose top bit marks a
@@ -363,6 +387,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
                 + u64::try_from(frame_bytes).map_err(|_| Error::OutOfBounds)?,
             output: out.slots.address(),
             sizes: out.sizes.address(),
+            statics: frame.statics.map_or(0, GpuBuffer::address),
+            parts: out.parts.address(),
             stride_y: word(blocks.recon.strides()[0])?,
             mi_rows: word(blocks.recon.height.div_ceil(8))?,
             mi_cols: word(blocks.recon.width.div_ceil(8))?,
@@ -373,6 +399,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             inter: u32::from(allow_hp.is_some()),
             allow_hp: u32::from(allow_hp == Some(true)),
             use_prev: u32::from(frame.prev.is_some()),
+            has_statics: u32::from(frame.statics.is_some()),
+            pad: 0,
         };
         out.staging.write(0, param_bytes(&params))?;
         out.staging
@@ -386,8 +414,9 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             slots: out.slots.address(),
             sizes: out.sizes.address(),
             out: out.gathered.address()
-                + u64::try_from(4 + HEADER_ROOM).map_err(|_| Error::OutOfBounds)?,
+                + u64::try_from(HEAD + HEADER_ROOM).map_err(|_| Error::OutOfBounds)?,
             length: out.gathered.address(),
+            parts: out.parts.address(),
             tiles: count,
             capacity,
             threads: GATHER_GROUPS * gather_tiles::KERNEL.group[0],

@@ -15,7 +15,7 @@ use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
 use std::time::Duration;
 
-use api::rate::{Rate, RateMode, Vbv};
+use api::rate::{DEFAULT_MIN_Q, Rate, RateMode, Vbv};
 use api::runtime::{AnySession, Runtime, devices};
 use api::session::{
     Content, Error, FrameInfo, Input, InputId, MAX_DIMENSION, MAX_FRAMES_IN_FLIGHT, Picture,
@@ -167,7 +167,9 @@ pub struct vp9e_session_params {
     pub vbv_unit: vp9e_vbv_unit,
     pub vbv_size: u32,
     pub vbv_initial: u32,
-    /// The best and worst quantizer index a bitrate may choose, 1 to 255; zero is 1 and 255.
+    /// The best and worst quantizer index a bitrate may choose, 1 to 255. A zero best is 40, or the
+    /// worst if that is finer, and a zero worst is 255. Refinement of a still picture stops at
+    /// the best.
     pub min_q: u32,
     pub max_q: u32,
     /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
@@ -375,7 +377,10 @@ fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure
         },
         ticks_per_second: params.timestamp_frequency,
         vbv,
-        q_range: (q(params.min_q, 1)?, q(params.max_q, 255)?),
+        q_range: {
+            let worst = q(params.max_q, 255)?;
+            (q(params.min_q, DEFAULT_MIN_Q.min(worst))?, worst)
+        },
         max_frame_percent: match params.max_frame_percent {
             0 => 75,
             percent => percent,

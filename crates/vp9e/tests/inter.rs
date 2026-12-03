@@ -171,6 +171,7 @@ fn code_on_gpu<G: Gpu>(
         tx_mode,
         blocks: out,
         prev,
+        statics: None,
     };
     coders
         .entropy

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 #[cfg(windows)]
-use vp9e::rate::{Rate, Vbv};
+use vp9e::rate::{DEFAULT_MIN_Q, Rate, Vbv};
 #[cfg(windows)]
 use vp9e::session::Content;
 use vp9e_core::block::BlockSize;
@@ -70,7 +70,8 @@ rate, for encode and capture:
                    desktop's from there
   --vbv N          the VBV, N frames at that rate (default 1), full at the start
   --vbv-ms N       the VBV in milliseconds instead
-  --min-q Q        the best and worst quantizer index a bitrate may choose (default 1 and 255)
+  --min-q Q        the best and worst quantizer index a bitrate may choose (default 40, or the
+                   worst if finer, and 255); refinement of a still picture stops at the best
   --max-q Q
   --content KIND   default or screen: screen content takes libvpx's screen rate control
   --max-frame P    the largest frame, P percent of the raw picture (default 75); a frame that
@@ -379,7 +380,8 @@ struct RateArgs {
     bitrate: Option<u32>,
     fps: u32,
     vbv: Option<Vbv>,
-    q_range: (u8, u8),
+    min_q: Option<u8>,
+    max_q: u8,
     screen: bool,
     max_frame: Option<u32>,
     max_frame_bytes: Option<u64>,
@@ -393,7 +395,8 @@ impl Default for RateArgs {
             bitrate: None,
             fps: 60,
             vbv: None,
-            q_range: (1, 255),
+            min_q: None,
+            max_q: 255,
             screen: false,
             max_frame: None,
             max_frame_bytes: None,
@@ -449,8 +452,8 @@ impl RateArgs {
             "--max-frame-bytes" => {
                 self.max_frame_bytes = Some(number(flag, &value()?, "a count of bytes")?);
             }
-            "--min-q" => self.q_range.0 = number(flag, &value()?, "1 to 255")?,
-            "--max-q" => self.q_range.1 = number(flag, &value()?, "1 to 255")?,
+            "--min-q" => self.min_q = Some(number(flag, &value()?, "1 to 255")?),
+            "--max-q" => self.max_q = number(flag, &value()?, "1 to 255")?,
             "--content" => {
                 self.screen = match value()?.as_str() {
                     "screen" => true,
@@ -469,7 +472,10 @@ impl RateArgs {
             None => Rate::constant_q(self.q),
         };
         rate.frame_rate = (self.fps, 1);
-        rate.q_range = self.q_range;
+        rate.q_range = (
+            self.min_q.unwrap_or(DEFAULT_MIN_Q.min(self.max_q)),
+            self.max_q,
+        );
         if let Some(vbv) = self.vbv {
             rate.vbv = vbv;
         }

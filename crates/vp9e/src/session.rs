@@ -52,7 +52,7 @@ use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
-use vp9e_core::rate::{Coded, RateControl, pick_q};
+use vp9e_core::rate::{Coded, Parts, RateControl, pick_q};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
@@ -1210,6 +1210,7 @@ impl<G: Gpu> Session<G> {
             tx_mode: TX_MODE,
             blocks: &slot.out,
             prev: (!key).then_some(&prev.out),
+            statics: (!key).then_some(&self.statics.statics),
         };
         let limit = u32::try_from(self.cap.saturating_sub(headers)).unwrap_or(u32::MAX);
         coders
@@ -1373,14 +1374,20 @@ impl<G: Gpu> Session<G> {
             ..*info
         };
         let (mut header, headers, target) = (*header, *headers, *target);
-        let (mut effective_mbs, mut refinement_only) = (*effective_mbs, false);
+        let (mut effective_mbs, mut parts) = (*effective_mbs, None);
         if *picked {
             let chosen = slot.pick.result()?;
             info.base_q_idx = chosen.q;
             header.quantization.base_q_idx = chosen.q;
             header.loop_filter.level = loop_filter(chosen.q, false).level;
-            effective_mbs = chosen.effective_mbs;
-            refinement_only = chosen.changed_mbs == 0;
+            effective_mbs = chosen.changed_mbs.saturating_mul(256);
+            let [changed_bits, refined_bits] = slot.entropy.parts()?;
+            parts = Some(Parts {
+                changed_bits: changed_bits.into(),
+                refined_bits: refined_bits.into(),
+                refinement_mbs: chosen.refinement_mbs,
+                recoded_mbs: chosen.recoded_mbs,
+            });
             info.refinement_pending = chosen.pending > 0;
         }
         // SAFETY: the frame's work is done, and no other is recorded into the slot until the
@@ -1410,7 +1417,7 @@ impl<G: Gpu> Session<G> {
             key: info.key,
             q: info.base_q_idx,
             effective_mbs,
-            refinement_only,
+            parts,
             coded_bytes: size(coded),
             sent_bytes: size(bytes.len()),
             target,

@@ -4,7 +4,9 @@
 // when it dispatches, so each thread makes every `threads`th 32-bit word of the output. The
 // length goes into `length`; a frame whose tiles take more than `limit` bytes, or whose tile
 // overflowed its slot, is not gathered, and its length goes in with the top bit set, the
-// overflowing tile counted at its slot's capacity.
+// overflowing tile counted at its slot's capacity. The two words after the length take the bits
+// of the frame's changed superblocks and of its refined ones, summed over the tiles' `parts`,
+// gathered or not.
 
 struct GatherParams
 {
@@ -13,6 +15,8 @@ struct GatherParams
     uint* sizes;
     uint* out;
     uint* length;
+    // Per tile, the bits of its changed superblocks and of its refined ones.
+    uint* parts;
     uint tiles;
     uint capacity;
     // The threads dispatched.
@@ -41,7 +45,18 @@ void gather_tiles(uint3 id: SV_DispatchThreadID, uniform GatherParams p)
     }
     bool over = overflow || total > p.limit;
     if (id.x == 0)
+    {
         p.length[0] = over ? 0x80000000u | min(total, 0x7fffffffu) : total;
+        uint changed = 0;
+        uint refined = 0;
+        for (uint t = 0; t < p.tiles; t++)
+        {
+            changed += p.parts[t * 2];
+            refined += p.parts[t * 2 + 1];
+        }
+        p.length[1] = changed;
+        p.length[2] = refined;
+    }
     if (over)
         return;
 

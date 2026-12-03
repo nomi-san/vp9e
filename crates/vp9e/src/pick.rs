@@ -13,9 +13,10 @@ use vp9e_kernels::{param_bytes, rate_pick};
 use crate::intra::word;
 use crate::statics::StaticMap;
 
-/// Where the bits per macroblock sit after the frame's parameters.
+/// Where the bits per macroblock sit after the frame's parameters, then those of refinement.
 const BITS_AT: usize = 256;
-const FRAME_BYTES: usize = BITS_AT + 256 * 4;
+const REFINE_AT: usize = BITS_AT + 256 * 4;
+const FRAME_BYTES: usize = REFINE_AT + 256 * 4;
 const _: () = assert!(size_of::<rate_pick::Frame>() <= BITS_AT);
 
 /// What depends on a P frame's quantizer, at each index: [`rate_pick::Picked`].
@@ -31,7 +32,8 @@ pub struct QuantizerPick<K, B> {
 /// Where one frame's pick goes.
 #[derive(Debug)]
 pub struct PickOutput<B> {
-    /// The kernel's parameters and the bits per macroblock, and where the host writes them first.
+    /// The kernel's parameters and the two tables of bits per macroblock, and where the host
+    /// writes them first.
     frame: B,
     staging: B,
     /// The frame's [`rate_pick::Picked`], in device memory.
@@ -64,9 +66,10 @@ impl<B: GpuBuffer> PickOutput<B> {
         Ok(FramePick {
             q,
             changed_mbs: next()?,
-            effective_mbs: next()?,
+            refinement_mbs: next()?,
             refined: next()?,
             pending: next()?,
+            recoded_mbs: next()?,
         })
     }
 }
@@ -140,6 +143,7 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             last_q: statics.last_q.address(),
             saved_q: statics.saved_q.address(),
             bits_per_mb: at(BITS_AT)?,
+            refine_bits_per_mb: at(REFINE_AT)?,
             table: self.table.address(),
             picked: out.picked.address(),
             result: out.result.address(),
@@ -165,17 +169,17 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             sb_cols: word(sb_cols)?,
             sb_count: word(sb_rows * sb_cols)?,
         };
-        let mut bits = [0u8; 256 * 4];
-        for (to, from) in bits
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(&pick.bits_per_mb)
-        {
-            *to = from.to_le_bytes();
-        }
+        let bytes = |table: &[i32; 256]| {
+            let mut bits = [0u8; 256 * 4];
+            for (to, from) in bits.as_chunks_mut::<4>().0.iter_mut().zip(table) {
+                *to = from.to_le_bytes();
+            }
+            bits
+        };
         out.staging.write(0, param_bytes(&frame))?;
-        out.staging.write(BITS_AT, &bits)?;
+        out.staging.write(BITS_AT, &bytes(&pick.bits_per_mb))?;
+        out.staging
+            .write(REFINE_AT, &bytes(&pick.refinement_bits_per_mb))?;
         gpu.copy(batch, &out.staging, 0, &out.frame, 0, FRAME_BYTES)?;
         let params = rate_pick::Params {
             frame: out.frame.address(),

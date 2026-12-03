@@ -199,7 +199,9 @@ typedef struct vp9e_session_params {
   uint32_t vbv_size;
   uint32_t vbv_initial;
   /**
-   * The best and worst quantizer index a bitrate may choose, 1 to 255; zero is 1 and 255.
+   * The best and worst quantizer index a bitrate may choose, 1 to 255. A zero best is 40, or the
+   * worst if that is finer, and a zero worst is 255. Refinement of a still picture stops at
+   * the best.
    */
   uint32_t min_q;
   uint32_t max_q;

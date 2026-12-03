@@ -3,6 +3,11 @@
 
 use vp9e_core::rate::{Config, Mode};
 
+/// The best quantizer index a bitrate chooses by default, Chromium remoting's (D46): refinement
+/// of a still picture stops there, as finer would spend bandwidth on differences that are hardly
+/// seen, and changed content almost never goes finer at real-time bitrates anyway.
+pub const DEFAULT_MIN_Q: u8 = 40;
+
 /// How a session's frames get their quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -40,7 +45,8 @@ pub struct Rate {
     /// rate by (D40); zero when they carry no time, and the rate stays at `frame_rate`.
     pub ticks_per_second: u64,
     pub vbv: Vbv,
-    /// The quantizer indices a bitrate may choose from, best first.
+    /// The quantizer indices a bitrate may choose from, best first: [`DEFAULT_MIN_Q`] and 255 by
+    /// default. Refinement of unchanged content stops at the best (D45).
     pub q_range: (u8, u8),
     /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
     /// bytes, 75% and 6,000,000 by default, under every hardware decoder's limit found (D39, D42).
@@ -57,7 +63,7 @@ impl Rate {
             frame_rate: (60, 1),
             ticks_per_second: 0,
             vbv: Vbv::ONE_FRAME,
-            q_range: (1, 255),
+            q_range: (DEFAULT_MIN_Q, 255),
             max_frame_percent: 75,
             max_frame_bytes: 6_000_000,
         }

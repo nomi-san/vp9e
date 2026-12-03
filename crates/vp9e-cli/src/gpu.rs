@@ -665,6 +665,7 @@ impl<G: Gpu> Coders<G> {
             tx_mode,
             blocks: out,
             prev,
+            statics: None,
         };
         self.entropy
             .record(gpu, &mut batch, &entropy, &tile_out)

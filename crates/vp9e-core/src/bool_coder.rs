@@ -78,6 +78,13 @@ impl<'a> BoolWriter<'a> {
         self.range = range;
     }
 
+    /// The bits coded so far, those written and those waiting in the interval: each symbol adds
+    /// the bits its renormalization shifts, so the difference between two positions is what the
+    /// symbols between them cost.
+    pub fn position(&self) -> u64 {
+        u64::try_from(self.pos).unwrap_or(u64::MAX) * 8 + u64::from(self.bits)
+    }
+
     /// Codes an equiprobable bit.
     pub fn write_bit(&mut self, bit: bool) {
         self.write(bit, HALF);

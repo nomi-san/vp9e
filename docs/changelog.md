@@ -2,6 +2,48 @@
 
 Working log, newest first.
 
+## 2026-12-03 - M6.1, step 4: refinement stops at q 40, and has a correction factor of its own
+
+- The default minimum quantizer index is now 40 (`rate::DEFAULT_MIN_Q`, a zero `min_q` in the C
+  API, `vp9e-cli`'s `--min-q`), and refinement still stops at the minimum. Measured on the slides
+  of step 2, refining from 40 down to 1 took 39-53% of a simple slide's bytes at 2 Mbps and lifted
+  it from 50-54 dB to 55-60 dB, which VMAF and SSIM barely see (0.5-0.7 VMAF points), and kept
+  the encoder refining twice as long after each change. Chromium's remote desktop stops at the
+  same quantizer. Changed content almost never goes finer at real-time bitrates: 2 of 272 frames
+  with changes of two desktop sequences at 16 Mbps did, down to 37. A maximum set below 40 with
+  the minimum left unset takes the minimum along.
+- Refinement has a correction factor of its own. Changed content and refinement shared libvpx's
+  P-frame factor, and need very different ones: refinement's ran from about 5 at coarse steps to
+  0.1 at fine ones, and each slide change was priced with the factor refinement left behind. The
+  changes then came out at 0.3 to 160 times their prediction (0.3 to 15 times with the minimum at
+  40). Now the entropy kernel counts each superblock's bits as it codes it and adds them to a
+  changed or a refined total per tile, and the gather writes the frame's two totals beside its
+  length. The P-frame factor learns from the changed superblocks' bits and the refinement factor
+  from the refined ones', each against its own prediction, so a small change over a picture still
+  refining teaches each only its share. What a P frame spends outside its superblocks (headers,
+  static superblocks), which no factor absorbs now, comes off the next frame's budget. Key frames
+  keep libvpx's update over the whole frame. The changes of the slides now come out at 0.4 to 4.4
+  times their prediction.
+- The slides at 1080p60 with a one-frame VBV, mean PSNR-Y and VMAF over all frames:
+
+  | Target | Minimum 1 | Minimum 40 | Minimum 40, own factor | libvpx |
+  |---|---|---|---|---|
+  | 2 Mbps | 1.73 Mbps, 43.7 dB, 90.3 | 1.33 Mbps, 42.1 dB, 89.7 | 1.34 Mbps, 42.5 dB, 90.2 | 1.39 Mbps, 41.6 dB, 89.5 |
+  | 8 Mbps | 2.97 Mbps, 54.2 dB, 95.9 | 1.60 Mbps, 47.7 dB, 95.3 | 1.64 Mbps, 47.6 dB, 95.2 | 4.30 Mbps, 51.4 dB, 94.3 |
+  | 16 Mbps | 2.91 Mbps, 56.6 dB, 96.6 | 1.58 Mbps, 48.6 dB, 96.0 | 1.57 Mbps, 48.7 dB, 96.0 | 5.73 Mbps, 53.1 dB, 95.0 |
+
+  BD-rate against libvpx, one-frame VBV: -28% on PSNR-Y, -54% on SSIM and -42% on VMAF, from
+  -21%, -39% and -16% with the minimum at 1; with a one-second VBV, -44% on PSNR-Y and -66% on
+  VMAF, from -35% and -33%.
+- Not right yet: as many frames overshoot a one-frame VBV as before (175, 105, 59 and 29 of 840 at
+  2, 4, 8 and 16 Mbps; libvpx 164, 125, 62 and 28). The largest are now refinement frames just
+  after a change to denser content, at 7 to 13 times their prediction by the factor the simpler
+  slide before taught, and at 2 Mbps the change to the desktop frame, which libvpx's bound for a
+  full buffer holds at q 224, 17 times the VBV. Both need an estimate of each superblock's cost.
+- Constant-quantizer streams are byte for byte as before. Streams under a bitrate on CUDA and on
+  Vulkan on all three GPUs code the same bytes, every frame as the CPU reference codes it, and
+  libvpx and FFmpeg decode them to the encoder's reconstruction.
+
 ## 2026-12-03 - M6.1, step 3: refinement pending, and a capture that resends
 
 - Each frame now says whether it left something to gain from the same picture

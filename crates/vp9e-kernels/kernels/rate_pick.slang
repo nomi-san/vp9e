@@ -13,9 +13,9 @@
 //   macroblock of the coarsest superblock left, down to the session's minimum, or, when its
 //   target cannot pay for one whole superblock of that step, at the finest quantizer it can.
 // - Refinement goes coarsest last quantizer first, then the unsettled superblocks at the frame's
-//   quantizer, in raster order within each, while the total fits. A refined superblock costs its
-//   bits from its last quantizer to the frame's plus `recode_bits` a macroblock; an unsettled one
-//   at its own quantizer costs as fresh content.
+//   quantizer, in raster order within each, while the total fits, priced at its own correction
+//   factor (D47). A refined superblock costs its bits from its last quantizer to the frame's plus
+//   `recode_bits` a macroblock; an unsettled one at its own quantizer costs as fresh content.
 //
 // The kernel then copies what depends on the quantizer from the session's table for the frame's
 // coding and filter kernels, writes the quantizer and its loop filter level into the frame's
@@ -36,16 +36,19 @@ struct PickFrame
     // the frame codes, keeping the values it found in `saved_q` for a frame that is replaced.
     uint* last_q;
     uint* saved_q;
-    // Bits per macroblock at each quantizer index, scaled by 2^9: 256 of them.
+    // Bits per macroblock at each quantizer index, scaled by 2^9: 256 of them. Then the same for
+    // refinement, at its own correction factor.
     int* bits_per_mb;
+    int* refine_bits_per_mb;
     // What depends on the quantizer, PICKED_WORDS words for each index: the inter kernel's
     // quantizers, sad per bit and rdmult, the loop filter level, and the filter levels.
     uint* table;
     // Out: this frame's PICKED_WORDS words.
     uint* picked;
-    // Out, in host memory: the quantizer index; the changed macroblocks; the macroblocks the
-    // frame's prediction is worth at it, in 256ths; the unchanged superblocks the frame codes; the
-    // superblocks left with something to gain.
+    // Out, in host memory: the quantizer index; the changed macroblocks; the refinement's bits
+    // that scale with its factor, in 256ths of a macroblock of refinement at the quantizer; the
+    // unchanged superblocks the frame codes; the superblocks left with something to gain; the
+    // macroblocks refined from a coarser quantizer.
     uint* result;
     // The frame's headers, in host memory, from byte `header_byte`.
     uint* header;
@@ -109,7 +112,10 @@ static groupshared int64_t g_everything[256];
 static groupshared uint g_q;
 static groupshared uint g_partial;
 static groupshared uint g_allowed;
-static groupshared int64_t g_spent;
+// The refinement of the ranks taken whole: its bits that scale with its factor, scaled by 2^9,
+// and the macroblocks refined from a coarser quantizer.
+static groupshared int64_t g_scaled;
+static groupshared uint g_recoded;
 static groupshared uint g_partial_mbs;
 static groupshared uint g_refined;
 static groupshared uint g_pending;
@@ -129,10 +135,21 @@ int64_t per_mb(PickFrame* f, uint q)
     return max(int64_t(f.bits_per_mb[q]), int64_t(0));
 }
 
-// What refining a macroblock from quantizer `last` to `q` costs, scaled by 2^9.
+int64_t refine_per_mb(PickFrame* f, uint q)
+{
+    return max(int64_t(f.refine_bits_per_mb[q]), int64_t(0));
+}
+
+// A macroblock's refinement from quantizer `last` to `q`, scaled by 2^9: the bits between the two,
+// which scale with the refinement factor, then those and the re-coding overhead.
+int64_t scaled(PickFrame* f, uint q, uint last)
+{
+    return max(refine_per_mb(f, q) - refine_per_mb(f, last), int64_t(0));
+}
+
 int64_t refine(PickFrame* f, uint q, uint last)
 {
-    return max(per_mb(f, q) - per_mb(f, last), int64_t(0)) + int64_t(f.recode_bits);
+    return scaled(f, q, last) + int64_t(f.recode_bits);
 }
 
 // The predicted bits of `coded` changed macroblocks at quantizer index `q`
@@ -174,15 +191,15 @@ uint regulate(PickFrame* f, uint coded)
 }
 
 // The quantizer a frame with nothing changed refines to from `last`, the coarsest last quantizer
-// above `floor`: the first below it with twice its bits per macroblock, or `floor`.
+// above `floor`: the first below it with twice its bits per macroblock of refinement, or `floor`.
 uint refinement_q(PickFrame* f, uint last, uint floor)
 {
-    int64_t goal = per_mb(f, last) * 2;
+    int64_t goal = refine_per_mb(f, last) * 2;
     uint q = last;
     while (q > floor)
     {
         q--;
-        if (per_mb(f, q) >= goal)
+        if (refine_per_mb(f, q) >= goal)
             return q;
     }
     return floor;
@@ -267,7 +284,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         int64_t bits = per_mb(f, t) * int64_t(changed_mbs);
         for (uint last = t + 1; last < 256; last++)
             bits += refine(f, t, last) * int64_t(g_unchanged[last]);
-        g_everything[t] = bits + per_mb(f, t) * int64_t(g_unsettled[t]);
+        g_everything[t] = bits + refine_per_mb(f, t) * int64_t(g_unsettled[t]);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -323,12 +340,15 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         // The ranks the frame takes whole, then the one it takes in part, if any.
         uint top = 255 - q;
         int64_t spent = 0;
+        int64_t scaled_bits = 0;
+        uint recoded = 0;
         uint partial = NONE;
         uint allowed = 0;
         for (uint rank = 0; rank <= top; rank++)
         {
             uint mbs = rank < top ? g_unchanged[255 - rank] : g_unsettled[q];
-            int64_t cost_per_mb = rank < top ? refine(f, q, 255 - rank) : per_mb(f, q);
+            int64_t scaled_per_mb = rank < top ? scaled(f, q, 255 - rank) : refine_per_mb(f, q);
+            int64_t cost_per_mb = scaled_per_mb + (rank < top ? int64_t(f.recode_bits) : 0);
             int64_t cost = cost_per_mb * int64_t(mbs);
             if (!unlimited && spent + cost > budget)
             {
@@ -338,11 +358,15 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
                 break;
             }
             spent += cost;
+            scaled_bits += scaled_per_mb * int64_t(mbs);
+            if (rank < top)
+                recoded += mbs;
         }
         g_q = q;
         g_partial = partial;
         g_allowed = allowed;
-        g_spent = spent;
+        g_scaled = scaled_bits;
+        g_recoded = recoded;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -410,20 +434,25 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
 
     if (t == 0)
     {
-        int64_t spent = g_spent;
+        int64_t scaled_bits = g_scaled;
+        uint recoded = g_recoded;
         if (partial != NONE)
         {
-            int64_t cost_per_mb = partial < 255 - q ? refine(f, q, 255 - partial) : per_mb(f, q);
-            spent += cost_per_mb * int64_t(g_partial_mbs);
+            bool refined_from_coarser = partial < 255 - q;
+            int64_t scaled_per_mb =
+                refined_from_coarser ? scaled(f, q, 255 - partial) : refine_per_mb(f, q);
+            scaled_bits += scaled_per_mb * int64_t(g_partial_mbs);
+            if (refined_from_coarser)
+                recoded += g_partial_mbs;
         }
-        int64_t at = per_mb(f, q);
-        int64_t total = at * int64_t(changed_mbs) + spent;
-        int64_t effective = at > 0 ? (total * 256) / at : int64_t(changed_mbs) * 256;
+        int64_t at = refine_per_mb(f, q);
+        int64_t effective = at > 0 ? (scaled_bits * 256) / at : int64_t(0);
         f.result[0] = q;
         f.result[1] = changed_mbs;
         f.result[2] = uint(min(effective, int64_t(0xffffffff)));
         f.result[3] = g_refined;
         f.result[4] = g_pending;
+        f.result[5] = recoded;
         uint start = f.header_byte * 8;
         write_bits(f.header, start + f.lf_bit, 6, f.table[q * PICKED_WORDS + LF_LEVEL_WORD]);
         write_bits(f.header, start + f.q_bit, 8, q);
