@@ -102,6 +102,10 @@ pub struct StaticMap<B> {
     /// the last frame's quantizer choice, for a frame that is replaced.
     pub last_q: B,
     pub saved_q: B,
+    /// One word per superblock: its [`vp9e_core::rate::History`], which the entropy coder sets,
+    /// and the words before the last frame's quantizer choice, for a frame that is replaced.
+    pub history: B,
+    pub saved_history: B,
     /// The frame's size.
     pub width: usize,
     pub height: usize,
@@ -116,6 +120,8 @@ impl<B: GpuBuffer> StaticMap<B> {
             saved: gpu.alloc(4 * superblocks, Memory::Device)?,
             last_q: gpu.alloc(4 * superblocks, Memory::Device)?,
             saved_q: gpu.alloc(4 * superblocks, Memory::Device)?,
+            history: gpu.alloc(4 * superblocks, Memory::Device)?,
+            saved_history: gpu.alloc(4 * superblocks, Memory::Device)?,
             width,
             height,
         })

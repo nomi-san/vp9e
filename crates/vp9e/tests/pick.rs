@@ -1,5 +1,6 @@
 //! The GPU's choice of a P frame's quantizer and of the superblocks it codes against the host's,
-//! `vp9e_core::rate::pick_frame`, on random changes, last quantizers, picks, tables and headers,
+//! `vp9e_core::rate::pick_frame`, on random changes, last quantizers, histories, picks, tables and
+//! headers,
 //! with rounds whose prediction sits exactly at half the cap, whose refinement exactly fills the
 //! budget or falls a bit short of it, whose budget runs out among the unsettled superblocks at the
 //! frame's quantizer, whose target pays exactly one superblock of a smaller step, and whose
@@ -12,7 +13,7 @@ use vp9e::pick::{HeaderAt, PickOutput, QuantizerPick, Table};
 use vp9e::statics::StaticMap;
 use vp9e_core::header::QuantizerBits;
 use vp9e_core::rate::{
-    Change, Choice, Pick, RECODE_MB_BITS, Superblock, Window, pick_frame, refinement_q,
+    Change, Choice, History, Pick, Superblock, Window, pick_frame, refinement_cost, refinement_q,
 };
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -121,7 +122,11 @@ fn random_pick(rng: &mut Rng) -> Pick {
     };
     Pick {
         bits_per_mb: random_bits(rng),
-        refinement_bits_per_mb: random_bits(rng),
+        refinement_scale: match rng.below(4) {
+            0 => 1 << 16,
+            1 => word(rng),
+            _ => 1 + rng.below(50 << 16) as u32,
+        },
         target,
         choice,
         cap,
@@ -203,34 +208,55 @@ fn random_superblocks(width: usize, height: usize, rng: &mut Rng) -> Vec<Superbl
             } else {
                 values[rng.below(values.len() as u64) as usize]
             };
+            // Fresh coding, a refinement from a coarser quantizer, or any; bits a superblock may
+            // take, and now and then far more.
+            let from_q = match rng.below(3) {
+                0 => 0,
+                1 => last_q.saturating_add(1 + rng.below(40) as u8),
+                _ => rng.below(256) as u8,
+            };
+            let bits = match rng.below(8) {
+                0 => rng.below(u64::from(History::MAX_BITS) + 1) as u32,
+                _ => rng.below(1 << 16) as u32,
+            };
             Superblock {
                 change,
                 last_q,
                 mbs: cols.div_ceil(2) * rows.div_ceil(2),
+                history: History { bits, from_q },
             }
         })
         .collect()
 }
 
-/// What a frame at constant quantizer `q` may code, scaled by 2^9, computed here on its own: the
-/// changed macroblocks at q, each unchanged one last coded coarser at the difference of the
-/// refinement table plus the re-coding, each unsettled one at q at the refinement table.
+/// What a frame at constant quantizer `q` may code, scaled by 2^9: the changed macroblocks at q,
+/// each unchanged one it refines or settles at its own cost.
 fn everything(pick: &Pick, superblocks: &[Superblock], q: u8) -> i64 {
     let per_mb = |q: u8| i64::from(pick.bits_per_mb[usize::from(q)].max(0));
-    let refine = |q: u8| i64::from(pick.refinement_bits_per_mb[usize::from(q)].max(0));
-    let recode = i64::from(RECODE_MB_BITS);
     superblocks
         .iter()
-        .map(|sb| {
-            let mbs = i64::from(sb.mbs);
-            match sb.change {
-                Change::Changed => per_mb(q) * mbs,
-                _ if sb.last_q > q => ((refine(q) - refine(sb.last_q)).max(0) + recode) * mbs,
-                Change::Unsettled if sb.last_q == q => refine(q) * mbs,
-                _ => 0,
+        .map(|sb| match sb.change {
+            Change::Changed => per_mb(q) * i64::from(sb.mbs),
+            _ if sb.last_q > q || (sb.last_q == q && sb.change == Change::Unsettled) => {
+                i64::from(refinement_cost(pick, sb, q)) << 9
             }
+            _ => 0,
         })
         .sum()
+}
+
+/// What the unchanged superblocks `take` keeps cost a frame at `q`, in bits.
+fn costs(
+    pick: &Pick,
+    superblocks: &[Superblock],
+    q: u8,
+    take: impl Fn(&Superblock) -> bool,
+) -> Vec<i64> {
+    superblocks
+        .iter()
+        .filter(|sb| take(sb))
+        .map(|sb| i64::from(refinement_cost(pick, sb, q)))
+        .collect()
 }
 
 /// Makes `pick` a frame with nothing changed whose budget fits exactly the coarsest
@@ -251,27 +277,20 @@ fn exact_budget(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) 
     if coarsest <= q {
         return;
     }
-    let per_mb = |q: u8| i64::from(pick.refinement_bits_per_mb[usize::from(q)]);
-    let cost = (per_mb(q) - per_mb(coarsest)).max(0) + i64::from(RECODE_MB_BITS);
-    let at_coarsest: Vec<i64> = superblocks
-        .iter()
-        .filter(|sb| sb.last_q == coarsest)
-        .map(|sb| i64::from(sb.mbs))
-        .collect();
+    let at_coarsest = costs(pick, superblocks, q, |sb| sb.last_q == coarsest);
     let kind = rng.below(3);
     let take = if kind == 0 {
         at_coarsest.len()
     } else {
         1 + rng.below(at_coarsest.len() as u64) as usize
     };
-    let mbs: i64 = at_coarsest[..take].iter().sum();
-    pick.target = cost * mbs / 512 - i64::from(kind == 2);
+    pick.target = at_coarsest[..take].iter().sum::<i64>() - i64::from(kind == 2);
 }
 
-/// Makes `pick` a frame with nothing changed under a bitrate, its refinement table in whole bits
-/// so that budgets can be met exactly, refining from `low` up to `high`.
+/// Makes `pick` a frame with nothing changed under a bitrate, refining from `low` up to `high`,
+/// its bits per macroblock whole bits, so that one is often twice another.
 fn nothing_changed(pick: &mut Pick, superblocks: &mut [Superblock], low: u8, high: u8) {
-    for b in &mut pick.refinement_bits_per_mb {
+    for b in &mut pick.bits_per_mb {
         *b = (*b).max(0) / 512 * 512;
     }
     for sb in superblocks.iter_mut() {
@@ -309,28 +328,20 @@ fn exact_top(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
             sb.change = Change::Unsettled;
         }
     }
-    let r = |q: u8| i64::from(pick.refinement_bits_per_mb[usize::from(q)]);
-    let recode = i64::from(RECODE_MB_BITS);
-    let coarser: i64 = superblocks
-        .iter()
-        .filter(|sb| sb.last_q > q)
-        .map(|sb| ((r(q) - r(sb.last_q)).max(0) + recode) * i64::from(sb.mbs))
-        .sum();
-    let top: Vec<i64> = superblocks
-        .iter()
-        .filter(|sb| sb.last_q == q && sb.change == Change::Unsettled)
-        .map(|sb| i64::from(sb.mbs))
-        .collect();
+    let coarser: i64 = costs(pick, superblocks, q, |sb| sb.last_q > q).iter().sum();
+    let top = costs(pick, superblocks, q, |sb| {
+        sb.last_q == q && sb.change == Change::Unsettled
+    });
     if top.is_empty() {
         return;
     }
     let take = 1 + rng.below(top.len() as u64) as usize;
-    let mbs: i64 = top[..take].iter().sum();
-    pick.target = (coarser + r(q) * mbs) / 512 - i64::from(rng.below(3) == 0);
+    pick.target = coarser + top[..take].iter().sum::<i64>() - i64::from(rng.below(3) == 0);
 }
 
-/// Makes `pick` a frame with nothing changed whose target cannot pay one whole superblock of the
-/// step to twice the bits and pays exactly one of a smaller step, which the frame then takes.
+/// Makes `pick` a frame with nothing changed whose target cannot pay for the superblock it would
+/// refine first at the step to twice the bits and pays exactly for it at a smaller step, which
+/// the frame then takes.
 fn exact_step(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
     let (low, high) = (rng.below(40) as u8, 200 + rng.below(56) as u8);
     nothing_changed(pick, superblocks, low, high);
@@ -347,12 +358,33 @@ fn exact_step(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
     if end <= q + 1 {
         return;
     }
-    let r = |q: u8| i64::from(pick.refinement_bits_per_mb[usize::from(q)]);
-    let one = |q: u8| ((r(q) - r(coarsest)).max(0) + i64::from(RECODE_MB_BITS)) * 16;
+    let Some(first) = superblocks.iter().find(|sb| sb.last_q == coarsest) else {
+        return;
+    };
+    let one = |q: u8| i64::from(refinement_cost(pick, first, q));
     let step = q + 1 + rng.below(u64::from(end - q - 1)) as u8;
     if one(step) < one(q) {
-        pick.target = one(step) / 512;
+        pick.target = one(step);
     }
+}
+
+/// Makes `pick` a frame with nothing changed whose one unsettled superblock settles at the floor,
+/// priced at 2^17 bits at a refinement factor of 2^15: a product of 2^32, which 32-bit arithmetic
+/// must not wrap to nothing. A target of 100 bits cannot pay for it.
+fn settling_overflow(pick: &mut Pick, superblocks: &mut [Superblock]) {
+    nothing_changed(pick, superblocks, 100, 255);
+    for sb in superblocks.iter_mut() {
+        sb.change = Change::Settled;
+        sb.last_q = 100;
+    }
+    let first = &mut superblocks[0];
+    first.change = Change::Unsettled;
+    first.history = History {
+        bits: (1 << 17) * 8 + 5 * first.mbs,
+        from_q: 0,
+    };
+    pick.refinement_scale = 1 << 31;
+    pick.target = 100;
 }
 
 /// Makes every superblock settled at the floor of a frame under a bitrate: nothing left to code.
@@ -390,6 +422,7 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             4 => exact_budget(&mut pick, &mut superblocks, &mut rng),
             _ if round % 13 == 7 => converged(&mut pick, &mut superblocks),
             _ if round % 13 == 2 => exact_top(&mut pick, &mut superblocks, &mut rng),
+            _ if round % 13 == 5 => settling_overflow(&mut pick, &mut superblocks),
             _ if round % 13 == 11 => exact_step(&mut pick, &mut superblocks, &mut rng),
             _ => {}
         }
@@ -398,6 +431,8 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         let last: Vec<u32> = superblocks.iter().map(|sb| u32::from(sb.last_q)).collect();
         write_words(gpu, &map.statics, &kinds);
         write_words(gpu, &map.last_q, &last);
+        let history: Vec<u32> = superblocks.iter().map(|sb| sb.history.word()).collect();
+        write_words(gpu, &map.history, &history);
 
         let mut before = [0u8; 256];
         for b in &mut before {
@@ -432,6 +467,11 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         let statics = read_words(gpu, &map.statics);
         let last_q = read_words(gpu, &map.last_q);
         let saved_q = read_words(gpu, &map.saved_q);
+        assert_eq!(
+            read_words(gpu, &map.saved_history),
+            history,
+            "{what}: the histories kept for a replaced frame"
+        );
         for (i, sb) in superblocks.iter().enumerate() {
             let code = coded[i];
             assert_eq!(

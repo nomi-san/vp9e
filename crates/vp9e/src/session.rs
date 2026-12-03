@@ -52,7 +52,7 @@ use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
-use vp9e_core::rate::{Coded, Parts, RateControl, pick_q};
+use vp9e_core::rate::{Coded, History, Parts, RateControl, pick_q};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
@@ -873,9 +873,11 @@ impl<G: Gpu> Session<G> {
                 as_p.push(copy(&prev.out.mvs, &slot.out.mvs)?);
                 as_p.push(copy(&statics.saved, &statics.ages)?);
                 as_p.push(copy(&statics.saved_q, &statics.last_q)?);
+                as_p.push(copy(&statics.saved_history, &statics.history)?);
                 // As a key frame: the grey frame, decoded and as its source. Its counts of
                 // unchanged frames are restarted already; a grey picture it shows exactly, so its
-                // superblocks are as fine as any frame codes, with nothing to refine.
+                // superblocks are as fine as any frame codes, with nothing to refine, and coded
+                // fresh for next to nothing (a bit: a fill cannot write 0).
                 let mut as_key = Vec::new();
                 for plane in slot.source.planes.iter().chain(&slot.out.recon.planes) {
                     as_key.push(fill(plane, GREY)?);
@@ -883,6 +885,10 @@ impl<G: Gpu> Session<G> {
                 as_key.push(copy(&grey_blocks.cells, &slot.out.grid)?);
                 as_key.push(copy(&grey_blocks.mvs, &slot.out.mvs)?);
                 as_key.push(fill(&statics.last_q, 1)?);
+                as_key.push(fill(
+                    &statics.history,
+                    History { bits: 1, from_q: 0 }.word(),
+                )?);
                 Ok([Restore::new(&gpu, &as_p)?, Restore::new(&gpu, &as_key)?])
             })
             .collect::<Result<Vec<_>, Error>>()?;
@@ -1210,7 +1216,7 @@ impl<G: Gpu> Session<G> {
             tx_mode: TX_MODE,
             blocks: &slot.out,
             prev: (!key).then_some(&prev.out),
-            statics: (!key).then_some(&self.statics.statics),
+            map: Some(&self.statics),
         };
         let limit = u32::try_from(self.cap.saturating_sub(headers)).unwrap_or(u32::MAX);
         coders
@@ -1385,7 +1391,7 @@ impl<G: Gpu> Session<G> {
             parts = Some(Parts {
                 changed_bits: changed_bits.into(),
                 refined_bits: refined_bits.into(),
-                refinement_mbs: chosen.refinement_mbs,
+                refinement_bits: chosen.refinement_bits,
                 recoded_mbs: chosen.recoded_mbs,
             });
             info.refinement_pending = chosen.pending > 0;

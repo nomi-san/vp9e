@@ -85,7 +85,7 @@ fn code_on_gpu<G: Gpu>(
         tx_mode: params.tx_mode,
         blocks: &out,
         prev: None,
-        statics: None,
+        map: None,
     };
     coders
         .entropy

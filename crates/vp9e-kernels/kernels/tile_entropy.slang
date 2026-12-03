@@ -105,11 +105,17 @@ struct EntropyFrame
     // Each tile's size in bytes, or 0xffffffff where its slot overflowed.
     uint* sizes;
     // Each superblock's kind after the quantizer choice, raster order over the frame: 0 changed,
-    // 2 unchanged and coded (refined), 3 static. Read when has_statics is set; without, every
-    // superblock counts as changed.
+    // 2 unchanged and coded (refined), 3 static. Read for an inter frame when has_map is set;
+    // otherwise every superblock counts as changed.
     uint* statics;
     // Per tile, two words: the bits of its changed superblocks, and of its refined ones.
     uint* parts;
+    // With has_map, per superblock: its history (D48): the bits of its last fresh or refinement
+    // coding, 24 of them at most, above the quantizer index it refined from, 0 for fresh. Set for
+    // the superblocks the frame codes, from their last quantizer before it and after it.
+    uint* history;
+    uint* saved_q;
+    uint* last_q;
     // Samples per luma row of the level planes, a multiple of 64.
     uint stride_y;
     uint mi_rows;
@@ -123,7 +129,7 @@ struct EntropyFrame
     uint inter;
     uint allow_hp;
     uint use_prev;
-    uint has_statics;
+    uint has_map;
     uint pad;
 };
 
@@ -872,11 +878,21 @@ void tile_entropy(uint3 group: SV_GroupID, uniform EntropyParams params)
                 }
             }
             uint bits = w.pos * 8 + w.bits - start;
-            uint kind = f.has_statics != 0 ? f.statics[(sb_row / 8) * sb_cols + sb_col / 8] : 0;
+            uint sb = (sb_row / 8) * sb_cols + sb_col / 8;
+            uint kind = f.has_map != 0 && f.inter != 0 ? f.statics[sb] : 0;
             if (kind == 0)
                 changed += bits;
             else if (kind == 2)
                 refined += bits;
+            if (f.has_map != 0)
+            {
+                // Fresh content, or a refinement from a coarser quantizer; settling keeps it.
+                uint history = min(bits, 0xffffffu) << 8;
+                if (kind == 0)
+                    f.history[sb] = history;
+                else if (kind == 2 && f.saved_q[sb] > f.last_q[sb])
+                    f.history[sb] = history | f.saved_q[sb];
+            }
         }
     }
     uint size = w.finish();

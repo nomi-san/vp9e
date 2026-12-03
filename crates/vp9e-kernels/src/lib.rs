@@ -647,11 +647,16 @@ pub mod tile_entropy {
         /// Each tile's size in bytes, or `u32::MAX` where its slot overflowed.
         pub sizes: u64,
         /// Each superblock's kind after the quantizer choice, raster order over the frame: 0
-        /// changed, 2 unchanged and coded (refined), 3 static. Read when `has_statics` is set;
-        /// without, every superblock counts as changed.
+        /// changed, 2 unchanged and coded (refined), 3 static. Read for an inter frame when
+        /// `has_map` is set; otherwise every superblock counts as changed.
         pub statics: u64,
         /// Per tile, two words: the bits of its changed superblocks, and of its refined ones.
         pub parts: u64,
+        /// With `has_map`, per superblock: its history (D48), which the kernel sets for those it
+        /// codes, from their last quantizer before the frame and after it.
+        pub history: u64,
+        pub saved_q: u64,
+        pub last_q: u64,
         /// Samples per luma row of the level planes.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -666,14 +671,14 @@ pub mod tile_entropy {
         pub inter: u32,
         pub allow_hp: u32,
         pub use_prev: u32,
-        pub has_statics: u32,
+        pub has_map: u32,
         pub pad: u32,
     }
 
-    // SAFETY: repr(C), eighteen 8-byte addresses then twelve 4-byte words, no padding, the order
-    // of the Slang struct.
+    // SAFETY: repr(C), twenty-one 8-byte addresses then twelve 4-byte words, no padding, the
+    // order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 192);
+    const _: () = assert!(size_of::<Frame>() == 216);
 
     /// `Segments`: the frame's segmentation, read from a buffer.
     #[repr(C)]
@@ -828,19 +833,20 @@ pub mod rate_pick {
         /// sets for those the frame codes, keeping the values it found in `saved_q`.
         pub last_q: u64,
         pub saved_q: u64,
+        /// One word per superblock: its history (D48), which prices its refinement, and which
+        /// the kernel keeps in `saved_history`.
+        pub history: u64,
+        pub saved_history: u64,
         /// 256 words: bits per macroblock at each quantizer index, scaled by 2^9.
         pub bits_per_mb: u64,
-        /// The same for refinement, at its own correction factor.
-        pub refine_bits_per_mb: u64,
         /// A [`Picked`] for each quantizer index.
         pub table: u64,
         /// Out: the frame's [`Picked`].
         pub picked: u64,
         /// Out, in host memory, [`RESULT_WORDS`] words: the quantizer index, the changed
-        /// macroblocks, the refinement's bits that scale with its factor in 256ths of a
-        /// macroblock of refinement at the quantizer, the unchanged superblocks coded, the
-        /// superblocks left with something to gain, the macroblocks refined from a coarser
-        /// quantizer.
+        /// macroblocks, the refinement's bits before the refinement factor, the unchanged
+        /// superblocks coded, the superblocks left with something to gain, the macroblocks of the
+        /// unchanged superblocks coded.
         pub result: u64,
         /// The frame's headers, in host memory, from byte `header_byte`.
         pub header: u64,
@@ -869,12 +875,15 @@ pub mod rate_pick {
         pub mi_cols: u32,
         pub sb_cols: u32,
         pub sb_count: u32,
+        /// The refinement factor, 16.16.
+        pub refinement_scale: u32,
+        pub pad: u32,
     }
 
-    // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, eighteen 4-byte words, no
+    // SAFETY: repr(C), ten 8-byte addresses, two 8-byte integers, twenty 4-byte words, no
     // padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 160);
+    const _: () = assert!(size_of::<Frame>() == 176);
 
     /// The words of a frame's result.
     pub const RESULT_WORDS: usize = 6;

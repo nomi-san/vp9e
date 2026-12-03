@@ -3,18 +3,21 @@
 //! choose, under every transform mode and tile layout; key frames, and inter frames with every
 //! inter mode, with the previous frame's motion vectors; segment ids, coded by the tree, against
 //! the previous frame's map or not at all, and what segments imply. The bits of the changed and
-//! the refined superblocks a static map names come out as the CPU writer counts them.
+//! the refined superblocks a static map names come out as the CPU writer counts them, and each
+//! coded superblock's history as `vp9e_core::rate::History` keeps it.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
 use vp9e::frame::{FrameOutput, cell_words};
+use vp9e::statics::StaticMap;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_headers};
 use vp9e_core::header::{FrameHeader, TileLayout};
 use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
+use vp9e_core::rate::History;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
@@ -202,21 +205,61 @@ fn nonzero_maps(frame: &RandomFrame) -> [Vec<u32>; 3] {
     maps
 }
 
+/// A static map's words as a frame's entropy coding finds them: each superblock's kind after the
+/// quantizer choice, its last quantizer before the frame and after it, and its history.
+struct MapWords {
+    statics: Vec<u32>,
+    saved_q: Vec<u32>,
+    last_q: Vec<u32>,
+    history: Vec<u32>,
+}
+
+impl MapWords {
+    /// Changed, refined and static superblocks at random, a third of the coded unchanged ones
+    /// settling at their own quantizer.
+    fn random(superblocks: usize, rng: &mut Rng) -> Self {
+        let kinds = [0, 2, 3];
+        let statics = (0..superblocks)
+            .map(|_| kinds[rng.below(3) as usize])
+            .collect();
+        let saved_q: Vec<u32> = (0..superblocks)
+            .map(|_| 1 + rng.below(255) as u32)
+            .collect();
+        let last_q = saved_q
+            .iter()
+            .map(|&q| {
+                if rng.below(3) == 0 {
+                    q
+                } else {
+                    1 + rng.below(255) as u32
+                }
+            })
+            .collect();
+        let history = (0..superblocks).map(|_| rng.next_u64() as u32).collect();
+        Self {
+            statics,
+            saved_q,
+            last_q,
+            history,
+        }
+    }
+}
+
 /// Codes `frame`'s tiles on the GPU, `capacity` bytes for each, after the headers the host
-/// writes, its superblocks' bits counted by `statics`: the frame's bytes, `None` if a tile did
-/// not fit, and the bits of its changed and its refined superblocks.
+/// writes, with `map` the static map: the frame's bytes, `None` if a tile did not fit, the bits of
+/// its changed and its refined superblocks, and the histories the map holds after it.
 fn code_on_gpu<G: Gpu>(
     gpu: &G,
     coder: &EntropyCoder<G::Kernel, G::Buffer>,
     frame: &RandomFrame,
     capacity: usize,
-    statics: Option<&[u32]>,
-) -> (Option<Vec<u8>>, [u32; 2]) {
+    map: Option<&MapWords>,
+) -> (Option<Vec<u8>>, [u32; 2], Option<Vec<u32>>) {
     let tiles = frame.header.tiles;
     let blocks = FrameOutput::new(gpu, frame.width, frame.height).unwrap();
     let prev = FrameOutput::new(gpu, frame.width, frame.height).unwrap();
     let out = EntropyOutput::new(gpu, 1 << (tiles.log2_cols + tiles.log2_rows), capacity).unwrap();
-    let map = statics.map(|words| gpu.alloc(words.len() * 4, Memory::Device).unwrap());
+    let statics = map.map(|_| StaticMap::new(gpu, frame.width, frame.height).unwrap());
     let maps = nonzero_maps(frame);
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
@@ -247,15 +290,19 @@ fn code_on_gpu<G: Gpu>(
         let map = maps[p].iter().flat_map(|u| u.to_le_bytes());
         upload(map.collect(), &blocks.nonzero[p]);
     }
-    if let (Some(words), Some(map)) = (statics, &map) {
-        upload(words.iter().flat_map(|w| w.to_le_bytes()).collect(), map);
+    if let (Some(words), Some(statics)) = (map, &statics) {
+        let bytes = |words: &[u32]| words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        upload(bytes(&words.statics), &statics.statics);
+        upload(bytes(&words.saved_q), &statics.saved_q);
+        upload(bytes(&words.last_q), &statics.last_q);
+        upload(bytes(&words.history), &statics.history);
     }
     let entropy = EntropyFrame {
         header: &frame.header,
         tx_mode: frame.tx_mode,
         blocks: &blocks,
         prev: frame.prev.as_ref().map(|_| &prev),
-        statics: map.as_ref(),
+        map: statics.as_ref(),
     };
     coder.record(gpu, &mut batch, &entropy, &out).unwrap();
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
@@ -264,7 +311,29 @@ fn code_on_gpu<G: Gpu>(
     let len = write_headers(&frame.header, frame.tx_mode, &mut bytes).unwrap();
     bytes.truncate(len);
     let parts = out.parts().unwrap();
-    (out.read(&mut bytes).unwrap().map(|_| bytes), parts)
+    let history = statics.map(|statics| {
+        let host = gpu.alloc(statics.history.size(), Memory::Host).unwrap();
+        let mut batch = gpu.batch().unwrap();
+        gpu.copy(
+            &mut batch,
+            &statics.history,
+            0,
+            &host,
+            0,
+            statics.history.size(),
+        )
+        .unwrap();
+        gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+        let mut bytes = vec![0; statics.history.size()];
+        host.read(0, &mut bytes).unwrap();
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect()
+    });
+    (out.read(&mut bytes).unwrap().map(|_| bytes), parts, history)
 }
 
 /// The sizes of the key frame test, and a tall one whose superblocks at the right edge hold one
@@ -323,14 +392,9 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
             // Any tile fits in the frame's size at 16 bytes a pixel.
             let capacity = 4096 + 16 * width * height;
             // Inter frames: changed, refined and static superblocks at random; key frames count
-            // every superblock as changed.
-            let statics: Option<Vec<u32>> = inter.then(|| {
-                let kinds = [0, 2, 3];
-                (0..frame.superblock_bits.len())
-                    .map(|_| kinds[rng.below(3) as usize])
-                    .collect()
-            });
-            let (bytes, parts) = code_on_gpu(gpu, &coder, &frame, capacity, statics.as_deref());
+            // every superblock as changed, whatever the map says.
+            let map = MapWords::random(frame.superblock_bits.len(), &mut rng);
+            let (bytes, parts, history) = code_on_gpu(gpu, &coder, &frame, capacity, Some(&map));
             let first = bytes.as_ref().map(|b| {
                 b.iter()
                     .zip(&frame.bytes)
@@ -349,17 +413,31 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
                 frame.bytes.len(),
             );
             let mut expected = [0u32; 2];
+            let mut histories = map.history.clone();
             for (i, &bits) in frame.superblock_bits.iter().enumerate() {
-                match statics.as_ref().map_or(0, |s| s[i]) {
+                let kind = if inter { map.statics[i] } else { 0 };
+                match kind {
                     0 => expected[0] += bits,
                     2 => expected[1] += bits,
                     _ => {}
+                }
+                if kind != 3 {
+                    let q = |words: &[u32]| u8::try_from(words[i]).unwrap();
+                    histories[i] = History::from_word(map.history[i])
+                        .coded(kind == 0, q(&map.saved_q), q(&map.last_q), bits)
+                        .word();
                 }
             }
             assert_eq!(
                 parts,
                 expected,
                 "{width}x{height} {:?} ids {ids:?} on {}: changed and refined bits",
+                frame.header.tiles,
+                gpu.name()
+            );
+            assert!(
+                history.as_ref() == Some(&histories),
+                "{width}x{height} {:?} ids {ids:?} on {}: the histories",
                 frame.header.tiles,
                 gpu.name()
             );

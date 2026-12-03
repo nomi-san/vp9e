@@ -2,6 +2,50 @@
 
 Working log, newest first.
 
+## 2026-12-03 - M6.1, step 5: refinement priced per superblock
+
+- Each superblock's refinement is now priced from its own last coding. The entropy kernel keeps
+  a word per superblock: the bits of its last fresh or refinement coding, and the quantizer that
+  coding refined from. A step is priced at those bits, less the re-coding's, times the model's
+  ratio of what this step adds to what that coding added, in bits per macroblock: bpm(new) -
+  bpm(last) over bpm(last) after fresh coding, or over bpm(last) - bpm(before) after a
+  refinement from `before`. Settling at the same quantizer is priced at an eighth of them. Step 4's
+  refinement factor now scales these prices, and a frame fills its budget superblock by
+  superblock, coarsest last quantizer first. Over the refined superblocks of the slides, this
+  estimate came out unbiased (a geometric mean of actual over predicted of 0.99 to 1.00), where
+  the frame model step 4 priced with was off twelvefold and scattered thirtyfold.
+- Refinement frames now land on their prediction: a geometric mean of actual over predicted of
+  1.00 and 0.98 at 2 and 8 Mbps, one standard deviation a factor of 1.20 and 1.29, from 0.89 and
+  0.88 and a factor of 2.67 and 2.75. Refinement frames over twice a one-frame VBV: 3 and 1 of
+  840, from 53 and 13; the largest 3.3 and 2.1 times it, from 12.3 and 7.6.
+- The slides at 1080p60 with a one-frame VBV, mean PSNR-Y and VMAF over all frames, frames over
+  the VBV and the largest:
+
+  | Target | Step 4 | Step 5 | libvpx |
+  |---|---|---|---|
+  | 2 Mbps | 1.34 Mbps, 42.5 dB, 90.2; 175, 17.3x | 1.28 Mbps, 41.8 dB, 88.9; 100, 17.3x | 1.39 Mbps, 41.6 dB, 89.5; 164, 9.1x |
+  | 4 Mbps | 1.64 Mbps, 45.9 dB, 93.7; 105, 11.5x | 1.65 Mbps, 45.2 dB, 92.6; 67, 8.6x | 2.63 Mbps, 47.3 dB, 92.6; 125, 4.6x |
+  | 8 Mbps | 1.64 Mbps, 47.6 dB, 95.2; 59, 7.6x | 1.65 Mbps, 47.2 dB, 94.6; 30, 4.4x | 4.30 Mbps, 51.4 dB, 94.3; 62, 4.3x |
+  | 16 Mbps | 1.57 Mbps, 48.7 dB, 96.0; 29, 5.1x | 1.59 Mbps, 48.4 dB, 95.8; 14, 3.7x | 5.73 Mbps, 53.1 dB, 95.0; 28, 4.2x |
+
+  Refinement now keeps to its budget, where step 4's refinement frames spent 1.27 times their
+  targets in all, so a slide converges a little later (at 2 Mbps a simple slide's last frame
+  over 400 bytes comes 72 frames after the change on average, from 67). BD-rate against libvpx,
+  one-frame VBV: -24% on PSNR-Y, -49% on SSIM and -37% on VMAF, from -28%, -54% and -42%; with a
+  one-second VBV, -40%, -72% and -55%, from -44%, n/a and -66%.
+- `rate_pick` scales each superblock's price in 32-bit arithmetic from 16-bit halves: Intel's Arc
+  Vulkan driver, in some places of the kernel, set bits 16 to 31 of a 64-bit product shifted
+  right by 16 once the product passed 2^32.
+- Not right yet: a superblock whose last coding spent almost nothing (a page's background) can
+  cost far more at a fine quantizer than its history says, so frames refining many of them near
+  q 40 come out at up to 3.6 times their prediction (3.3 times the VBV at 2 Mbps), and the
+  refinement factor still moves with the step and the content, from 0.55 to 3.8. The largest
+  frames are still the changes that libvpx's bound for a full buffer holds at q 224, which want
+  an estimate of a change's cost before it is coded.
+- Constant-quantizer streams are byte for byte as before. Streams under a bitrate on CUDA and on
+  Vulkan on all three GPUs code the same bytes, every frame as the CPU reference codes it, and
+  libvpx and FFmpeg decode them to the encoder's reconstruction.
+
 ## 2026-12-03 - M6.1, step 4: refinement stops at q 40, and has a correction factor of its own
 
 - The default minimum quantizer index is now 40 (`rate::DEFAULT_MIN_Q`, a zero `min_q` in the C

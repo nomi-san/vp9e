@@ -18,6 +18,8 @@
 //!   libvpx's P-frame factor and its refined ones the refinement factor, each by its own bits as
 //!   the entropy coder counts them ([`Parts`]); the rest of its bits, headers and static
 //!   superblocks, comes off the budgets of the frames after it.
+//! - Each superblock's refinement is priced from its own last coding (D48, [`History`],
+//!   [`refinement_cost`]), the refinement factor scaling those prices.
 //! - Frames may be in flight: a planned frame is charged its target at once, and its size
 //!   corrects the buffer when it is known ([`RateControl::update`]).
 //! - The buffer is a VBV: a frame's target never exceeds what the buffer holds after its fill,
@@ -27,7 +29,7 @@
 //! - The chosen quantizer keeps the frame's predicted size within half of a cap on frame size.
 //!
 //! Sizes are in bits, as libvpx keeps them. Floating point is libvpx's, on the CPU only: the GPU
-//! reads the integer tables [`Pick::bits_per_mb`] and [`Pick::refinement_bits_per_mb`].
+//! reads the integer table [`Pick::bits_per_mb`] and [`Pick::refinement_scale`].
 
 use core::f64::consts::{LN_2, LN_10};
 use core::fmt;
@@ -136,8 +138,9 @@ pub struct Pick {
     /// Bits per macroblock at each quantizer index, scaled by 2^9, at the frame's correction
     /// factor (libvpx's `vp9_rc_bits_per_mb`).
     pub bits_per_mb: [i32; 256],
-    /// The same for a P frame at the refinement factor, which prices refinement (D47).
-    pub refinement_bits_per_mb: [i32; 256],
+    /// The refinement factor (D47), 16.16, at which each superblock's refinement is priced from
+    /// its own last coding (D48, [`refinement_cost`]).
+    pub refinement_scale: u32,
     /// What the frame's coded superblocks may take, in bits: its target, less for a P frame the
     /// bits the last P frame spent outside its superblocks' parts.
     pub target: i64,
@@ -183,8 +186,8 @@ pub struct Parts {
     /// The bits of its changed superblocks, and of its refined ones.
     pub changed_bits: u64,
     pub refined_bits: u64,
-    /// [`FramePick::refinement_mbs`] and [`FramePick::recoded_mbs`].
-    pub refinement_mbs: u32,
+    /// [`FramePick::refinement_bits`] and [`FramePick::recoded_mbs`].
+    pub refinement_bits: u32,
     pub recoded_mbs: u32,
 }
 
@@ -206,6 +209,46 @@ pub enum Change {
     Settled,
 }
 
+/// What a superblock's last fresh or refinement coding left for pricing its next refinement
+/// (D48): its bits, and the quantizer index it refined from, 0 for fresh content (index 0,
+/// lossless, is never coded). The GPU keeps it as one word ([`History::word`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct History {
+    pub bits: u32,
+    pub from_q: u8,
+}
+
+impl History {
+    /// The most bits a word holds: 24 of them, above the quantizer index.
+    pub const MAX_BITS: u32 = (1 << 24) - 1;
+
+    pub fn word(self) -> u32 {
+        (self.bits.min(Self::MAX_BITS) << 8) | u32::from(self.from_q)
+    }
+
+    pub fn from_word(word: u32) -> Self {
+        let [from_q, ..] = word.to_le_bytes();
+        Self {
+            bits: word >> 8,
+            from_q,
+        }
+    }
+
+    /// The history once a frame has coded the superblock in `bits` bits at quantizer `q`, its last
+    /// quantizer having been `from`: fresh if it `changed`, a refinement if `from` was coarser,
+    /// and as it was if it settled at its own quantizer.
+    #[must_use]
+    pub fn coded(self, changed: bool, from: u8, q: u8, bits: u32) -> Self {
+        if changed {
+            Self { bits, from_q: 0 }
+        } else if from > q {
+            Self { bits, from_q: from }
+        } else {
+            self
+        }
+    }
+}
+
 /// A superblock as a P frame's choice sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Superblock {
@@ -214,6 +257,7 @@ pub struct Superblock {
     pub last_q: u8,
     /// Its macroblocks, libvpx's 16x16 blocks of the 8x8 grid rounded up: 1 to 16.
     pub mbs: u32,
+    pub history: History,
 }
 
 /// What a P frame's choice comes to ([`pick_frame`]).
@@ -222,11 +266,12 @@ pub struct FramePick {
     pub q: u8,
     /// The macroblocks of the superblocks that changed.
     pub changed_mbs: u32,
-    /// The refinement's predicted bits that scale with the refinement factor, in 256ths of a
-    /// macroblock at `q` of [`Pick::refinement_bits_per_mb`], so that the rate control can price
-    /// them again at the factor it holds when the frame's size is known.
-    pub refinement_mbs: u32,
-    /// The macroblocks refined from a coarser quantizer, each predicted [`RECODE_MB_BITS`] more.
+    /// The refinement's predicted bits before the refinement factor: the [`refinement_bits`] of
+    /// each unchanged superblock it codes, so that the rate control can price them again at the
+    /// factor it holds when the frame's size is known.
+    pub refinement_bits: u32,
+    /// The macroblocks of the unchanged superblocks it codes, each predicted [`RECODE_MB_BITS`]
+    /// more.
     pub recoded_mbs: u32,
     /// The unchanged superblocks it codes, refined or re-coded to settle.
     pub refined: u32,
@@ -397,7 +442,8 @@ impl RateControl {
     pub fn plan(&mut self, key: bool, timestamp: u64) -> Plan {
         self.follow(timestamp);
         let bits_per_mb = table(key, self.factor(key));
-        let refinement_bits_per_mb = table(false, self.refinement_factor());
+        let refinement_scale =
+            u32::try_from(round(self.refinement_factor() * 65536.0)).unwrap_or(u32::MAX);
         let (target, choice) = match self.config.mode {
             Mode::ConstantQ(q) => (0, Choice::Fixed(q)),
             Mode::Cbr { .. } => {
@@ -440,7 +486,7 @@ impl RateControl {
             target,
             pick: Pick {
                 bits_per_mb,
-                refinement_bits_per_mb,
+                refinement_scale,
                 target: if key {
                     target
                 } else {
@@ -474,8 +520,8 @@ impl RateControl {
                     .saturating_sub(changed)
                     .saturating_sub(refined)
                     .max(0);
-                if parts.refinement_mbs > 0 || parts.recoded_mbs > 0 {
-                    self.correct_refinement(coded.q, &parts, refined);
+                if parts.refinement_bits > 0 || parts.recoded_mbs > 0 {
+                    self.correct_refinement(&parts, refined);
                 }
                 changed
             }
@@ -710,13 +756,10 @@ impl RateControl {
 
     /// The same for the refinement factor: a P frame's refined superblocks' `bits` against their
     /// prediction priced again at the factor it holds now.
-    fn correct_refinement(&mut self, q: u8, parts: &Parts, bits: i64) {
+    fn correct_refinement(&mut self, parts: &Parts, bits: i64) {
         let factor = self.refinement_factor();
-        let per_mb = i64::from(bits_per_mb(false, q, factor).max(0));
-        let scaled =
-            per_mb.saturating_mul(i64::from(parts.refinement_mbs)) >> (BPER_MB_NORMBITS + 8);
-        let recoded =
-            (i64::from(parts.recoded_mbs) * i64::from(RECODE_MB_BITS)) >> BPER_MB_NORMBITS;
+        let scaled = trunc(f64::from(parts.refinement_bits) * factor);
+        let recoded = i64::from(recode_bits(parts.recoded_mbs));
         let projected = scaled.saturating_add(recoded).max(FRAME_OVERHEAD_BITS);
         let (factor, _) = correct(factor, &mut self.refinement_damped, projected, bits);
         self.refinement = factor;
@@ -815,10 +858,10 @@ pub fn pick_q(pick: &Pick, coded_mbs: u32) -> u8 {
 }
 
 /// The quantizer a frame with nothing changed refines to from `last`, the coarsest last
-/// quantizer above `floor`: the first below it with twice its bits per macroblock of refinement,
-/// libvpx's `rate_ratio_qdelta` for screen content, or `floor` (D45).
+/// quantizer above `floor`: the first below it with twice its bits per macroblock, libvpx's
+/// `rate_ratio_qdelta` for screen content, or `floor` (D45).
 pub fn refinement_q(pick: &Pick, last: u8, floor: u8) -> u8 {
-    let per_mb = |q: u8| i64::from(lookup_i32(&pick.refinement_bits_per_mb, q).max(0));
+    let per_mb = |q: u8| i64::from(lookup_i32(&pick.bits_per_mb, q).max(0));
     let goal = per_mb(last).saturating_mul(2);
     (floor..last)
         .rev()
@@ -826,8 +869,49 @@ pub fn refinement_q(pick: &Pick, last: u8, floor: u8) -> u8 {
         .unwrap_or(floor)
 }
 
+/// The most bits one superblock's refinement is priced at, before the refinement factor and
+/// after it (D48): a rank's sum over the 8,160 superblocks of an 8K frame then fits 32 bits.
+pub const MAX_SUPERBLOCK_BITS: u32 = (1 << 18) - 1;
+
+/// What re-coding `mbs` macroblocks costs before any residual, in bits.
+fn recode_bits(mbs: u32) -> u32 {
+    mbs.saturating_mul(RECODE_MB_BITS.unsigned_abs() >> BPER_MB_NORMBITS)
+}
+
+/// An unchanged superblock's refinement at quantizer `q` before the refinement factor and the
+/// re-coding, in bits (D48): the bits of its last fresh or refinement coding less their
+/// re-coding, times the model's ratio of the step from its last quantizer to `q` to that coding's
+/// step, which for fresh content is the bits at its last quantizer; to settle at its own
+/// quantizer, an eighth of them.
+pub fn refinement_bits(pick: &Pick, sb: &Superblock, q: u8) -> u32 {
+    let per_mb = |q: u8| i64::from(lookup_i32(&pick.bits_per_mb, q).max(0));
+    let net = i64::from(sb.history.bits.saturating_sub(recode_bits(sb.mbs)));
+    let bits = if sb.last_q > q {
+        let step = (per_mb(q) - per_mb(sb.last_q)).max(0);
+        let before = if sb.history.from_q == 0 {
+            per_mb(sb.last_q)
+        } else {
+            per_mb(sb.last_q) - per_mb(sb.history.from_q)
+        };
+        if before > 0 { net * step / before } else { net }
+    } else {
+        net / 8
+    };
+    u32::try_from(bits.clamp(0, i64::from(MAX_SUPERBLOCK_BITS))).unwrap_or(MAX_SUPERBLOCK_BITS)
+}
+
+/// What a frame at quantizer `q` predicts an unchanged superblock's refinement costs, in bits:
+/// [`refinement_bits`] at the refinement factor ([`Pick::refinement_scale`]), at most
+/// [`MAX_SUPERBLOCK_BITS`], and the re-coding of its macroblocks.
+pub fn refinement_cost(pick: &Pick, sb: &Superblock, q: u8) -> u32 {
+    let scaled = (u64::from(refinement_bits(pick, sb, q)) * u64::from(pick.refinement_scale)) >> 16;
+    let scaled =
+        u32::try_from(scaled.min(u64::from(MAX_SUPERBLOCK_BITS))).unwrap_or(MAX_SUPERBLOCK_BITS);
+    scaled + recode_bits(sb.mbs)
+}
+
 /// A P frame's quantizer, and which of `superblocks`, in raster order, it codes: one for each in
-/// `coded` (D38, D41, D45). The GPU makes the same choice on the same integers.
+/// `coded` (D38, D41, D45, D48). The GPU makes the same choice on the same integers.
 ///
 /// - Changed superblocks are coded. So is an unchanged one last coded at a coarser quantizer
 ///   than the frame's, which the frame refines, or at the frame's own if it has not settled; one
@@ -836,65 +920,56 @@ pub fn refinement_q(pick: &Pick, last: u8, floor: u8) -> u8 {
 ///   the size cap.
 /// - Under a bitrate the changed macroblocks take [`pick_q`], and the target they leave refines.
 ///   A frame with nothing changed refines at [`refinement_q`] from the coarsest superblock left,
-///   down to the session's minimum, or, when its target cannot pay for one whole superblock of
-///   that step, at the finest quantizer it can: a frame that refined nothing would teach the rate
-///   control nothing, and every frame after it would do the same.
+///   down to the session's minimum, or, when its target cannot pay for the superblock it would
+///   refine first, at the finest quantizer it can: a frame that refined nothing would teach the
+///   rate control nothing, and every frame after it would do the same.
 /// - Refinement goes coarsest last quantizer first, then the unsettled superblocks at the frame's,
-///   in raster order within each, while the total fits. Its bits per macroblock are
-///   [`Pick::refinement_bits_per_mb`] (D47). A refined superblock costs its bits from its last
-///   quantizer to the frame's plus [`RECODE_MB_BITS`] a macroblock; an unsettled one at its own
-///   quantizer costs as fresh content, the model having nothing finer for the residual that
-///   quantizer leaves, which settling codes (D30).
+///   in raster order within each, while the total fits, each superblock at its own
+///   [`refinement_cost`].
 pub fn pick_frame(pick: &Pick, superblocks: &[Superblock], coded: &mut [bool]) -> FramePick {
     let per_mb = |q: u8| i64::from(lookup_i32(&pick.bits_per_mb, q).max(0));
-    let refine_per_mb = |q: u8| i64::from(lookup_i32(&pick.refinement_bits_per_mb, q).max(0));
-    let recode = i64::from(RECODE_MB_BITS);
     // Refinement goes no finer than this.
     let floor = match pick.choice {
         Choice::Fixed(q) => q,
         Choice::Regulate { range, .. } => range.0,
     };
-    let mut changed = 0u32;
-    // Macroblocks of the unchanged superblocks by their last quantizer, and of the unsettled ones.
-    let mut unchanged = [0u32; 256];
-    let mut unsettled = [0u32; 256];
-    let mut coarsest: Option<u8> = None;
-    for sb in superblocks {
-        let add = |counts: &mut [u32; 256]| {
-            if let Some(count) = counts.get_mut(usize::from(sb.last_q)) {
-                *count = count.saturating_add(sb.mbs);
-            }
-        };
-        match sb.change {
-            Change::Changed => changed = changed.saturating_add(sb.mbs),
-            Change::Unsettled | Change::Settled => {
-                add(&mut unchanged);
-                if sb.change == Change::Unsettled {
-                    add(&mut unsettled);
-                }
-                if sb.last_q > floor {
-                    coarsest = coarsest.max(Some(sb.last_q));
-                }
-            }
+    let unchanged = |sb: &Superblock| sb.change != Change::Changed;
+    let changed = superblocks
+        .iter()
+        .filter(|sb| !unchanged(sb))
+        .fold(0u32, |sum, sb| sum.saturating_add(sb.mbs));
+    let coarsest = superblocks
+        .iter()
+        .filter(|sb| unchanged(sb) && sb.last_q > floor)
+        .map(|sb| sb.last_q)
+        .max();
+    // The rank in which refinement takes an unchanged superblock at `q`: 255 - last for a last
+    // quantizer above q, then 255 - q for the unsettled at q; none where the frame cannot gain.
+    let rank_of = |sb: &Superblock, q: u8| -> Option<u8> {
+        if !unchanged(sb) {
+            None
+        } else if sb.last_q > q {
+            Some(u8::MAX - sb.last_q)
+        } else if sb.last_q == q && sb.change == Change::Unsettled {
+            Some(u8::MAX - q)
+        } else {
+            None
         }
-    }
-    let count =
-        |counts: &[u32; 256], q: u8| i64::from(counts.get(usize::from(q)).copied().unwrap_or(0));
-    // A macroblock's refinement from `last` to `q`: the bits between the two, which scale with
-    // the refinement factor, and the re-coding overhead.
-    let scaled = |q: u8, last: u8| (refine_per_mb(q) - refine_per_mb(last)).max(0);
-    let refine = |q: u8, last: u8| scaled(q, last) + recode;
+    };
+    let cost = |sb: &Superblock, q: u8| u64::from(refinement_cost(pick, sb, q));
     // Everything a frame at `q` may code, scaled by 2^9.
     let everything = |q: u8| {
-        let mut bits = per_mb(q).saturating_mul(i64::from(changed));
-        for last in q.saturating_add(1)..=u8::MAX {
-            if last > q {
-                bits = bits.saturating_add(refine(q, last).saturating_mul(count(&unchanged, last)));
-            }
-        }
-        bits.saturating_add(refine_per_mb(q).saturating_mul(count(&unsettled, q)))
+        let refined: u64 = superblocks
+            .iter()
+            .filter(|sb| rank_of(sb, q).is_some())
+            .map(|sb| cost(sb, q))
+            .sum();
+        per_mb(q)
+            .saturating_mul(i64::from(changed))
+            .saturating_add(i64::try_from(refined << BPER_MB_NORMBITS).unwrap_or(i64::MAX))
     };
     let limit = pick.cap / 2;
+    // The quantizer, and what refinement may spend, in bits: none for a constant quantizer.
     let (q, budget) = match pick.choice {
         Choice::Fixed(fixed) => {
             let mut q = fixed;
@@ -903,85 +978,65 @@ pub fn pick_frame(pick: &Pick, superblocks: &[Superblock], coded: &mut [bool]) -
             {
                 q += 1;
             }
-            (q, i64::MAX)
+            (q, None)
         }
         Choice::Regulate { worst, range, .. } => {
             let room = pick.target.min(limit).saturating_mul(1 << BPER_MB_NORMBITS);
+            let bits = |scaled: i64| u64::try_from(scaled.max(0) >> BPER_MB_NORMBITS).unwrap_or(0);
             if changed > 0 {
                 let q = pick_q(pick, changed);
-                let spent = per_mb(q).saturating_mul(i64::from(changed));
-                (q, room.saturating_sub(spent))
+                let left = room.saturating_sub(per_mb(q).saturating_mul(i64::from(changed)));
+                (q, Some(bits(left)))
             } else {
+                let budget = bits(room);
                 let q = match coarsest {
                     Some(last) => {
                         let q = refinement_q(pick, last, floor).min(range.1);
-                        // One whole superblock's refinement from `last`, scaled.
-                        let one = |q: u8| refine(q, last).saturating_mul(16);
-                        if one(q) <= room {
+                        // The superblock refinement takes first: a step too large for the target
+                        // refines nothing, then or ever after.
+                        let first = superblocks
+                            .iter()
+                            .find(|sb| unchanged(sb) && sb.last_q == last);
+                        let fits = |q: u8| first.is_none_or(|sb| cost(sb, q) <= budget);
+                        if fits(q) {
                             q
                         } else {
                             (q.saturating_add(1)..last.min(range.1.saturating_add(1)))
-                                .find(|&step| one(step) <= room)
+                                .find(|&step| fits(step))
                                 .unwrap_or(q)
                         }
                     }
-                    None if unsettled.iter().any(|&m| m > 0) => floor,
+                    None if superblocks.iter().any(|sb| sb.change == Change::Unsettled) => floor,
                     None => worst,
                 };
-                (q, room)
+                (q, Some(budget))
             }
         }
     };
 
-    // Ranks in the order refinement takes them: 255 - last for a last quantizer above q, then
-    // `top` for the unsettled at q. The frame takes every rank below `partial` and, of rank
-    // `partial`, the superblocks in raster order while their macroblocks stay within `allowed`.
-    let top = u8::MAX - q;
-    // A rank's bits per macroblock that scale with the refinement factor, and its whole cost.
-    let scaled_per_mb = |rank: u8| {
-        if rank < top {
-            scaled(q, u8::MAX - rank)
-        } else {
-            refine_per_mb(q)
+    // Each rank's cost; the frame takes every rank below `partial` and, of rank `partial`, the
+    // superblocks in raster order while their costs stay within `allowed`.
+    let mut ranks = [0u64; 256];
+    for sb in superblocks {
+        if let Some(rank) = rank_of(sb, q)
+            && let Some(sum) = ranks.get_mut(usize::from(rank))
+        {
+            *sum += cost(sb, q);
         }
-    };
-    let cost_per_mb = |rank: u8| scaled_per_mb(rank) + if rank < top { recode } else { 0 };
-    let mut spent = 0i64;
-    // The refinement taken: its scaling bits, and the macroblocks that pay the overhead.
-    let (mut scaled_bits, mut recoded) = (0i64, 0i64);
-    let mut take = |rank: u8, mbs: i64| {
-        scaled_bits = scaled_bits.saturating_add(scaled_per_mb(rank).saturating_mul(mbs));
-        if rank < top {
-            recoded = recoded.saturating_add(mbs);
-        }
-    };
+    }
     let mut partial: u16 = 256;
     let mut allowed = 0u64;
-    for rank in 0..=top {
-        let mbs = if rank < top {
-            count(&unchanged, u8::MAX - rank)
-        } else {
-            count(&unsettled, q)
-        };
-        let cost = cost_per_mb(rank).saturating_mul(mbs);
-        if spent.saturating_add(cost) > budget {
-            partial = u16::from(rank);
-            let left = budget.saturating_sub(spent).max(0) / cost_per_mb(rank).max(1);
-            allowed = u64::try_from(left).unwrap_or(0);
-            break;
+    if let Some(budget) = budget {
+        let mut spent = 0u64;
+        for (rank, &sum) in (0..=u8::MAX - q).zip(&ranks) {
+            if spent + sum > budget {
+                partial = u16::from(rank);
+                allowed = budget - spent;
+                break;
+            }
+            spent += sum;
         }
-        spent += cost;
-        take(rank, mbs);
     }
-    let rank_of = |sb: &Superblock| -> Option<u8> {
-        if sb.last_q > q {
-            Some(u8::MAX - sb.last_q)
-        } else if sb.last_q == q && sb.change == Change::Unsettled {
-            Some(top)
-        } else {
-            None
-        }
-    };
 
     let mut pick_out = FramePick {
         q,
@@ -989,44 +1044,34 @@ pub fn pick_frame(pick: &Pick, superblocks: &[Superblock], coded: &mut [bool]) -
         ..FramePick::default()
     };
     let mut prefix = 0u64;
-    let mut partial_mbs = 0u64;
     for (sb, out) in superblocks.iter().zip(coded.iter_mut()) {
-        let code = match sb.change {
-            Change::Changed => true,
-            Change::Unsettled | Change::Settled => match rank_of(sb) {
+        let code = if unchanged(sb) {
+            match rank_of(sb, q) {
                 Some(rank) if u16::from(rank) < partial => true,
                 Some(rank) if u16::from(rank) == partial => {
-                    let mbs = u64::from(sb.mbs);
-                    let fits = prefix + mbs <= allowed;
-                    prefix += mbs;
-                    if fits {
-                        partial_mbs += mbs;
-                    }
+                    let cost = cost(sb, q);
+                    let fits = prefix + cost <= allowed;
+                    prefix += cost;
                     fits
                 }
                 Some(_) | None => false,
-            },
+            }
+        } else {
+            true
         };
         *out = code;
-        if code && sb.change != Change::Changed {
+        if code && unchanged(sb) {
             pick_out.refined += 1;
+            pick_out.refinement_bits = pick_out
+                .refinement_bits
+                .saturating_add(refinement_bits(pick, sb, q));
+            pick_out.recoded_mbs = pick_out.recoded_mbs.saturating_add(sb.mbs);
         }
         let last = if code { q } else { sb.last_q };
         if code || last > floor {
             pick_out.pending += 1;
         }
     }
-    if let Ok(rank) = u8::try_from(partial) {
-        take(rank, i64::try_from(partial_mbs).unwrap_or(i64::MAX));
-    }
-    let at = refine_per_mb(q);
-    let effective = if at > 0 {
-        scaled_bits.saturating_mul(256) / at
-    } else {
-        0
-    };
-    pick_out.refinement_mbs = u32::try_from(effective).unwrap_or(u32::MAX);
-    pick_out.recoded_mbs = u32::try_from(recoded).unwrap_or(u32::MAX);
     pick_out
 }
 
@@ -1624,7 +1669,7 @@ mod tests {
         }
         let mut pick = Pick {
             bits_per_mb,
-            refinement_bits_per_mb: bits_per_mb,
+            refinement_scale: 1 << 16,
             target: 0,
             choice: Choice::Regulate {
                 best: 10,
@@ -1691,19 +1736,61 @@ mod tests {
         assert_eq!(pick_q(&pick, 0), 200);
     }
 
-    fn superblock(change: Change, last_q: u8) -> Superblock {
+    fn superblock(change: Change, last_q: u8, bits: u32, from_q: u8) -> Superblock {
         Superblock {
             change,
             last_q,
             mbs: 16,
+            history: History { bits, from_q },
         }
+    }
+
+    #[test]
+    fn refinement_is_priced_from_the_last_coding() {
+        let bits = table(false, 1.0);
+        let at = |q: u8| i64::from(bits[usize::from(q)]);
+        let pick = Pick {
+            bits_per_mb: bits,
+            refinement_scale: 1 << 16,
+            target: 0,
+            choice: Choice::Fixed(100),
+            cap: i64::MAX,
+        };
+        let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
+        // After fresh content, the step's bits over the bits at the last quantizer; after a
+        // refinement, over that step's: both of the bits less 5 a macroblock.
+        let fresh = superblock(Change::Settled, 200, 4080, 0);
+        assert_eq!(price(&fresh, 150), 4000 * (at(150) - at(200)) / at(200));
+        let refined = superblock(Change::Settled, 150, 1080, 200);
+        assert_eq!(
+            price(&refined, 100),
+            1000 * (at(100) - at(150)) / (at(150) - at(200))
+        );
+        // Settling at its own quantizer: an eighth.
+        assert_eq!(price(&refined, 150), 1000 / 8);
+        // A history that does not fit, from a finer quantizer: the step alone.
+        let odd = superblock(Change::Settled, 150, 1080, 100);
+        assert_eq!(price(&odd, 100), 1000);
+        // No bits beyond the re-coding: nothing.
+        assert_eq!(price(&superblock(Change::Settled, 200, 50, 0), 100), 0);
+        // At most MAX_SUPERBLOCK_BITS, before and after the factor; then the re-coding.
+        let huge = superblock(Change::Settled, 255, History::MAX_BITS, 0);
+        assert_eq!(price(&huge, 1), i64::from(MAX_SUPERBLOCK_BITS));
+        assert_eq!(refinement_cost(&pick, &huge, 1), MAX_SUPERBLOCK_BITS + 80);
+        let half = Pick {
+            refinement_scale: 1 << 15,
+            ..pick
+        };
+        assert_eq!(
+            i64::from(refinement_cost(&half, &fresh, 150)),
+            price(&fresh, 150) / 2 + 80
+        );
     }
 
     #[test]
     fn refinement_goes_coarsest_first_within_the_budget() {
         let bits = table(false, 1.0);
-        let at = |q: usize| i64::from(bits[q]);
-        let recode = i64::from(RECODE_MB_BITS);
+        let at = |q: u8| i64::from(bits[usize::from(q)]);
         let regulate = |q: u8| Choice::Regulate {
             best: q,
             worst: q,
@@ -1711,31 +1798,39 @@ mod tests {
             range: (1, 255),
             beyond_worst: false,
         };
-        // Refinement at half the bits of fresh content (D47).
-        let refining = bits.map(|b| b / 2);
-        let at_r = |q: usize| i64::from(refining[q]);
         let mut pick = Pick {
             bits_per_mb: bits,
-            refinement_bits_per_mb: refining,
+            refinement_scale: 1 << 16,
             target: 0,
             choice: regulate(100),
             cap: i64::MAX,
         };
         let superblocks = [
-            superblock(Change::Changed, 30),
-            superblock(Change::Settled, 200),
-            superblock(Change::Unsettled, 200),
-            superblock(Change::Settled, 150),
-            superblock(Change::Unsettled, 100),
-            superblock(Change::Settled, 100),
-            superblock(Change::Unsettled, 50),
+            superblock(Change::Changed, 30, 0, 0),
+            superblock(Change::Settled, 200, 4080, 0),
+            superblock(Change::Unsettled, 200, 8080, 0),
+            superblock(Change::Settled, 150, 3080, 200),
+            superblock(Change::Unsettled, 100, 6080, 0),
+            superblock(Change::Settled, 100, 6080, 0),
+            superblock(Change::Unsettled, 50, 6080, 0),
         ];
+        // Each one's price at q, derived here: its bits less 5 a macroblock, times the step
+        // ratio, or an eighth to settle; then 80 bits of re-coding.
+        let fresh = |net: i64, q: u8, last: u8| net * (at(q) - at(last)) / at(last);
+        let step = |q: u8| {
+            [
+                fresh(4000, q, 200),
+                fresh(8000, q, 200),
+                3000 * (at(q) - at(150)) / (at(150) - at(200)),
+                6000 / 8,
+            ]
+        };
+        let cost = |q: u8| step(q).map(|bits| bits + 80);
         let mut coded = [false; 7];
-        // q 100 for the changed superblock; what it leaves pays for both at 200 and part of the
-        // one at 150, which the frame does not take: whole superblocks, in order.
-        let from_200 = (at_r(100) - at_r(200) + recode) * 16;
-        let from_150 = (at_r(100) - at_r(150) + recode) * 16;
-        let room = at(100) * 16 + 2 * from_200 + from_150 / 2;
+        // q 100 for the changed superblock; what it leaves pays for both at 200 and half the one
+        // at 150, which the frame does not take: whole superblocks, in order.
+        let c = cost(100);
+        let room = at(100) * 16 + (c[0] + c[1] + c[2] / 2) * 512;
         pick.target = (room + 511) / 512;
         let picked = pick_frame(&pick, &superblocks, &mut coded);
         assert_eq!(picked.q, 100);
@@ -1744,20 +1839,24 @@ mod tests {
         assert_eq!(picked.refined, 2);
         // Everything but the one at 50 is above the floor, q 1, or coded.
         assert_eq!(picked.pending, 7);
-        // The refinement as the update prices it again: the bits between the quantizers in
-        // macroblocks at q 100, and the macroblocks that paid the overhead.
-        let scaled = 2 * (at_r(100) - at_r(200)) * 16;
-        assert_eq!(i64::from(picked.refinement_mbs), scaled * 256 / at_r(100));
+        // The refinement as the update prices it again: its bits before the factor, and the
+        // macroblocks it re-codes.
+        let s = step(100);
+        assert_eq!(i64::from(picked.refinement_bits), s[0] + s[1]);
         assert_eq!(picked.recoded_mbs, 32);
-        // With room for all, the unsettled one at the frame's quantizer comes last, at the
-        // refinement table's bits and no re-coding overhead; the settled one there and the one
-        // coded finer stay static.
-        let room = at(100) * 16 + 2 * from_200 + from_150 + at_r(100) * 16;
+        // With room for all, the unsettled one at the frame's quantizer comes last, an eighth of
+        // its bits and the re-coding; the settled one there and the one coded finer stay static.
+        let room = at(100) * 16 + c.iter().sum::<i64>() * 512;
         pick.target = (room + 511) / 512;
         let picked = pick_frame(&pick, &superblocks, &mut coded);
         assert_eq!(coded, [true, true, true, true, true, false, false]);
         assert_eq!(picked.refined, 4);
-        assert_eq!(picked.recoded_mbs, 48);
+        assert_eq!(picked.recoded_mbs, 64);
+        assert_eq!(i64::from(picked.refinement_bits), s.iter().sum::<i64>());
+        // A bit short of that, and the last one stays.
+        pick.target = (room - 512) / 512;
+        pick_frame(&pick, &superblocks, &mut coded);
+        assert_eq!(coded, [true, true, true, true, false, false, false]);
         // Nothing left over: nothing refined.
         pick.target = 1;
         pick_frame(&pick, &superblocks, &mut coded);
@@ -1770,36 +1869,51 @@ mod tests {
         pick.choice = regulate(250);
         let picked = pick_frame(&pick, unchanged, &mut coded);
         let q = refinement_q(&pick, 200, 1);
-        assert!(at_r(usize::from(q)) >= 2 * at_r(200) && at_r(usize::from(q) + 1) < 2 * at_r(200));
+        assert!(at(q) >= 2 * at(200) && at(q + 1) < 2 * at(200));
         assert_eq!(picked.q, q);
         assert_eq!(picked.changed_mbs, 0);
         // Only those coarser than the pass: the one at 150 is finer than it already.
         assert!(q > 150);
         assert_eq!(coded, [true, true, false, false, false, false]);
-        // A target too small for one whole superblock of that step: the finest step it pays
-        // for, and the one superblock.
-        let one = |q: u8| (at_r(usize::from(q)) - at_r(200) + recode) * 16;
+        // At twice the refinement factor, a budget for both at once pays for the first alone.
+        let both = cost(q)[0] + cost(q)[1];
+        pick.target = both;
+        pick_frame(&pick, unchanged, &mut coded);
+        assert_eq!(coded, [true, true, false, false, false, false]);
+        let doubled = Pick {
+            refinement_scale: 2 << 16,
+            ..pick
+        };
+        pick_frame(&doubled, unchanged, &mut coded);
+        assert_eq!(coded, [true, false, false, false, false, false]);
+        // A target too small for the first of them at that step: the finest step it pays for,
+        // and that one superblock.
+        let first = |q: u8| fresh(4000, q, 200) + 80;
         let half = q + (200 - q) / 2;
-        pick.target = (one(half) + 511) / 512;
+        pick.target = first(half);
         let picked = pick_frame(&pick, unchanged, &mut coded);
-        let room = pick.target * 512;
         assert!(picked.q > q && picked.q < 200, "{picked:?}");
         assert!(
-            one(picked.q) <= room && one(picked.q - 1) > room,
+            first(picked.q) <= pick.target && first(picked.q - 1) > pick.target,
             "{picked:?}"
         );
         assert_eq!(coded, [true, false, false, false, false, false]);
-        // The one superblock of the two at 200, a rank taken in part, counted.
-        let step = usize::from(picked.q);
-        let scaled = (at_r(step) - at_r(200)) * 16;
-        assert_eq!(i64::from(picked.refinement_mbs), scaled * 256 / at_r(step));
+        assert_eq!(
+            i64::from(picked.refinement_bits),
+            fresh(4000, picked.q, 200)
+        );
         assert_eq!(picked.recoded_mbs, 16);
-        // The step follows the refinement table, not fresh content's: a flat one never doubles.
-        let flat = Pick {
-            bits_per_mb: [i32::try_from(at(200)).unwrap(); 256],
-            ..pick
-        };
-        assert_eq!(refinement_q(&flat, 200, 1), refinement_q(&pick, 200, 1));
+        // The superblock it would refine first is the coarsest's first, not the first unchanged
+        // one: one coded finer ahead of it, which the frame cannot refine, changes nothing.
+        let finer_first = [
+            superblocks[3],
+            superblocks[1],
+            superblocks[2],
+            superblocks[4],
+        ];
+        let mut coded_4 = [false; 4];
+        assert_eq!(pick_frame(&pick, &finer_first, &mut coded_4).q, picked.q);
+        assert_eq!(coded_4, [false, true, false, false]);
         // Down to the session's minimum, and no further.
         pick.target = 1 << 30;
         if let Choice::Regulate { range, .. } = &mut pick.choice {
@@ -1816,8 +1930,8 @@ mod tests {
         // Nothing to code at all: the worst quantizer, nothing pending once it is all at the
         // floor and settled.
         let done = [
-            superblock(Change::Settled, 1),
-            superblock(Change::Settled, 1),
+            superblock(Change::Settled, 1, 0, 0),
+            superblock(Change::Settled, 1, 0, 0),
         ];
         let mut coded = [true; 2];
         pick.choice = regulate(250);
@@ -1853,6 +1967,13 @@ mod tests {
         });
         let count = 510;
         let mut last = vec![key_q; count];
+        let mut history = vec![
+            History {
+                bits: u32::try_from(bytes * 8 / 510).unwrap(),
+                from_q: 0,
+            };
+            count
+        ];
         let mut was_coded = vec![true; count];
         let mut coded = vec![false; count];
         let share = 10_000_000 / 60 / 8;
@@ -1869,6 +1990,7 @@ mod tests {
                     },
                     last_q: last[i],
                     mbs: 16,
+                    history: history[i],
                 })
                 .collect();
             let picked = pick_frame(&plan.pick, &superblocks, &mut coded);
@@ -1877,7 +1999,14 @@ mod tests {
                 if coded[i] {
                     let from = i64::from(model[usize::from(last[i])]);
                     let to = i64::from(model[usize::from(picked.q)]);
-                    bits += (((to - from).max(0) * 16) >> 9) as f64 * 0.5 + 16.0 * 5.0;
+                    let sb = (((to - from).max(0) * 16) >> 9) as f64 * 0.5 + 16.0 * 5.0;
+                    bits += sb;
+                    history[i] = history[i].coded(
+                        false,
+                        last[i],
+                        picked.q,
+                        u32::try_from(trunc(sb)).unwrap(),
+                    );
                     last[i] = picked.q;
                 }
                 was_coded[i] = coded[i];
@@ -1892,7 +2021,7 @@ mod tests {
                 parts: Some(Parts {
                     changed_bits: 0,
                     refined_bits: refined,
-                    refinement_mbs: picked.refinement_mbs,
+                    refinement_bits: picked.refinement_bits,
                     recoded_mbs: picked.recoded_mbs,
                 }),
                 coded_bytes: bytes,
@@ -1954,11 +2083,12 @@ mod tests {
         let parts = Parts {
             changed_bits: u64::try_from(projected(inter, changed_mbs << 8)).unwrap(),
             refined_bits: 0,
-            refinement_mbs: 50 << 8,
+            refinement_bits: 12_000,
             recoded_mbs: 50,
         };
-        let predicted_refinement = projected(refinement, parts.refinement_mbs)
-            + i64::from(parts.recoded_mbs) * i64::from(RECODE_MB_BITS) / 512;
+        // At the factor 1 it starts from, the bits before it, and 5 a macroblock re-coded.
+        assert!((refinement - 1.0).abs() < 1e-12);
+        let predicted_refinement = 12_000 + 50 * 5;
         let parts = Parts {
             refined_bits: u64::try_from(10 * predicted_refinement).unwrap(),
             ..parts
@@ -1988,20 +2118,36 @@ mod tests {
         assert!((1000..1008).contains(&overhead));
         let plan = rc.plan(false, 0);
         assert_eq!(plan.pick.target, plan.target - overhead);
-        // Each table at its own factor.
+        // The table at the P factor, and the refinement's scale at its own.
         assert_eq!(plan.pick.bits_per_mb, table(false, rc.factor(false)));
-        assert_eq!(
-            plan.pick.refinement_bits_per_mb,
-            table(false, rc.refinement_factor())
-        );
-        assert!((rc.refinement_factor() - rc.factor(false)).abs() > 1.0);
+        assert_eq!(plan.pick.refinement_scale, 10 << 16);
+        // A frame that refines just as that factor predicts leaves it: the prediction is priced
+        // again at the factor held now.
+        let parts = Parts {
+            changed_bits: 0,
+            refined_bits: 10 * 12_000 + 50 * 5,
+            refinement_bits: 12_000,
+            recoded_mbs: 50,
+        };
+        let bytes = (parts.refined_bits).div_ceil(8);
+        rc.update(&Coded {
+            key: false,
+            q,
+            effective_mbs: 0,
+            parts: Some(parts),
+            coded_bytes: bytes,
+            sent_bytes: bytes,
+            target: plan.target,
+        });
+        assert!((rc.refinement_factor() - 10.0).abs() < 1e-9);
     }
 
     #[test]
     fn a_change_after_refinement_is_priced_as_fresh_content() {
         // Fresh content costs twice the model and refinement 3%: the refinement frames
         // between two changes teach their own factor, and the second change is priced by what
-        // the first taught, not by what refinement left (D47).
+        // the first taught, not by what refinement left (D47). Refinement is priced from each
+        // superblock's last coding (D48), so the factor makes up only what that misses.
         let mut rc = RateControl::new(cbr(1920, 1080, 10_000_000, 60)).unwrap();
         let mut encoder = Synthetic {
             scale: 2.0,
@@ -2023,6 +2169,13 @@ mod tests {
             target: plan.target,
         });
         let mut last = vec![key_q; count];
+        let mut history = vec![
+            History {
+                bits: u32::try_from(bytes * 8 / 510).unwrap(),
+                from_q: 0,
+            };
+            count
+        ];
         let mut coded = vec![false; count];
         let mut changes = Vec::new();
         // The P-frame factor after each frame.
@@ -2039,25 +2192,33 @@ mod tests {
                     },
                     last_q: last[i],
                     mbs: 16,
+                    history: history[i],
                 })
                 .collect();
             let picked = pick_frame(&plan.pick, &superblocks, &mut coded);
             let (mut fresh, mut refined) = (0f64, 0f64);
             for i in (0..count).filter(|&i| coded[i]) {
                 let to = i64::from(model[usize::from(picked.q)]);
-                if change {
-                    fresh += ((to * 16) >> 9) as f64 * 2.0;
+                let sb = if change {
+                    ((to * 16) >> 9) as f64 * 2.0
                 } else {
                     let from = i64::from(model[usize::from(last[i])]);
-                    refined += (((to - from).max(0) * 16) >> 9) as f64 * 0.03 + 16.0 * 5.0;
+                    (((to - from).max(0) * 16) >> 9) as f64 * 0.03 + 16.0 * 5.0
+                };
+                if change {
+                    fresh += sb;
+                } else {
+                    refined += sb;
                 }
+                history[i] =
+                    history[i].coded(change, last[i], picked.q, u32::try_from(trunc(sb)).unwrap());
                 last[i] = picked.q;
             }
             let wobble = encoder.wobble();
             let parts = Parts {
                 changed_bits: u64::try_from(trunc(fresh * wobble)).unwrap(),
                 refined_bits: u64::try_from(trunc(refined * wobble)).unwrap(),
-                refinement_mbs: picked.refinement_mbs,
+                refinement_bits: picked.refinement_bits,
                 recoded_mbs: picked.recoded_mbs,
             };
             let bytes = (parts.changed_bits + parts.refined_bits) / 8 + 130;
@@ -2075,10 +2236,10 @@ mod tests {
             });
             taught.push(rc.factor(false));
         }
-        // Nothing but changes moved it.
+        // Nothing but changes moved it, and refinement moved its own.
         assert_eq!(taught[179], taught[60]);
         assert!(
-            rc.refinement_factor() < 0.1,
+            (rc.refinement_factor() - 1.0).abs() > 0.05,
             "refinement factor {}",
             rc.refinement_factor()
         );
@@ -2087,6 +2248,43 @@ mod tests {
             "the second change at {:.1}x its target, the first {:.1}x",
             changes[1],
             changes[0]
+        );
+    }
+
+    #[test]
+    fn a_history_keeps_the_last_fresh_or_refinement_coding() {
+        let old = History {
+            bits: 900,
+            from_q: 200,
+        };
+        assert_eq!(History::from_word(old.word()), old);
+        // Fresh content, a refinement from a coarser quantizer, and settling, which keeps it.
+        assert_eq!(
+            old.coded(true, 150, 100, 70),
+            History {
+                bits: 70,
+                from_q: 0
+            }
+        );
+        assert_eq!(
+            old.coded(false, 150, 100, 70),
+            History {
+                bits: 70,
+                from_q: 150
+            }
+        );
+        assert_eq!(old.coded(false, 100, 100, 70), old);
+        // Bits past 24 of them saturate.
+        let big = History {
+            bits: 1 << 30,
+            from_q: 3,
+        };
+        assert_eq!(
+            History::from_word(big.word()),
+            History {
+                bits: History::MAX_BITS,
+                from_q: 3
+            }
         );
     }
 

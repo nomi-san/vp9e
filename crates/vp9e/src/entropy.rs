@@ -12,6 +12,7 @@ use vp9e_kernels::{gather_tiles, param_bytes, tile_entropy};
 
 use crate::frame::FrameOutput;
 use crate::inter::{mvref_tables, upload};
+use crate::statics::StaticMap;
 
 /// The tile kernel's parameters: the frame, then its segmentation.
 const PARAMS: usize = size_of::<tile_entropy::Frame>() + size_of::<tile_entropy::Segments>();
@@ -133,7 +134,8 @@ fn segments(seg: &Segmentation) -> tile_entropy::Segments {
 /// A frame for the entropy coder: the header the host writes and the transform mode, which the
 /// tiles must agree with, the frame's coded blocks, the previous frame's blocks where motion
 /// vector prediction reads them (see [`crate::inter::InterFrameParams::prev`]), and the static map
-/// its superblocks' bits are counted by ([`EntropyOutput::parts`]).
+/// whose kinds an inter frame's superblocks' bits are counted by ([`EntropyOutput::parts`]) and
+/// whose histories the coded superblocks set.
 ///
 /// An inter frame with segmentation predicts its blocks' segment ids from `prev`'s cells, which
 /// must hold the decoder's segment map: they do when every frame with segmentation updates the
@@ -144,9 +146,9 @@ pub struct EntropyFrame<'a, B> {
     pub tx_mode: TxMode,
     pub blocks: &'a FrameOutput<B>,
     pub prev: Option<&'a FrameOutput<B>>,
-    /// The frame's [`crate::statics::StaticMap::statics`] after its quantizer choice; without
-    /// one, every superblock counts as changed.
-    pub statics: Option<&'a B>,
+    /// The session's map, after an inter frame's quantizer choice; without one, every superblock
+    /// counts as changed, and no history is kept.
+    pub map: Option<&'a StaticMap<B>>,
 }
 
 /// Room for a frame's headers in [`EntropyOutput`]'s host memory, before its tiles.
@@ -387,8 +389,11 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
                 + u64::try_from(frame_bytes).map_err(|_| Error::OutOfBounds)?,
             output: out.slots.address(),
             sizes: out.sizes.address(),
-            statics: frame.statics.map_or(0, GpuBuffer::address),
+            statics: frame.map.map_or(0, |m| m.statics.address()),
             parts: out.parts.address(),
+            history: frame.map.map_or(0, |m| m.history.address()),
+            saved_q: frame.map.map_or(0, |m| m.saved_q.address()),
+            last_q: frame.map.map_or(0, |m| m.last_q.address()),
             stride_y: word(blocks.recon.strides()[0])?,
             mi_rows: word(blocks.recon.height.div_ceil(8))?,
             mi_cols: word(blocks.recon.width.div_ceil(8))?,
@@ -399,7 +404,7 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             inter: u32::from(allow_hp.is_some()),
             allow_hp: u32::from(allow_hp == Some(true)),
             use_prev: u32::from(frame.prev.is_some()),
-            has_statics: u32::from(frame.statics.is_some()),
+            has_map: u32::from(frame.map.is_some()),
             pad: 0,
         };
         out.staging.write(0, param_bytes(&params))?;
