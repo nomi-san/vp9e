@@ -1,10 +1,12 @@
 //! Entropy coding of frames on the GPU. Each superblock's bool symbols are counted and placed in
 //! tile order; superblocks write their partition and mode info symbols, and transform blocks their
-//! tokens, side by side; then each tile's symbols are bool-coded by a thread of its own into a slot
-//! of device memory, and the tiles are gathered into host memory as the frame carries them. A frame
-//! whose symbols do not fit in [`EntropyOutput`]'s room for them is coded by one thread per tile
-//! generating and coding its symbols as they come. The host writes the frame's headers
-//! ([`vp9e_core::frame::write_headers`]) and appends the tiles after them.
+//! tokens, side by side. The tiles' symbols are then bool-coded side by side too: each chunk of a
+//! tile's symbols is run from every range the coder can be in, the runs are followed from each
+//! tile's start, and each chunk adds its symbols' contributions into the tile's bytes, which take
+//! their carries last. The tiles are gathered into host memory as the frame carries them. A frame
+//! whose symbols, or coded bytes, do not fit in [`EntropyOutput`]'s room for them is coded by one
+//! thread per tile generating and coding its symbols as they come. The host writes the frame's
+//! headers ([`vp9e_core::frame::write_headers`]) and appends the tiles after them.
 
 use vp9e_core::compressed::TxMode;
 use vp9e_core::header::{FrameHeader, FrameType, SegmentFeatures, Segmentation};
@@ -12,8 +14,8 @@ use vp9e_core::probs::FrameContext;
 use vp9e_core::tables::{mode, scan, token};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{
-    entropy_code, entropy_modes, entropy_scan, entropy_tokens, gather_tiles, param_bytes,
-    tile_entropy,
+    entropy_contribute, entropy_group, entropy_modes, entropy_output, entropy_scan, entropy_spec,
+    entropy_tokens, entropy_walk, gather_tiles, param_bytes, tile_entropy,
 };
 
 use crate::frame::FrameOutput;
@@ -31,6 +33,47 @@ const GATHER_GROUPS: u32 = 64;
 /// every P frame of the desktop measured at 1080p, and key frames down to q 100. A frame with more
 /// takes the serial path.
 pub const SYMBOLS_PER_SAMPLE: usize = 3;
+
+/// Symbol words per chunk of the bool coder, which runs each chunk from every range the coder can
+/// be in, a thread per range, the chunk's words a thread each: 128 at most.
+pub const CHUNK_WORDS: usize = 128;
+
+/// Chunks per group of the bool coder: a chunk's start takes up to this many runs from its
+/// group's, and a tile's walk a run per group.
+pub const GROUP_CHUNKS: usize = 32;
+
+/// The most workgroups of the bool coder's kernels that take their work in turns, as only the
+/// device knows how much there is.
+const STRIDE_GROUPS: usize = 1024;
+
+/// Words of the bool coder's layout per tile, and of the frame's layout (lib/coder's TILE_WORDS
+/// and LAYOUT_ words).
+const TILE_WORDS: usize = 10;
+const LAYOUT_WORDS: usize = 7;
+
+/// The room an [`EntropyOutput`] has for the parallel path: a frame with more bool symbols, or
+/// whose tiles code to more bytes, takes the serial path.
+#[derive(Debug, Clone, Copy)]
+pub struct SymbolRoom {
+    pub symbols: usize,
+    pub bytes: usize,
+    /// The bool coder's chunks, in symbol words, 1 to 128, and its groups, in chunks.
+    pub chunk_words: usize,
+    pub group_chunks: usize,
+}
+
+impl SymbolRoom {
+    /// Room for `symbols` bool symbols and a coded byte per two of them, far more than coded
+    /// frames take, in chunks of [`CHUNK_WORDS`] and groups of [`GROUP_CHUNKS`].
+    pub fn new(symbols: usize) -> Self {
+        Self {
+            symbols,
+            bytes: symbols / 2,
+            chunk_words: CHUNK_WORDS,
+            group_chunks: GROUP_CHUNKS,
+        }
+    }
+}
 
 fn word(value: usize) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| Error::OutOfBounds)
@@ -174,13 +217,22 @@ const HEAD: usize = 16;
 #[derive(Debug)]
 pub struct EntropyOutput<B> {
     /// The parallel path's bool symbols, two a word; per superblock, two words of counts and two
-    /// of firsts; three words per transform block, its jobs; and three of layout (see
+    /// of firsts; three words per transform block, its jobs; and [`LAYOUT_WORDS`] of layout (see
     /// [`tile_entropy::Frame`]).
     symbols: B,
     counts: B,
     firsts: B,
     jobs: B,
     layout: B,
+    /// The bool coder's: per tile, [`TILE_WORDS`] of layout; per chunk and per group, 128 words of
+    /// spec; per group, two of start; per superblock, the position of its first symbol; and the
+    /// digits, a word per coded byte, 0 between frames.
+    tile_layout: B,
+    spec: B,
+    group_spec: B,
+    group_starts: B,
+    sb_starts: B,
+    digits: B,
     /// The frame's 8x8 cells, rows and columns.
     mi_rows: usize,
     mi_cols: usize,
@@ -200,6 +252,12 @@ pub struct EntropyOutput<B> {
     tiles: usize,
     capacity: usize,
     symbol_capacity: u32,
+    chunk_words: u32,
+    group_chunks: u32,
+    digit_capacity: u32,
+    /// The most chunks and groups a frame whose symbols fit has.
+    chunks: usize,
+    groups: usize,
 }
 
 impl<B: GpuBuffer> EntropyOutput<B> {
@@ -213,32 +271,54 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         capacity: usize,
     ) -> Result<Self, Error> {
         let symbols = SYMBOLS_PER_SAMPLE * width * height;
-        Self::with_symbols(gpu, width, height, tiles, capacity, symbols)
+        Self::with_room(
+            gpu,
+            width,
+            height,
+            tiles,
+            capacity,
+            SymbolRoom::new(symbols),
+        )
     }
 
-    /// [`Self::new`] with room for `symbols` bool symbols: a frame with more takes the serial path.
-    pub fn with_symbols<G: Gpu<Buffer = B>>(
+    /// [`Self::new`] with `room` for the parallel path.
+    pub fn with_room<G: Gpu<Buffer = B>>(
         gpu: &G,
         width: usize,
         height: usize,
         tiles: usize,
         capacity: usize,
-        symbols: usize,
+        room: SymbolRoom,
     ) -> Result<Self, Error> {
+        if !(1..=CHUNK_WORDS).contains(&room.chunk_words) || room.group_chunks == 0 {
+            return Err(Error::OutOfBounds);
+        }
         let capacity = capacity.next_multiple_of(4);
         // Whole words of two symbols.
-        let symbols = symbols.next_multiple_of(2);
+        let symbols = room.symbols.next_multiple_of(2);
+        let words = symbols / 2;
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
         let superblocks = mi_rows.div_ceil(8) * mi_cols.div_ceil(8);
         // At most a transform block per 4x4 unit of every plane.
         let jobs = 6 * mi_rows * mi_cols;
-        Ok(Self {
+        // A tile's last chunk and group may be partial.
+        let chunks = words.div_ceil(room.chunk_words) + tiles;
+        let groups = chunks.div_ceil(room.group_chunks) + tiles;
+        // A digit per coded byte, and two after each tile's last byte.
+        let digits = room.bytes + 2 * tiles;
+        let out = Self {
             // Room for one at least: an empty buffer has no address.
             symbols: gpu.alloc(2 * symbols.max(1), Memory::Device)?,
             counts: gpu.alloc(8 * superblocks, Memory::Device)?,
             firsts: gpu.alloc(8 * superblocks, Memory::Device)?,
             jobs: gpu.alloc(12 * jobs, Memory::Device)?,
-            layout: gpu.alloc(12, Memory::Device)?,
+            layout: gpu.alloc(4 * LAYOUT_WORDS, Memory::Device)?,
+            tile_layout: gpu.alloc(4 * TILE_WORDS * tiles, Memory::Device)?,
+            spec: gpu.alloc(4 * 128 * chunks, Memory::Device)?,
+            group_spec: gpu.alloc(4 * 128 * groups, Memory::Device)?,
+            group_starts: gpu.alloc(8 * groups, Memory::Device)?,
+            sb_starts: gpu.alloc(4 * superblocks, Memory::Device)?,
+            digits: gpu.alloc(4 * digits, Memory::Device)?,
             mi_rows,
             mi_cols,
             slots: gpu.alloc(tiles * capacity, Memory::Device)?,
@@ -249,8 +329,18 @@ impl<B: GpuBuffer> EntropyOutput<B> {
             staging: gpu.alloc(PARAMS, Memory::Host)?,
             tiles,
             capacity,
-            symbol_capacity: u32::try_from(symbols).map_err(|_| Error::OutOfBounds)?,
-        })
+            symbol_capacity: word(symbols)?,
+            chunk_words: word(room.chunk_words)?,
+            group_chunks: word(room.group_chunks)?,
+            digit_capacity: word(digits)?,
+            chunks,
+            groups,
+        };
+        // The gather clears the digits each frame uses.
+        let mut batch = gpu.batch()?;
+        gpu.fill(&mut batch, &out.digits, 0, out.digits.size(), 0)?;
+        gpu.wait(&gpu.submit(batch)?)?;
+        Ok(out)
     }
 
     /// Once the work recorded into this output is done: appends the tiles to `out`, as the frame
@@ -324,12 +414,18 @@ impl<B: GpuBuffer> EntropyOutput<B> {
     }
 
     /// Once the work recorded into this output is done: whether the frame's symbols were generated
-    /// side by side and its tiles coded from them, rather than each tile's as they came, for a
-    /// frame with more symbols than there is room for.
+    /// and its tiles bool-coded side by side, rather than each tile's as they came, for a frame
+    /// with more symbols, or coded bytes, than there is room for.
     pub fn parallel(&self) -> Result<bool, Error> {
         let mut word = [0; 4];
         self.gathered.read(12, &mut word)?;
         Ok(u32::from_le_bytes(word) != 0)
+    }
+
+    /// The tiles' slots in device memory, `capacity` bytes each. Bytes past a tile's size are
+    /// never read, so tests fill the slots to show a byte the coder should have written.
+    pub fn slots(&self) -> &B {
+        &self.slots
     }
 
     /// The device address of the gathered length word, in host memory, whose top bit marks a
@@ -363,7 +459,11 @@ pub struct EntropyCoder<K, B> {
     scan: K,
     tile: K,
     tokens: K,
-    code: K,
+    spec: K,
+    group: K,
+    walk: K,
+    contribute: K,
+    output: K,
     gather: K,
     tables: B,
     /// The default probabilities, which every frame codes with: key frames reset them, and no
@@ -386,7 +486,11 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             scan: gpu.load(&entropy_scan::KERNEL)?,
             tile: gpu.load(&tile_entropy::KERNEL)?,
             tokens: gpu.load(&entropy_tokens::KERNEL)?,
-            code: gpu.load(&entropy_code::KERNEL)?,
+            spec: gpu.load(&entropy_spec::KERNEL)?,
+            group: gpu.load(&entropy_group::KERNEL)?,
+            walk: gpu.load(&entropy_walk::KERNEL)?,
+            contribute: gpu.load(&entropy_contribute::KERNEL)?,
+            output: gpu.load(&entropy_output::KERNEL)?,
             gather: gpu.load(&gather_tiles::KERNEL)?,
             tables: gpu.alloc(tables.len(), Memory::Device)?,
             probs: gpu.alloc(probs.len(), Memory::Device)?,
@@ -478,6 +582,12 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             firsts: out.firsts.address(),
             jobs: out.jobs.address(),
             layout: out.layout.address(),
+            tile_layout: out.tile_layout.address(),
+            spec: out.spec.address(),
+            group_spec: out.group_spec.address(),
+            group_starts: out.group_starts.address(),
+            sb_starts: out.sb_starts.address(),
+            digits: out.digits.address(),
             stride_y: word(blocks.recon.strides()[0])?,
             mi_rows: word(blocks.recon.height.div_ceil(8))?,
             mi_cols: word(blocks.recon.width.div_ceil(8))?,
@@ -490,13 +600,19 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             use_prev: u32::from(frame.prev.is_some()),
             has_map: u32::from(frame.map.is_some()),
             symbol_capacity: out.symbol_capacity,
+            chunk_words: out.chunk_words,
+            group_chunks: out.group_chunks,
+            digit_capacity: out.digit_capacity,
+            chunk_capacity: word(out.chunks)?,
+            group_capacity: word(out.groups)?,
+            pad: 0,
         };
         out.staging.write(0, param_bytes(&params))?;
         out.staging
             .write(frame_bytes, param_bytes(&segments(seg)))?;
         gpu.copy(batch, &out.staging, 0, &out.frame, 0, PARAMS)?;
-        // Count each superblock's symbols and lay them out; code the frame serially if they do not
-        // fit, otherwise write them side by side and code each tile's in order.
+        // Count each superblock's symbols and lay them out, write them side by side, and bool-code
+        // them side by side; or code the frame serially if they, or its coded bytes, do not fit.
         let frame_at = tile_entropy::Params {
             frame: out.frame.address(),
         };
@@ -509,11 +625,40 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         let groups = |threads: u32| threads.div_ceil(64);
         gpu.dispatch(batch, &self.modes, [groups(superblocks), 1, 1], &modes(0))?;
         gpu.dispatch(batch, &self.scan, [1, 1, 1], &frame_at)?;
-        gpu.dispatch(batch, &self.tile, [count, 1, 1], &frame_at)?;
         gpu.dispatch(batch, &self.modes, [groups(superblocks), 1, 1], &modes(1))?;
         let jobs = word(6 * out.mi_rows * out.mi_cols)?;
         gpu.dispatch(batch, &self.tokens, [groups(jobs), 1, 1], &frame_at)?;
-        gpu.dispatch(batch, &self.code, [count, 1, 1], &frame_at)?;
+        // Workgroups that take `work` items in turns, `per` items to a group at once.
+        let turns = |work: usize, per: u32| word(work.div_ceil(per as usize).min(STRIDE_GROUPS));
+        let stride = |stride| entropy_spec::Params {
+            frame: out.frame.address(),
+            stride,
+            pad: 0,
+        };
+        let spec = turns(out.chunks, 1)?;
+        gpu.dispatch(batch, &self.spec, [spec, 1, 1], &stride(spec))?;
+        let group = turns(out.groups, 1)?;
+        gpu.dispatch(batch, &self.group, [group, 1, 1], &stride(group))?;
+        gpu.dispatch(batch, &self.walk, [1, 1, 1], &frame_at)?;
+        gpu.dispatch(batch, &self.tile, [count, 1, 1], &frame_at)?;
+        let threads = entropy_contribute::KERNEL.group[0];
+        let contribute = turns(out.chunks, threads)?;
+        gpu.dispatch(
+            batch,
+            &self.contribute,
+            [contribute, 1, 1],
+            &stride(contribute * threads),
+        )?;
+        // A word of output per four digits, and one more per tile; and a thread per superblock.
+        let threads = entropy_output::KERNEL.group[0];
+        let words = (out.digit_capacity as usize / 4 + out.tiles).max(superblocks as usize);
+        let output = turns(words, threads)?;
+        gpu.dispatch(
+            batch,
+            &self.output,
+            [output, 1, 1],
+            &stride(output * threads),
+        )?;
         let gather = gather_tiles::Params {
             slots: out.slots.address(),
             sizes: out.sizes.address(),
@@ -522,6 +667,7 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             length: out.gathered.address(),
             parts: out.parts.address(),
             layout: out.layout.address(),
+            digits: out.digits.address(),
             tiles: count,
             capacity,
             threads: GATHER_GROUPS * gather_tiles::KERNEL.group[0],

@@ -2,6 +2,40 @@
 
 Working log, newest first.
 
+## 2026-12-03 - M6.2, step 5: the bool coder runs in parallel
+
+- Entropy coding now bool-codes each tile's symbols in parallel too, into the same bytes as one
+  thread coding them in order. libvpx's encoder keeps a range of 128 to 255 after each symbol and
+  a count of the bits it has shifted out, and both after a symbol depend only on both before and
+  the symbol. A tile's symbols are cut into chunks of 128 words. A workgroup runs each chunk from
+  all 128 ranges at once, and groups of 32 chunks combine their chunks' runs. A thread per tile
+  then follows the groups from the tile's start, which gives the tile's length and each group's
+  start. A thread per chunk finds its start from its group's and codes its symbols again from
+  there. Each symbol coded 1 adds its split into the tile's bytes, kept as 32-bit digits, at the
+  bits its position says. A thread per output word then takes the carries that run in from the
+  bytes after it. Each superblock's bits come from where its first symbol starts.
+- The coder keeps 128 words of runs per chunk and a digit per coded byte: about 25 MB more in
+  flight at 1080p. There is room for a coded byte per two symbols of room, far more than frames
+  take; a frame whose tiles code to more takes the serial kernel, as does a frame with too many
+  symbols. A frame whose tiles' layout would take more symbol words, chunks or groups than there
+  is room for takes the serial kernel too, and no symbol adds past its tile's bytes: whatever the
+  layout says, the coder stays within its buffers.
+- Entropy coding, p50 / p95 / p99 of P frames at 1080p, after step 4 and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 (32 KB) | 4.6 / 16 / 21 -> 0.74 / 1.06 / 1.33 ms | 4.6 / 16 / 21 -> 0.91 / 1.34 / 1.58 | 14.9 / 48 / 69 -> 1.7 / 2.6 / 3.4 | 10.7 / 36 / 49 -> 6.4 / 20 / 32 |
+  | Desktop, q 40 (75 KB) | 7.6 / 34 / 35 -> 0.86 / 1.46 / 1.62 | 7.6 / 33 / 35 -> 1.06 / 2.04 / 2.10 | 25.2 / 112 / 116 -> 2.1 / 4.4 / 5.1 | 18.2 / 76 / 80 -> 10.9 / 44 / 52 |
+  | Scrolling, q 100 (6.4 KB) | 0.80 / 2.5 / 4.7 -> 0.52 / 0.74 / 0.79 | 0.82 / 2.6 / 4.7 -> 0.61 / 1.03 / 1.14 | 2.0 / 7.3 / 15 -> 1.1 / 1.4 / 2.0 | 2.1 / 7.6 / 14 -> 2.1 / 7.5 / 14 |
+
+  The key frame at q 100 takes 1.9 ms under CUDA, from 28, and 6.7 on the Arc, from 91. The
+  Radeon iGPU gains least: running every chunk from all 128 ranges is about half of its time, and
+  its key frame takes 74 ms, from 69. A key frame at q 40 still has more symbols than there is room
+  for and is coded serially.
+- The Radeon's Vulkan driver read a frame field as 0 after a loop that read the same field,
+  through the address taken in the loop; the shared helper reads the fields before its loops.
+- Streams are byte for byte as before.
+
 ## 2026-12-03 - M6.2, step 4: entropy coding generates its symbols in parallel
 
 - Entropy coding now generates its bool symbols in parallel, and keeps one thread per tile only

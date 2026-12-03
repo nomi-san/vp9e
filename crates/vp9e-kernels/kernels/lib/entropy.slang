@@ -119,18 +119,30 @@ public struct EntropyFrame
     public uint* history;
     public uint* saved_q;
     public uint* last_q;
-    // The parallel path (entropy_modes, entropy_scan, entropy_tokens, entropy_code): the frame's
-    // bool symbols, `symbol_capacity` of them, two a word, the first in the low half, each
-    // (prob << 1) | bit, or 0 where a writer pads its run to whole words, which no other writer
-    // then shares; per superblock in tile order (superblock_order), two words of counts, its
-    // symbols and its transform blocks, and two of firsts, where they start; three words per
-    // transform block, the token writer's jobs; the frame's layout: its symbols, 1 where they fit
-    // and the parallel path codes it, 0 where tile_entropy does, and its jobs.
+    // The parallel path (entropy_modes, entropy_scan, entropy_tokens, then the bool coder of
+    // lib/coder): the frame's bool symbols, `symbol_capacity` of them, two a word, the first in
+    // the low half, each (prob << 1) | bit, or 0 where a writer pads its run to whole words, which
+    // no other writer then shares; per superblock in tile order (superblock_order), two words of
+    // counts, its symbols and its transform blocks, and two of firsts, where they start; three
+    // words per transform block, the token writer's jobs; the frame's layout: its symbols, 1 where
+    // they and its digits fit and the parallel path codes it, 0 where tile_entropy does, its jobs,
+    // then lib/coder's LAYOUT_ words.
     public uint* symbols;
     public uint* counts;
     public uint* firsts;
     public uint* jobs;
     public uint* layout;
+    // The bool coder (lib/coder): per tile, TILE_WORDS words of layout; per chunk of
+    // `chunk_words` symbol words, and per group of `group_chunks` chunks, RANGES words of spec;
+    // per group, its start range and position; per superblock in tile order, the position of its
+    // first symbol; and the tiles' digits, a word per byte, `digit_capacity` of them, which
+    // gather_tiles clears after each frame.
+    public uint* tile_layout;
+    public uint* spec;
+    public uint* group_spec;
+    public uint* group_starts;
+    public uint* sb_starts;
+    public uint* digits;
     // Samples per luma row of the level planes, a multiple of 64.
     public uint stride_y;
     public uint mi_rows;
@@ -146,6 +158,13 @@ public struct EntropyFrame
     public uint use_prev;
     public uint has_map;
     public uint symbol_capacity;
+    public uint chunk_words;
+    public uint group_chunks;
+    public uint digit_capacity;
+    // The chunks and groups the bool coder's buffers have room for.
+    public uint chunk_capacity;
+    public uint group_capacity;
+    public uint pad;
 };
 
 // INTRA_MODE and MV_CLASS trees: per leaf, the code length, bit i of the code, and the node of bit
@@ -878,15 +897,19 @@ public uint4 tile_bounds(EntropyFrame* f, uint tile)
 // at or before it, as empty tiles start where the next one does.
 public uint tile_of(EntropyFrame* f, uint mi_row, uint mi_col)
 {
+    // The fields are read before the loops: where Slang reads one in a loop and again after it,
+    // through the address it took in the loop, AMD's Vulkan driver has read 0 after the loop.
+    uint rows_log2 = f.tile_rows_log2;
+    uint cols_log2 = f.tile_cols_log2;
+    uint mi_rows = f.mi_rows;
+    uint mi_cols = f.mi_cols;
     uint tile_row = 0;
-    while (tile_row + 1 < (1u << f.tile_rows_log2)
-           && tile_offset(tile_row + 1, f.mi_rows, f.tile_rows_log2) <= mi_row)
+    while (tile_row + 1 < (1u << rows_log2) && tile_offset(tile_row + 1, mi_rows, rows_log2) <= mi_row)
         tile_row++;
     uint tile_col = 0;
-    while (tile_col + 1 < (1u << f.tile_cols_log2)
-           && tile_offset(tile_col + 1, f.mi_cols, f.tile_cols_log2) <= mi_col)
+    while (tile_col + 1 < (1u << cols_log2) && tile_offset(tile_col + 1, mi_cols, cols_log2) <= mi_col)
         tile_col++;
-    return (tile_row << f.tile_cols_log2) | tile_col;
+    return (tile_row << cols_log2) | tile_col;
 }
 
 // The place of the superblock at 8x8 cell (mi_row, mi_col) in the frame's tile order: tile after
@@ -905,11 +928,18 @@ public uint superblock_order(EntropyFrame* f, uint mi_row, uint mi_col)
 // of refined superblocks and, with a static map, its history (D47, D48).
 public void account(EntropyFrame* f, uint sb, uint bits, inout uint changed, inout uint refined)
 {
-    uint kind = f.has_map != 0 && f.inter != 0 ? f.statics[sb] : 0;
+    uint kind = account_history(f, sb, bits);
     if (kind == 0)
         changed += bits;
     else if (kind == 2)
         refined += bits;
+}
+
+// With a static map, the history of a coded superblock's `bits`, in raster order `sb`. Returns
+// its kind: 0 changed, 2 refined, whose bits the tile's parts take, or 3 static.
+public uint account_history(EntropyFrame* f, uint sb, uint bits)
+{
+    uint kind = f.has_map != 0 && f.inter != 0 ? f.statics[sb] : 0;
     if (f.has_map != 0)
     {
         // Fresh content, or a refinement from a coarser quantizer; settling keeps it.
@@ -919,4 +949,5 @@ public void account(EntropyFrame* f, uint sb, uint bits, inout uint changed, ino
         else if (kind == 2 && f.saved_q[sb] > f.last_q[sb])
             f.history[sb] = history | f.saved_q[sb];
     }
+    return kind;
 }

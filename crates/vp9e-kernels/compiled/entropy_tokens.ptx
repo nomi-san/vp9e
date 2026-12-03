@@ -214,7 +214,7 @@
 	shl.b32 	%r9, %r6, 2;
 	setp.ne.s32 	%p3, %r4, 0;
 	selp.u32 	%r141, 1, 0, %p3;
-	ld.global.u32 	%r142, [%rd3+8];
+	ld.global.u32 	%r142, [%rd3+56];
 	shr.u32 	%r10, %r142, %r141;
 	setp.eq.s32 	%p4, %r4, 0;
 	@%p4 bra 	$L__BB0_6;

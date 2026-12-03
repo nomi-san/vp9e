@@ -1,6 +1,7 @@
 // Entropy coding of a frame's tiles, one thread per tile: the partition trees, each block's mode
 // info, and each transform block's tokens (lib/entropy), bool-coded into the tile's slot as they
-// come. For the frames whose symbols the parallel path has no room for (entropy_scan).
+// come. For the frames whose symbols (entropy_scan), or coded bytes (entropy_walk), the parallel
+// path has no room for.
 
 import entropy;
 

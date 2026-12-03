@@ -5,12 +5,17 @@
 //! the previous frame's map or not at all, and what segments imply. The bits of the changed and
 //! the refined superblocks a static map names come out as the CPU writer counts them, and each
 //! coded superblock's history as `vp9e_core::rate::History` keeps it. Every frame is coded by both
-//! paths: the parallel one, with room for its symbols, and the serial one, with none.
+//! paths: the parallel one, with room for its symbols, in the bool coder's chunks and in small
+//! ones, and the serial one, with none; through outputs that code frame after frame.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
-use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
+use std::collections::HashMap;
+
+use vp9e::entropy::{
+    CHUNK_WORDS, EntropyCoder, EntropyFrame, EntropyOutput, GROUP_CHUNKS, SymbolRoom,
+};
 use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::statics::StaticMap;
 use vp9e_core::compressed::TxMode;
@@ -22,6 +27,7 @@ use vp9e_core::rate::History;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
+use vp9e_kernels::{entropy_output, entropy_spec, param_bytes, tile_entropy};
 use vp9e_ref::encoder::{CodedFrame, Layout, encode_inter_frame, encode_key_frame, nonzero_maps};
 use vp9e_ref::streams::{
     INTRA_MODES, Rng, TX_MODES, assign_segments, inter_header, key_header, random_gpu_segmentation,
@@ -97,10 +103,11 @@ fn random_frame(
     base_q_idx: u8,
     inter: bool,
     ids: Ids,
+    tiles: Option<TileLayout>,
     rng: &mut Rng,
 ) -> RandomFrame {
     let tx_mode = rng.pick(&TX_MODES);
-    let tiles = random_tiles(width, rng);
+    let tiles = tiles.unwrap_or_else(|| random_tiles(width, rng));
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
     let source = synthetic_picture(width, height, rng);
     let mut grid = random_intra_grid(&layout, rng, false);
@@ -229,9 +236,75 @@ impl MapWords {
     }
 }
 
-/// The paths that code a frame: the parallel one, with room for any frame's symbols (64 a sample),
-/// and the serial one, with room for none.
-const PATHS: [(&str, usize); 2] = [("parallel", 64), ("serial", 0)];
+/// A path that codes a frame: room for `symbols` bool symbols and `bytes` coded bytes a sample,
+/// and the bool coder's chunk and group sizes.
+struct Path {
+    name: &'static str,
+    symbols: usize,
+    bytes: usize,
+    chunk_words: usize,
+    group_chunks: usize,
+}
+
+impl Path {
+    /// Whether the path generates and codes the frame's symbols side by side.
+    fn parallel(&self) -> bool {
+        self.symbols != 0 && self.bytes != 0
+    }
+}
+
+/// The paths that code a frame: the parallel one, with room for any frame's symbols (the random
+/// frames take 13 a sample at most) and bytes, in the coder's chunks and groups, and in small
+/// ones, which the runs, carries and superblocks of every frame cross; and the serial one, for a
+/// frame whose symbols do not fit, and for one whose symbols fit and whose bytes do not.
+const PATHS: [Path; 4] = [
+    Path {
+        name: "parallel",
+        symbols: 64,
+        bytes: 32,
+        chunk_words: CHUNK_WORDS,
+        group_chunks: GROUP_CHUNKS,
+    },
+    Path {
+        name: "parallel, small chunks",
+        symbols: 16,
+        bytes: 8,
+        chunk_words: 8,
+        group_chunks: 2,
+    },
+    Path {
+        name: "serial",
+        symbols: 0,
+        bytes: 0,
+        chunk_words: CHUNK_WORDS,
+        group_chunks: GROUP_CHUNKS,
+    },
+    Path {
+        name: "serial, its bytes past the room",
+        symbols: 64,
+        bytes: 0,
+        chunk_words: CHUNK_WORDS,
+        group_chunks: GROUP_CHUNKS,
+    },
+];
+
+/// Room for `frame`'s tiles, `capacity` bytes each, on `path`.
+fn output<G: Gpu>(
+    gpu: &G,
+    frame: &RandomFrame,
+    capacity: usize,
+    path: &Path,
+) -> EntropyOutput<G::Buffer> {
+    let tiles = frame.header.tiles;
+    let room = SymbolRoom {
+        symbols: path.symbols * frame.width * frame.height,
+        bytes: path.bytes * frame.width * frame.height,
+        chunk_words: path.chunk_words,
+        group_chunks: path.group_chunks,
+    };
+    let count = 1 << (tiles.log2_cols + tiles.log2_rows);
+    EntropyOutput::with_room(gpu, frame.width, frame.height, count, capacity, room).unwrap()
+}
 
 /// What [`code_on_gpu`] reads back.
 struct Coded {
@@ -245,32 +318,25 @@ struct Coded {
     parallel: bool,
 }
 
-/// Codes `frame`'s tiles on the GPU, `capacity` bytes for each, after the headers the host
-/// writes, with room for `symbols` bool symbols a sample and `map` the static map.
+/// Codes `frame`'s tiles on the GPU into `out`, after the headers the host writes, with `map` the
+/// static map.
 fn code_on_gpu<G: Gpu>(
     gpu: &G,
     coder: &EntropyCoder<G::Kernel, G::Buffer>,
     frame: &RandomFrame,
-    capacity: usize,
-    symbols: usize,
+    out: &EntropyOutput<G::Buffer>,
     map: Option<&MapWords>,
 ) -> Coded {
-    let tiles = frame.header.tiles;
     let (width, height) = (frame.width, frame.height);
     let blocks = FrameOutput::new(gpu, width, height).unwrap();
     let prev = FrameOutput::new(gpu, width, height).unwrap();
-    let out = EntropyOutput::with_symbols(
-        gpu,
-        width,
-        height,
-        1 << (tiles.log2_cols + tiles.log2_rows),
-        capacity,
-        symbols * width * height,
-    )
-    .unwrap();
     let statics = map.map(|_| StaticMap::new(gpu, frame.width, frame.height).unwrap());
     let maps = frame_nonzero_maps(frame);
     let mut batch = gpu.batch().unwrap();
+    // Bytes the coder leaves unwritten show as 0xff.
+    let slots = out.slots();
+    gpu.fill(&mut batch, slots, 0, slots.size(), u32::MAX)
+        .unwrap();
     let mut keep = Vec::new();
     let mut upload = |bytes: Vec<u8>, to: &G::Buffer| {
         let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
@@ -313,7 +379,7 @@ fn code_on_gpu<G: Gpu>(
         prev: frame.prev.as_ref().map(|_| &prev),
         map: statics.as_ref(),
     };
-    coder.record(gpu, &mut batch, &entropy, &out).unwrap();
+    coder.record(gpu, &mut batch, &entropy, out).unwrap();
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
 
     let mut bytes = vec![0; 1024];
@@ -399,25 +465,32 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
     let coder = EntropyCoder::new(gpu).unwrap();
     let mut rng = Rng::new(0x0065_6e74_726f_7079);
     for (width, height) in SIZES {
+        // Any tile fits in the frame's size at 16 bytes a pixel.
+        let capacity = 4096 + 16 * width * height;
+        // Per path and tile count, an output that codes frame after frame, as a session's does.
+        let mut outputs = HashMap::new();
         for (inter, ids) in CASES {
             // Lossless frames take the Walsh-Hadamard transform, which the GPU does not.
             let q = 1 + rng.below(255) as u8;
-            let frame = random_frame(width, height, q, inter, ids, &mut rng);
-            // Any tile fits in the frame's size at 16 bytes a pixel.
-            let capacity = 4096 + 16 * width * height;
+            let frame = random_frame(width, height, q, inter, ids, None, &mut rng);
             // Inter frames: changed, refined and static superblocks at random; key frames count
             // every superblock as changed, whatever the map says.
             let map = MapWords::random(frame.superblock_bits.len(), &mut rng);
-            for (path, symbols) in PATHS {
+            for (i, path) in PATHS.iter().enumerate() {
+                let tiles = frame.header.tiles;
+                let out = outputs
+                    .entry((i, tiles.log2_cols, tiles.log2_rows))
+                    .or_insert_with(|| output(gpu, &frame, capacity, path));
                 let Coded {
                     bytes,
                     parts,
                     history,
                     parallel,
-                } = code_on_gpu(gpu, &coder, &frame, capacity, symbols, Some(&map));
+                } = code_on_gpu(gpu, &coder, &frame, out, Some(&map));
+                let (expected, path) = (path.parallel(), path.name);
                 assert_eq!(
                     parallel,
-                    symbols != 0,
+                    expected,
                     "{width}x{height} {:?} on {}, {path}: the path taken",
                     frame.header.tiles,
                     gpu.name()
@@ -491,12 +564,14 @@ fn vulkan_tiles_that_overflow_their_slots_are_reported() {
 fn tiles_that_overflow_their_slots_are_reported<G: Gpu>(gpu: &G) {
     let coder = EntropyCoder::new(gpu).unwrap();
     let mut rng = Rng::new(0x6f76_6572);
-    let mut frame = random_frame(64, 64, 40, false, Ids::Off, &mut rng);
+    let mut frame = random_frame(64, 64, 40, false, Ids::Off, None, &mut rng);
     let tiles = frame.header.tiles;
-    for (path, symbols) in PATHS {
+    for path in &PATHS {
+        let name = path.name;
         frame.header.tiles = tiles;
-        let fits = code_on_gpu(gpu, &coder, &frame, 1 << 16, symbols, None).bytes;
-        assert!(fits.as_ref() == Some(&frame.bytes), "{path}");
+        let out = output(gpu, &frame, 1 << 16, path);
+        let fits = code_on_gpu(gpu, &coder, &frame, &out, None).bytes;
+        assert!(fits.as_ref() == Some(&frame.bytes), "{name}");
         for log2_rows in [0, 1] {
             // Of two tile rows, the first holds no superblock row: that empty tile fits in 8
             // bytes, the other does not.
@@ -504,8 +579,196 @@ fn tiles_that_overflow_their_slots_are_reported<G: Gpu>(gpu: &G) {
                 log2_rows,
                 ..frame.header.tiles
             };
-            let over = code_on_gpu(gpu, &coder, &frame, 8, symbols, None).bytes;
-            assert!(over.is_none(), "{path}, tile rows {log2_rows}");
+            let out = output(gpu, &frame, 8, path);
+            let over = code_on_gpu(gpu, &coder, &frame, &out, None).bytes;
+            assert!(over.is_none(), "{name}, tile rows {log2_rows}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_a_frame_of_256_superblocks_codes_alike() {
+    a_frame_of_256_superblocks_codes_alike(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_a_frame_of_256_superblocks_codes_alike() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        a_frame_of_256_superblocks_codes_alike(&instance.open(device).unwrap());
+    }
+}
+
+/// A frame of exactly 256 superblocks, in one row: the entropy scan's threads take one each, and
+/// the last tile ends where the last thread's superblock does.
+fn a_frame_of_256_superblocks_codes_alike<G: Gpu>(gpu: &G) {
+    let coder = EntropyCoder::new(gpu).unwrap();
+    let mut rng = Rng::new(0x0100);
+    // The fewest tile columns 256 superblock columns take.
+    let tiles = TileLayout {
+        log2_cols: 2,
+        log2_rows: 0,
+    };
+    let frame = random_frame(64 * 255 + 1, 8, 100, false, Ids::Off, Some(tiles), &mut rng);
+    let capacity = 4096 + 16 * frame.width * frame.height;
+    for path in &PATHS {
+        let out = output(gpu, &frame, capacity, path);
+        let coded = code_on_gpu(gpu, &coder, &frame, &out, None);
+        let name = path.name;
+        assert!(
+            coded.bytes.as_ref() == Some(&frame.bytes),
+            "{name} on {}",
+            gpu.name()
+        );
+        assert_eq!(coded.parallel, path.parallel(), "{name} on {}", gpu.name());
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_tile_bytes_take_their_carries() {
+    tile_bytes_take_their_carries(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_tile_bytes_take_their_carries() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        tile_bytes_take_their_carries(&instance.open(device).unwrap());
+    }
+}
+
+/// The words of the bool coder's tile and frame layouts that entropy_output reads (lib/coder).
+const TILE_WORDS: usize = 10;
+const TILE_LENGTH: usize = 6;
+const TILE_FIRST_DIGIT: usize = 7;
+const TILE_FIRST_OUTPUT: usize = 8;
+const LAYOUT_DIGITS: usize = 5;
+const LAYOUT_OUTPUT: usize = 6;
+
+/// A tile's bytes from its digits, each the sum of a byte's contributions before carries,
+/// carried one byte at a time from the last: the first `length`, and the padding byte after a last
+/// byte that looks like a superframe index's marker.
+fn carried(digits: &[u32], length: usize) -> Vec<u8> {
+    let mut bytes = vec![0u8; digits.len()];
+    let mut carry = 0;
+    for (byte, digit) in bytes.iter_mut().zip(digits).rev() {
+        let value = digit + carry;
+        *byte = value as u8;
+        carry = value >> 8;
+    }
+    bytes.truncate(length);
+    if bytes.last().is_some_and(|b| b & 0xe0 == 0xc0) {
+        bytes.push(0);
+    }
+    bytes
+}
+
+fn host_words<G: Gpu>(gpu: &G, words: &[u32]) -> G::Buffer {
+    let buffer = gpu.alloc(4 * words.len().max(1), Memory::Host).unwrap();
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    buffer.write(0, &bytes).unwrap();
+    buffer
+}
+
+/// entropy_output alone, on tiles of digits made to carry: runs of bytes of 255 that carries pass
+/// through, which coded frames almost never have; digits up to the 2^17 the coder keeps them
+/// under; last bytes that take the padding byte, at lengths of every remainder modulo 4; and a
+/// tile at its slot's capacity, which the padding byte takes past it. The slots start as 0xff, so a
+/// byte the kernel does not write shows.
+fn tile_bytes_take_their_carries<G: Gpu>(gpu: &G) {
+    let kernel = gpu.load(&entropy_output::KERNEL).unwrap();
+    let mut rng = Rng::new(0x6361_7272);
+    let (tiles, capacity) = (8, 1024);
+    for round in 0..32 {
+        let mut digits = Vec::new();
+        let mut layout = vec![0u32; TILE_WORDS * tiles];
+        let mut expected = Vec::new();
+        let mut words = 0;
+        for t in 0..tiles {
+            let length = if t + 1 == tiles {
+                capacity - round % 2
+            } else {
+                4 * (1 + rng.below(200) as usize) + t % 4
+            };
+            // A digit per byte and one past the last, which only low bytes reach; then a 0.
+            let mut tile: Vec<u32> = (0..=length)
+                .map(|_| match rng.below(10) {
+                    0..=5 => 255,
+                    6 => 256 + rng.below(256) as u32,
+                    7 => rng.below(1 << 17) as u32,
+                    _ => rng.below(256) as u32,
+                })
+                .collect();
+            tile.push(0);
+            if (round + t) % 2 == 0 {
+                tile[length - 1] = 0xc0 + rng.below(32) as u32;
+                tile[length] = rng.below(256) as u32;
+            }
+            let at = TILE_WORDS * t;
+            layout[at + TILE_LENGTH] = length as u32;
+            layout[at + TILE_FIRST_DIGIT] = digits.len() as u32;
+            layout[at + TILE_FIRST_OUTPUT] = words;
+            words += length as u32 / 4 + 1;
+            expected.push(carried(&tile, length));
+            digits.extend(tile);
+        }
+        let mut frame_layout = [0u32; 7];
+        frame_layout[1] = 1;
+        frame_layout[LAYOUT_DIGITS] = digits.len() as u32;
+        frame_layout[LAYOUT_OUTPUT] = words;
+        let slots = host_words(gpu, &vec![u32::MAX; tiles * capacity / 4]);
+        let sizes = host_words(gpu, &[0; 8]);
+        let (digits, tile_layout) = (host_words(gpu, &digits), host_words(gpu, &layout));
+        let layout = host_words(gpu, &frame_layout);
+        let frame = tile_entropy::Frame {
+            output: slots.address(),
+            sizes: sizes.address(),
+            layout: layout.address(),
+            tile_layout: tile_layout.address(),
+            digits: digits.address(),
+            tile_cols_log2: 3,
+            capacity: capacity as u32,
+            ..Default::default()
+        };
+        let params = gpu
+            .alloc(size_of::<tile_entropy::Frame>(), Memory::Host)
+            .unwrap();
+        params.write(0, param_bytes(&frame)).unwrap();
+        // Fewer threads than words: each takes its turns.
+        let stride = entropy_spec::Params {
+            frame: params.address(),
+            stride: 2 * entropy_output::KERNEL.group[0],
+            pad: 0,
+        };
+        let mut batch = gpu.batch().unwrap();
+        gpu.dispatch(&mut batch, &kernel, [2, 1, 1], &stride)
+            .unwrap();
+        gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+        let mut size_bytes = [0u8; 32];
+        sizes.read(0, &mut size_bytes).unwrap();
+        for (t, want) in expected.iter().enumerate() {
+            let size = u32::from_le_bytes(size_bytes[4 * t..4 * t + 4].try_into().unwrap());
+            if want.len() > capacity {
+                assert_eq!(size, u32::MAX, "round {round} tile {t} on {}", gpu.name());
+                continue;
+            }
+            assert_eq!(
+                size as usize,
+                want.len(),
+                "round {round} tile {t} on {}",
+                gpu.name()
+            );
+            let mut got = vec![0; want.len()];
+            slots.read(t * capacity, &mut got).unwrap();
+            assert!(
+                &got == want,
+                "round {round} tile {t} on {}: the bytes",
+                gpu.name()
+            );
         }
     }
 }

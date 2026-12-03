@@ -7,7 +7,8 @@
 // overflowing tile counted at its slot's capacity. The two words after the length take the bits
 // of the frame's changed superblocks and of its refined ones, summed over the tiles' `parts`,
 // gathered or not, and the next one the entropy coder's path, 1 where the frame's symbols were
-// generated side by side (lib/entropy's layout).
+// generated side by side (lib/entropy's layout). It also clears the parallel bool coder's digits
+// that the frame used, for the next frame (lib/coder).
 
 struct GatherParams
 {
@@ -18,8 +19,10 @@ struct GatherParams
     uint* length;
     // Per tile, the bits of its changed superblocks and of its refined ones.
     uint* parts;
-    // The entropy coder's layout: its second word is the path.
+    // The entropy coder's layout: its second word is the path, its sixth the digits the frame
+    // used (lib/coder's LAYOUT_DIGITS).
     uint* layout;
+    uint* digits;
     uint tiles;
     uint capacity;
     // The threads dispatched.
@@ -47,6 +50,8 @@ void gather_tiles(uint3 id: SV_DispatchThreadID, uniform GatherParams p)
         total += (t + 1 < p.tiles ? 4 : 0) + (size == 0xffffffffu ? p.capacity : size);
     }
     bool over = overflow || total > p.limit;
+    for (uint i = id.x; i < p.layout[5]; i += p.threads)
+        p.digits[i] = 0;
     if (id.x == 0)
     {
         p.length[0] = over ? 0x80000000u | min(total, 0x7fffffffu) : total;

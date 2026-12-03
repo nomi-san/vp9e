@@ -638,8 +638,8 @@ pub mod motion_search {
 }
 
 /// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot, for
-/// the frames whose symbols the parallel path has no room for; and `kernels/lib/entropy.slang`'s
-/// structs, which every entropy kernel reads.
+/// the frames whose symbols, or coded bytes, the parallel path has no room for; and
+/// `kernels/lib/entropy.slang`'s structs, which every entropy kernel reads.
 pub mod tile_entropy {
     use super::{CStr, Kernel, KernelParams};
 
@@ -659,7 +659,7 @@ pub mod tile_entropy {
 
     /// `EntropyFrame`, read from a buffer.
     #[repr(C)]
-    #[derive(Debug, Clone, Copy)]
+    #[derive(Debug, Clone, Copy, Default)]
     pub struct Frame {
         pub grid: u64,
         /// Each cell's motion vector, and the previous frame's cells and vectors, read when
@@ -700,13 +700,25 @@ pub mod tile_entropy {
         /// low half, each (prob << 1) | bit or 0 for the padding of a writer's run; per
         /// superblock in tile order, two words of counts, its symbols and its transform blocks,
         /// and two of firsts, where they start; three words per transform block, the token
-        /// writer's jobs; and three words of layout: the frame's symbols, 1 where they fit and the
-        /// parallel path codes the frame, and its jobs.
+        /// writer's jobs; and seven words of layout: the frame's symbols, 1 where they and its
+        /// digits fit and the parallel path codes the frame, its jobs, chunks, groups, digits and
+        /// words of output.
         pub symbols: u64,
         pub counts: u64,
         pub firsts: u64,
         pub jobs: u64,
         pub layout: u64,
+        /// The parallel bool coder: per tile, ten words of layout; per chunk of `chunk_words`
+        /// symbol words, and per group of `group_chunks` chunks, 128 words of spec; per group,
+        /// two words of start; per superblock in tile order, the position of its first symbol;
+        /// and `digit_capacity` words of digits, a word per coded byte, which must be 0 before a
+        /// frame and are again after it.
+        pub tile_layout: u64,
+        pub spec: u64,
+        pub group_spec: u64,
+        pub group_starts: u64,
+        pub sb_starts: u64,
+        pub digits: u64,
         /// Samples per luma row of the level planes.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -723,12 +735,21 @@ pub mod tile_entropy {
         pub use_prev: u32,
         pub has_map: u32,
         pub symbol_capacity: u32,
+        /// 1 to 128.
+        pub chunk_words: u32,
+        /// At least 1.
+        pub group_chunks: u32,
+        pub digit_capacity: u32,
+        /// The chunks and groups the bool coder's buffers have room for.
+        pub chunk_capacity: u32,
+        pub group_capacity: u32,
+        pub pad: u32,
     }
 
-    // SAFETY: repr(C), twenty-six 8-byte addresses then twelve 4-byte words, no padding, the
+    // SAFETY: repr(C), thirty-two 8-byte addresses then eighteen 4-byte words, no padding, the
     // order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 256);
+    const _: () = assert!(size_of::<Frame>() == 328);
 
     /// `Segments`: the frame's segmentation, read from a buffer.
     #[repr(C)]
@@ -852,12 +873,61 @@ pub mod entropy_tokens {
     pub const KERNEL: Kernel = kernel!("entropy_tokens", group = [64, 1, 1]);
 }
 
-/// `kernels/entropy_code.slang`: the parallel path's tiles, each bool-coded by one thread from
-/// its superblocks' symbols.
-pub mod entropy_code {
+/// `kernels/entropy_spec.slang`: the parallel bool coder's chunks, a workgroup each, run from
+/// every start range.
+pub mod entropy_spec {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("entropy_spec", group = [128, 1, 1]);
+
+    /// `SpecParams`, and the parameters of the bool coder's other kernels that take their work in
+    /// turns: `GroupParams`, `ContributeParams` and `OutputParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        pub frame: u64,
+        /// The workgroups dispatched (entropy_spec, entropy_group) or the threads (entropy_
+        /// contribute, entropy_output).
+        pub stride: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), an 8-byte address then two 4-byte words, no padding, the Slang structs.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 16);
+}
+
+/// `kernels/entropy_group.slang`: the parallel bool coder's groups of chunks, a workgroup each,
+/// composed from the chunks' runs; [`entropy_spec::Params`].
+pub mod entropy_group {
     use super::{CStr, Kernel};
 
-    pub const KERNEL: Kernel = kernel!("entropy_code", group = [1, 1, 1]);
+    pub const KERNEL: Kernel = kernel!("entropy_group", group = [128, 1, 1]);
+}
+
+/// `kernels/entropy_walk.slang`: the parallel bool coder's tiles, a thread each in one
+/// workgroup: each group's start, the tile's length, and whether the frame's digits fit.
+pub mod entropy_walk {
+    use super::{CStr, Kernel};
+
+    pub const KERNEL: Kernel = kernel!("entropy_walk", group = [256, 1, 1]);
+}
+
+/// `kernels/entropy_contribute.slang`: the parallel bool coder's contributions to the digits, a
+/// thread per chunk; [`entropy_spec::Params`].
+pub mod entropy_contribute {
+    use super::{CStr, Kernel};
+
+    pub const KERNEL: Kernel = kernel!("entropy_contribute", group = [64, 1, 1]);
+}
+
+/// `kernels/entropy_output.slang`: the parallel bool coder's bytes, a thread per word, and each
+/// superblock's bits; [`entropy_spec::Params`].
+pub mod entropy_output {
+    use super::{CStr, Kernel};
+
+    pub const KERNEL: Kernel = kernel!("entropy_output", group = [64, 1, 1]);
 }
 
 /// `kernels/gather_tiles.slang`: the coded tiles, from their slots into one buffer as the frame
@@ -881,8 +951,10 @@ pub mod gather_tiles {
         pub length: u64,
         /// Per tile, the bits of its changed superblocks and of its refined ones.
         pub parts: u64,
-        /// The entropy coder's layout (see [`super::tile_entropy::Frame`]).
+        /// The entropy coder's layout (see [`super::tile_entropy::Frame`]), and its digits, of
+        /// which the gather clears those the frame used.
         pub layout: u64,
+        pub digits: u64,
         pub tiles: u32,
         pub capacity: u32,
         /// The threads dispatched.
@@ -891,10 +963,10 @@ pub mod gather_tiles {
         pub limit: u32,
     }
 
-    // SAFETY: repr(C), six 8-byte addresses then four 4-byte words, no padding, the order of
+    // SAFETY: repr(C), seven 8-byte addresses then four 4-byte words, no padding, the order of
     // the Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 64);
+    const _: () = assert!(size_of::<Params>() == 72);
 }
 
 /// `kernels/rate_pick.slang`: a P frame's quantizer, from the macroblocks of the superblocks that
