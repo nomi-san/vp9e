@@ -284,6 +284,11 @@ static void take(vp9e_session *session, uint64_t ticket, FILE *out) {
     EXPECT(output.ticket == ticket);
     EXPECT(output.timestamp == ticket * 1000 + 1);
     EXPECT(((output.flags & VP9E_FRAME_KEY) != 0) == (n == 0 || n == FORCED_KEY));
+    /* Every key frame leaves refinement pending, and no flag is unknown. */
+    EXPECT((output.flags & VP9E_FRAME_KEY) == 0 ||
+           (output.flags & VP9E_FRAME_REFINEMENT_PENDING) != 0);
+    EXPECT((output.flags &
+            ~(uint32_t)(VP9E_FRAME_KEY | VP9E_FRAME_REPLACED | VP9E_FRAME_REFINEMENT_PENDING)) == 0);
     EXPECT(output.base_q_idx == Q);
     EXPECT(output.data != NULL && output.length > 0 && output.length < 0xffffffffu);
     /* A locked frame is not locked again. */

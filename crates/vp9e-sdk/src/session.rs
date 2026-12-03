@@ -113,6 +113,12 @@ pub const VP9E_FRAME_KEY: u32 = 1;
 /// describes the frame as coded.
 pub const VP9E_FRAME_REPLACED: u32 = 2;
 
+/// `vp9e_output.flags`: the frame left something to gain from the same picture: encoding it again
+/// refines it within the bitrate. An application that encodes only pictures that changed encodes
+/// its last one again, about a frame interval later, while this holds. Every key frame and
+/// replaced frame sets it.
+pub const VP9E_FRAME_REFINEMENT_PENDING: u32 = 4;
+
 /// A timeout that waits as long as it takes.
 pub const VP9E_INFINITE: u32 = u32::MAX;
 
@@ -612,6 +618,7 @@ pub unsafe extern "C" fn vp9e_lock_output(
             key,
             base_q_idx,
             replaced,
+            refinement_pending,
             timestamp,
             times,
         } = locked.info;
@@ -628,7 +635,12 @@ pub unsafe extern "C" fn vp9e_lock_output(
             output.write(vp9e_output {
                 size,
                 flags: (if key { VP9E_FRAME_KEY } else { 0 })
-                    | (if replaced { VP9E_FRAME_REPLACED } else { 0 }),
+                    | (if replaced { VP9E_FRAME_REPLACED } else { 0 })
+                    | (if refinement_pending {
+                        VP9E_FRAME_REFINEMENT_PENDING
+                    } else {
+                        0
+                    }),
                 ticket: ticket.0,
                 timestamp,
                 data: locked.bytes.cast(),

@@ -10,7 +10,8 @@
 // - Under a bitrate the changed macroblocks take the last step of libvpx's one-pass CBR
 //   (vp9_rc_regulate_q and adjust_q_cbr over them, then the size cap), and the target they leave
 //   refines. A frame with nothing changed refines at the quantizer with twice the bits per
-//   macroblock of the coarsest superblock left, down to the session's minimum.
+//   macroblock of the coarsest superblock left, down to the session's minimum, or, when its
+//   target cannot pay for one whole superblock of that step, at the finest quantizer it can.
 // - Refinement goes coarsest last quantizer first, then the unsettled superblocks at the frame's
 //   quantizer, in raster order within each, while the total fits. A refined superblock costs its
 //   bits from its last quantizer to the frame's plus `recode_bits` a macroblock; an unsettled one
@@ -295,9 +296,27 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
                 for (uint i = 0; i < 256; i++)
                     unsettled = unsettled || g_unsettled[i] != 0;
                 if (g_coarsest != 0)
-                    q = min(refinement_q(f, g_coarsest - 1, floor), f.range_high);
+                {
+                    uint last = g_coarsest - 1;
+                    q = min(refinement_q(f, last, floor), f.range_high);
+                    // A step too large for the target refines nothing, then or ever after.
+                    if (refine(f, q, last) * 16 > room)
+                    {
+                        uint end = min(last, f.range_high + 1);
+                        for (uint step = q + 1; step < end; step++)
+                        {
+                            if (refine(f, step, last) * 16 <= room)
+                            {
+                                q = step;
+                                break;
+                            }
+                        }
+                    }
+                }
                 else
+                {
                     q = unsettled ? floor : f.worst;
+                }
                 budget = room;
             }
         }

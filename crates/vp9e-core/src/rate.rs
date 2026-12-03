@@ -760,7 +760,9 @@ pub fn refinement_q(pick: &Pick, last: u8, floor: u8) -> u8 {
 ///   the size cap.
 /// - Under a bitrate the changed macroblocks take [`pick_q`], and the target they leave refines.
 ///   A frame with nothing changed refines at [`refinement_q`] from the coarsest superblock left,
-///   down to the session's minimum.
+///   down to the session's minimum, or, when its target cannot pay for one whole superblock of
+///   that step, at the finest quantizer it can: a frame that refined nothing would teach the rate
+///   control nothing, and every frame after it would do the same.
 /// - Refinement goes coarsest last quantizer first, then the unsettled superblocks at the frame's,
 ///   in raster order within each, while the total fits. A refined superblock costs its bits from
 ///   its last quantizer to the frame's plus [`RECODE_MB_BITS`] a macroblock; an unsettled one at
@@ -830,7 +832,18 @@ pub fn pick_frame(pick: &Pick, superblocks: &[Superblock], coded: &mut [bool]) -
                 (q, room.saturating_sub(spent))
             } else {
                 let q = match coarsest {
-                    Some(last) => refinement_q(pick, last, floor).min(range.1),
+                    Some(last) => {
+                        let q = refinement_q(pick, last, floor).min(range.1);
+                        // One whole superblock's refinement from `last`, scaled.
+                        let one = |q: u8| refine(q, last).saturating_mul(16);
+                        if one(q) <= room {
+                            q
+                        } else {
+                            (q.saturating_add(1)..last.min(range.1.saturating_add(1)))
+                                .find(|&step| one(step) <= room)
+                                .unwrap_or(q)
+                        }
+                    }
                     None if unsettled.iter().any(|&m| m > 0) => floor,
                     None => worst,
                 };
@@ -1661,7 +1674,21 @@ mod tests {
         // Only those coarser than the pass: the one at 150 is finer than it already.
         assert!(q > 150);
         assert_eq!(coded, [true, true, false, false, false, false]);
+        // A target too small for one whole superblock of that step: the finest step it pays
+        // for, and the one superblock.
+        let one = |q: u8| (at(usize::from(q)) - at(200) + recode) * 16;
+        let half = q + (200 - q) / 2;
+        pick.target = (one(half) + 511) / 512;
+        let picked = pick_frame(&pick, unchanged, &mut coded);
+        let room = pick.target * 512;
+        assert!(picked.q > q && picked.q < 200, "{picked:?}");
+        assert!(
+            one(picked.q) <= room && one(picked.q - 1) > room,
+            "{picked:?}"
+        );
+        assert_eq!(coded, [true, false, false, false, false, false]);
         // Down to the session's minimum, and no further.
+        pick.target = 1 << 30;
         if let Choice::Regulate { range, .. } = &mut pick.choice {
             *range = (180, 255);
         }

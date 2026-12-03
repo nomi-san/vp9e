@@ -408,6 +408,100 @@ fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
 
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
+fn cuda_refinement_is_pending_until_a_still_picture_settles() {
+    refinement_is_pending_until_a_still_picture_settles(|| CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_refinement_is_pending_until_a_still_picture_settles() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        refinement_is_pending_until_a_still_picture_settles(|| instance.open(device).unwrap());
+    }
+}
+
+/// One picture coded again for as long as its frames say refinement is pending: at a constant
+/// quantizer until its superblocks settle, under a bitrate from a coarse key frame down to the
+/// session's best quantizer, refined within the budget on the way. Then the flag clears, and the
+/// picture coded once more is all static.
+fn refinement_is_pending_until_a_still_picture_settles<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x0070_656e_6469_6e67);
+    let still = source(width, height, &mut rng);
+    let mut cbr = Rate::cbr(300_000, (30, 1));
+    cbr.q_range = (80, 255);
+    // The rate, the frames it may take, and the best quantizer it refines down to.
+    for (rate, limit, floor) in [(Rate::constant_q(100), 12usize, None), (cbr, 400, Some(80))] {
+        let session = Session::new(
+            open(),
+            SessionParams {
+                content: Content::Screen,
+                readback: true,
+                ..SessionParams::new(width, height, rate)
+            },
+        )
+        .unwrap();
+        let what = format!("{:?} on {}", rate.mode, session.gpu().name());
+        let mut frames: Vec<Coded> = Vec::new();
+        let mut qs = Vec::new();
+        let mut cleared = None;
+        // The frames while it holds, then one more.
+        for n in 0..=limit {
+            let input = Input {
+                picture: nv12(&still, width),
+                timestamp: n as u64,
+                force_key: false,
+            };
+            let output = session
+                .lock(session.encode(&input).unwrap(), Duration::MAX)
+                .unwrap();
+            let info = *output.info();
+            assert!(!info.replaced, "{what}: frame {n} was replaced");
+            if n == 0 {
+                assert!(info.key && info.refinement_pending, "{what}: the key frame");
+            }
+            let back = output.readback().unwrap().unwrap();
+            frames.push((
+                output.bytes().to_vec(),
+                false,
+                Some(visible(back.recon, back.strides, width, height)),
+            ));
+            if cleared.is_some() {
+                assert!(!info.refinement_pending, "{what}: pending again at {n}");
+                let cells = back.cells.as_chunks::<4>().0;
+                let segment = |c: &[u8; 4]| (u32::from_le_bytes(*c) >> 16) & 7;
+                assert!(
+                    cells
+                        .iter()
+                        .all(|c| segment(c) == u32::from(STATIC_SEGMENT)),
+                    "{what}: frame {n}, after refinement, codes something"
+                );
+                break;
+            }
+            qs.push(info.base_q_idx);
+            if !info.refinement_pending {
+                cleared = Some(n);
+            }
+        }
+        assert!(
+            cleared.is_some(),
+            "{what}: still pending after {limit} frames"
+        );
+        match floor {
+            None => assert!(qs.iter().all(|&q| q == 100), "{what}: quantizers {qs:?}"),
+            // The key frame came out coarse, and refinement took it down to the floor.
+            Some(floor) => assert!(
+                qs[0] > floor + 50 && qs.iter().min() == Some(&floor),
+                "{what}: quantizers {qs:?}"
+            ),
+        }
+        decodes_as_coded(&frames, &what);
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
 fn cuda_sessions_code_streams() {
     sessions_code_streams(|| CudaDevice::open(0).unwrap());
 }

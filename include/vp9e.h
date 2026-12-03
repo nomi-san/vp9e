@@ -37,6 +37,14 @@
 #define VP9E_FRAME_REPLACED 2
 
 /**
+ * `vp9e_output.flags`: the frame left something to gain from the same picture: encoding it again
+ * refines it within the bitrate. An application that encodes only pictures that changed encodes
+ * its last one again, about a frame interval later, while this holds. Every key frame and
+ * replaced frame sets it.
+ */
+#define VP9E_FRAME_REFINEMENT_PENDING 4
+
+/**
  * A timeout that waits as long as it takes.
  */
 #define VP9E_INFINITE UINT32_MAX

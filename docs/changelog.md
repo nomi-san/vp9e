@@ -2,6 +2,32 @@
 
 Working log, newest first.
 
+## 2026-12-03 - M6.1, step 3: refinement pending, and a capture that resends
+
+- Each frame now says whether it left something to gain from the same picture
+  (`FrameInfo::refinement_pending`, and `VP9E_FRAME_REFINEMENT_PENDING` in the C API's output
+  flags): superblocks it coded, which may not have settled, or superblocks last coded at a
+  quantizer the rate control may still lower. Every key frame and every replaced frame sets it.
+  Encoding the same picture again refines it within the bitrate.
+- `vp9e-cli capture` acts on it. Desktop Duplication hands over a frame only when the desktop
+  changes, so a slide left on screen was never coded again. Now, while the last frame left
+  refinement pending, the capture codes that frame again whenever a frame interval passes without
+  a new one; latency from the desktop is reported over desktop frames only.
+- A frame with nothing changed could stop refining for good. When one superblock's step from the
+  coarsest quantizer cost more than the frame's target, the frame refined nothing, the rate
+  control learned nothing from it, and every frame after it did the same, refinement pending
+  forever. Such a frame now takes the largest step its target pays for one whole superblock of.
+  A test codes one picture again for as long as refinement is pending: at a constant quantizer
+  the flag clears once the superblocks settle, under a bitrate once a coarse key frame has been
+  refined down to the session's best quantizer, and the picture then codes all static.
+- Live, on a 1080p virtual display rendered by the RTX 5060, with CUDA and a one-frame VBV, the
+  six slides shown 4 s each: at 2 Mbps, 887 of the 900 frames coded were the last desktop frame
+  coded again, the quantizer stepping down from each change (255, 216, 177, 137, ...) a level
+  every four or five frames; at 10 Mbps, 247 of 258, a level every two frames (255, 216, 177,
+  137, 93, 42, 17). The capture coded 18 and 6 frames a second, and with a one-frame VBV sized at
+  60 frames a second a frame draws only a sixtieth of a second's bits (D40), so the streams came
+  out at 0.74 and 1.05 Mbps. libvpx and FFmpeg decode both streams alike.
+
 ## 2026-12-03 - M6.1, step 2: refine still content within the bitrate
 
 - Under a bitrate, a slide, or anything that stops changing, no longer stays at the quantizer of

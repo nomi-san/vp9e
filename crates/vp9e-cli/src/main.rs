@@ -82,8 +82,10 @@ rate, for encode and capture:
 `capture` codes the desktop of one display (Windows only), named as Windows names it, such as
 \\\\.\\DISPLAY2: duplicated on the adapter that drives it and coded live through a session on that
 adapter, with `cuda` or `vulkan`, each frame as soon as the desktop changes, --frames of them
-(default 600). It prints each frame's GPU time and its latency from the desktop to the bitstream,
-p50, p95 and p99, and the desktop frames it skipped. --serve PORT serves the stream live on that
+(default 600); while the last frame leaves refinement pending, it codes that frame again whenever
+a frame interval passes without a new one. It prints each frame's GPU time and its latency from
+the desktop to the bitstream, p50, p95 and p99, the desktop frames it skipped and the frames it
+coded again. --serve PORT serves the stream live on that
 port of 127.0.0.1 to pages opened at http://127.0.0.1:PORT/?live: a page that joins gets a key
 frame, then every frame, which it decodes and draws. Each page's latency from the desktop to the
 bitstream, to the frame's arrival, to its decoded output and to its drawing is printed at the end,
@@ -698,9 +700,11 @@ fn capture(args: &[String]) -> Result<bool, String> {
     write_ivf(path, &coded, captured.width, captured.height, 60)?;
     let bytes: usize = coded.iter().map(Vec::len).sum();
     let skipped: u32 = captured.frames.iter().map(|f| f.skipped).sum();
+    let resent = captured.frames.iter().filter(|f| f.resent).count();
     println!(
         "{} frames of {}x{} captured and coded on {} at {} in {:.1} s ({:.1} a second): \
-         {bytes} bytes; {skipped} desktop frames skipped",
+         {bytes} bytes; {skipped} desktop frames skipped; {resent} coded again while \
+         refinement was pending",
         coded.len(),
         captured.width,
         captured.height,
@@ -731,8 +735,13 @@ fn capture(args: &[String]) -> Result<bool, String> {
         ms(captured.frames.iter().map(|f| f.acquired_ns).collect())
     );
     println!(
-        "presented to bitstream: {}",
-        ms(captured.frames.iter().map(|f| f.presented_ns).collect())
+        "presented to bitstream: {} (desktop frames)",
+        ms(captured
+            .frames
+            .iter()
+            .filter(|f| !f.resent)
+            .map(|f| f.presented_ns)
+            .collect())
     );
     let sizes: Vec<usize> = coded.iter().map(Vec::len).collect();
     let qs: Vec<u8> = captured.frames.iter().map(|f| f.q).collect();

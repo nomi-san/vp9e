@@ -22,7 +22,9 @@ through the Rust API or the C ABI in `include/vp9e.h`, with several frames in fl
 quantizer or a constant bitrate, by libvpx's one-pass CBR, and no frame comes out larger than
 hardware decoders take. Under a bitrate, what a frame's changes leave of its budget refines the
 superblocks that stopped changing at a coarse quantizer, the coarsest first, so a slide shown
-after a change sharpens instead of staying as coarse as the frame that brought it.
+after a change sharpens instead of staying as coarse as the frame that brought it; each frame
+says whether refinement is pending, so a capture that codes only changed frames, as
+`vp9e-cli capture` does, codes its last one again until it is done.
 
 ## Requirements
 

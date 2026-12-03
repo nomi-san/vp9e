@@ -36,7 +36,8 @@ int vp9e_abi_check_cpp() {
     vp9e_status status = VP9E_ERROR_UNSUPPORTED;
     vp9e_runtime runtime = VP9E_RUNTIME_CUDA + VP9E_RUNTIME_VULKAN;
     vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE;
-    uint32_t flags = VP9E_ENCODE_FORCE_KEY | VP9E_FRAME_KEY | VP9E_FRAME_REPLACED;
+    uint32_t flags = VP9E_ENCODE_FORCE_KEY | VP9E_FRAME_KEY | VP9E_FRAME_REPLACED |
+                     VP9E_FRAME_REFINEMENT_PENDING;
     uint32_t timeout = VP9E_INFINITE;
     vp9e_rate_mode rate_mode = VP9E_RATE_CONSTANT_Q + VP9E_RATE_CBR;
     vp9e_vbv_unit vbv_unit = VP9E_VBV_FRAMES + VP9E_VBV_MILLISECONDS;

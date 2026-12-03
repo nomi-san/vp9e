@@ -288,6 +288,12 @@ pub struct FrameInfo {
     /// replacement: a frame that shows the previous one again, or for a key frame a flat grey key
     /// frame. The rest describes the frame as it was coded.
     pub replaced: bool,
+    /// The frame left something to gain from the same picture (D11, D41): superblocks it coded,
+    /// which may not have settled, or last coded at a quantizer the rate control may still lower.
+    /// Encoding the picture again refines it within the bitrate, so a capture that sends only
+    /// changed frames sends its last one again while this holds. Every key frame and replaced
+    /// frame sets it.
+    pub refinement_pending: bool,
     /// The input's timestamp.
     pub timestamp: u64,
     pub times: StageTimes,
@@ -1241,6 +1247,7 @@ impl<G: Gpu> Session<G> {
                 key,
                 base_q_idx: quantization.base_q_idx,
                 replaced: false,
+                refinement_pending: true,
                 timestamp: input.timestamp,
                 times: StageTimes::default(),
             },
@@ -1374,6 +1381,7 @@ impl<G: Gpu> Session<G> {
             header.loop_filter.level = loop_filter(chosen.q, false).level;
             effective_mbs = chosen.effective_mbs;
             refinement_only = chosen.changed_mbs == 0;
+            info.refinement_pending = chosen.pending > 0;
         }
         // SAFETY: the frame's work is done, and no other is recorded into the slot until the
         // output, which borrows the bytes, drops and frees it, or until a raw lock is unlocked.
@@ -1395,6 +1403,8 @@ impl<G: Gpu> Session<G> {
             }
         };
         info.replaced = replaced;
+        // A replaced frame's state is the frame before's, its picture still to be coded.
+        info.refinement_pending |= replaced;
         let size = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         self.rate().update(&Coded {
             key: info.key,

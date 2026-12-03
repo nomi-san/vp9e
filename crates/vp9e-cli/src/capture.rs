@@ -3,8 +3,10 @@
 //! the session takes, since the duplication's own texture cannot be shared, and coded at once:
 //! the next frame is acquired once the last one's bytes are out, so a slow encoder skips desktop
 //! frames rather than queueing them. Each frame's timestamp is the performance counter when it was
-//! acquired, which the rate control follows the frame rate by. With `serve`, pages follow the
-//! stream live.
+//! acquired, which the rate control follows the frame rate by. The duplication hands over a frame
+//! only when the desktop changes: while the last frame leaves refinement pending, the capture
+//! codes that desktop frame again whenever a frame interval passes without a new one, so a still
+//! desktop is refined within the bitrate (D11, D41). With `serve`, pages follow the stream live.
 
 use std::time::{Duration, Instant};
 
@@ -48,6 +50,9 @@ pub(crate) struct CapturedFrame {
     pub presented_ns: u64,
     /// Desktop frames the duplication skipped before this one.
     pub skipped: u32,
+    /// The last desktop frame coded again, refinement being pending: its present is when the
+    /// capture chose to code it.
+    pub resent: bool,
 }
 
 /// The capture: its frames, their size, the device that coded them, and the wall time from the
@@ -109,6 +114,19 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
                 drop(texture);
                 duplication.release_frame().map_err(d3d)?;
             }
+        }
+        Ok::<_, String>(None)
+    };
+    // A new desktop frame within `ms` milliseconds, or none: what the capture waits for, while
+    // refinement is pending, before it codes its last frame again.
+    let fresh_frame = |ms: u32| {
+        if let Some((texture, info)) = duplication.acquire_frame(ms).map_err(d3d)? {
+            // SAFETY: every bit pattern of the union is an integer.
+            if unsafe { info.LastPresentTime.QuadPart } != 0 {
+                return Ok(Some((texture, info)));
+            }
+            drop(texture);
+            duplication.release_frame().map_err(d3d)?;
         }
         Ok::<_, String>(None)
     };
@@ -174,26 +192,49 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
     let ns = |ticks: i64| {
         u64::try_from(i128::from(ticks) * 1_000_000_000 / i128::from(frequency.max(1))).unwrap_or(0)
     };
+    // A frame interval at the session's starting rate, rounded up to whole milliseconds.
+    let (num, den) = settings.rate.frame_rate;
+    let interval = u32::try_from((1000 * u64::from(den)).div_ceil(u64::from(num.max(1))))
+        .unwrap_or(1000)
+        .max(1);
     let mut frames = Vec::with_capacity(settings.frames);
     let mut next = Some(first);
+    // The texture of the last desktop frame, the fence's last value, and whether the last frame
+    // left refinement pending.
+    let (mut k, mut value, mut pending) = (textures.len() - 1, 0u64, false);
     let start = now();
-    for n in 0..settings.frames {
-        let Some((texture, info)) = next.take().map_or_else(next_frame, |f| Ok(Some(f)))? else {
-            // The desktop stopped changing: the capture ends early.
-            break;
+    for _ in 0..settings.frames {
+        let desktop = match next.take() {
+            Some(frame) => Some(frame),
+            None if pending => fresh_frame(interval)?,
+            None => match next_frame()? {
+                Some(frame) => Some(frame),
+                // The desktop stopped changing and nothing is left to refine: the capture ends.
+                None => break,
+            },
         };
         let acquired = now();
-        let k = n % textures.len();
-        let value = n as u64 + 1;
-        context.copy_texture(&textures[k], &texture).map_err(d3d)?;
-        drop(texture);
-        duplication.release_frame().map_err(d3d)?;
-        context.signal(&fence, value).map_err(d3d)?;
-        context.flush().map_err(d3d)?;
+        let resent = desktop.is_none();
+        let (presented, skipped, wait) = match desktop {
+            Some((texture, info)) => {
+                k = (k + 1) % textures.len();
+                value += 1;
+                context.copy_texture(&textures[k], &texture).map_err(d3d)?;
+                drop(texture);
+                duplication.release_frame().map_err(d3d)?;
+                context.signal(&fence, value).map_err(d3d)?;
+                context.flush().map_err(d3d)?;
+                // SAFETY: every bit pattern of the union is an integer.
+                let presented = unsafe { info.LastPresentTime.QuadPart };
+                (presented, info.AccumulatedFrames.saturating_sub(1), value)
+            }
+            // The last desktop frame, its texture as it was and its fence passed already.
+            None => (acquired, 0, 0),
+        };
         let input = Input {
             picture: Picture::Texture {
                 input: inputs[k],
-                wait: value,
+                wait,
             },
             timestamp: u64::try_from(acquired).unwrap_or(0),
             // A page that joins starts at a key frame.
@@ -208,8 +249,7 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         let bytes = unsafe { &*locked.bytes }.to_vec();
         session.unlock(ticket).map_err(|e| e.to_string())?;
         let t = locked.info.times;
-        // SAFETY: every bit pattern of the union is an integer.
-        let presented = unsafe { info.LastPresentTime.QuadPart };
+        pending = locked.info.refinement_pending;
         if let Some(live) = &mut live {
             live.send(&bytes, locked.info.key, presented, done);
         }
@@ -220,7 +260,8 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
             gpu_ns: t.convert + t.detect + t.search + t.code + t.filter + t.entropy,
             acquired_ns: ns(done - acquired),
             presented_ns: ns(done - presented),
-            skipped: info.AccumulatedFrames.saturating_sub(1),
+            skipped,
+            resent,
         });
     }
     let seconds = ns(now() - start) as f64 / 1e9;
