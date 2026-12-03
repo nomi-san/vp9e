@@ -3,8 +3,9 @@
 //! superblocks at a time. Decided blocks weigh their candidate vectors, every superblock at once,
 //! then choose among them in rounds, half of the blocks at a time, so that neighbours can agree.
 //! Every superblock then predicts its inter blocks from LAST and codes their residual, decided
-//! blocks choosing skip and intra; the intra blocks, which predict from their neighbours' final
-//! reconstruction, are coded one anti-diagonal at a time; and each decided inter block takes the
+//! blocks choosing skip and intra. The intra blocks, which predict from their neighbours' final
+//! reconstruction, are coded in rounds, each coding those whose neighbours are coded, and those
+//! longer chains leave one anti-diagonal at a time. Each decided inter block then takes the
 //! cheapest mode that gives its vector from its final candidates.
 
 use vp9e_core::bool_coder::Prob;
@@ -61,6 +62,10 @@ pub struct InterFrameParams<'a, B> {
 /// The rounds in which decided blocks choose their vectors, each round half of them: each
 /// chooses at least once, and a vector a block takes reaches the blocks beside it the next round.
 const CHOICE_ROUNDS: u32 = 4;
+
+/// The rounds in which intra blocks whose neighbours are coded are coded, each a chain's next
+/// block; the anti-diagonals after them code what longer chains leave.
+const READY_ROUNDS: u32 = 12;
 
 /// VP9's motion vector prediction tables, as the kernels read them.
 pub(crate) fn mvref_tables() -> mvref::Tables {
@@ -255,8 +260,9 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         }
         // The host's vectors settled in order, or decided blocks' candidates weighed and their
         // vectors chosen, each round reading a copy of the round before's; then every superblock's
-        // inter blocks coded at once; the intra blocks in order, as they predict from their
-        // neighbours' final reconstruction; and decided inter blocks relabelled.
+        // inter blocks coded at once; the intra blocks, which predict from their neighbours' final
+        // reconstruction, in rounds of those whose neighbours are coded, then those left in
+        // order; and decided inter blocks relabelled.
         let decide = params.motion.is_some();
         let pass = |diagonal, pass| inter_sb::Params {
             frame: out.frame.address(),
@@ -286,6 +292,10 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         }
         let code = pass(0, inter_sb::PASS_CODE);
         gpu.dispatch(batch, &self.kernel, superblocks, &code)?;
+        for round in 1..=READY_ROUNDS {
+            let ready = pass(round, inter_sb::PASS_READY);
+            gpu.dispatch(batch, &self.kernel, superblocks, &ready)?;
+        }
         wavefront(batch, inter_sb::PASS_INTRA)?;
         if decide {
             let relabel = pass(0, inter_sb::PASS_RELABEL);

@@ -2,6 +2,40 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.3, step 3: prediction filters each row once; intra blocks in rounds
+
+- Inter prediction filters separably: the horizontal 8-tap pass runs once for each row a tile of
+  up to 32x16 samples reads, into shared memory, and the vertical pass reads it there, where
+  each predicted sample used to run the horizontal pass over its own eight rows. The motion
+  search's half-, quarter- and eighth-sample rings do the same: their eight candidates take three
+  column offsets, so the horizontal pass runs three times, over every row the ring reads.
+  Predictions, vectors and streams are as before.
+- Intra blocks of P frames are coded in 12 rounds, each round coding every intra block whose
+  neighbours above, to the left and above left are already coded; what longer chains leave is
+  coded one anti-diagonal of superblocks at a time, as all of them were. A chain of intra blocks
+  now waits only for its own length, not for every superblock before it on the anti-diagonals.
+- The search stage, p50 / p95 / p99 of P frames at 1080p, before and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 2.35 / 2.9 / 4.4 -> 1.37 / 1.7 / 2.5 ms | 2.44 / 2.9 / 4.7 -> 1.25 / 1.4 / 2.3 | 13.9 / 16 / 26 -> 9.0 / 10 / 17 | 62 / 72 / 115 -> 27 / 31 / 50 |
+  | Scrolling, q 100 | 4.22 / 5.0 / 5.0 -> 2.48 / 2.9 / 3.0 | 4.69 / 5.4 / 5.4 -> 2.35 / 2.8 / 2.9 | 24.9 / 29 / 30 -> 17.3 / 20 / 20 | 112 / 129 / 132 -> 49 / 56 / 57 |
+
+- The coding stage, likewise:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 5.2 / 10 / 16 -> 3.4 / 8.0 / 15 ms | 5.0 / 9.9 / 14 -> 3.3 / 7.2 / 12 | 43 / 96 / 120 -> 30 / 60 / 81 | 119 / 253 / 286 -> 102 / 196 / 227 |
+  | Desktop, q 40 | 5.5 / 17 / 18 -> 3.6 / 15 / 16 | 5.1 / 14 / 16 -> 3.3 / 13 / 13 | 47 / 102 / 122 -> 37 / 86 / 94 | 140 / 262 / 291 -> 125 / 213 / 236 |
+  | Scrolling, q 100 | 3.6 / 6.1 / 7.4 -> 3.0 / 5.1 / 5.3 | 3.5 / 6.0 / 6.7 -> 3.0 / 5.1 / 5.5 | 37 / 57 / 70 -> 36 / 51 / 58 | 122 / 194 / 244 -> 122 / 188 / 228 |
+  | Slides, 8 Mbps | 0.52 / 6.5 / 10 -> 0.62 / 3.6 / 7.4 | 0.45 / 5.7 / 8.7 -> 0.48 / 3.6 / 6.4 | 2.5 / 33 / 51 -> 4.2 / 25 / 49 | 7.1 / 71 / 149 -> 7.1 / 73 / 159 |
+
+  The rounds cost about 6 us each where no intra block is waiting, more where dispatches are
+  dear: a still slide's P frame takes 0.03 to 0.1 ms more on the RTX 5060, 1.7 more on the Arc. The longest chains, as a
+  slide change brings, still go through the anti-diagonals, and each of their blocks is coded by
+  one 32-thread workgroup at a time.
+- Streams are byte for byte as before.
+
 ## 2026-12-03 - M6.3, step 2: P frames decide and code every superblock at once
 
 - The GPU no longer decides and codes P frames one anti-diagonal of superblocks at a time, each

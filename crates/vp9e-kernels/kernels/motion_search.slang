@@ -93,30 +93,21 @@ int filtered(int sum)
     return clamp((sum + 64) >> 7, 0, 255);
 }
 
-// The prediction of luma sample (x, y) from LAST with `mv` (column, row; eighths of a sample), by
-// the specification's two passes of the 8-tap filter.
-int predict(SearchFrame* f, int x, int y, int2 mv)
-{
-    int start_x = (x << 4) + 2 * mv.x;
-    int start_y = (y << 4) + 2 * mv.y;
-    uint kernel_x = (f.filter * 16 + uint(start_x & 15)) * 8;
-    uint kernel_y = (f.filter * 16 + uint(start_y & 15)) * 8;
-    int col0 = (start_x >> 4) - 3;
-    int row0 = (start_y >> 4) - 3;
-    int sum = 0;
-    for (uint r = 0; r < 8; r++)
-    {
-        int across = 0;
-        for (uint c = 0; c < 8; c++)
-            across += f.filters[kernel_x + c]
-                      * at(f.last0, f.stride0, col0 + int(c), row0 + int(r), f.width0, f.height0);
-        sum += f.filters[kernel_y + r] * filtered(across);
-    }
-    return filtered(sum);
-}
-
 static const int2 RING[8] = { int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0), int2(1, 0),
                               int2(-1, 1), int2(0, 1), int2(1, 1) };
+
+// A ring's predictions of the block from LAST, by the specification's two passes of the 8-tap
+// filter: its candidates take three columns offsets and three row offsets, so the horizontal pass
+// runs once for each column offset, over every row a candidate's vertical pass reads (24 at most:
+// the candidates' first rows differ by one at most), 16 values a row.
+static groupshared int g_rows[3 * 24 * 16];
+
+// The first of the rows the vertical pass of the 16x16 block whose top row is `y` reads for a
+// vector's row component `v`, in eighths of a sample.
+int first_row(int y, int v)
+{
+    return (((y << 4) + 2 * v) >> 4) - 3;
+}
 
 [shader("compute")]
 [numthreads(64, 1, 1)]
@@ -224,6 +215,20 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
     {
         if (step == 1 && f.allow_hp == 0)
             break;
+        int top = first_row(int(by) * 16, mv.y - step);
+        uint rows = uint(first_row(int(by) * 16, mv.y + step) - top) + 23;
+        for (uint k = t; k < 3 * rows * 16; k += 64)
+        {
+            int start_x = ((int(bx) * 16) << 4) + 2 * (mv.x + (int(k / (rows * 16)) - 1) * step);
+            uint kernel_x = (f.filter * 16 + uint(start_x & 15)) * 8;
+            int col = (start_x >> 4) - 3 + int(k % 16);
+            int row = top + int((k / 16) % rows);
+            int across = 0;
+            for (uint j = 0; j < 8; j++)
+                across += f.filters[kernel_x + j]
+                          * at(f.last0, f.stride0, col + int(j), row, f.width0, f.height0);
+            g_rows[k] = filtered(across);
+        }
         clear_sads(t);
         uint sums[8];
         for (uint c = 0; c < 8; c++)
@@ -234,7 +239,16 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
             int y = int(by) * 16 + int(k / 16);
             int s = at(f.source0, f.stride0, x, y, f.width0, f.height0);
             for (uint c = 0; c < 8; c++)
-                sums[c] += uint(abs(s - predict(f, x, y, mv + RING[c] * step)));
+            {
+                int v = mv.y + RING[c].y * step;
+                uint kernel_y = (f.filter * 16 + uint(((int(by) * 16 << 4) + 2 * v) & 15)) * 8;
+                uint at_row = uint(RING[c].x + 1) * rows * 16
+                              + uint(first_row(int(by) * 16, v) - top + int(k / 16)) * 16 + k % 16;
+                int sum = 0;
+                for (uint tap = 0; tap < 8; tap++)
+                    sum += f.filters[kernel_y + tap] * g_rows[at_row + tap * 16];
+                sums[c] += uint(abs(s - filtered(sum)));
+            }
         }
         for (uint c = 0; c < 8; c++)
             InterlockedAdd(g_sad[c], sums[c]);

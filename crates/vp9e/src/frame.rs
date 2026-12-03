@@ -94,8 +94,8 @@ pub struct FrameOutput<B> {
     /// [`block_info`]).
     pub grid: B,
     pub mvs: B,
-    /// The inter coder's own: a copy of `mvs` it reads while it rewrites them, and ten words per
-    /// cell for its choice of vectors.
+    /// The inter coder's own: a copy of `mvs` it reads while it rewrites them, and eleven words
+    /// per cell for its choice of vectors and its rounds of intra blocks.
     pub(crate) round_mvs: B,
     pub(crate) choices: B,
     /// The coding kernel's frame parameters.
@@ -131,7 +131,7 @@ impl<B: GpuBuffer> FrameOutput<B> {
             grid: gpu.alloc(cells * 4, Memory::Device)?,
             mvs: gpu.alloc(cells * 4, Memory::Device)?,
             round_mvs: gpu.alloc(cells * 4, Memory::Device)?,
-            choices: gpu.alloc(cells * 10 * 4, Memory::Device)?,
+            choices: gpu.alloc(cells * 11 * 4, Memory::Device)?,
             frame: gpu.alloc(params, Memory::Device)?,
             staging: gpu.alloc(params, Memory::Host)?,
             filter: gpu.alloc(filter, Memory::Device)?,

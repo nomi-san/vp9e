@@ -8,8 +8,10 @@
 //   their vector, each round reading the round before's vectors from a copy;
 // - CODE, every superblock in one dispatch: every inter block's prediction and residual, with
 //   `decide` its skip flag and whether intra beats it; intra blocks only labelled;
-// - INTRA, one anti-diagonal per dispatch: the intra blocks, whose prediction reads their
-//   neighbours' final reconstruction; superblocks without one return at once;
+// - READY, every superblock in one dispatch per round: the intra blocks whose neighbours above,
+//   to the left and above left are coded, whose prediction reads their final reconstruction;
+// - INTRA, one anti-diagonal per dispatch: the intra blocks READY left, in order; superblocks
+//   without one return at once;
 // - RELABEL, with `decide`, every superblock in one dispatch: each inter block takes the cheapest
 //   mode that predicts with its vector from its final candidates.
 //
@@ -95,9 +97,8 @@ struct InterFrame
     // coded blocks.
     uint* grid;
     uint* mvs;
-    // With `decide`: a copy of mvs, which the CHOOSE pass reads while it rewrites mvs; and
-    // CHOICE_WORDS words per cell, from a decided block's first cell's (start_block,
-    // choose_block).
+    // A copy of mvs, which the CHOOSE pass reads while it rewrites mvs; and CHOICE_WORDS words
+    // per cell (start_block, choose_block, the READY pass).
     uint* round_mvs;
     uint* choices;
     // The previous frame's cells and vectors, read when use_prev is set.
@@ -144,7 +145,7 @@ struct InterParams
 {
     InterFrame* frame;
     // For SETTLE and INTRA, the anti-diagonal of superblocks this dispatch codes: row + column;
-    // for CHOOSE, the round.
+    // for CHOOSE, the round from 0; for READY, the round from 1.
     uint diagonal;
     uint pass;
 };
@@ -155,6 +156,7 @@ static const uint PASS_INTRA = 2;
 static const uint PASS_RELABEL = 3;
 static const uint PASS_CANDIDATES = 4;
 static const uint PASS_CHOOSE = 5;
+static const uint PASS_READY = 6;
 
 uint* source_plane(InterFrame* f, uint plane)
 {
@@ -233,27 +235,52 @@ InterSource inter_source(InterFrame* f, uint plane, uint mi_row, uint mi_col, ui
     return src;
 }
 
-// The prediction of sample (c, r) of the block (8.5.2.4): eight rows of the horizontal pass, then
-// the vertical pass over them.
-int predict_sample(InterFrame* f, InterSource src, uint c, uint r)
+// Sample (c, r) of a block's prediction at a whole-sample position, which every filter's phase 0
+// passes through.
+int whole_sample(InterFrame* f, InterSource src, uint c, uint r)
+{
+    return sample(last_plane(f, src.plane), f.stride_y >> (src.plane > 0 ? 1 : 0),
+                  uint(clamp(src.col0 + 3 + int(c), 0, src.last_x)),
+                  uint(clamp(src.row0 + 3 + int(r), 0, src.last_y)));
+}
+
+// Elsewhere a block's prediction (8.5.2.4) comes a tile of at most TILE_WIDTH x TILE_HEIGHT samples
+// at a time: the horizontal pass of each row the tile's samples read, once, then the vertical pass
+// from those rows. transform's g_block, free while a block is predicted, holds the rows.
+static const uint TILE_WIDTH = 32;
+static const uint TILE_HEIGHT = 16;
+
+// The horizontal pass for the tile of width x height samples at (tx, ty) of the block whose
+// prediction `src` describes: the 8-tap filter across, rounded and clipped as libvpx keeps it,
+// on every row from three above the tile's first to four below its last, into g_block, `width`
+// values a row.
+void horizontal_pass(InterFrame* f, InterSource src, uint tx, uint ty, uint width, uint height,
+                     uint t)
 {
     uint* last = last_plane(f, src.plane);
     uint stride = f.stride_y >> (src.plane > 0 ? 1 : 0);
-    if (src.whole)
-        return sample(last, stride, uint(clamp(src.col0 + 3 + int(c), 0, src.last_x)),
-                      uint(clamp(src.row0 + 3 + int(r), 0, src.last_y)));
-    int sum = 0;
-    for (uint tap = 0; tap < 8; tap++)
+    for (uint k = t; k < (height + 7) * width; k += 32)
     {
-        uint row = uint(clamp(src.row0 + int(r + tap), 0, src.last_y));
+        uint row = uint(clamp(src.row0 + int(ty + k / width), 0, src.last_y));
+        uint c = tx + k % width;
         int across = 0;
         for (uint j = 0; j < 8; j++)
         {
             uint col = uint(clamp(src.col0 + int(c + j), 0, src.last_x));
             across += f.filters[src.kernel_x + j] * sample(last, stride, col, row);
         }
-        sum += f.filters[src.kernel_y + tap] * filtered(across);
+        g_block[k] = filtered(across);
     }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// Sample (c, r) of the tile, `width` samples a row, whose horizontal pass is in g_block: the
+// vertical pass.
+int vertical_pass(InterFrame* f, InterSource src, uint c, uint r, uint width)
+{
+    int sum = 0;
+    for (uint tap = 0; tap < 8; tap++)
+        sum += f.filters[src.kernel_y + tap] * g_block[(r + tap) * width + c];
     return filtered(sum);
 }
 
@@ -272,15 +299,40 @@ void predict_inter(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, int2 m
         uint* recon = recon_plane(f, plane);
         InterSource src = inter_source(f, plane, mi_row, mi_col, mi_size, mv);
         // Each thread makes four samples, a word.
-        uint words = size / 4;
-        for (uint k = t; k < size * words; k += 32)
+        if (src.whole)
         {
-            uint r = k / words;
-            uint c = (k % words) * 4;
-            uint packed = 0;
-            for (uint i = 0; i < 4; i++)
-                packed |= uint(predict_sample(f, src, c + i, r)) << (i * 8);
-            recon[(y + r) * (stride / 4) + (x + c) / 4] = packed;
+            uint words = size / 4;
+            for (uint k = t; k < size * words; k += 32)
+            {
+                uint r = k / words;
+                uint c = (k % words) * 4;
+                uint packed = 0;
+                for (uint i = 0; i < 4; i++)
+                    packed |= uint(whole_sample(f, src, c + i, r)) << (i * 8);
+                recon[(y + r) * (stride / 4) + (x + c) / 4] = packed;
+            }
+            continue;
+        }
+        uint width = min(size, TILE_WIDTH);
+        uint height = min(size, TILE_HEIGHT);
+        for (uint ty = 0; ty < size; ty += height)
+        {
+            for (uint tx = 0; tx < size; tx += width)
+            {
+                horizontal_pass(f, src, tx, ty, width, height, t);
+                uint words = width / 4;
+                for (uint k = t; k < height * words; k += 32)
+                {
+                    uint r = k / words;
+                    uint c = (k % words) * 4;
+                    uint packed = 0;
+                    for (uint i = 0; i < 4; i++)
+                        packed |= uint(vertical_pass(f, src, c + i, r, width)) << (i * 8);
+                    recon[(y + ty + r) * (stride / 4) + (x + tx + c) / 4] = packed;
+                }
+                // The next tile's horizontal pass rewrites g_block.
+                GroupMemoryBarrierWithGroupSync();
+            }
         }
     }
     AllMemoryBarrierWithGroupSync();
@@ -429,12 +481,34 @@ uint inter_sad(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, int2 mv, u
     uint size = mi_size * 8;
     InterSource src = inter_source(f, 0, mi_row, mi_col, mi_size, mv);
     uint sad = 0;
-    for (uint k = t; k < size * size; k += 32)
+    if (src.whole)
     {
-        uint r = k / size;
-        uint c = k % size;
-        int s = sample(f.source_y, f.stride_y, mi_col * 8 + c, mi_row * 8 + r);
-        sad += uint(abs(s - predict_sample(f, src, c, r)));
+        for (uint k = t; k < size * size; k += 32)
+        {
+            uint r = k / size;
+            uint c = k % size;
+            int s = sample(f.source_y, f.stride_y, mi_col * 8 + c, mi_row * 8 + r);
+            sad += uint(abs(s - whole_sample(f, src, c, r)));
+        }
+        return group_sum(sad, t);
+    }
+    uint width = min(size, TILE_WIDTH);
+    uint height = min(size, TILE_HEIGHT);
+    for (uint ty = 0; ty < size; ty += height)
+    {
+        for (uint tx = 0; tx < size; tx += width)
+        {
+            horizontal_pass(f, src, tx, ty, width, height, t);
+            for (uint k = t; k < width * height; k += 32)
+            {
+                uint r = k / width;
+                uint c = k % width;
+                int s = sample(f.source_y, f.stride_y, mi_col * 8 + tx + c, mi_row * 8 + ty + r);
+                sad += uint(abs(s - vertical_pass(f, src, c, r, width)));
+            }
+            // The next tile's horizontal pass rewrites g_block.
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
     return group_sum(sad, t);
 }
@@ -556,10 +630,12 @@ static const uint CANDIDATES = 7;
 
 // `choices` holds CHOICE_WORDS words per cell, from a decided block's first cell's: each
 // candidate's luma sum of absolute differences, then the cost of the block's choice, then the
-// area's two vectors (candidates 5 and 6, packed; 0 where there is none).
-static const uint CHOICE_WORDS = 10;
+// area's two vectors (candidates 5 and 6, packed; 0 where there is none). In every cell of every
+// block, CHOICE_CODED: for an intra block, the READY round that coded it, 0 until one does.
+static const uint CHOICE_WORDS = 11;
 static const uint CHOICE_COST = 7;
 static const uint CHOICE_AREA = 8;
+static const uint CHOICE_CODED = 10;
 
 static groupshared uint g_area[2];
 
@@ -962,6 +1038,51 @@ void settle_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     AllMemoryBarrierWithGroupSync();
 }
 
+// Marks the block coded by READY round `round` (0: not coded), in every cell it covers inside the
+// frame.
+void mark_coded(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint round, uint t)
+{
+    for (uint k = t; k < mi_size * mi_size; k += 32)
+    {
+        uint r = mi_row + k / mi_size;
+        uint c = mi_col + k % mi_size;
+        if (r < f.mi_rows && c < f.mi_cols)
+            f.choices[(r * f.mi_cols + c) * CHOICE_WORDS + CHOICE_CODED] = round;
+    }
+    AllMemoryBarrierWithGroupSync();
+}
+
+// Whether the block of cell (r, c) was coded before READY round `round`: an inter block by CODE,
+// an intra block by an earlier round.
+bool coded_before(InterFrame* f, uint r, uint c, uint round)
+{
+    uint at = r * f.mi_cols + c;
+    if (is_inter(f.grid[at]))
+        return true;
+    uint mark = f.choices[at * CHOICE_WORDS + CHOICE_CODED];
+    return mark != 0 && mark < round;
+}
+
+// Whether the intra block can be coded in READY round `round`: every neighbour its prediction
+// reads, above (the row its width spans), to the left (the column its height spans) and above
+// left, coded before the round. Edges past the frame or the tile's left edge are not read.
+bool ready(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start, uint round)
+{
+    bool have_above = mi_row > 0;
+    bool have_left = mi_col > tile_start;
+    bool coded = true;
+    for (uint k = 0; k < mi_size; k++)
+    {
+        if (have_above && mi_col + k < f.mi_cols && !coded_before(f, mi_row - 1, mi_col + k, round))
+            coded = false;
+        if (have_left && mi_row + k < f.mi_rows && !coded_before(f, mi_row + k, mi_col - 1, round))
+            coded = false;
+    }
+    if (have_above && have_left && !coded_before(f, mi_row - 1, mi_col - 1, round))
+        coded = false;
+    return coded;
+}
+
 // Codes the block (CODE pass): an inter block's prediction from LAST with its vector (with
 // `decide`, the one CHOOSE left); with `decide` the skip choice, and where the residual is worth
 // coding, whether intra beats the vector's cost (decide_intra); an inter block's residual in every
@@ -970,6 +1091,7 @@ void settle_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
 void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
                 bool decide, uint t)
 {
+    mark_coded(f, mi_row, mi_col, mi_size, 0, t);
     uint at = mi_row * f.mi_cols + mi_col;
     uint cell = f.grid[at];
     if (!is_inter(cell))
@@ -1155,7 +1277,8 @@ void relabel_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint t
     }
 }
 
-// Whether the superblock holds an intra block (INTRA pass), the same answer in every thread.
+// Whether the superblock holds an intra block READY has not coded (READY and INTRA passes), the
+// same answer in every thread.
 bool has_intra(InterFrame* f, uint sb_row, uint sb_col, uint t)
 {
     uint found = 0;
@@ -1163,7 +1286,9 @@ bool has_intra(InterFrame* f, uint sb_row, uint sb_col, uint t)
     {
         uint r = sb_row * 8 + k / 8;
         uint c = sb_col * 8 + k % 8;
-        if (r < f.mi_rows && c < f.mi_cols && !is_inter(f.grid[r * f.mi_cols + c]))
+        uint at = r * f.mi_cols + c;
+        if (r < f.mi_rows && c < f.mi_cols && !is_inter(f.grid[at])
+            && f.choices[at * CHOICE_WORDS + CHOICE_CODED] == 0)
             found = 1;
     }
     return group_sum(found, t) != 0;
@@ -1226,7 +1351,7 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
         if (p.pass != PASS_CODE)
             return;
     }
-    if (p.pass == PASS_INTRA && !has_intra(f, sb_row, sb_col, t))
+    if ((p.pass == PASS_READY || p.pass == PASS_INTRA) && !has_intra(f, sb_row, sb_col, t))
         return;
     bool decide = f.decide != 0 && !fixed;
     if (p.pass == PASS_CANDIDATES && decide)
@@ -1250,9 +1375,19 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
             settle_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, t);
         else if (p.pass == PASS_CODE)
             code_block(f, mi_row, mi_col, mi_size, tile_start, decide, t);
-        else if (p.pass == PASS_INTRA)
+        else if (p.pass == PASS_READY || p.pass == PASS_INTRA)
         {
-            if (!is_inter(cell))
+            uint at = mi_row * f.mi_cols + mi_col;
+            if (is_inter(cell) || f.choices[at * CHOICE_WORDS + CHOICE_CODED] != 0)
+                continue;
+            if (p.pass == PASS_READY)
+            {
+                if (!ready(f, mi_row, mi_col, mi_size, tile_start, p.diagonal))
+                    continue;
+                intra_block(f, mi_row, mi_col, mi_size, tile_start, decide, t);
+                mark_coded(f, mi_row, mi_col, mi_size, p.diagonal, t);
+            }
+            else
                 intra_block(f, mi_row, mi_col, mi_size, tile_start, decide, t);
         }
         else if (!decide)
