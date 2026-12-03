@@ -24,13 +24,15 @@ use vp9e_core::header::{
     tile_cols_log2_range,
 };
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
+use vp9e_core::mvref::{MvRefContext, find_mv_refs};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{
-    Layout, Picture, encode_inter_frame, encode_key_frame, nonzero_maps, superblock_changes,
+    Layout, Picture, blocks_in_order, encode_inter_frame, encode_key_frame, nonzero_maps,
+    superblock_changes,
 };
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{
@@ -453,6 +455,47 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     cpu.recon == gpu_coded.recon,
                     "{what}: reconstruction differs"
                 );
+                if decide {
+                    // Each decided inter block has the cheapest mode that gives its vector, under
+                    // the default probabilities: NEARESTMV, then NEARMV, then ZEROMV, then NEWMV.
+                    let [last, golden, altref] = inter.refs.map(|r| r.sign_bias);
+                    for at in blocks_in_order(&gpu_coded.grid, &layout) {
+                        let block = gpu_coded.grid[at.mi_row * layout.mi_cols + at.mi_col];
+                        let Prediction::Inter {
+                            reference,
+                            mode,
+                            mv,
+                        } = block.prediction
+                        else {
+                            continue;
+                        };
+                        let cx = MvRefContext {
+                            grid: &gpu_coded.grid,
+                            prev: Some(&coded.grid),
+                            mi_rows: layout.mi_rows,
+                            mi_cols: layout.mi_cols,
+                            tile_cols: at.tile_start..at.tile_end,
+                            sign_bias: [false, last, golden, altref],
+                            allow_high_precision_mv: inter.allow_high_precision_mv,
+                        };
+                        let refs = find_mv_refs(&cx, at.mi_row, at.mi_col, block.size, reference);
+                        let cheapest = if mv == refs.nearest {
+                            InterMode::Nearest
+                        } else if mv == refs.near {
+                            InterMode::Near
+                        } else if mv == Mv::ZERO {
+                            InterMode::Zero
+                        } else {
+                            InterMode::New
+                        };
+                        assert!(
+                            mode == cheapest,
+                            "{what}: {mode:?} at ({}, {}) for {mv:?}, {refs:?}",
+                            at.mi_row,
+                            at.mi_col
+                        );
+                    }
+                }
                 let FrameType::Inter(_) = header.frame_type else {
                     unreachable!()
                 };
@@ -578,8 +621,8 @@ fn decided_frames<G: Gpu>(
     std::iter::once(first).chain(frames).collect()
 }
 
-/// Whole samples, eighths, and no motion.
-const MOVES: [Mv; 3] = [Mv { row: 24, col: -40 }, Mv { row: 7, col: -3 }, Mv::ZERO];
+/// Whole samples, quarters (the vectors the GPU decides keep no eighths), and no motion.
+const MOVES: [Mv; 3] = [Mv { row: 24, col: -40 }, Mv { row: 6, col: -2 }, Mv::ZERO];
 
 /// The peak signal-to-noise ratio of `coded`'s luma against `source`'s, in dB.
 fn psnr_y(coded: &Picture, source: &Picture) -> f64 {

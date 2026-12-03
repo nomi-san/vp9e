@@ -1,6 +1,11 @@
 //! Inter frames on the GPU, for decisions the host makes or that the kernel makes from the motion
-//! search: the kernel settles each block's motion vector as the decoder will derive it, predicts
-//! the block from LAST and codes its residual, one anti-diagonal of superblocks at a time.
+//! search. The host's vectors are settled as the decoder will derive them, one anti-diagonal of
+//! superblocks at a time. Decided blocks weigh their candidate vectors, every superblock at once,
+//! then choose among them in rounds, half of the blocks at a time, so that neighbours can agree.
+//! Every superblock then predicts its inter blocks from LAST and codes their residual, decided
+//! blocks choosing skip and intra; the intra blocks, which predict from their neighbours' final
+//! reconstruction, are coded one anti-diagonal at a time; and each decided inter block takes the
+//! cheapest mode that gives its vector from its final candidates.
 
 use vp9e_core::bool_coder::Prob;
 use vp9e_core::compressed::TxMode;
@@ -52,6 +57,10 @@ pub struct InterFrameParams<'a, B> {
     pub filter: InterpFilter,
     pub allow_high_precision_mv: bool,
 }
+
+/// The rounds in which decided blocks choose their vectors, each round half of them: each
+/// chooses at least once, and a vector a block takes reaches the blocks beside it the next round.
+const CHOICE_ROUNDS: u32 = 4;
 
 /// VP9's motion vector prediction tables, as the kernels read them.
 pub(crate) fn mvref_tables() -> mvref::Tables {
@@ -173,6 +182,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             nonzero_v: out.nonzero[2].address(),
             grid: out.grid.address(),
             mvs: out.mvs.address(),
+            round_mvs: out.round_mvs.address(),
+            choices: out.choices.address(),
             prev_grid: prev.grid.address(),
             prev_mvs: prev.mvs.address(),
             mvref: self.mvref.address(),
@@ -242,20 +253,43 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         {
             gpu.fill(batch, plane, 0, plane.size(), 0)?;
         }
-        for diagonal in 0..sb_rows + sb_cols - 1 {
-            let first = diagonal.saturating_sub(sb_cols - 1);
-            let last = diagonal.min(sb_rows - 1);
-            let params = inter_sb::Params {
-                frame: out.frame.address(),
-                diagonal: word(diagonal)?,
-                pad: 0,
-            };
-            gpu.dispatch(
-                batch,
-                &self.kernel,
-                [word(last - first + 1)?, 1, 1],
-                &params,
-            )?;
+        // The host's vectors settled in order, or decided blocks' candidates weighed and their
+        // vectors chosen, each round reading a copy of the round before's; then every superblock's
+        // inter blocks coded at once; the intra blocks in order, as they predict from their
+        // neighbours' final reconstruction; and decided inter blocks relabelled.
+        let decide = params.motion.is_some();
+        let pass = |diagonal, pass| inter_sb::Params {
+            frame: out.frame.address(),
+            diagonal,
+            pass,
+        };
+        let wavefront = |batch: &mut G::Batch, step| -> Result<(), Error> {
+            for diagonal in 0..sb_rows + sb_cols - 1 {
+                let first = diagonal.saturating_sub(sb_cols - 1);
+                let last = diagonal.min(sb_rows - 1);
+                let groups = [word(last - first + 1)?, 1, 1];
+                gpu.dispatch(batch, &self.kernel, groups, &pass(word(diagonal)?, step))?;
+            }
+            Ok(())
+        };
+        let superblocks = [word(sb_rows * sb_cols)?, 1, 1];
+        if decide {
+            let candidates = pass(0, inter_sb::PASS_CANDIDATES);
+            gpu.dispatch(batch, &self.kernel, superblocks, &candidates)?;
+            for round in 0..CHOICE_ROUNDS {
+                gpu.copy(batch, &out.mvs, 0, &out.round_mvs, 0, cells)?;
+                let choose = pass(round, inter_sb::PASS_CHOOSE);
+                gpu.dispatch(batch, &self.kernel, superblocks, &choose)?;
+            }
+        } else {
+            wavefront(batch, inter_sb::PASS_SETTLE)?;
+        }
+        let code = pass(0, inter_sb::PASS_CODE);
+        gpu.dispatch(batch, &self.kernel, superblocks, &code)?;
+        wavefront(batch, inter_sb::PASS_INTRA)?;
+        if decide {
+            let relabel = pass(0, inter_sb::PASS_RELABEL);
+            gpu.dispatch(batch, &self.kernel, superblocks, &relabel)?;
         }
         Ok(())
     }

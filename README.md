@@ -11,8 +11,8 @@ libvpx and the hardware decoders of all three vendors decode bit-exactly. The GP
 end to end (colour conversion, intra coding and entropy coding), and inter frames for decisions it
 is given (inter prediction with every filter, residual and entropy coding), on CUDA and on Vulkan,
 across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as the
-CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to an
-eighth of a sample, decides each block's mode and skip itself, and runs the loop filter at libvpx's
+CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to a
+quarter of a sample, decides each block's mode and skip itself, and runs the loop filter at libvpx's
 level for the quantizer. Superblocks whose source has stopped changing are refined for a few frames,
 then skip whole, in a segment of their own, without being searched or decided: an unchanged 1080p
 frame costs about 130 bytes. An encoding session takes NV12 or BGRA pictures from host memory,

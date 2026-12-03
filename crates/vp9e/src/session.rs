@@ -77,6 +77,10 @@ const TX_MODE: TxMode = TxMode::Allow32x32;
 /// The P frames' interpolation filter.
 const FILTER: InterpFilter = InterpFilter::Regular;
 
+/// P frames code vectors in quarter samples: blocks choose their vectors side by side, before the
+/// candidates that decide whether a NEWMV vector may keep an eighth are final.
+const HIGH_PRECISION_MV: bool = false;
+
 /// The timestamps a frame records: before and after each of its six stages.
 const TIMESTAMPS: usize = 7;
 
@@ -598,7 +602,7 @@ fn frame_header(
                 sign_bias: false,
             }),
             size_from_ref: Some(0),
-            allow_high_precision_mv: true,
+            allow_high_precision_mv: HIGH_PRECISION_MV,
             interp_filter: FILTER,
         })
     };
@@ -1170,7 +1174,7 @@ impl<G: Gpu> Session<G> {
             gpu.timestamp(&mut batch)?;
             let search = MotionParams {
                 filter: FILTER,
-                allow_high_precision_mv: true,
+                allow_high_precision_mv: HIGH_PRECISION_MV,
             };
             coders.motion.record(
                 gpu,
@@ -1193,7 +1197,7 @@ impl<G: Gpu> Session<G> {
                 quantization,
                 picked: Some(&slot.pick.picked),
                 filter: FILTER,
-                allow_high_precision_mv: true,
+                allow_high_precision_mv: HIGH_PRECISION_MV,
             };
             coders
                 .inter

@@ -304,13 +304,29 @@ pub mod mvref {
     const _: () = assert!(size_of::<Tables>() == (208 + 14 + 19) * 4);
 }
 
-/// `kernels/inter_sb.slang`: inter frame coding for the host's decisions, one superblock per
-/// workgroup, one anti-diagonal of superblocks per dispatch.
+/// `kernels/inter_sb.slang`: inter frame coding, one superblock per workgroup, in passes: the
+/// vectors of the host's decisions settled, one anti-diagonal of superblocks per dispatch; every
+/// decided blocks' candidate vectors weighed in one dispatch, then their vectors chosen in rounds,
+/// a dispatch each; every superblock's inter blocks coded in one dispatch; the intra blocks, one
+/// anti-diagonal per dispatch; decided inter blocks relabelled with the cheapest mode for their
+/// vector in one dispatch.
 pub mod inter_sb {
     use super::intra_sb::Quantizer;
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("inter_sb", group = [32, 1, 1]);
+
+    /// The passes, [`Params::pass`]: settle the vectors of the host's decisions, a dispatch per
+    /// anti-diagonal; weigh decided blocks' candidates, one dispatch, a workgroup per superblock
+    /// in raster order; choose decided blocks' vectors, a dispatch per round, each after a copy
+    /// of the vectors into [`Frame::round_mvs`]; code the inter blocks, one dispatch; code the
+    /// intra blocks, a dispatch per anti-diagonal; relabel decided inter blocks, one dispatch.
+    pub const PASS_SETTLE: u32 = 0;
+    pub const PASS_CODE: u32 = 1;
+    pub const PASS_INTRA: u32 = 2;
+    pub const PASS_RELABEL: u32 = 3;
+    pub const PASS_CANDIDATES: u32 = 4;
+    pub const PASS_CHOOSE: u32 = 5;
 
     /// `InterParams`.
     #[repr(C)]
@@ -318,9 +334,10 @@ pub mod inter_sb {
     pub struct Params {
         /// Device address of the frame's [`Frame`].
         pub frame: u64,
-        /// Superblock row plus column of every superblock this dispatch codes.
+        /// For the passes that run on anti-diagonals: superblock row plus column of every
+        /// superblock this dispatch codes. For CHOOSE, the round.
         pub diagonal: u32,
-        pub pad: u32,
+        pub pass: u32,
     }
 
     // SAFETY: repr(C), an 8-byte address then two 4-byte words, no padding, the order of the
@@ -362,6 +379,10 @@ pub mod inter_sb {
         /// One cell and one motion vector per 8x8: the host's decisions, then the coded blocks.
         pub grid: u64,
         pub mvs: u64,
+        /// With `decide`: a copy of `mvs` the CHOOSE passes read while they rewrite `mvs`, as many
+        /// words; and ten words per cell for each decided block's candidates.
+        pub round_mvs: u64,
+        pub choices: u64,
         /// The previous frame's cells and vectors, read when `use_prev` is set.
         pub prev_grid: u64,
         pub prev_mvs: u64,
@@ -408,7 +429,7 @@ pub mod inter_sb {
     // SAFETY: repr(C), twenty-five 8-byte addresses, sixteen 4-byte words and two structs of six
     // 4-byte words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 312);
+    const _: () = assert!(size_of::<Frame>() == 328);
 
     /// `ModeCosts`, read from a buffer: in 1/512 bits, the cost of every choice the mode decision
     /// weighs.

@@ -2,6 +2,44 @@
 
 Working log, newest first.
 
+## 2026-12-03 - M6.3, step 2: P frames decide and code every superblock at once
+
+- The GPU no longer decides and codes P frames one anti-diagonal of superblocks at a time, each
+  block from the final choices of the blocks above and to its left. Every block weighs its
+  candidate vectors at once: zero, the motion search's vectors of the block and of the 16x16
+  blocks above and to its left, the two vectors the search found most often in the 3x3
+  superblocks around it, and the previous frame's vector there, each by the sum of absolute
+  differences of its luma prediction. Every block starts at zero; four rounds then let half of
+  the blocks, one colour of a checkerboard each round, take the candidate whose difference plus
+  rate costs least, the rate priced with the motion vector candidates their neighbours' vectors
+  give them, so that neighbours come to agree on a vector. Every block is then predicted and its
+  residual coded at once. Skip is chosen as before; intra, judged against the source's edges,
+  only where the residual is worth coding, as libvpx's realtime mode decision does. Intra blocks
+  are still coded one anti-diagonal at a time from their neighbours' final reconstruction, and
+  choose their modes again from it. Last, each inter block takes the cheapest mode that gives its
+  vector from its final candidates: under the default probabilities every frame codes with,
+  NEARESTMV, then NEARMV, then ZEROMV, then NEWMV.
+- P frames code vectors in quarter samples, the search included: whether NEWMV may keep an
+  eighth depends on its final nearest candidate, which a block choosing beside its neighbours
+  cannot know. Frames coded from the host's decisions settle their vectors in order as before.
+- The coding stage, p50 / p95 / p99 of P frames at 1080p, before and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 23.1 / 38 / 40 -> 4.8 / 9.7 / 15 ms | 27.2 / 44 / 46 -> 5.0 / 9.9 / 14 | 106 / 221 / 228 -> 43 / 96 / 120 | 116 / 235 / 243 -> 119 / 253 / 286 |
+  | Desktop, q 40 | 27.3 / 41 / 42 -> 5.2 / 16 / 18 | 31.5 / 49 / 50 -> 5.1 / 14 / 16 | 126 / 230 / 232 -> 47 / 102 / 122 | 145 / 250 / 251 -> 140 / 262 / 291 |
+  | Scrolling, q 100 | 23.4 / 32 / 39 -> 3.2 / 5.7 / 7.1 | 27.8 / 38 / 43 -> 3.5 / 6.0 / 6.7 | 110 / 168 / 194 -> 37 / 57 / 70 | 121 / 185 / 239 -> 122 / 194 / 244 |
+  | Slides, 8 Mbps | 2.2 / 26 / 33 -> 0.53 / 6.1 / 9.8 | 2.1 / 30 / 39 -> 0.45 / 5.7 / 8.7 | 4.4 / 109 / 166 -> 2.5 / 33 / 51 | 8.2 / 91 / 169 -> 7.1 / 71 / 149 |
+
+  The Radeon iGPU gains nothing: with its few compute units the stage was bound by its work, not
+  by the order of the anti-diagonals, and weighing every candidate is more work. On the RTX 5060
+  the intra blocks' anti-diagonals are now the largest part, 2.3 of the desktop's 4.8 ms at p50.
+- Bytes against the decisions made in order, at the same quantizer: desktop at q 100 +0.4% (39.15
+  dB both), at q 40 +1.8% (45.69 -> 45.67 dB), scrolling +1.9% (40.84 -> 40.83 dB); slides at 8
+  Mbps +0.3%, 43.94 -> 43.80 dB.
+- The Radeon's Vulkan driver crashed while building the kernel when a helper returned a vector
+  through an `out` parameter into an array element; the helpers return their values instead.
+
 ## 2026-12-03 - M6.2, step 5: the bool coder runs in parallel
 
 - Entropy coding now bool-codes each tile's symbols in parallel too, into the same bytes as one
