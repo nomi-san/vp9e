@@ -94,8 +94,8 @@ struct InterFrame
     uint* searched;
     // With `use_statics`: one word per superblock in raster order, bit 0 set where it is static.
     uint* statics;
-    // The inverse scans (lib/tx_block's inverse_scan_at).
-    uint* iscans;
+    // The scans (lib/tx_block's inverse_scan_at).
+    uint* scans;
     // Samples per luma row, a multiple of 64; chroma rows have half as many.
     uint stride_y;
     uint mi_rows;
@@ -692,7 +692,7 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
                     tx_type = tx_type_of(plane, tx_log2, mode);
                 }
                 bool any = code_residual(source_plane(f, plane), recon, levels_plane(f, plane),
-                                         nonzero_plane(f, plane), f.iscans, stride,
+                                         nonzero_plane(f, plane), f.scans, stride,
                                          plane == 0 ? f.quant_y : f.quant_uv, x, y, tx_log2,
                                          tx_type, t);
                 nonzero = nonzero || any;

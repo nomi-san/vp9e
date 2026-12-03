@@ -9,6 +9,7 @@
 // functions together.
 
 import transform;
+import tokens;
 
 public static const uint DC_PRED = 0;
 public static const uint V_PRED = 1;
@@ -17,8 +18,13 @@ public static const uint TM_PRED = 9;
 
 // The prediction of the transform block being coded, in raster order.
 public static groupshared int g_pred[32 * 32];
-// The end of block being found.
+// The end of block being found, and the bool symbols of the block's tokens being counted.
 static groupshared uint g_eob;
+static groupshared uint g_symbols;
+
+// The scans in the frame's table (Scans on the host): the inverse scans, then as many words of
+// forward scans laid out alike.
+static const uint FORWARD_SCANS = 2032;
 // The edges of the block being predicted: above[-1] at index 0, then up to 64 samples.
 static groupshared int g_above[65];
 static groupshared int g_left[64];
@@ -186,9 +192,10 @@ public Gain residual_gain(uint* source, uint stride, Quantizer q, uint x, uint y
     return gain;
 }
 
-// Where a transform block's inverse scan starts in the frame's table of them (InverseScans on the
-// host): 4x4, 8x8 and 16x16 in their default, column and row scans, then 32x32's default. A block
-// takes the column scan for DCT_ADST, the row scan for ADST_DCT and the default otherwise.
+// Where a transform block's inverse scan starts in the frame's table of scans: 4x4, 8x8 and 16x16
+// in their default, column and row scans, then 32x32's default. A block takes the column scan for
+// DCT_ADST, the row scan for ADST_DCT and the default otherwise. Its forward scan is
+// FORWARD_SCANS words further.
 uint inverse_scan_at(uint tx_log2, uint tx_type)
 {
     uint first = tx_log2 == 2 ? 0 : (tx_log2 == 3 ? 48 : (tx_log2 == 4 ? 240 : 1008));
@@ -214,12 +221,39 @@ uint end_of_block(uint thread, uint size, uint* iscan)
     return result;
 }
 
+// The bool symbols the tokens of the block in g_levels take (vp9e-core's token_symbols), given its
+// end of block: for each place before it, the "more coefficients" flag unless the level before is
+// zero, the token's path, a category's extra bits and the sign of a nonzero level; then one "no
+// more coefficients" flag if the end of block falls short of the block's last place. `scan` gives
+// each place's raster position.
+uint token_symbols(uint thread, uint size, uint eob, uint* scan)
+{
+    if (thread == 0)
+        g_symbols = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint symbols = 0;
+    for (uint c = thread; c < eob; c += 32)
+    {
+        int level = g_levels[scan[c]];
+        uint token = token_of(uint(abs(level)));
+        bool flag = c == 0 || g_levels[scan[c - 1]] != 0;
+        symbols += (flag ? 1 : 0) + TOKEN_LENGTH[token] + (token >= 5 ? CAT_BITS[token - 5] : 0)
+                 + (level != 0 ? 1 : 0);
+    }
+    InterlockedAdd(g_symbols, symbols);
+    GroupMemoryBarrierWithGroupSync();
+    uint total = g_symbols + (eob < size * size ? 1 : 0);
+    GroupMemoryBarrierWithGroupSync();
+    return total;
+}
+
 // Codes the residual of the prediction in g_pred, as predict_intra or load_prediction filled it,
 // for the size x size transform block at (x, y) of a plane: transform, quantization and
-// reconstruction. Writes the block's levels, its units of the nonzero map, which hold its end of
-// block, 0 when it keeps no nonzero level, and its reconstruction. `iscans` is the frame's table
-// of inverse scans. Returns whether it keeps a nonzero level.
-public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero, uint* iscans,
+// reconstruction. Writes the block's levels, its units of the nonzero map, which hold its word
+// (lib/tokens: 0 when it keeps no nonzero level, otherwise its end of block and its tokens' bool
+// symbols), and its reconstruction. `scans` is the frame's table of scans. Returns whether it
+// keeps a nonzero level.
+public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero, uint* scans,
                           uint stride, Quantizer q, uint x, uint y, uint tx_log2, uint tx_type,
                           uint t)
 {
@@ -239,12 +273,15 @@ public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero,
     GroupMemoryBarrierWithGroupSync();
 
     bool any = any_level(t, size);
-    uint eob = 0;
+    uint word = 0;
     if (any)
     {
         reconstruct_levels(t, int(tx_log2), tx_type, q);
-        eob = end_of_block(t, size, iscans + inverse_scan_at(tx_log2, tx_type));
+        uint at = inverse_scan_at(tx_log2, tx_type);
+        uint eob = end_of_block(t, size, scans + at);
         any = eob != 0;
+        if (any)
+            word = eob | (token_symbols(t, size, eob, scans + FORWARD_SCANS + at) << SYMBOLS_SHIFT);
     }
 
     for (uint k = t; k < size * size; k += 32)
@@ -255,7 +292,7 @@ public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero,
     }
     uint units = size / 4;
     for (uint k = t; k < units * units; k += 32)
-        nonzero[(y / 4 + k / units) * (stride / 4) + x / 4 + k % units] = eob;
+        nonzero[(y / 4 + k / units) * (stride / 4) + x / 4 + k % units] = word;
     // Rows of 4-aligned transform blocks are whole words of the reconstruction.
     uint words = size / 4;
     for (uint k = t; k < size * words; k += 32)

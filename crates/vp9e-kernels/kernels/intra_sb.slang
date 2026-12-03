@@ -13,9 +13,9 @@
 // the segment id, in bits 16-18, is 0: key frames here have no segmentation.
 //
 // For the entropy coder, the kernel also writes a nonzero map: one 32-bit word per 4x4 unit of
-// each plane, the end of block of the transform block covering the unit, 0 where it keeps no
+// each plane, the word of the transform block covering the unit (lib/tokens), 0 where it keeps no
 // nonzero level. That is what a transform block's token context reads, so the coder needs no
-// context state of its own, and where its tokens end.
+// context state of its own, where its tokens end, and how many bool symbols they take.
 
 import transform;
 import tx_block;
@@ -39,8 +39,8 @@ struct IntraFrame
     uint* nonzero_v;
     // `mi_rows` rows of `mi_cols` cells.
     uint* grid;
-    // The inverse scans (lib/tx_block's inverse_scan_at).
-    uint* iscans;
+    // The scans (lib/tx_block's inverse_scan_at).
+    uint* scans;
     // Samples per luma row, a multiple of 64; chroma rows have half as many.
     uint stride_y;
     uint mi_rows;
@@ -137,7 +137,7 @@ bool code_tx_block(IntraFrame* f, uint plane, uint x, uint y, uint tx_log2, uint
     load_edges(recon, stride, x, y, size, have_above, have_left, max_x, max_y, t);
     predict_intra(mode, size, dc_value(size, have_above, have_left), t);
     return code_residual(source_plane(f, plane), recon, levels_plane(f, plane),
-                         nonzero_plane(f, plane), f.iscans, stride,
+                         nonzero_plane(f, plane), f.scans, stride,
                          plane == 0 ? f.quant_y : f.quant_uv, x, y, tx_log2,
                          tx_type_of(plane, tx_log2, mode), t);
 }

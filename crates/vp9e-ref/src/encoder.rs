@@ -7,9 +7,10 @@ use vp9e_core::block::{BlockSize, Partition, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::tile_offset;
 use vp9e_core::header::{InterParams, Quantization};
-use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction};
+use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, tx_type};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
 use vp9e_core::rate::Change;
+use vp9e_core::tokens::{scan, token_symbols};
 
 use crate::fdct::forward_transform;
 use crate::inter::predict_inter;
@@ -311,6 +312,53 @@ pub fn tx_blocks(
         }
     }
     out
+}
+
+/// Where a nonzero map word's token symbols start, above its end of block (see [`nonzero_maps`]).
+pub const SYMBOLS_SHIFT: u32 = 11;
+
+/// The nonzero maps the frame coding kernels write for blocks `grid` with levels `levels` (one
+/// value per sample, `strides` apart): per 4x4 unit of each plane, the word of the transform block
+/// covering it, 0 where the block keeps no nonzero level, otherwise its end of block in bits 0-10
+/// and the bool symbols its tokens take ([`token_symbols`]) from bit [`SYMBOLS_SHIFT`]. Units that
+/// no transform block starting inside the frame covers are `uncovered`.
+pub fn nonzero_maps(
+    layout: &Layout,
+    grid: &[BlockInfo],
+    levels: &[Vec<i32>; 3],
+    strides: [usize; 3],
+    uncovered: u32,
+) -> [Vec<u32>; 3] {
+    let mut maps: [Vec<u32>; 3] = std::array::from_fn(|p| vec![uncovered; levels[p].len() / 16]);
+    for at in blocks_in_order(grid, layout) {
+        let block = grid[at.mi_row * layout.mi_cols + at.mi_col];
+        for tx in tx_blocks(layout, at.mi_row, at.mi_col, at.tile_start, &block) {
+            let (n, stride) = (tx.size.width(), strides[tx.plane]);
+            let plane = &levels[tx.plane];
+            let block_levels: Vec<i32> = (0..n * n)
+                .map(|k| plane[(tx.y + k / n) * stride + tx.x + k % n])
+                .collect();
+            // The GPU ignores lossless coding, which it never does.
+            let tx_type = tx_type(tx.plane, tx.size, false, block.prediction);
+            let order = scan(tx.size, tx_type).order;
+            let eob = order
+                .iter()
+                .rposition(|&pos| block_levels[usize::from(pos)] != 0)
+                .map_or(0, |c| c + 1);
+            let word = if eob == 0 {
+                0
+            } else {
+                let symbols = token_symbols(tx.size, tx_type, &block_levels);
+                u32::try_from(eob | (symbols << SYMBOLS_SHIFT)).unwrap_or(u32::MAX)
+            };
+            let units = n / 4;
+            for k in 0..units * units {
+                let unit = (tx.y / 4 + k / units) * (stride / 4) + tx.x / 4 + k % units;
+                maps[tx.plane][unit] = word;
+            }
+        }
+    }
+    maps
 }
 
 /// Plane `plane` of `picture`, with the frame limits prediction reads within.

@@ -84,9 +84,11 @@ pub struct FrameOutput<B> {
     pub recon: GpuPicture<B>,
     /// Each plane's coefficient levels, one 32-bit value per sample position.
     pub levels: [B; 3],
-    /// Each plane's nonzero map: one 32-bit word per 4x4 unit, the end of block of the transform
-    /// block covering it (one past the last place in its scan of a nonzero level), 0 where it
-    /// keeps no nonzero level. The entropy coder reads token contexts and ends of block from it.
+    /// Each plane's nonzero map: one 32-bit word per 4x4 unit, the word of the transform block
+    /// covering it: 0 where it keeps no nonzero level, otherwise its end of block (one past the
+    /// last place in its scan of a nonzero level) in bits 0-10 and the bool symbols its tokens
+    /// take above them. The entropy coder reads token contexts, ends of block and symbol counts
+    /// from it.
     pub nonzero: [B; 3],
     /// The mode-info grid, one 32-bit cell per 8x8, and each cell's motion vector (see
     /// [`block_info`]).
@@ -222,23 +224,41 @@ pub fn cell_words(block: &BlockInfo) -> [u32; 2] {
     ]
 }
 
-/// The inverse scans the frame coding kernels find each transform block's end of block with: for
-/// each raster position, its place in the scan.
-pub(crate) fn inverse_scans() -> tx_block::InverseScans {
-    fn inverse<const N: usize>(size: TxSize, tx_type: TxType) -> [u32; N] {
-        let mut places = [0; N];
-        for (place, &pos) in (0u32..).zip(scan(size, tx_type).order) {
-            places[usize::from(pos)] = place;
+/// The scans the frame coding kernels find each transform block's end of block and count its
+/// tokens' symbols with.
+pub(crate) fn scans() -> tx_block::Scans {
+    fn set(direction: fn(&[u16], &mut [u32])) -> tx_block::ScanSet {
+        fn one<const N: usize>(
+            size: TxSize,
+            tx_type: TxType,
+            direction: fn(&[u16], &mut [u32]),
+        ) -> [u32; N] {
+            let mut words = [0; N];
+            direction(scan(size, tx_type).order, &mut words);
+            words
         }
-        places
+        // The default scan, then the column scan, DCT_ADST's, then the row scan, ADST_DCT's.
+        let types = [TxType::DctDct, TxType::DctAdst, TxType::AdstDct];
+        tx_block::ScanSet {
+            scan4: types.map(|t| one(TxSize::Tx4x4, t, direction)),
+            scan8: types.map(|t| one(TxSize::Tx8x8, t, direction)),
+            scan16: types.map(|t| one(TxSize::Tx16x16, t, direction)),
+            scan32: one(TxSize::Tx32x32, TxType::DctDct, direction),
+        }
     }
-    // The default scan, then the column scan, DCT_ADST's, then the row scan, ADST_DCT's.
-    let types = [TxType::DctDct, TxType::DctAdst, TxType::AdstDct];
-    tx_block::InverseScans {
-        scan4: types.map(|t| inverse(TxSize::Tx4x4, t)),
-        scan8: types.map(|t| inverse(TxSize::Tx8x8, t)),
-        scan16: types.map(|t| inverse(TxSize::Tx16x16, t)),
-        scan32: inverse(TxSize::Tx32x32, TxType::DctDct),
+    tx_block::Scans {
+        // For each raster position, its place in the scan.
+        inverse: set(|order, words| {
+            for (place, &pos) in (0u32..).zip(order) {
+                words[usize::from(pos)] = place;
+            }
+        }),
+        // For each place in the scan, its raster position.
+        forward: set(|order, words| {
+            for (word, &pos) in words.iter_mut().zip(order) {
+                *word = u32::from(pos);
+            }
+        }),
     }
 }
 
@@ -248,10 +268,10 @@ mod tests {
     use vp9e_kernels::param_bytes;
 
     /// The words at lib/tx_block's `inverse_scan_at` offsets, by size and transform type, invert
-    /// the specification's scans.
+    /// the specification's scans, and as many words further on they are the scans.
     #[test]
-    fn inverse_scans_invert_each_scan_where_the_kernels_read_them() {
-        let table = inverse_scans();
+    fn scans_are_where_the_kernels_read_them() {
+        let table = scans();
         let words: Vec<u32> = param_bytes(&table)
             .as_chunks::<4>()
             .0
@@ -288,6 +308,12 @@ mod tests {
                     assert_eq!(
                         words[at + usize::from(pos)] as usize,
                         place,
+                        "{size:?} {tx_type:?}"
+                    );
+                    // FORWARD_SCANS.
+                    assert_eq!(
+                        words[2032 + at + place],
+                        u32::from(pos),
                         "{size:?} {tx_type:?}"
                     );
                 }

@@ -225,14 +225,15 @@ pub mod intra_sb {
         pub levels_y: u64,
         pub levels_u: u64,
         pub levels_v: u64,
-        /// One word per 4x4 unit of each plane: the end of block of its transform block, 0 where
-        /// it keeps no nonzero level.
+        /// One word per 4x4 unit of each plane: its transform block's word, 0 where it keeps no
+        /// nonzero level, otherwise its end of block in bits 0-10 and its tokens' bool symbols
+        /// above them (`kernels/lib/tokens.slang`).
         pub nonzero_y: u64,
         pub nonzero_u: u64,
         pub nonzero_v: u64,
         pub grid: u64,
-        /// Device address of a [`super::tx_block::InverseScans`].
-        pub iscans: u64,
+        /// Device address of a [`super::tx_block::Scans`].
+        pub scans: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -251,26 +252,36 @@ pub mod intra_sb {
     const _: () = assert!(size_of::<Frame>() == 184);
 }
 
-/// `kernels/lib/tx_block.slang`'s inverse scans, read from a buffer: for each transform size, its
-/// scans' place of each raster position, from which the frame coding kernels find a transform
-/// block's end of block.
+/// `kernels/lib/tx_block.slang`'s scans, read from a buffer, from which the frame coding kernels
+/// find each transform block's end of block and count its tokens' bool symbols.
 pub mod tx_block {
     use super::KernelParams;
 
+    /// Every scan of one direction: 4x4, 8x8 and 16x16 in their default, column and row scans,
+    /// then 32x32 in its default, its only one.
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
-    pub struct InverseScans {
-        /// 4x4, 8x8 and 16x16 in their default, column and row scans.
+    pub struct ScanSet {
         pub scan4: [[u32; 16]; 3],
         pub scan8: [[u32; 64]; 3],
         pub scan16: [[u32; 256]; 3],
-        /// 32x32 in its default scan, its only one.
         pub scan32: [u32; 1024],
     }
 
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Scans {
+        /// For each raster position, its place in the scan.
+        pub inverse: ScanSet,
+        /// For each place in the scan, its raster position.
+        pub forward: ScanSet,
+    }
+
     // SAFETY: repr(C), arrays of 32-bit words only, no padding, the layout the kernels index.
-    unsafe impl KernelParams for InverseScans {}
-    const _: () = assert!(size_of::<InverseScans>() == (48 + 192 + 768 + 1024) * 4);
+    unsafe impl KernelParams for ScanSet {}
+    unsafe impl KernelParams for Scans {}
+    const _: () = assert!(size_of::<ScanSet>() == (48 + 192 + 768 + 1024) * 4);
+    const _: () = assert!(size_of::<Scans>() == 2 * size_of::<ScanSet>());
 }
 
 /// `MvRefTables` in `kernels/lib/mvref.slang`: VP9's motion vector prediction tables, read from a
@@ -364,8 +375,8 @@ pub mod inter_sb {
         pub searched: u64,
         /// With `use_statics`: one word per superblock in raster order, 1 where it is static.
         pub statics: u64,
-        /// Device address of a [`super::tx_block::InverseScans`].
-        pub iscans: u64,
+        /// Device address of a [`super::tx_block::Scans`].
+        pub scans: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -626,7 +637,9 @@ pub mod motion_search {
     const _: () = assert!(size_of::<Frame>() == 136);
 }
 
-/// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot.
+/// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot, for
+/// the frames whose symbols the parallel path has no room for; and `kernels/lib/entropy.slang`'s
+/// structs, which every entropy kernel reads.
 pub mod tile_entropy {
     use super::{CStr, Kernel, KernelParams};
 
@@ -683,6 +696,17 @@ pub mod tile_entropy {
         pub history: u64,
         pub saved_q: u64,
         pub last_q: u64,
+        /// The parallel path: `symbol_capacity` bool symbols, two a 32-bit word, the first in the
+        /// low half, each (prob << 1) | bit or 0 for the padding of a writer's run; per
+        /// superblock in tile order, two words of counts, its symbols and its transform blocks,
+        /// and two of firsts, where they start; three words per transform block, the token
+        /// writer's jobs; and three words of layout: the frame's symbols, 1 where they fit and the
+        /// parallel path codes the frame, and its jobs.
+        pub symbols: u64,
+        pub counts: u64,
+        pub firsts: u64,
+        pub jobs: u64,
+        pub layout: u64,
         /// Samples per luma row of the level planes.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -698,13 +722,13 @@ pub mod tile_entropy {
         pub allow_hp: u32,
         pub use_prev: u32,
         pub has_map: u32,
-        pub pad: u32,
+        pub symbol_capacity: u32,
     }
 
-    // SAFETY: repr(C), twenty-one 8-byte addresses then twelve 4-byte words, no padding, the
+    // SAFETY: repr(C), twenty-six 8-byte addresses then twelve 4-byte words, no padding, the
     // order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 216);
+    const _: () = assert!(size_of::<Frame>() == 256);
 
     /// `Segments`: the frame's segmentation, read from a buffer.
     #[repr(C)]
@@ -791,6 +815,51 @@ pub mod tile_entropy {
     const _: () = assert!(size_of::<Probs>() == 2010 * 4);
 }
 
+/// `kernels/entropy_modes.slang`: the entropy coder's parallel path, one thread per superblock,
+/// counting its symbols and transform blocks, or writing its mode info and listing them.
+pub mod entropy_modes {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("entropy_modes", group = [64, 1, 1]);
+
+    /// `ModesParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        pub frame: u64,
+        /// 0 to count, 1 to write.
+        pub write: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), an 8-byte address then two 4-byte words, no padding, the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 16);
+}
+
+/// `kernels/entropy_scan.slang`: the parallel path's layout, in one workgroup.
+pub mod entropy_scan {
+    use super::{CStr, Kernel};
+
+    pub const KERNEL: Kernel = kernel!("entropy_scan", group = [256, 1, 1]);
+}
+
+/// `kernels/entropy_tokens.slang`: the parallel path's tokens, one thread per transform block.
+pub mod entropy_tokens {
+    use super::{CStr, Kernel};
+
+    pub const KERNEL: Kernel = kernel!("entropy_tokens", group = [64, 1, 1]);
+}
+
+/// `kernels/entropy_code.slang`: the parallel path's tiles, each bool-coded by one thread from
+/// its superblocks' symbols.
+pub mod entropy_code {
+    use super::{CStr, Kernel};
+
+    pub const KERNEL: Kernel = kernel!("entropy_code", group = [1, 1, 1]);
+}
+
 /// `kernels/gather_tiles.slang`: the coded tiles, from their slots into one buffer as the frame
 /// carries them. Each thread makes every `threads`th 32-bit word of the output.
 pub mod gather_tiles {
@@ -805,12 +874,15 @@ pub mod gather_tiles {
         pub slots: u64,
         pub sizes: u64,
         pub out: u64,
-        /// Three words: the output's length in bytes, with the top bit set where the frame was
+        /// Four words: the output's length in bytes, with the top bit set where the frame was
         /// not gathered, its tiles over `limit` or one over its slot, and the rest is their
-        /// length; then the bits of the frame's changed superblocks and of its refined ones.
+        /// length; then the bits of the frame's changed superblocks and of its refined ones; then
+        /// the entropy coder's path, 1 where the frame's symbols were generated side by side.
         pub length: u64,
         /// Per tile, the bits of its changed superblocks and of its refined ones.
         pub parts: u64,
+        /// The entropy coder's layout (see [`super::tile_entropy::Frame`]).
+        pub layout: u64,
         pub tiles: u32,
         pub capacity: u32,
         /// The threads dispatched.
@@ -819,10 +891,10 @@ pub mod gather_tiles {
         pub limit: u32,
     }
 
-    // SAFETY: repr(C), five 8-byte addresses then four 4-byte words, no padding, the order of
+    // SAFETY: repr(C), six 8-byte addresses then four 4-byte words, no padding, the order of
     // the Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 56);
+    const _: () = assert!(size_of::<Params>() == 64);
 }
 
 /// `kernels/rate_pick.slang`: a P frame's quantizer, from the macroblocks of the superblocks that

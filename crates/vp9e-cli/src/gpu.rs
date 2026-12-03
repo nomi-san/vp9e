@@ -633,7 +633,8 @@ impl<G: Gpu> Coders<G> {
         let tiles = 1 << (header.tiles.log2_cols + header.tiles.log2_rows);
         // Twice a tile's share of the frame at 16 bytes a pixel, which no tile comes near.
         let capacity = (1 << 16) + 32 * width * height / tiles;
-        let tile_out = EntropyOutput::new(gpu, tiles, capacity).map_err(gpu_error)?;
+        let tile_out =
+            EntropyOutput::new(gpu, width, height, tiles, capacity).map_err(gpu_error)?;
         let mut batch = gpu.batch().map_err(gpu_error)?;
         let mut keep = Vec::new();
         for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {

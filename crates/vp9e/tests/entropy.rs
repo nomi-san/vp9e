@@ -4,7 +4,8 @@
 //! inter mode, with the previous frame's motion vectors; segment ids, coded by the tree, against
 //! the previous frame's map or not at all, and what segments imply. The bits of the changed and
 //! the refined superblocks a static map names come out as the CPU writer counts them, and each
-//! coded superblock's history as `vp9e_core::rate::History` keeps it.
+//! coded superblock's history as `vp9e_core::rate::History` keeps it. Every frame is coded by both
+//! paths: the parallel one, with room for its symbols, and the serial one, with none.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -15,16 +16,13 @@ use vp9e::statics::StaticMap;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_headers};
 use vp9e_core::header::{FrameHeader, TileLayout};
-use vp9e_core::modes::{BlockInfo, tx_type};
+use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
 use vp9e_core::rate::History;
-use vp9e_core::tokens::scan;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
-use vp9e_ref::encoder::{
-    CodedFrame, Layout, blocks_in_order, encode_inter_frame, encode_key_frame, tx_blocks,
-};
+use vp9e_ref::encoder::{CodedFrame, Layout, encode_inter_frame, encode_key_frame, nonzero_maps};
 use vp9e_ref::streams::{
     INTRA_MODES, Rng, TX_MODES, assign_segments, inter_header, key_header, random_gpu_segmentation,
     random_inter_grid, random_inter_params, random_intra_grid, random_tiles, synthetic_picture,
@@ -179,38 +177,16 @@ fn random_frame(
     }
 }
 
-/// Each plane's nonzero map as the frame coding kernels write it: per 4x4 unit, the end of block
-/// of the transform block covering it, 0 where it keeps no nonzero level. Units that no coded
-/// transform block covers, past the frame's edge, are set, which the entropy coder must not read.
-fn nonzero_maps(frame: &RandomFrame) -> [Vec<u32>; 3] {
-    let mut maps: [Vec<u32>; 3] = std::array::from_fn(|p| vec![1; frame.levels[p].len() / 16]);
+/// Each plane's nonzero map as the frame coding kernels write it. Units that no coded transform
+/// block covers, past the frame's edge, are set, which the entropy coder must not read.
+fn frame_nonzero_maps(frame: &RandomFrame) -> [Vec<u32>; 3] {
     let layout = Layout::new(
         frame.width,
         frame.height,
         frame.header.tiles.log2_cols,
         frame.tx_mode,
     );
-    for at in blocks_in_order(&frame.grid, &layout) {
-        let block = frame.grid[at.mi_row * layout.mi_cols + at.mi_col];
-        for tx in tx_blocks(&layout, at.mi_row, at.mi_col, at.tile_start, &block) {
-            let (n, stride) = (tx.size.width(), frame.strides[tx.plane]);
-            let levels = &frame.levels[tx.plane];
-            let order = scan(tx.size, tx_type(tx.plane, tx.size, false, block.prediction)).order;
-            let eob = order
-                .iter()
-                .rposition(|&pos| {
-                    let pos = usize::from(pos);
-                    levels[(tx.y + pos / n) * stride + tx.x + pos % n] != 0
-                })
-                .map_or(0, |c| c + 1);
-            let units = n / 4;
-            for k in 0..units * units {
-                let unit = (tx.y / 4 + k / units) * (stride / 4) + tx.x / 4 + k % units;
-                maps[tx.plane][unit] = eob as u32;
-            }
-        }
-    }
-    maps
+    nonzero_maps(&layout, &frame.grid, &frame.levels, frame.strides, 1)
 }
 
 /// A static map's words as a frame's entropy coding finds them: each superblock's kind after the
@@ -253,22 +229,47 @@ impl MapWords {
     }
 }
 
+/// The paths that code a frame: the parallel one, with room for any frame's symbols (64 a sample),
+/// and the serial one, with room for none.
+const PATHS: [(&str, usize); 2] = [("parallel", 64), ("serial", 0)];
+
+/// What [`code_on_gpu`] reads back.
+struct Coded {
+    /// The frame's bytes, `None` if a tile did not fit.
+    bytes: Option<Vec<u8>>,
+    /// The bits of its changed and of its refined superblocks.
+    parts: [u32; 2],
+    /// The histories the map holds after it.
+    history: Option<Vec<u32>>,
+    /// Whether its symbols were generated side by side.
+    parallel: bool,
+}
+
 /// Codes `frame`'s tiles on the GPU, `capacity` bytes for each, after the headers the host
-/// writes, with `map` the static map: the frame's bytes, `None` if a tile did not fit, the bits of
-/// its changed and its refined superblocks, and the histories the map holds after it.
+/// writes, with room for `symbols` bool symbols a sample and `map` the static map.
 fn code_on_gpu<G: Gpu>(
     gpu: &G,
     coder: &EntropyCoder<G::Kernel, G::Buffer>,
     frame: &RandomFrame,
     capacity: usize,
+    symbols: usize,
     map: Option<&MapWords>,
-) -> (Option<Vec<u8>>, [u32; 2], Option<Vec<u32>>) {
+) -> Coded {
     let tiles = frame.header.tiles;
-    let blocks = FrameOutput::new(gpu, frame.width, frame.height).unwrap();
-    let prev = FrameOutput::new(gpu, frame.width, frame.height).unwrap();
-    let out = EntropyOutput::new(gpu, 1 << (tiles.log2_cols + tiles.log2_rows), capacity).unwrap();
+    let (width, height) = (frame.width, frame.height);
+    let blocks = FrameOutput::new(gpu, width, height).unwrap();
+    let prev = FrameOutput::new(gpu, width, height).unwrap();
+    let out = EntropyOutput::with_symbols(
+        gpu,
+        width,
+        height,
+        1 << (tiles.log2_cols + tiles.log2_rows),
+        capacity,
+        symbols * width * height,
+    )
+    .unwrap();
     let statics = map.map(|_| StaticMap::new(gpu, frame.width, frame.height).unwrap());
-    let maps = nonzero_maps(frame);
+    let maps = frame_nonzero_maps(frame);
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     let mut upload = |bytes: Vec<u8>, to: &G::Buffer| {
@@ -341,7 +342,12 @@ fn code_on_gpu<G: Gpu>(
             .map(|w| u32::from_le_bytes(*w))
             .collect()
     });
-    (out.read(&mut bytes).unwrap().map(|_| bytes), parts, history)
+    Coded {
+        bytes: out.read(&mut bytes).unwrap().map(|_| bytes),
+        parts,
+        history,
+        parallel: out.parallel().unwrap(),
+    }
 }
 
 /// The sizes of the key frame test, and a tall one whose superblocks at the right edge hold one
@@ -402,53 +408,67 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
             // Inter frames: changed, refined and static superblocks at random; key frames count
             // every superblock as changed, whatever the map says.
             let map = MapWords::random(frame.superblock_bits.len(), &mut rng);
-            let (bytes, parts, history) = code_on_gpu(gpu, &coder, &frame, capacity, Some(&map));
-            let first = bytes.as_ref().map(|b| {
-                b.iter()
-                    .zip(&frame.bytes)
-                    .position(|(x, y)| x != y)
-                    .unwrap_or(b.len().min(frame.bytes.len()))
-            });
-            assert!(
-                bytes.as_ref() == Some(&frame.bytes),
-                "{width}x{height} {} {:?} {:?} ids {ids:?} q {q} on {}: the frame's bytes differ: \
-                 {:?} bytes against {}, first at {first:?}",
-                if frame.prev.is_some() { "inter" } else { "key" },
-                frame.tx_mode,
-                frame.header.tiles,
-                gpu.name(),
-                bytes.as_ref().map(Vec::len),
-                frame.bytes.len(),
-            );
-            let mut expected = [0u32; 2];
-            let mut histories = map.history.clone();
-            for (i, &bits) in frame.superblock_bits.iter().enumerate() {
-                let kind = if inter { map.statics[i] } else { 0 };
-                match kind {
-                    0 => expected[0] += bits,
-                    2 => expected[1] += bits,
-                    _ => {}
+            for (path, symbols) in PATHS {
+                let Coded {
+                    bytes,
+                    parts,
+                    history,
+                    parallel,
+                } = code_on_gpu(gpu, &coder, &frame, capacity, symbols, Some(&map));
+                assert_eq!(
+                    parallel,
+                    symbols != 0,
+                    "{width}x{height} {:?} on {}, {path}: the path taken",
+                    frame.header.tiles,
+                    gpu.name()
+                );
+                let first = bytes.as_ref().map(|b| {
+                    b.iter()
+                        .zip(&frame.bytes)
+                        .position(|(x, y)| x != y)
+                        .unwrap_or(b.len().min(frame.bytes.len()))
+                });
+                assert!(
+                    bytes.as_ref() == Some(&frame.bytes),
+                    "{width}x{height} {} {:?} {:?} ids {ids:?} q {q} on {}, {path}: the frame's bytes \
+                 differ: {:?} bytes against {}, first at {first:?}",
+                    if frame.prev.is_some() { "inter" } else { "key" },
+                    frame.tx_mode,
+                    frame.header.tiles,
+                    gpu.name(),
+                    bytes.as_ref().map(Vec::len),
+                    frame.bytes.len(),
+                );
+                let mut expected = [0u32; 2];
+                let mut histories = map.history.clone();
+                for (i, &bits) in frame.superblock_bits.iter().enumerate() {
+                    let kind = if inter { map.statics[i] } else { 0 };
+                    match kind {
+                        0 => expected[0] += bits,
+                        2 => expected[1] += bits,
+                        _ => {}
+                    }
+                    if kind != 3 {
+                        let q = |words: &[u32]| u8::try_from(words[i]).unwrap();
+                        histories[i] = History::from_word(map.history[i])
+                            .coded(kind == 0, q(&map.saved_q), q(&map.last_q), bits)
+                            .word();
+                    }
                 }
-                if kind != 3 {
-                    let q = |words: &[u32]| u8::try_from(words[i]).unwrap();
-                    histories[i] = History::from_word(map.history[i])
-                        .coded(kind == 0, q(&map.saved_q), q(&map.last_q), bits)
-                        .word();
-                }
+                assert_eq!(
+                    parts,
+                    expected,
+                    "{width}x{height} {:?} ids {ids:?} on {}, {path}: changed and refined bits",
+                    frame.header.tiles,
+                    gpu.name()
+                );
+                assert!(
+                    history.as_ref() == Some(&histories),
+                    "{width}x{height} {:?} ids {ids:?} on {}, {path}: the histories",
+                    frame.header.tiles,
+                    gpu.name()
+                );
             }
-            assert_eq!(
-                parts,
-                expected,
-                "{width}x{height} {:?} ids {ids:?} on {}: changed and refined bits",
-                frame.header.tiles,
-                gpu.name()
-            );
-            assert!(
-                history.as_ref() == Some(&histories),
-                "{width}x{height} {:?} ids {ids:?} on {}: the histories",
-                frame.header.tiles,
-                gpu.name()
-            );
         }
     }
 }
@@ -472,14 +492,20 @@ fn tiles_that_overflow_their_slots_are_reported<G: Gpu>(gpu: &G) {
     let coder = EntropyCoder::new(gpu).unwrap();
     let mut rng = Rng::new(0x6f76_6572);
     let mut frame = random_frame(64, 64, 40, false, Ids::Off, &mut rng);
-    assert!(code_on_gpu(gpu, &coder, &frame, 1 << 16, None).0.as_ref() == Some(&frame.bytes));
-    for log2_rows in [0, 1] {
-        // Of two tile rows, the first holds no superblock row: that empty tile fits in 8 bytes,
-        // the other does not.
-        frame.header.tiles = TileLayout {
-            log2_rows,
-            ..frame.header.tiles
-        };
-        assert!(code_on_gpu(gpu, &coder, &frame, 8, None).0.is_none());
+    let tiles = frame.header.tiles;
+    for (path, symbols) in PATHS {
+        frame.header.tiles = tiles;
+        let fits = code_on_gpu(gpu, &coder, &frame, 1 << 16, symbols, None).bytes;
+        assert!(fits.as_ref() == Some(&frame.bytes), "{path}");
+        for log2_rows in [0, 1] {
+            // Of two tile rows, the first holds no superblock row: that empty tile fits in 8
+            // bytes, the other does not.
+            frame.header.tiles = TileLayout {
+                log2_rows,
+                ..frame.header.tiles
+            };
+            let over = code_on_gpu(gpu, &coder, &frame, 8, symbols, None).bytes;
+            assert!(over.is_none(), "{path}, tile rows {log2_rows}");
+        }
     }
 }

@@ -30,7 +30,7 @@ use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{
-    Layout, Picture, encode_inter_frame, encode_key_frame, superblock_changes,
+    Layout, Picture, encode_inter_frame, encode_key_frame, nonzero_maps, superblock_changes,
 };
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{
@@ -62,6 +62,7 @@ impl<G: Gpu> Coders<G> {
 struct Coded {
     recon: Picture,
     levels: [Vec<i32>; 3],
+    nonzero: [Vec<u32>; 3],
     grid: Vec<BlockInfo>,
     /// The headers the host wrote, then the tiles the GPU coded.
     bytes: Vec<u8>,
@@ -108,7 +109,8 @@ fn code_on_gpu<G: Gpu>(
     let gpu_source = GpuPicture::new(gpu, width, height).unwrap();
     let tiles = 1 << (header.tiles.log2_cols + header.tiles.log2_rows);
     // Any tile fits in the frame's size at 16 bytes a pixel.
-    let entropy_out = EntropyOutput::new(gpu, tiles, 4096 + 16 * width * height).unwrap();
+    let entropy_out =
+        EntropyOutput::new(gpu, width, height, tiles, 4096 + 16 * width * height).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     let prev_gpu = GpuPicture::new(gpu, width, height).unwrap();
@@ -185,6 +187,7 @@ fn code_on_gpu<G: Gpu>(
     };
     let recon: Vec<_> = out.recon.planes.iter().map(&mut read).collect();
     let levels: Vec<_> = out.levels.iter().map(&mut read).collect();
+    let nonzero: Vec<_> = out.nonzero.iter().map(&mut read).collect();
     let grid = read(&out.grid);
     let mvs = read(&out.mvs);
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
@@ -207,6 +210,7 @@ fn code_on_gpu<G: Gpu>(
                 .map(|w| w.cast_signed())
                 .collect()
         }),
+        nonzero: std::array::from_fn(|p| words(&bytes_of::<G>(&nonzero[p])).collect()),
         grid: words(&bytes_of::<G>(&grid))
             .zip(words(&bytes_of::<G>(&mvs)))
             .map(|(cell, mv)| block_info(cell, mv).unwrap())
@@ -440,6 +444,11 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     differing.map(|i| gpu_coded.grid[i]),
                 );
                 assert!(cpu.levels == gpu_coded.levels, "{what}: levels differ");
+                assert!(
+                    gpu_coded.nonzero
+                        == nonzero_maps(&layout, &grid, &cpu.levels, cpu.recon.strides, 0),
+                    "{what}: nonzero maps differ"
+                );
                 assert!(
                     cpu.recon == gpu_coded.recon,
                     "{what}: reconstruction differs"

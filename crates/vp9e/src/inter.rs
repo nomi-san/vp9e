@@ -13,7 +13,7 @@ use vp9e_core::tables::mvref::{COUNTER_TO_CONTEXT, MODE_2_COUNTER, MV_REF_BLOCKS
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{KernelParams, inter_sb, intra_sb, mvref, param_bytes, rate_pick};
 
-use crate::frame::{Decisions, FrameOutput, inverse_scans};
+use crate::frame::{Decisions, FrameOutput, scans};
 use crate::intra::{kernel_quantizer, word};
 use crate::motion::MotionOutput;
 use crate::source::GpuPicture;
@@ -106,7 +106,7 @@ pub struct InterCoder<K, B> {
     /// The mode decision's costs, of the default probabilities, which every frame codes with (see
     /// [`crate::entropy::EntropyCoder`]).
     costs: B,
-    iscans: B,
+    scans: B,
 }
 
 impl<K, B: GpuBuffer> InterCoder<K, B> {
@@ -120,7 +120,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             mvref: upload(gpu, &mvref_tables())?,
             filters: upload(gpu, &filters)?,
             costs: upload(gpu, &mode_costs(&FrameContext::DEFAULT))?,
-            iscans: upload(gpu, &inverse_scans())?,
+            scans: upload(gpu, &scans())?,
         })
     }
 
@@ -180,7 +180,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             costs: self.costs.address(),
             searched: params.motion.map_or(0, |m| m.vectors.address()),
             statics: params.statics.map_or(0, |s| s.statics.address()),
-            iscans: self.iscans.address(),
+            scans: self.scans.address(),
             stride_y: word(source.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,

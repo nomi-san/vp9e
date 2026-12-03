@@ -5,7 +5,7 @@
 
 use crate::block::{TxSize, TxType};
 use crate::bool_coder::{BoolWriter, Prob};
-use crate::modes::write_tree;
+use crate::modes::{tree_bits, write_tree};
 use crate::probs::CoefProbs;
 use crate::tables::{scan, token};
 use crate::{WriteError, check};
@@ -79,6 +79,39 @@ fn entry<T>(table: &[T], index: usize) -> Result<&T, WriteError> {
     table
         .get(index)
         .ok_or(WriteError::Inconsistent("table index out of range"))
+}
+
+/// How many bool symbols [`write_tokens`] codes for a transform block whose levels are `levels` in
+/// raster order: for each place in the scan before the end of block, the "more coefficients" flag
+/// unless the level before is zero, the token's path through the tree, a category's extra bits and
+/// the sign of a nonzero level; then one "no more coefficients" flag if the end of block falls
+/// short of the block's last place.
+pub fn token_symbols(size: TxSize, tx_type: TxType, levels: &[i32]) -> usize {
+    let order = scan(size, tx_type).order;
+    let at = |c: usize| {
+        order
+            .get(c)
+            .and_then(|&pos| levels.get(usize::from(pos)))
+            .copied()
+            .unwrap_or(0)
+    };
+    let eob = (0..order.len())
+        .rev()
+        .find(|&c| at(c) != 0)
+        .map_or(0, |c| c + 1);
+    let mut symbols = usize::from(eob < order.len());
+    for c in 0..eob {
+        let magnitude = at(c).unsigned_abs();
+        let token = token_of(magnitude);
+        symbols += usize::from(c == 0 || at(c - 1) != 0) + tree_bits(&TOKEN_TREE, token);
+        if let Some(category) = token.checked_sub(5) {
+            symbols += CATEGORIES
+                .get(usize::from(category))
+                .map_or(0, |c| c.1.len());
+        }
+        symbols += usize::from(magnitude != 0);
+    }
+    symbols
 }
 
 /// What the tokens of one transform block are coded with.
@@ -339,6 +372,59 @@ mod tests {
             check_eob = true;
         }
         levels
+    }
+
+    /// The symbols of a block are as many as the specification's syntax reads back.
+    #[test]
+    fn token_symbols_counts_what_the_syntax_reads() {
+        let fc = FrameContext::DEFAULT;
+        let mut rng = Rng::new(0x7379_6d62);
+        for size in SIZES {
+            for tx_type in TYPES {
+                let n = size.width() * size.width();
+                let mut buf = std::vec![0u8; 1 << 20];
+                let mut w = BoolWriter::new(&mut buf);
+                let mut blocks = Vec::new();
+                for _ in 0..40 {
+                    let eob = rng.below(n as u64 + 1) as usize;
+                    let levels: Vec<i32> = (0..n)
+                        .map(|i| {
+                            let magnitude = match rng.below(100) {
+                                0..=39 => 0,
+                                40..=89 => rng.below(5) as i32,
+                                90..=97 => rng.below(70) as i32,
+                                _ => rng.below(u64::from(MAX_LEVEL) + 1) as i32,
+                            };
+                            let magnitude = if i < eob { magnitude } else { 0 };
+                            if rng.below(2) == 0 {
+                                magnitude
+                            } else {
+                                -magnitude
+                            }
+                        })
+                        .collect();
+                    let cx = TokenContext {
+                        size,
+                        tx_type,
+                        probs: coef_probs(&fc.coef, size, 0, false).unwrap(),
+                        ctx: rng.below(3) as usize,
+                    };
+                    write_tokens(&mut w, &cx, &levels).unwrap();
+                    blocks.push((cx, levels));
+                }
+                let len = w.finish().unwrap();
+                let mut d = SpecDecoder::new(&buf[..len]);
+                for (cx, levels) in &blocks {
+                    let before = d.reads;
+                    read_tokens(&mut d, cx);
+                    assert_eq!(
+                        d.reads - before,
+                        token_symbols(size, tx_type, levels),
+                        "{size:?} {tx_type:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

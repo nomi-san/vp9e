@@ -171,6 +171,8 @@ pub(crate) mod tests {
         value: u64,
         range: u64,
         max_bits: i64,
+        /// The bools read so far, the marker included.
+        pub(crate) reads: usize,
     }
 
     impl<'a> SpecDecoder<'a> {
@@ -181,6 +183,7 @@ pub(crate) mod tests {
                 value: 0,
                 range: 255,
                 max_bits: 8 * data.len() as i64 - 8,
+                reads: 0,
             };
             d.value = d.read_raw(8);
             assert!(!d.read(HALF), "the marker bit must be 0");
@@ -198,6 +201,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn read(&mut self, prob: Prob) -> bool {
+            self.reads += 1;
             let split = 1 + (((self.range - 1) * u64::from(prob)) >> 8);
             let bit = if self.value < split {
                 self.range = split;

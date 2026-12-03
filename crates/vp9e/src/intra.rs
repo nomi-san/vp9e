@@ -8,7 +8,7 @@ use vp9e_core::quant::{Quantizer, quantizer};
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
 use vp9e_kernels::{intra_sb, param_bytes};
 
-use crate::frame::{Decisions, FrameOutput, inverse_scans};
+use crate::frame::{Decisions, FrameOutput, scans};
 use crate::inter::upload;
 use crate::source::GpuPicture;
 
@@ -78,11 +78,11 @@ pub(crate) fn kernel_quantizer(q: Quantizer) -> intra_sb::Quantizer {
     }
 }
 
-/// The intra coding kernel, loaded, and the inverse scans it reads, in device memory.
+/// The intra coding kernel, loaded, and the scans it reads, in device memory.
 #[derive(Debug)]
 pub struct IntraCoder<K, B> {
     kernel: K,
-    iscans: B,
+    scans: B,
 }
 
 impl<K, B: GpuBuffer> IntraCoder<K, B> {
@@ -90,7 +90,7 @@ impl<K, B: GpuBuffer> IntraCoder<K, B> {
     pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
         Ok(Self {
             kernel: gpu.load(&intra_sb::KERNEL)?,
-            iscans: upload(gpu, &inverse_scans())?,
+            scans: upload(gpu, &scans())?,
         })
     }
 
@@ -135,7 +135,7 @@ impl<K, B: GpuBuffer> IntraCoder<K, B> {
             nonzero_u: out.nonzero[1].address(),
             nonzero_v: out.nonzero[2].address(),
             grid: out.grid.address(),
-            iscans: self.iscans.address(),
+            scans: self.scans.address(),
             stride_y: word(source.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,

@@ -1,6 +1,6 @@
 //! GPU key frames against the CPU reference encoder: with the modes the GPU chose, the reference
-//! must compute the same skip flags, levels and reconstruction and write the same bytes, and the
-//! frame must decode to that reconstruction.
+//! must compute the same skip flags, levels, nonzero maps and reconstruction and write the same
+//! bytes, and the frame must decode to that reconstruction.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -19,7 +19,7 @@ use vp9e_core::probs::FrameContext;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
-use vp9e_ref::encoder::{Layout, Picture, encode_key_frame};
+use vp9e_ref::encoder::{Layout, Picture, encode_key_frame, nonzero_maps};
 use vp9e_ref::streams::{Rng, key_header, synthetic_picture};
 
 struct Coders<G: Gpu> {
@@ -39,6 +39,7 @@ impl<G: Gpu> Coders<G> {
 struct Coded {
     recon: Picture,
     levels: [Vec<i32>; 3],
+    nonzero: [Vec<u32>; 3],
     grid: Vec<BlockInfo>,
     /// The headers the host wrote, then the tiles the GPU coded.
     frame: Vec<u8>,
@@ -66,7 +67,8 @@ fn code_on_gpu<G: Gpu>(
     let out = FrameOutput::new(gpu, width, height).unwrap();
     let tiles = 1 << (params.tiles.log2_cols + params.tiles.log2_rows);
     // Any tile fits in the frame's size at 16 bytes a pixel.
-    let entropy_out = EntropyOutput::new(gpu, tiles, 4096 + 16 * width * height).unwrap();
+    let entropy_out =
+        EntropyOutput::new(gpu, width, height, tiles, 4096 + 16 * width * height).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
@@ -99,6 +101,7 @@ fn code_on_gpu<G: Gpu>(
     };
     let recon: Vec<_> = out.recon.planes.iter().map(&mut read).collect();
     let levels: Vec<_> = out.levels.iter().map(&mut read).collect();
+    let nonzero: Vec<_> = out.nonzero.iter().map(&mut read).collect();
     let grid = read(&out.grid);
     let mvs = read(&out.mvs);
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
@@ -119,6 +122,11 @@ fn code_on_gpu<G: Gpu>(
         levels: std::array::from_fn(|p| {
             words(&bytes_of::<G>(&levels[p]))
                 .map(i32::from_le_bytes)
+                .collect()
+        }),
+        nonzero: std::array::from_fn(|p| {
+            words(&bytes_of::<G>(&nonzero[p]))
+                .map(u32::from_le_bytes)
                 .collect()
         }),
         grid: words(&bytes_of::<G>(&grid))
@@ -221,6 +229,11 @@ fn key_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 );
                 assert!(gpu_coded.grid == grid, "{what}: skip flags differ");
                 assert!(gpu_coded.levels == cpu.levels, "{what}: levels differ");
+                assert!(
+                    gpu_coded.nonzero
+                        == nonzero_maps(&layout, &grid, &cpu.levels, cpu.recon.strides, 0),
+                    "{what}: nonzero maps differ"
+                );
                 assert!(
                     gpu_coded.recon == cpu.recon,
                     "{what}: reconstruction differs"

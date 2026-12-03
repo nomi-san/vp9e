@@ -844,7 +844,7 @@ impl<G: Gpu> Session<G> {
                     texture_upload,
                     source: GpuPicture::new(&gpu, width, height)?,
                     motion: MotionOutput::new(&gpu, width, height)?,
-                    entropy: EntropyOutput::new(&gpu, tile_count, capacity)?,
+                    entropy: EntropyOutput::new(&gpu, width, height, tile_count, capacity)?,
                     pick: PickOutput::new(&gpu)?,
                     out,
                     readback,

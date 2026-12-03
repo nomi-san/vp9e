@@ -2,6 +2,38 @@
 
 Working log, newest first.
 
+## 2026-12-03 - M6.2, step 4: entropy coding generates its symbols in parallel
+
+- Entropy coding now generates its bool symbols in parallel, and keeps one thread per tile only
+  to bool-code them. The frame coding kernels count each transform block's token symbols where
+  they find its end of block, and keep the count beside it in the nonzero map. A thread per
+  superblock counts the symbols its partition, mode info and tokens take, and a scan lays the
+  superblocks out in tile order. A thread per superblock then writes its partition and mode info
+  symbols in place and lists its transform blocks, whose tokens a thread each writes, and a
+  thread per tile bool-codes its superblocks' symbols in order into the same bytes as before.
+  Token contexts now come from the neighbours' levels, so no thread keeps a cache of them.
+- Symbols take 2 bytes each, two to a 32-bit word, with room for 3 a sample: about 15 MB a frame
+  in flight at 1080p, enough for every desktop P frame measured and key frames down to q 100. A
+  frame with more is coded by the serial kernel, which is now built from the same syntax code.
+  The Radeon's Vulkan driver dropped 16-bit stores through device addresses, hence the packing:
+  each writer's run starts and ends on a whole word, padded with an empty half.
+- Entropy coding, p50 / p95 / p99 of P frames at 1080p, after step 2 and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 (32 KB) | 14.6 / 62 / 67 -> 4.6 / 16 / 21 ms | 17.8 / 77 / 82 -> 4.6 / 16 / 21 | 36.2 / 151 / 165 -> 14.9 / 48 / 69 | 29.0 / 121 / 128 -> 10.7 / 36 / 49 |
+  | Desktop, q 40 (75 KB) | 29.1 / 88 / 93 -> 7.6 / 34 / 35 | 38.7 / 106 / 112 -> 7.6 / 33 / 35 | 72.8 / 219 / 231 -> 25.2 / 112 / 116 | 57.5 / 168 / 178 -> 18.2 / 76 / 80 |
+  | Scrolling, q 100 (6.4 KB) | 2.5 / 14 / 27 -> 0.8 / 2.5 / 4.7 | 3.1 / 19 / 37 -> 0.8 / 2.6 / 4.7 | 6.3 / 33 / 66 -> 2.0 / 7.3 / 15 | 6.4 / 31 / 58 -> 2.1 / 7.6 / 14 |
+
+  The key frame at q 100 went from 70 to 28 ms under CUDA. At q 40 it has more symbols than
+  there is room for and is coded serially: 95 ms, from 92, and 338 on the Arc, from 232, whose
+  single thread now reads the contexts' levels from memory.
+- Generating the symbols takes 0.6 to 0.8 ms of a desktop P frame under CUDA. Nearly all the
+  rest, about 4 ms at the median and 15 at p95, is the thread per tile that bool-codes them.
+- Streams are byte for byte as before. Since both paths write the same bytes, the words gathered
+  beside the frame now also say which path coded it (`EntropyOutput::parallel`), and the tests
+  check that every frame took the path it had room for.
+
 ## 2026-12-03 - M6.2, steps 1 to 3: where entropy coding's time goes, and each transform block's end of block from the coder
 
 - Entropy coding is the largest stage of a frame, and the first step measures where its time

@@ -211,6 +211,13 @@ pub(crate) fn tree_cost(tree: &[i8], probs: &[Prob], leaf: u8) -> u32 {
     cost
 }
 
+/// How many bits [`write_tree`] codes for `leaf`.
+pub(crate) fn tree_bits(tree: &[i8], leaf: u8) -> usize {
+    let mut bits = 0;
+    walk_tree(tree, &[], leaf, |_, _| bits += 1);
+    bits
+}
+
 /// Calls `each` with every bit on the path from the root of `tree` to `leaf`, and the probability
 /// the bit is coded with.
 fn walk_tree(tree: &[i8], probs: &[Prob], leaf: u8, mut each: impl FnMut(bool, Prob)) {
