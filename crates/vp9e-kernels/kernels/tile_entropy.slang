@@ -5,7 +5,8 @@
 //
 // Every context is read from data, not from running state: partition, skip, mode and reference
 // contexts from the mode-info grid, motion vector candidates from the grid's and the previous
-// frame's vectors (lib/mvref), token contexts from the nonzero map the frame coding kernels write.
+// frame's vectors (lib/mvref), token contexts and each transform block's end of block from the
+// nonzero map the frame coding kernels write.
 // So every tile is coded independently, tile rows included, although VP9's above contexts cross
 // them.
 //
@@ -437,17 +438,11 @@ bool write_tokens(inout BoolWriter w, EntropyFrame* f, uint plane, uint x, uint 
     // DCT_ADST.
     uint kind = tx_type == 1 ? 2 : (tx_type == 2 ? 1 : 0);
 
-    uint eob = 0;
-    for (uint c = 0; c < count; c++)
-    {
-        uint pos = tx == 0 ? t.scan4[kind][c] : (tx == 1 ? t.scan8[kind][c] : (tx == 2 ? t.scan16[kind][c] : t.scan32[c]));
-        if (levels[(y + pos / n) * stride + x + pos % n] != 0)
-            eob = c + 1;
-    }
+    // The frame coding kernels keep the block's end of block in its units of the nonzero map.
+    uint eob = nonzero_of(f, plane)[(y / 4) * (stride / 4) + x / 4];
 
-    // A context reads only positions earlier in the scan, which are set.
-    for (uint i = 0; i < count; i++)
-        g_cache[i] = 0;
+    // A context reads only places earlier in the scan, which this block has set: the cache needs
+    // no clearing.
     bool check_eob = true;
     uint ptype = plane > 0 ? 1 : 0;
     for (uint c = 0; c <= min(eob, count - 1); c++)

@@ -34,13 +34,14 @@ pub const MAX_LEVEL: u32 = 67 + (1 << 14) - 1;
 /// A scan order and, for each position in it, the two earlier positions whose tokens give its
 /// context.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Scan {
-    pub(crate) order: &'static [u16],
+pub struct Scan {
+    /// The raster position of each place in the scan.
+    pub order: &'static [u16],
     pub(crate) neighbors: &'static [u16],
 }
 
 /// The scan of a transform block (the specification's `get_scan`).
-pub(crate) fn scan(size: TxSize, tx_type: TxType) -> Scan {
+pub fn scan(size: TxSize, tx_type: TxType) -> Scan {
     use scan::*;
     let (order, neighbors): (&'static [u16], &'static [u16]) = match (size, tx_type) {
         (TxSize::Tx4x4, TxType::AdstDct) => (&ROW_SCAN_4X4, &ROW_SCAN_4X4_NEIGHBORS),
@@ -252,6 +253,25 @@ mod tests {
                     table.sort_unstable();
                     rule.sort_unstable();
                     assert_eq!(table, rule, "{size:?} {tx_type:?} position {c}");
+                }
+            }
+        }
+    }
+
+    /// A context reads only places the scan has passed, so a coder that keeps the energy class of
+    /// every token it codes needs no clearing between transform blocks.
+    #[test]
+    fn contexts_read_only_earlier_places() {
+        for size in SIZES {
+            for tx_type in TYPES {
+                let scan = scan(size, tx_type);
+                for c in 1..scan.order.len() {
+                    for neighbor in &scan.neighbors[2 * c..2 * c + 2] {
+                        assert!(
+                            scan.order[..c].contains(neighbor),
+                            "{size:?} {tx_type:?} place {c}"
+                        );
+                    }
                 }
             }
         }

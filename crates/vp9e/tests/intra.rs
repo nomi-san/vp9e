@@ -23,7 +23,7 @@ use vp9e_ref::encoder::{Layout, Picture, encode_key_frame};
 use vp9e_ref::streams::{Rng, key_header, synthetic_picture};
 
 struct Coders<G: Gpu> {
-    intra: IntraCoder<G::Kernel>,
+    intra: IntraCoder<G::Kernel, G::Buffer>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
 }
 

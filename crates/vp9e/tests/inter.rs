@@ -39,7 +39,7 @@ use vp9e_ref::streams::{
 };
 
 struct Coders<G: Gpu> {
-    intra: IntraCoder<G::Kernel>,
+    intra: IntraCoder<G::Kernel, G::Buffer>,
     inter: InterCoder<G::Kernel, G::Buffer>,
     motion: MotionSearch<G::Kernel, G::Buffer>,
     changes: ChangeDetector<G::Kernel>,

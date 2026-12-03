@@ -112,7 +112,7 @@ pub(crate) fn coders(runtime: &str) -> Result<(Box<dyn GpuCoders>, String), Stri
 
 struct Coders<G: Gpu> {
     gpu: G,
-    intra: IntraCoder<G::Kernel>,
+    intra: IntraCoder<G::Kernel, G::Buffer>,
     inter: InterCoder<G::Kernel, G::Buffer>,
     filter: FrameFilter<G::Kernel>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,

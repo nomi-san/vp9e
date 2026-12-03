@@ -1,10 +1,11 @@
 //! A frame's coded blocks in device memory: what the frame coding kernels write, what the entropy
 //! coder reads, and what the next frame predicts from.
 
-use vp9e_core::block::BlockSize;
+use vp9e_core::block::{BlockSize, TxSize, TxType};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
+use vp9e_core::tokens::scan;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{inter_sb, intra_sb, loop_filter};
+use vp9e_kernels::{inter_sb, intra_sb, loop_filter, tx_block};
 
 use crate::intra::partition;
 use crate::source::GpuPicture;
@@ -83,8 +84,9 @@ pub struct FrameOutput<B> {
     pub recon: GpuPicture<B>,
     /// Each plane's coefficient levels, one 32-bit value per sample position.
     pub levels: [B; 3],
-    /// Each plane's nonzero map: one 32-bit word per 4x4 unit, set where the transform block
-    /// covering it keeps a nonzero level. The entropy coder reads token contexts from it.
+    /// Each plane's nonzero map: one 32-bit word per 4x4 unit, the end of block of the transform
+    /// block covering it (one past the last place in its scan of a nonzero level), 0 where it
+    /// keeps no nonzero level. The entropy coder reads token contexts and ends of block from it.
     pub nonzero: [B; 3],
     /// The mode-info grid, one 32-bit cell per 8x8, and each cell's motion vector (see
     /// [`block_info`]).
@@ -220,9 +222,78 @@ pub fn cell_words(block: &BlockInfo) -> [u32; 2] {
     ]
 }
 
+/// The inverse scans the frame coding kernels find each transform block's end of block with: for
+/// each raster position, its place in the scan.
+pub(crate) fn inverse_scans() -> tx_block::InverseScans {
+    fn inverse<const N: usize>(size: TxSize, tx_type: TxType) -> [u32; N] {
+        let mut places = [0; N];
+        for (place, &pos) in (0u32..).zip(scan(size, tx_type).order) {
+            places[usize::from(pos)] = place;
+        }
+        places
+    }
+    // The default scan, then the column scan, DCT_ADST's, then the row scan, ADST_DCT's.
+    let types = [TxType::DctDct, TxType::DctAdst, TxType::AdstDct];
+    tx_block::InverseScans {
+        scan4: types.map(|t| inverse(TxSize::Tx4x4, t)),
+        scan8: types.map(|t| inverse(TxSize::Tx8x8, t)),
+        scan16: types.map(|t| inverse(TxSize::Tx16x16, t)),
+        scan32: inverse(TxSize::Tx32x32, TxType::DctDct),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vp9e_kernels::param_bytes;
+
+    /// The words at lib/tx_block's `inverse_scan_at` offsets, by size and transform type, invert
+    /// the specification's scans.
+    #[test]
+    fn inverse_scans_invert_each_scan_where_the_kernels_read_them() {
+        let table = inverse_scans();
+        let words: Vec<u32> = param_bytes(&table)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
+        let types = [
+            TxType::DctDct,
+            TxType::AdstDct,
+            TxType::DctAdst,
+            TxType::AdstAdst,
+        ];
+        for (log2, size) in [
+            (2, TxSize::Tx4x4),
+            (3, TxSize::Tx8x8),
+            (4, TxSize::Tx16x16),
+            (5, TxSize::Tx32x32),
+        ] {
+            for tx_type in types {
+                // Where lib/tx_block's inverse_scan_at looks.
+                let first = [0, 48, 240, 1008][log2 - 2];
+                let kind = match tx_type {
+                    TxType::DctAdst => 1,
+                    TxType::AdstDct => 2,
+                    _ => 0,
+                };
+                let at = if log2 == 5 {
+                    first
+                } else {
+                    first + kind * (1 << (2 * log2))
+                };
+                let order = scan(size, tx_type).order;
+                for (place, &pos) in order.iter().enumerate() {
+                    assert_eq!(
+                        words[at + usize::from(pos)] as usize,
+                        place,
+                        "{size:?} {tx_type:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn cells_round_trip() {

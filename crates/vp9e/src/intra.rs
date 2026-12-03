@@ -8,7 +8,8 @@ use vp9e_core::quant::{Quantizer, quantizer};
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
 use vp9e_kernels::{intra_sb, param_bytes};
 
-use crate::frame::{Decisions, FrameOutput};
+use crate::frame::{Decisions, FrameOutput, inverse_scans};
+use crate::inter::upload;
 use crate::source::GpuPicture;
 
 /// What one key frame is coded with.
@@ -77,16 +78,19 @@ pub(crate) fn kernel_quantizer(q: Quantizer) -> intra_sb::Quantizer {
     }
 }
 
-/// The intra coding kernel, loaded.
+/// The intra coding kernel, loaded, and the inverse scans it reads, in device memory.
 #[derive(Debug)]
-pub struct IntraCoder<K> {
+pub struct IntraCoder<K, B> {
     kernel: K,
+    iscans: B,
 }
 
-impl<K> IntraCoder<K> {
-    pub fn new<G: Gpu<Kernel = K>>(gpu: &G) -> Result<Self, Error> {
+impl<K, B: GpuBuffer> IntraCoder<K, B> {
+    /// Loads the kernel and uploads its table, waiting for the upload.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
         Ok(Self {
             kernel: gpu.load(&intra_sb::KERNEL)?,
+            iscans: upload(gpu, &inverse_scans())?,
         })
     }
 
@@ -95,13 +99,13 @@ impl<K> IntraCoder<K> {
     ///
     /// The host writes the frame's parameters into `out`'s staging memory now, so no earlier
     /// recording into the same `out` may still be in flight.
-    pub fn record<G: Gpu<Kernel = K>>(
+    pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
         batch: &mut G::Batch,
-        source: &GpuPicture<G::Buffer>,
-        out: &FrameOutput<G::Buffer>,
-        params: &IntraFrameParams<'_, G::Buffer>,
+        source: &GpuPicture<B>,
+        out: &FrameOutput<B>,
+        params: &IntraFrameParams<'_, B>,
     ) -> Result<(), Error> {
         let IntraFrameParams {
             partition,
@@ -131,6 +135,7 @@ impl<K> IntraCoder<K> {
             nonzero_u: out.nonzero[1].address(),
             nonzero_v: out.nonzero[2].address(),
             grid: out.grid.address(),
+            iscans: self.iscans.address(),
             stride_y: word(source.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,

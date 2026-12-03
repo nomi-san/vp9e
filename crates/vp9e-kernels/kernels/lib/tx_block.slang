@@ -17,6 +17,8 @@ public static const uint TM_PRED = 9;
 
 // The prediction of the transform block being coded, in raster order.
 public static groupshared int g_pred[32 * 32];
+// The end of block being found.
+static groupshared uint g_eob;
 // The edges of the block being predicted: above[-1] at index 0, then up to 64 samples.
 static groupshared int g_above[65];
 static groupshared int g_left[64];
@@ -184,12 +186,42 @@ public Gain residual_gain(uint* source, uint stride, Quantizer q, uint x, uint y
     return gain;
 }
 
+// Where a transform block's inverse scan starts in the frame's table of them (InverseScans on the
+// host): 4x4, 8x8 and 16x16 in their default, column and row scans, then 32x32's default. A block
+// takes the column scan for DCT_ADST, the row scan for ADST_DCT and the default otherwise.
+uint inverse_scan_at(uint tx_log2, uint tx_type)
+{
+    uint first = tx_log2 == 2 ? 0 : (tx_log2 == 3 ? 48 : (tx_log2 == 4 ? 240 : 1008));
+    uint kind = tx_type == DCT_ADST ? 1 : (tx_type == ADST_DCT ? 2 : 0);
+    return tx_log2 == 5 ? first : first + kind * (1u << (2 * tx_log2));
+}
+
+// The block's end of block: one past the last place in its scan of a nonzero level in g_levels, 0
+// when every level is zero. `iscan` gives each raster position's place in the scan.
+uint end_of_block(uint thread, uint size, uint* iscan)
+{
+    if (thread == 0)
+        g_eob = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint eob = 0;
+    for (uint k = thread; k < size * size; k += 32)
+        if (g_levels[k] != 0)
+            eob = max(eob, iscan[k] + 1);
+    InterlockedMax(g_eob, eob);
+    GroupMemoryBarrierWithGroupSync();
+    uint result = g_eob;
+    GroupMemoryBarrierWithGroupSync();
+    return result;
+}
+
 // Codes the residual of the prediction in g_pred, as predict_intra or load_prediction filled it,
 // for the size x size transform block at (x, y) of a plane: transform, quantization and
-// reconstruction. Writes the block's levels, its units of the nonzero map and its reconstruction.
-// Returns whether it keeps a nonzero level.
-public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero, uint stride,
-                          Quantizer q, uint x, uint y, uint tx_log2, uint tx_type, uint t)
+// reconstruction. Writes the block's levels, its units of the nonzero map, which hold its end of
+// block, 0 when it keeps no nonzero level, and its reconstruction. `iscans` is the frame's table
+// of inverse scans. Returns whether it keeps a nonzero level.
+public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero, uint* iscans,
+                          uint stride, Quantizer q, uint x, uint y, uint tx_log2, uint tx_type,
+                          uint t)
 {
     uint size = 1u << tx_log2;
     bool is32 = tx_log2 == 5;
@@ -207,10 +239,12 @@ public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero,
     GroupMemoryBarrierWithGroupSync();
 
     bool any = any_level(t, size);
+    uint eob = 0;
     if (any)
     {
         reconstruct_levels(t, int(tx_log2), tx_type, q);
-        any = any_level(t, size);
+        eob = end_of_block(t, size, iscans + inverse_scan_at(tx_log2, tx_type));
+        any = eob != 0;
     }
 
     for (uint k = t; k < size * size; k += 32)
@@ -221,7 +255,7 @@ public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero,
     }
     uint units = size / 4;
     for (uint k = t; k < units * units; k += 32)
-        nonzero[(y / 4 + k / units) * (stride / 4) + x / 4 + k % units] = any ? 1 : 0;
+        nonzero[(y / 4 + k / units) * (stride / 4) + x / 4 + k % units] = eob;
     // Rows of 4-aligned transform blocks are whole words of the reconstruction.
     uint words = size / 4;
     for (uint k = t; k < size * words; k += 32)

@@ -225,12 +225,14 @@ pub mod intra_sb {
         pub levels_y: u64,
         pub levels_u: u64,
         pub levels_v: u64,
-        /// One word per 4x4 unit of each plane: whether its transform block keeps a nonzero
-        /// level.
+        /// One word per 4x4 unit of each plane: the end of block of its transform block, 0 where
+        /// it keeps no nonzero level.
         pub nonzero_y: u64,
         pub nonzero_u: u64,
         pub nonzero_v: u64,
         pub grid: u64,
+        /// Device address of a [`super::tx_block::InverseScans`].
+        pub iscans: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -243,10 +245,32 @@ pub mod intra_sb {
         pub quant_uv: Quantizer,
     }
 
-    // SAFETY: repr(C), thirteen 8-byte addresses, six 4-byte words and two structs of six 4-byte
+    // SAFETY: repr(C), fourteen 8-byte addresses, six 4-byte words and two structs of six 4-byte
     // words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 176);
+    const _: () = assert!(size_of::<Frame>() == 184);
+}
+
+/// `kernels/lib/tx_block.slang`'s inverse scans, read from a buffer: for each transform size, its
+/// scans' place of each raster position, from which the frame coding kernels find a transform
+/// block's end of block.
+pub mod tx_block {
+    use super::KernelParams;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct InverseScans {
+        /// 4x4, 8x8 and 16x16 in their default, column and row scans.
+        pub scan4: [[u32; 16]; 3],
+        pub scan8: [[u32; 64]; 3],
+        pub scan16: [[u32; 256]; 3],
+        /// 32x32 in its default scan, its only one.
+        pub scan32: [u32; 1024],
+    }
+
+    // SAFETY: repr(C), arrays of 32-bit words only, no padding, the layout the kernels index.
+    unsafe impl KernelParams for InverseScans {}
+    const _: () = assert!(size_of::<InverseScans>() == (48 + 192 + 768 + 1024) * 4);
 }
 
 /// `MvRefTables` in `kernels/lib/mvref.slang`: VP9's motion vector prediction tables, read from a
@@ -340,6 +364,8 @@ pub mod inter_sb {
         pub searched: u64,
         /// With `use_statics`: one word per superblock in raster order, 1 where it is static.
         pub statics: u64,
+        /// Device address of a [`super::tx_block::InverseScans`].
+        pub iscans: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -368,10 +394,10 @@ pub mod inter_sb {
         pub quant_uv: Quantizer,
     }
 
-    // SAFETY: repr(C), twenty-four 8-byte addresses, sixteen 4-byte words and two structs of six
+    // SAFETY: repr(C), twenty-five 8-byte addresses, sixteen 4-byte words and two structs of six
     // 4-byte words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 304);
+    const _: () = assert!(size_of::<Frame>() == 312);
 
     /// `ModeCosts`, read from a buffer: in 1/512 bits, the cost of every choice the mode decision
     /// weighs.

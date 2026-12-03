@@ -15,9 +15,10 @@ use vp9e::statics::StaticMap;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_headers};
 use vp9e_core::header::{FrameHeader, TileLayout};
-use vp9e_core::modes::BlockInfo;
+use vp9e_core::modes::{BlockInfo, tx_type};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::rate::History;
+use vp9e_core::tokens::scan;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
@@ -178,9 +179,9 @@ fn random_frame(
     }
 }
 
-/// Each plane's nonzero map as the frame coding kernels write it: per 4x4 unit, whether the
-/// transform block covering it keeps a nonzero level. Units that no coded transform block covers,
-/// past the frame's edge, are set, which the entropy coder must not read.
+/// Each plane's nonzero map as the frame coding kernels write it: per 4x4 unit, the end of block
+/// of the transform block covering it, 0 where it keeps no nonzero level. Units that no coded
+/// transform block covers, past the frame's edge, are set, which the entropy coder must not read.
 fn nonzero_maps(frame: &RandomFrame) -> [Vec<u32>; 3] {
     let mut maps: [Vec<u32>; 3] = std::array::from_fn(|p| vec![1; frame.levels[p].len() / 16]);
     let layout = Layout::new(
@@ -194,11 +195,18 @@ fn nonzero_maps(frame: &RandomFrame) -> [Vec<u32>; 3] {
         for tx in tx_blocks(&layout, at.mi_row, at.mi_col, at.tile_start, &block) {
             let (n, stride) = (tx.size.width(), frame.strides[tx.plane]);
             let levels = &frame.levels[tx.plane];
-            let any = (0..n * n).any(|k| levels[(tx.y + k / n) * stride + tx.x + k % n] != 0);
+            let order = scan(tx.size, tx_type(tx.plane, tx.size, false, block.prediction)).order;
+            let eob = order
+                .iter()
+                .rposition(|&pos| {
+                    let pos = usize::from(pos);
+                    levels[(tx.y + pos / n) * stride + tx.x + pos % n] != 0
+                })
+                .map_or(0, |c| c + 1);
             let units = n / 4;
             for k in 0..units * units {
                 let unit = (tx.y / 4 + k / units) * (stride / 4) + tx.x / 4 + k % units;
-                maps[tx.plane][unit] = u32::from(any);
+                maps[tx.plane][unit] = eob as u32;
             }
         }
     }

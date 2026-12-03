@@ -2,6 +2,38 @@
 
 Working log, newest first.
 
+## 2026-12-03 - M6.2, steps 1 to 3: where entropy coding's time goes, and each transform block's end of block from the coder
+
+- Entropy coding is the largest stage of a frame, and the first step measures where its time
+  goes, through the session as it codes: at 1080p with the session's 16 tiles, on the RTX 5060
+  under CUDA, a desktop's P frames of 32 KB took 19.7 ms at the median, 76 at p95 and 82 at p99,
+  and its key frame of 443 KB 82 ms. Per KB, P frames took four times as long as key frames:
+  their changes sit in few tiles, and one thread codes each tile. Generating the symbols
+  (contexts, levels, probabilities) was 80 to 90% of the time, coding them 10 to 20%; finding
+  each transform block's end of block alone was 15 to 30%, as the entropy kernel read every
+  coefficient of every transform block it coded.
+- The frame coding kernels now find each transform block's end of block, where they already
+  checked after reconstruction for a level left: the last place in the block's scan of a
+  nonzero level, by an inverse scan, one more. They keep it in the block's units of the nonzero
+  map, which token contexts still read as nonzero or not. The entropy kernel reads it instead of
+  scanning, and no longer clears its cache of the tokens' energy classes between transform
+  blocks: a context reads only places of the scan the block has already set.
+- Entropy coding, p50 / p95 / p99 of P frames at 1080p, before and after:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 (32 KB) | 19.7 / 76 / 82 -> 14.6 / 62 / 67 ms | 24.3 / 92 / 99 -> 17.8 / 77 / 82 | 51.5 / 192 / 206 -> 36.2 / 151 / 165 | 43.5 / 157 / 168 -> 29.0 / 121 / 128 |
+  | Desktop, q 40 (75 KB) | 42.0 / 103 / 107 -> 29.1 / 88 / 93 | 53.6 / 124 / 129 -> 38.7 / 106 / 112 | 112 / 262 / 273 -> 72.8 / 219 / 231 | 93.2 / 208 / 218 -> 57.5 / 168 / 178 |
+  | Scrolling, q 100 (6.4 KB) | 3.1 / 19 / 36 -> 2.5 / 14 / 27 | 3.8 / 24 / 45 -> 3.1 / 19 / 37 | 8.2 / 48 / 90 -> 6.3 / 33 / 66 | 8.1 / 45 / 82 -> 6.4 / 31 / 58 |
+
+  The key frame went from 82 to 70 ms under CUDA. The coding stage takes 1 to 3% longer.
+- Loading a token's probabilities only as its path through the tree reaches them, the third
+  step, measured as no gain: within the run-to-run noise of 4 to 5% on the RTX 5060 and the
+  Radeon, a little better on the Arc. The eight probabilities of a Pareto row are loaded
+  together from the same lines, and a load per node puts its latency into the coder's chain.
+  The kernel keeps loading the row.
+- Streams are byte for byte as before.
+
 ## 2026-12-03 - M6.1, step 5: refinement priced per superblock
 
 - Each superblock's refinement is now priced from its own last coding. The entropy kernel keeps
