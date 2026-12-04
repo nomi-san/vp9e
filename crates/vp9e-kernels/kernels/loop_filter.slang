@@ -125,7 +125,10 @@ int clamp4(int v)
 }
 
 // 8.8.5: the masks, then the narrow filter, or the wide filter over 8 or 16 samples, across the
-// edge whose q0 is g_s[at], q1 `step` further, p0 `step` before.
+// edge whose q0 is g_s[at], q1 `step` further, p0 `step` before. Each sample is a variable of its
+// own and each wide output the specification's sum written out, its clamped taps counted: arrays
+// indexed in loops went to local memory, where Vulkan on an RTX 5060 filtered three times slower
+// than CUDA.
 void filter_line(uint at, int step, uint lvl, uint sharpness, uint size)
 {
     int l = int(lvl);
@@ -134,65 +137,95 @@ void filter_line(uint at, int step, uint lvl, uint sharpness, uint size)
     int blimit = 2 * (l + 2) + limit;
     int thresh = l >> 4;
 
-    int p[8];
-    int q[8];
-    uint reach = size == 2 ? 8 : 4;
-    for (uint k = 0; k < reach; k++)
-    {
-        q[k] = g_s[int(at) + int(k) * step];
-        p[k] = g_s[int(at) - int(k + 1) * step];
-    }
-    bool hev = abs(p[1] - p[0]) > thresh || abs(q[1] - q[0]) > thresh;
-    bool filter = abs(p[3] - p[2]) <= limit && abs(p[2] - p[1]) <= limit && abs(p[1] - p[0]) <= limit
-                  && abs(q[1] - q[0]) <= limit && abs(q[2] - q[1]) <= limit && abs(q[3] - q[2]) <= limit
-                  && abs(p[0] - q[0]) * 2 + abs(p[1] - q[1]) / 2 <= blimit;
+    int a = int(at);
+    int q0 = g_s[a];
+    int q1 = g_s[a + step];
+    int q2 = g_s[a + 2 * step];
+    int q3 = g_s[a + 3 * step];
+    int p0 = g_s[a - step];
+    int p1 = g_s[a - 2 * step];
+    int p2 = g_s[a - 3 * step];
+    int p3 = g_s[a - 4 * step];
+    bool hev = abs(p1 - p0) > thresh || abs(q1 - q0) > thresh;
+    bool filter = abs(p3 - p2) <= limit && abs(p2 - p1) <= limit && abs(p1 - p0) <= limit
+                  && abs(q1 - q0) <= limit && abs(q2 - q1) <= limit && abs(q3 - q2) <= limit
+                  && abs(p0 - q0) * 2 + abs(p1 - q1) / 2 <= blimit;
     if (!filter)
         return;
-    bool flat = size >= 1;
-    for (uint k = 1; k < 4; k++)
-        flat = flat && abs(p[k] - p[0]) <= 1 && abs(q[k] - q[0]) <= 1;
-    bool flat2 = size == 2;
-    for (uint k = 4; k < 8 && size == 2; k++)
-        flat2 = flat2 && abs(p[k] - p[0]) <= 1 && abs(q[k] - q[0]) <= 1;
+    bool flat = size >= 1 && abs(p1 - p0) <= 1 && abs(q1 - q0) <= 1 && abs(p2 - p0) <= 1
+                && abs(q2 - q0) <= 1 && abs(p3 - p0) <= 1 && abs(q3 - q0) <= 1;
 
-    if (size == 0 || !flat)
+    if (!flat)
     {
         // 8.8.5.2.
-        int ps1 = p[1] - 128;
-        int ps0 = p[0] - 128;
-        int qs0 = q[0] - 128;
-        int qs1 = q[1] - 128;
+        int ps1 = p1 - 128;
+        int ps0 = p0 - 128;
+        int qs0 = q0 - 128;
+        int qs1 = q1 - 128;
         int f = hev ? clamp4(ps1 - qs1) : 0;
         f = clamp4(f + 3 * (qs0 - ps0));
         int filter1 = clamp4(f + 4) >> 3;
         int filter2 = clamp4(f + 3) >> 3;
-        g_s[int(at)] = clamp4(qs0 - filter1) + 128;
-        g_s[int(at) - step] = clamp4(ps0 + filter2) + 128;
+        g_s[a] = clamp4(qs0 - filter1) + 128;
+        g_s[a - step] = clamp4(ps0 + filter2) + 128;
         if (!hev)
         {
             int outer = (filter1 + 1) >> 1;
-            g_s[int(at) + step] = clamp4(qs1 - outer) + 128;
-            g_s[int(at) - 2 * step] = clamp4(ps1 + outer) + 128;
+            g_s[a + step] = clamp4(qs1 - outer) + 128;
+            g_s[a - 2 * step] = clamp4(ps1 + outer) + 128;
         }
         return;
     }
 
-    // 8.8.5.3: the samples from p(n) to q(n), index n + i for sample i, i from -(n + 1) to n.
-    uint log2_size = (size == 1 || !flat2) ? 3 : 4;
-    int n = (1 << (log2_size - 1)) - 1;
-    int v[16];
-    for (int i = -(n + 1); i <= n; i++)
-        v[i + n + 1] = i < 0 ? p[-i - 1] : q[i];
-    int out[14];
-    for (int i = -n; i < n; i++)
+    // 8.8.5.3 over 16 samples, where the outer four on each side are flat too.
+    if (size == 2)
     {
-        int t = v[i + n + 1];
-        for (int j = -n; j <= n; j++)
-            t += v[clamp(i + j, -(n + 1), n) + n + 1];
-        out[i + n] = (t + (1 << (log2_size - 1))) >> log2_size;
+        int q4 = g_s[a + 4 * step];
+        int q5 = g_s[a + 5 * step];
+        int q6 = g_s[a + 6 * step];
+        int q7 = g_s[a + 7 * step];
+        int p4 = g_s[a - 5 * step];
+        int p5 = g_s[a - 6 * step];
+        int p6 = g_s[a - 7 * step];
+        int p7 = g_s[a - 8 * step];
+        if (abs(p4 - p0) <= 1 && abs(q4 - q0) <= 1 && abs(p5 - p0) <= 1 && abs(q5 - q0) <= 1
+            && abs(p6 - p0) <= 1 && abs(q6 - q0) <= 1 && abs(p7 - p0) <= 1 && abs(q7 - q0) <= 1)
+        {
+            g_s[a - 7 * step] = (7 * p7 + 2 * p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + 8) >> 4;
+            g_s[a - 6 * step] = (6 * p7 + p6 + 2 * p5 + p4 + p3 + p2 + p1 + p0 + q0 + q1 + 8) >> 4;
+            g_s[a - 5 * step] =
+                (5 * p7 + p6 + p5 + 2 * p4 + p3 + p2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4;
+            g_s[a - 4 * step] =
+                (4 * p7 + p6 + p5 + p4 + 2 * p3 + p2 + p1 + p0 + q0 + q1 + q2 + q3 + 8) >> 4;
+            g_s[a - 3 * step] =
+                (3 * p7 + p6 + p5 + p4 + p3 + 2 * p2 + p1 + p0 + q0 + q1 + q2 + q3 + q4 + 8) >> 4;
+            g_s[a - 2 * step] = (2 * p7 + p6 + p5 + p4 + p3 + p2 + 2 * p1 + p0 + q0 + q1 + q2 + q3
+                                 + q4 + q5 + 8) >> 4;
+            g_s[a - step] = (p7 + p6 + p5 + p4 + p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + q3 + q4
+                             + q5 + q6 + 8) >> 4;
+            g_s[a] = (p6 + p5 + p4 + p3 + p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + q4 + q5 + q6 + q7
+                      + 8) >> 4;
+            g_s[a + step] = (p5 + p4 + p3 + p2 + p1 + p0 + q0 + 2 * q1 + q2 + q3 + q4 + q5 + q6
+                             + 2 * q7 + 8) >> 4;
+            g_s[a + 2 * step] =
+                (p4 + p3 + p2 + p1 + p0 + q0 + q1 + 2 * q2 + q3 + q4 + q5 + q6 + 3 * q7 + 8) >> 4;
+            g_s[a + 3 * step] =
+                (p3 + p2 + p1 + p0 + q0 + q1 + q2 + 2 * q3 + q4 + q5 + q6 + 4 * q7 + 8) >> 4;
+            g_s[a + 4 * step] =
+                (p2 + p1 + p0 + q0 + q1 + q2 + q3 + 2 * q4 + q5 + q6 + 5 * q7 + 8) >> 4;
+            g_s[a + 5 * step] = (p1 + p0 + q0 + q1 + q2 + q3 + q4 + 2 * q5 + q6 + 6 * q7 + 8) >> 4;
+            g_s[a + 6 * step] = (p0 + q0 + q1 + q2 + q3 + q4 + q5 + 2 * q6 + 7 * q7 + 8) >> 4;
+            return;
+        }
     }
-    for (int i = -n; i < n; i++)
-        g_s[int(at) + i * step] = out[i + n];
+
+    // 8.8.5.3 over 8 samples.
+    g_s[a - 3 * step] = (3 * p3 + 2 * p2 + p1 + p0 + q0 + 4) >> 3;
+    g_s[a - 2 * step] = (2 * p3 + p2 + 2 * p1 + p0 + q0 + q1 + 4) >> 3;
+    g_s[a - step] = (p3 + p2 + p1 + 2 * p0 + q0 + q1 + q2 + 4) >> 3;
+    g_s[a] = (p2 + p1 + p0 + 2 * q0 + q1 + q2 + q3 + 4) >> 3;
+    g_s[a + step] = (p1 + p0 + q0 + 2 * q1 + q2 + 2 * q3 + 4) >> 3;
+    g_s[a + 2 * step] = (p0 + q0 + q1 + 2 * q2 + 3 * q3 + 4) >> 3;
 }
 
 [shader("compute")]

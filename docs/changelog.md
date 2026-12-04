@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.4, step 2a: the loop filter's samples in registers
+
+- Measured first: the loop filter runs one dispatch per diagonal of superblocks, 62 at 1080p,
+  and each takes the time of one workgroup. On the RTX 5060 a diagonal took about 25 us while
+  every superblock on it was static and, once one was coded, 66 to 80 us on CUDA and 150 to 225
+  us on Vulkan, whatever their number. Of a desktop P frame's 3.85 ms on CUDA, the dispatches
+  took 0.59, loading and storing the samples 0.13, choosing each edge's filter 0.92 and filtering
+  2.2; on Vulkan, filtering took 7.1 of 8.7 ms. The same work in a single dispatch takes 0.27 ms.
+- Filtering now keeps each sample of an edge in a variable of its own and writes out the wide
+  filters' sums, where it gathered the samples into arrays and added up the taps in loops. Both
+  compilers kept those arrays in local memory, and on the RTX 5060 Vulkan paid three times what
+  CUDA did for them. A coded diagonal now takes about 31 us on either runtime. Reconstructions
+  and streams are as before.
+- The filter stage, p50 / p95 / p99 of P frames at 1080p, before and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 3.86 / 4.12 / 4.61 -> 1.78 / 1.85 / 1.91 ms | 8.71 / 9.07 / 11.2 -> 1.85 / 2.01 / 2.07 | 12.4 / 12.9 / 15.7 -> 4.53 / 4.57 / 4.80 | 17.1 / 19.4 / 24.8 -> 6.26 / 6.57 / 6.76 |
+  | Desktop, q 40 | 3.81 / 4.59 / 4.74 -> 1.79 / 1.93 / 1.95 | 8.66 / 11.2 / 11.5 -> 1.88 / 1.99 / 2.02 | 12.3 / 15.7 / 16.3 -> 4.52 / 4.80 / 4.83 | 18.2 / 25.3 / 27.9 -> 6.27 / 6.73 / 6.86 |
+  | Scrolling, q 100 | 4.54 / 4.74 / 4.79 -> 1.87 / 2.02 / 2.02 | 11.2 / 11.6 / 11.6 -> 1.89 / 2.00 / 2.03 | 15.8 / 16.4 / 16.4 -> 4.75 / 4.82 / 4.82 | 25.9 / 27.9 / 28.4 -> 6.68 / 6.83 / 6.86 |
+  | Slides, 8 Mbps | 1.60 / 3.73 / 4.86 -> 1.44 / 1.74 / 1.90 | 1.51 / 8.28 / 11.9 -> 1.50 / 1.82 / 1.98 | 2.94 / 12.0 / 17.1 -> 3.65 / 4.41 / 4.83 | 5.94 / 17.4 / 34.1 -> 5.70 / 6.18 / 6.90 |
+
+  Still frames filter nothing, so they keep most of their time: on the RTX 5060 1.4 to 1.5 ms,
+  the dispatches and the choice of every superblock's edge filters. On the Arc a diagonal of
+  static superblocks takes 57 us instead of 45, which makes its still frames 0.7 ms slower.
+- Checked: on every runtime and device the GPU filters every sample as the CPU reference does,
+  and codes the same streams as before. 12 deliberate errors in the new arithmetic each make the
+  tests fail.
+
 ## 2026-12-04 - M6.3, step 3: prediction filters each row once; intra blocks in rounds
 
 - Inter prediction filters separably: the horizontal 8-tap pass runs once for each row a tile of
