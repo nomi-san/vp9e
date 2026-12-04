@@ -903,45 +903,56 @@ void fdct32(int input[32], out int output[32], bool round)
 
 
 // One column of the forward transform: libvpx's 1D function for the size and type.
-void forward_1d(uint n, bool adst, int input[32], out int output[32])
+//
+// Here and in the inverse transforms, the size is a generic parameter and the loops unroll, so
+// every array index is a constant and the arrays stay in registers. With the size a value known
+// only at run time they went to local memory, which made the transforms a large part of every
+// block's coding on CUDA and of every intra block's on both runtimes.
+void forward_1d<let N : int>(bool adst, int input[32], out int output[32])
 {
     output = input;
-    if (n == 4)
+    if (N == 4)
     {
         int i4[4];
         int o4[4];
+        [ForceUnroll]
         for (uint k = 0; k < 4; k++)
             i4[k] = input[k];
         if (adst)
             fadst4(i4, o4);
         else
             fdct4(i4, o4);
+        [ForceUnroll]
         for (uint k = 0; k < 4; k++)
             output[k] = o4[k];
     }
-    else if (n == 8)
+    else if (N == 8)
     {
         int i8[8];
         int o8[8];
+        [ForceUnroll]
         for (uint k = 0; k < 8; k++)
             i8[k] = input[k];
         if (adst)
             fadst8(i8, o8);
         else
             fdct8(i8, o8);
+        [ForceUnroll]
         for (uint k = 0; k < 8; k++)
             output[k] = o8[k];
     }
-    else if (n == 16)
+    else if (N == 16)
     {
         int i16[16];
         int o16[16];
+        [ForceUnroll]
         for (uint k = 0; k < 16; k++)
             i16[k] = input[k];
         if (adst)
             fadst16(i16, o16);
         else
             fdct16(i16, o16);
+        [ForceUnroll]
         for (uint k = 0; k < 16; k++)
             output[k] = o16[k];
     }
@@ -951,11 +962,10 @@ void forward_1d(uint n, bool adst, int input[32], out int output[32])
     }
 }
 
-// The forward 2D transform of the residual in g_block into coefficients in g_block: libvpx's
-// vp9_fht4x4_c, vp9_fht8x8_c and vp9_fht16x16_c (whose DCT_DCT paths compute the same as
-// vpx_fdct*_c), and vpx_fdct32x32_c. 32x32 blocks are DCT only.
-public void forward_2d(uint thread, uint n, uint tx_type)
+// forward_2d for one size, N x N.
+void forward_2d_n<let N : int>(uint thread, uint tx_type)
 {
+    uint n = uint(N);
     bool adst_columns = tx_type == ADST_DCT || tx_type == ADST_ADST;
     bool adst_rows = tx_type == DCT_ADST || tx_type == ADST_ADST;
     if (thread < n)
@@ -963,12 +973,14 @@ public void forward_2d(uint thread, uint n, uint tx_type)
         uint i = thread;
         int tin[32];
         int tout[32];
+        [ForceUnroll]
         for (uint j = 0; j < 32; j++)
             tin[j] = j < n ? g_block[j * n + i] * (n == 4 ? 16 : 4) : 0;
         if (n == 4 && i == 0 && tin[0] != 0)
             tin[0] += 1;
-        forward_1d(n, adst_columns && n != 32, tin, tout);
-        for (uint j = 0; j < n; j++)
+        forward_1d<N>(adst_columns && n != 32, tin, tout);
+        [ForceUnroll]
+        for (uint j = 0; j < N; j++)
         {
             int t = tout[j];
             if (n == 16)
@@ -984,10 +996,12 @@ public void forward_2d(uint thread, uint n, uint tx_type)
         uint i = thread;
         int tin[32];
         int tout[32];
+        [ForceUnroll]
         for (uint j = 0; j < 32; j++)
             tin[j] = j < n ? g_temp[i * n + j] : 0;
-        forward_1d(n, adst_rows && n != 32, tin, tout);
-        for (uint j = 0; j < n; j++)
+        forward_1d<N>(adst_rows && n != 32, tin, tout);
+        [ForceUnroll]
+        for (uint j = 0; j < N; j++)
         {
             int t = tout[j];
             if (n == 4)
@@ -1000,6 +1014,21 @@ public void forward_2d(uint thread, uint n, uint tx_type)
         }
     }
     GroupMemoryBarrierWithGroupSync();
+}
+
+// The forward 2D transform of the residual in g_block into coefficients in g_block: libvpx's
+// vp9_fht4x4_c, vp9_fht8x8_c and vp9_fht16x16_c (whose DCT_DCT paths compute the same as
+// vpx_fdct*_c), and vpx_fdct32x32_c. 32x32 blocks are DCT only. `n` is the same in every thread.
+public void forward_2d(uint thread, uint n, uint tx_type)
+{
+    if (n == 4)
+        forward_2d_n<4>(thread, tx_type);
+    else if (n == 8)
+        forward_2d_n<8>(thread, tx_type);
+    else if (n == 16)
+        forward_2d_n<16>(thread, tx_type);
+    else
+        forward_2d_n<32>(thread, tx_type);
 }
 
 // The inverse transforms: the specification's butterfly processes on an array T (8.7.1).
@@ -1032,11 +1061,12 @@ int round2(int x, uint n)
     return (x + (1 << (n - 1))) >> n;
 }
 
-uint brev(uint bits, uint x)
+uint brev<let BITS : int>(uint x)
 {
     uint t = 0;
-    for (uint i = 0; i < bits; i++)
-        t |= ((x >> i) & 1) << (bits - 1 - i);
+    [ForceUnroll]
+    for (uint i = 0; i < BITS; i++)
+        t |= ((x >> i) & 1) << (uint(BITS) - 1 - i);
     return t;
 }
 
@@ -1084,57 +1114,81 @@ void hadamard_s(inout int T[32], int S[32], int a, int b, inout bool ok)
     T[b] = checked(round2(S[a] - S[b], 14), ok);
 }
 
-// 8.7.1.2 and 8.7.1.3: the inverse DCT of length 1 << n. The specification's recursion runs
+// 8.7.1.3: one level `m` of the inverse DCT's recursion.
+void idct_level<let M : int>(inout int T[32], inout bool ok)
+{
+    int m = M;
+    int n0 = 1 << M;
+    int n1 = n0 >> 1;
+    int n2 = n0 >> 2;
+    int n3 = n0 >> 3;
+    if (m == 2)
+        butterfly(T, 0, 1, 16, true, ok);
+    [ForceUnroll]
+    for (int i = 0; i < (1 << M) >> 2; i++)
+        butterfly(T, n1 + i, n0 - 1 - i, 32 - int(brev<5>(uint(n1 + i))), false, ok);
+    if (m >= 3)
+    {
+        [ForceUnroll]
+        for (int i = 0; i < (1 << M) >> 3; i++)
+            [ForceUnroll]
+            for (int j = 0; j < 2; j++)
+                hadamard(T, n1 + 4 * i + 2 * j, n1 + 1 + 4 * i + 2 * j, j == 1, ok);
+    }
+    if (m == 5)
+    {
+        [ForceUnroll]
+        for (int i = 0; i < 2; i++)
+            [ForceUnroll]
+            for (int j = 0; j < 2; j++)
+                butterfly(T, n0 - m + 3 - n2 * j - 4 * i, n1 + m - 4 + n2 * j + 4 * i,
+                          28 - 16 * i + 56 * j, true, ok);
+        [ForceUnroll]
+        for (int i = 0; i < 2; i++)
+            [ForceUnroll]
+            for (int j = 0; j < 4; j++)
+                hadamard(T, n1 + n3 * j + i, n1 + n2 - 5 + n3 * j - i, (j & 1) == 1, ok);
+    }
+    if (m >= 4)
+    {
+        [ForceUnroll]
+        for (int i = 0; i <= int(M == 5); i++)
+            [ForceUnroll]
+            for (int j = 0; j < 2; j++)
+                butterfly(T, n0 - m + 2 - i - n2 * j, n1 + m - 3 + i + n2 * j, 24 + 48 * j, true,
+                          ok);
+        [ForceUnroll]
+        for (int i = 0; i <= 2 * M - 7; i++)
+            [ForceUnroll]
+            for (int j = 0; j < 2; j++)
+                hadamard(T, n1 + n2 * j + i, n1 + n2 - 1 + n2 * j - i, (j & 1) == 1, ok);
+    }
+    if (m >= 3)
+    {
+        [ForceUnroll]
+        for (int i = 0; i < (1 << M) >> 3; i++)
+            butterfly(T, n0 - n3 - 1 - i, n1 + n3 + i, 16, true, ok);
+    }
+    [ForceUnroll]
+    for (int i = 0; i < (1 << M) >> 1; i++)
+        hadamard(T, i, n0 - 1 - i, false, ok);
+}
+
+// 8.7.1.2 and 8.7.1.3: the inverse DCT of length 1 << L. The specification's recursion runs
 // level 2 first, then each larger level on the same array.
-void idct(inout int T[32], int n, inout bool ok)
+void idct<let L : int>(inout int T[32], inout bool ok)
 {
     int copy[32] = T;
-    for (int i = 0; i < (1 << n); i++)
-        T[i] = copy[brev(uint(n), uint(i))];
-    for (int m = 2; m <= n; m++)
-    {
-        int n0 = 1 << m;
-        int n1 = n0 >> 1;
-        int n2 = n0 >> 2;
-        int n3 = n0 >> 3;
-        if (m == 2)
-            butterfly(T, 0, 1, 16, true, ok);
-        for (int i = 0; i < n2; i++)
-            butterfly(T, n1 + i, n0 - 1 - i, 32 - int(brev(5, uint(n1 + i))), false, ok);
-        if (m >= 3)
-        {
-            for (int i = 0; i < n3; i++)
-                for (int j = 0; j < 2; j++)
-                    hadamard(T, n1 + 4 * i + 2 * j, n1 + 1 + 4 * i + 2 * j, j == 1, ok);
-        }
-        if (m == 5)
-        {
-            for (int i = 0; i < 2; i++)
-                for (int j = 0; j < 2; j++)
-                    butterfly(T, n0 - m + 3 - n2 * j - 4 * i, n1 + m - 4 + n2 * j + 4 * i,
-                              28 - 16 * i + 56 * j, true, ok);
-            for (int i = 0; i < 2; i++)
-                for (int j = 0; j < 4; j++)
-                    hadamard(T, n1 + n3 * j + i, n1 + n2 - 5 + n3 * j - i, (j & 1) == 1, ok);
-        }
-        if (m >= 4)
-        {
-            for (int i = 0; i <= int(m == 5); i++)
-                for (int j = 0; j < 2; j++)
-                    butterfly(T, n0 - m + 2 - i - n2 * j, n1 + m - 3 + i + n2 * j, 24 + 48 * j,
-                              true, ok);
-            for (int i = 0; i <= 2 * m - 7; i++)
-                for (int j = 0; j < 2; j++)
-                    hadamard(T, n1 + n2 * j + i, n1 + n2 - 1 + n2 * j - i, (j & 1) == 1, ok);
-        }
-        if (m >= 3)
-        {
-            for (int i = 0; i < n3; i++)
-                butterfly(T, n0 - n3 - 1 - i, n1 + n3 + i, 16, true, ok);
-        }
-        for (int i = 0; i < n1; i++)
-            hadamard(T, i, n0 - 1 - i, false, ok);
-    }
+    [ForceUnroll]
+    for (int i = 0; i < (1 << L); i++)
+        T[i] = copy[brev<L>(uint(i))];
+    idct_level<2>(T, ok);
+    if (L >= 3)
+        idct_level<3>(T, ok);
+    if (L >= 4)
+        idct_level<4>(T, ok);
+    if (L >= 5)
+        idct_level<5>(T, ok);
 }
 
 // 8.7.1.6.
@@ -1160,11 +1214,12 @@ void iadst4(inout int T[32], inout bool ok)
 }
 
 // 8.7.1.4.
-void adst_input_permutation(inout int T[32], int n)
+void adst_input_permutation<let L : int>(inout int T[32])
 {
-    int n0 = 1 << n;
+    int n0 = 1 << L;
     int copy[32] = T;
-    for (int i = 0; i < n0 / 2; i++)
+    [ForceUnroll]
+    for (int i = 0; i < (1 << L) / 2; i++)
     {
         T[2 * i] = copy[n0 - 1 - 2 * i];
         T[2 * i + 1] = copy[2 * i];
@@ -1172,15 +1227,19 @@ void adst_input_permutation(inout int T[32], int n)
 }
 
 // 8.7.1.5.
-void adst_output_permutation(inout int T[32], int n)
+void adst_output_permutation<let L : int>(inout int T[32])
 {
     int copy[32] = T;
+    [ForceUnroll]
     for (int a = 0; a < 2; a++)
+        [ForceUnroll]
         for (int b = 0; b < 2; b++)
+            [ForceUnroll]
             for (int c = 0; c < 2; c++)
             {
-                if (n == 4)
+                if (L == 4)
                 {
+                    [ForceUnroll]
                     for (int d = 0; d < 2; d++)
                         T[8 * a + 4 * b + 2 * c + d] = copy[8 * (d ^ c) + 4 * (c ^ b) + 2 * (b ^ a) + a];
                 }
@@ -1195,20 +1254,27 @@ void adst_output_permutation(inout int T[32], int n)
 void iadst8(inout int T[32], inout bool ok)
 {
     int S[32];
-    adst_input_permutation(T, 3);
+    adst_input_permutation<3>(T);
+    [ForceUnroll]
     for (int i = 0; i < 4; i++)
         butterfly_s(T, S, 2 * i, 1 + 2 * i, 30 - 8 * i, true);
+    [ForceUnroll]
     for (int i = 0; i < 4; i++)
         hadamard_s(T, S, i, 4 + i, ok);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
         butterfly_s(T, S, 4 + 3 * i, 5 + i, 24 - 16 * i, true);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
         hadamard_s(T, S, 4 + i, 6 + i, ok);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
         hadamard(T, i, 2 + i, false, ok);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
         butterfly(T, 2 + 4 * i, 3 + 4 * i, 16, true, ok);
-    adst_output_permutation(T, 3);
+    adst_output_permutation<3>(T);
+    [ForceUnroll]
     for (int i = 0; i < 4; i++)
         T[1 + 2 * i] = -T[1 + 2 * i];
 }
@@ -1217,57 +1283,66 @@ void iadst8(inout int T[32], inout bool ok)
 void iadst16(inout int T[32], inout bool ok)
 {
     int S[32];
-    adst_input_permutation(T, 4);
+    adst_input_permutation<4>(T);
+    [ForceUnroll]
     for (int i = 0; i < 8; i++)
         butterfly_s(T, S, 2 * i, 1 + 2 * i, 31 - 4 * i, true);
+    [ForceUnroll]
     for (int i = 0; i < 8; i++)
         hadamard_s(T, S, i, 8 + i, ok);
+    [ForceUnroll]
     for (int i = 0; i < 4; i++)
         butterfly_s(T, S, 8 + 2 * i, 9 + 2 * i, 28 - 16 * i, true);
+    [ForceUnroll]
     for (int i = 0; i < 4; i++)
         hadamard_s(T, S, 8 + i, 12 + i, ok);
+    [ForceUnroll]
     for (int i = 0; i < 4; i++)
         hadamard(T, i, 4 + i, false, ok);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
+        [ForceUnroll]
         for (int j = 0; j < 2; j++)
             butterfly_s(T, S, 4 + 8 * i + 3 * j, 5 + 8 * i + j, 24 - 16 * j, true);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
+        [ForceUnroll]
         for (int j = 0; j < 2; j++)
             hadamard_s(T, S, 4 + 8 * j + i, 6 + 8 * j + i, ok);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
+        [ForceUnroll]
         for (int j = 0; j < 2; j++)
             hadamard(T, 8 * j + i, 2 + 8 * j + i, false, ok);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
+        [ForceUnroll]
         for (int j = 0; j < 2; j++)
             butterfly(T, 2 + 4 * j + 8 * i, 3 + 4 * j + 8 * i, 48 + 64 * (i ^ j), false, ok);
-    adst_output_permutation(T, 4);
+    adst_output_permutation<4>(T);
+    [ForceUnroll]
     for (int i = 0; i < 2; i++)
+        [ForceUnroll]
         for (int j = 0; j < 2; j++)
             T[1 + 12 * j + 2 * i] = -T[1 + 12 * j + 2 * i];
 }
 
-void inverse_1d(inout int T[32], int n, bool adst, inout bool ok)
+void inverse_1d<let L : int>(inout int T[32], bool adst, inout bool ok)
 {
     if (!adst)
-        idct(T, n, ok);
-    else if (n == 2)
+        idct<L>(T, ok);
+    else if (L == 2)
         iadst4(T, ok);
-    else if (n == 3)
+    else if (L == 3)
         iadst8(T, ok);
     else
         iadst16(T, ok);
 }
 
-// The 8.7.2 2D inverse transform of the dequantized coefficients in g_block into residuals in
-// g_block, after the final rounding. `n_log2` is 2 for 4x4 up to 5 for 32x32.
-//
-// Returns whether the block conforms: the coefficients and every value the transform stores fit
-// in 16 bits, as the specification requires. Where they do not, decoders disagree and g_block
-// holds no meaningful residual; the caller halves the levels and tries again, as vp9e-ref's
-// reconstruct_conforming does.
-public bool inverse_2d(uint thread, int n_log2, uint tx_type)
+// inverse_2d for one size, 1 << L square.
+bool inverse_2d_l<let L : int>(uint thread, uint tx_type)
 {
-    uint n = 1u << n_log2;
+    uint n = 1u << L;
     bool adst_rows = tx_type == DCT_ADST || tx_type == ADST_ADST;
     bool adst_columns = tx_type == ADST_DCT || tx_type == ADST_ADST;
     bool ok = true;
@@ -1277,21 +1352,25 @@ public bool inverse_2d(uint thread, int n_log2, uint tx_type)
     if (thread < n)
     {
         int T[32];
+        [ForceUnroll]
         for (uint j = 0; j < 32; j++)
             T[j] = j < n ? checked(g_block[thread * n + j], ok) : 0;
-        inverse_1d(T, n_log2, adst_rows, ok);
-        for (uint j = 0; j < n; j++)
+        inverse_1d<L>(T, adst_rows, ok);
+        [ForceUnroll]
+        for (uint j = 0; j < (1u << L); j++)
             g_block[thread * n + j] = T[j];
     }
     GroupMemoryBarrierWithGroupSync();
     if (thread < n)
     {
         int T[32];
+        [ForceUnroll]
         for (uint i = 0; i < 32; i++)
             T[i] = i < n ? g_block[i * n + thread] : 0;
-        inverse_1d(T, n_log2, adst_columns, ok);
-        uint shift = min(6u, uint(n_log2) + 2);
-        for (uint i = 0; i < n; i++)
+        inverse_1d<L>(T, adst_columns, ok);
+        uint shift = min(6u, uint(L) + 2);
+        [ForceUnroll]
+        for (uint i = 0; i < (1u << L); i++)
             g_block[i * n + thread] = round2(T[i], shift);
     }
     if (!ok)
@@ -1300,6 +1379,25 @@ public bool inverse_2d(uint thread, int n_log2, uint tx_type)
     bool conformant = g_conformant != 0;
     GroupMemoryBarrierWithGroupSync();
     return conformant;
+}
+
+// The 8.7.2 2D inverse transform of the dequantized coefficients in g_block into residuals in
+// g_block, after the final rounding. `n_log2` is 2 for 4x4 up to 5 for 32x32, the same in every
+// thread.
+//
+// Returns whether the block conforms: the coefficients and every value the transform stores fit
+// in 16 bits, as the specification requires. Where they do not, decoders disagree and g_block
+// holds no meaningful residual; the caller halves the levels and tries again, as vp9e-ref's
+// reconstruct_conforming does.
+public bool inverse_2d(uint thread, int n_log2, uint tx_type)
+{
+    if (n_log2 == 2)
+        return inverse_2d_l<2>(thread, tx_type);
+    if (n_log2 == 3)
+        return inverse_2d_l<3>(thread, tx_type);
+    if (n_log2 == 4)
+        return inverse_2d_l<4>(thread, tx_type);
+    return inverse_2d_l<5>(thread, tx_type);
 }
 
 // Quantization: libvpx's realtime quantizer (vp9_quantize_fp_c and vp9_quantize_fp_32x32_c),

@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.3, step 5: the transforms specialized by size
+
+- Measured first: in a desktop P frame's coding stage on the RTX 5060, the transforms were most of
+  the time spent deciding and coding inter blocks with CUDA (871 of 1086 us, against 365 of 578
+  with Vulkan), and half of every step of the chains of intra blocks that set the frame's p99, on
+  both runtimes. The forward and inverse transforms took the transform size as a value known
+  only at run time, so their arrays went to local memory.
+- Each transform size now has its own forward and inverse path, its loops unrolled and every
+  array index a constant, with the same arithmetic in the same order: libvpx's forward
+  transforms and the specification's inverse butterflies. The kernels that code blocks keep the
+  transforms in registers: the intra coder's stack went from 408 bytes a thread to 24, the inter
+  coder's from 816 to 192. Reconstructions and streams are as before.
+- The coding stage, p50 / p95 / p99 of P frames at 1080p, before and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 3.35 / 7.48 / 13.4 -> 2.82 / 5.32 / 8.72 ms | 3.08 / 7.29 / 11.4 -> 2.48 / 5.26 / 7.33 | 29.8 / 62.1 / 80.1 -> 22.8 / 43.2 / 55.8 | 102 / 195 / 226 -> 51.7 / 86.6 / 103 |
+  | Desktop, q 40 | 3.71 / 14.4 / 14.9 -> 3.07 / 8.95 / 10.2 | 3.27 / 12.2 / 12.5 -> 2.43 / 7.48 / 7.82 | 33.7 / 79.3 / 85.1 -> 24.1 / 49.1 / 55.9 | 125 / 212 / 235 -> 55.3 / 91.4 / 105 |
+  | Scrolling, q 100 | 2.93 / 4.74 / 5.10 -> 2.97 / 3.94 / 4.42 | 2.80 / 4.45 / 5.07 -> 2.36 / 3.39 / 3.45 | 33.9 / 47.5 / 54.6 -> 27.5 / 36.5 / 40.2 | 121 / 188 / 228 -> 68.9 / 91.2 / 102 |
+  | Slides, 8 Mbps | 0.87 / 3.76 / 6.93 -> 0.88 / 3.36 / 5.77 | 0.51 / 3.73 / 6.75 -> 0.51 / 2.63 / 4.59 | 4.09 / 23.1 / 45.7 -> 2.00 / 15.3 / 31.2 | 7.15 / 71.3 / 153 -> 6.26 / 32.0 / 62.2 |
+
+  Deciding and coding inter blocks takes 643 us at the median on CUDA and 396 on Vulkan, against
+  1090 and 579. CUDA's inter coder is at its register limit and spills a little, and its other
+  passes take a few percent longer; on scrolling that offsets the gain at the median.
+- Checked: on every runtime and device the forward and inverse transforms match the CPU reference
+  for every size and type, with the halvings that keep the inverse in range, and every frame
+  codes the same stream as before. 7 deliberate errors in the specialization each make the tests
+  fail.
+
 ## 2026-12-04 - M6.4, step 2c: the loop filter's planes side by side
 
 - The loop filter filters each superblock's luma, U and V in workgroups of their own, side by
