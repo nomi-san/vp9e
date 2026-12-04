@@ -1,6 +1,13 @@
 //! The CUDA runtime: one context on one device, and one stream at the highest priority the
 //! context allows (D10). All work runs on that stream, in order.
 //!
+//! A batch's work is not launched as it is recorded: the batch captures it on a stream of its
+//! own into a graph, and `submit` launches the graph on the stream as one executable graph. The
+//! context keeps an executable graph for each shape of batch (the kinds of its operations, in
+//! order, and a texture copy's parameters, which no update can change) and updates it with each
+//! new batch of that shape, which costs a fraction of making one. Launched one at a time, a 1080p
+//! P frame's kernels took an RTX 5060 0.5-0.7 ms longer (D74).
+//!
 //! Every object holds the context. Each driver call makes it current for its duration and then
 //! restores whatever was current before, so the runtime can share threads with a host
 //! application's own CUDA work.
@@ -24,9 +31,10 @@ use windows_sys::Win32::System::Threading::{
 
 use vp9e_kernels::{Kernel, KernelParams};
 use vp9e_sys::cuda::extra::{
-    CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE, CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE,
-    CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, CU_MEMHOSTALLOC_DEVICEMAP, CUDA_ERROR_NO_DEVICE,
-    CUDA_EXTERNAL_MEMORY_DEDICATED,
+    CU_EVENT_RECORD_EXTERNAL, CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE,
+    CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES,
+    CU_MEMHOSTALLOC_DEVICEMAP, CU_STREAM_CAPTURE_MODE_RELAXED, CUDA_ERROR_NO_DEVICE,
+    CUDA_EXTERNAL_MEMORY_DEDICATED, CUgraph, CUgraphExec, CUgraphExecUpdateResultInfo,
 };
 use vp9e_sys::cuda::{Api, Cuda, CudaError, check};
 use vp9e_sys::ffi::windows::cuda::*;
@@ -49,7 +57,17 @@ struct Context {
     stack: Mutex<usize>,
     /// Event sets that batches handed back, for the next ones.
     events: Mutex<Vec<EventSet>>,
+    /// Streams that batches captured their work on, for the next ones.
+    captures: Mutex<Vec<CUstream>>,
+    /// Executable graphs and the shape of batch each was made for, the most recently launched
+    /// first; `GRAPHS` at most.
+    graphs: Mutex<Vec<(u64, CUgraphExec)>>,
 }
+
+/// The executable graphs a context keeps: one for each shape a session's frames take (a texture
+/// input's frames, one for each texture and frame slot), beside the one-off shapes its setup
+/// passes through.
+const GRAPHS: usize = 16;
 
 // SAFETY: driver API calls are thread-safe, and every call makes the context current around
 // itself (`Context::run`), so the handles may be used from any thread.
@@ -101,16 +119,84 @@ impl Context {
         free.push(set);
     }
 
-    /// Records `event` on the stream, creating it with `flags` first if it is null.
-    fn record(&self, event: &mut CUevent, flags: u32) -> Result<(), Error> {
+    /// Records `event`, creating it with `flags` first if it is null: as a node of the graph a
+    /// batch captures on `capture`, or else on the stream.
+    fn record(
+        &self,
+        event: &mut CUevent,
+        flags: u32,
+        capture: Option<CUstream>,
+    ) -> Result<(), Error> {
         let stream = self.stream;
         self.run(|api| {
             if event.is_null() {
                 // SAFETY: the driver writes one handle.
                 check(unsafe { (api.event_create)(event, flags) })?;
             }
-            // SAFETY: the event and the stream belong to the current context.
-            check(unsafe { (api.event_record)(*event, stream) })
+            match capture {
+                // SAFETY: the event and the capturing stream belong to the current context.
+                Some(capture) => check(unsafe {
+                    (api.event_record_with_flags)(*event, capture, CU_EVENT_RECORD_EXTERNAL)
+                }),
+                // SAFETY: the event and the stream belong to the current context.
+                None => check(unsafe { (api.event_record)(*event, stream) }),
+            }
+        })
+    }
+
+    /// A stream for a batch to capture its work on: one an earlier batch handed back, or a new
+    /// one.
+    fn take_capture(&self) -> Result<CUstream, Error> {
+        let free = self
+            .captures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        if let Some(stream) = free {
+            return Ok(stream);
+        }
+        self.run(|api| {
+            let mut stream: CUstream = null_mut();
+            // SAFETY: creates a stream in the current context. Nothing runs on it, so its
+            // priority does not matter; non-blocking, as the stream is, so that a capture never
+            // depends on the context's default stream.
+            check(unsafe {
+                (api.stream_create_with_priority)(&mut stream, CU_STREAM_NON_BLOCKING, 0)
+            })?;
+            Ok(stream)
+        })
+    }
+
+    /// Ends the capture on `capture`, a batch's stream, and takes the stream back; returns the
+    /// graph of the work captured.
+    fn end_capture(&self, capture: CUstream) -> Result<CUgraph, Error> {
+        let graph = self.run(|api| {
+            let mut graph: CUgraph = null_mut();
+            // SAFETY: the stream belongs to the current context and is capturing. Even when the
+            // capture fails, it ends.
+            check(unsafe { (api.stream_end_capture)(capture, &mut graph) })?;
+            Ok(graph)
+        });
+        self.captures
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(capture);
+        graph
+    }
+
+    /// Runs `graph`, a batch's work of `shape`, on the stream, and destroys it.
+    fn launch(&self, graph: CUgraph, shape: u64) -> Result<(), Error> {
+        let stream = self.stream;
+        // Held until the launch: an executable graph runs as it was last updated, and is not to
+        // be used from two threads at once.
+        let mut graphs = self.graphs.lock().unwrap_or_else(PoisonError::into_inner);
+        self.run(|api| {
+            let exec = executable(api, &mut graphs, graph, shape);
+            // SAFETY: the capture made the graph, destroyed here once; an executable graph does
+            // not need the graph it was made or updated from.
+            unsafe { (api.graph_destroy)(graph) };
+            // SAFETY: the executable graph and the stream belong to the current context.
+            check(unsafe { (api.graph_launch)(exec?, stream) })
         })
     }
 
@@ -129,6 +215,47 @@ impl Context {
     }
 }
 
+/// The executable graph to run `graph`, a batch's work of `shape`, as: the one kept for that
+/// shape, updated to it, or a new one, which then goes first in `graphs`. The last of more than
+/// `GRAPHS` is destroyed.
+fn executable(
+    api: &Api,
+    graphs: &mut Vec<(u64, CUgraphExec)>,
+    graph: CUgraph,
+    shape: u64,
+) -> Result<CUgraphExec, CudaError> {
+    let kept = graphs.iter().position(|&(kept, _)| kept == shape);
+    let mut exec = kept.map_or(null_mut(), |index| graphs.remove(index).1);
+    if !exec.is_null() {
+        let mut info = CUgraphExecUpdateResultInfo {
+            result: 0,
+            errorNode: null_mut(),
+            errorFromNode: null_mut(),
+        };
+        // SAFETY: both belong to the current context, and the driver writes the information.
+        // Launches in flight keep the parameters they had.
+        if unsafe { (api.graph_exec_update)(exec, graph, &mut info) } != CUDA_SUCCESS {
+            // A change an update cannot make that the shape does not hold, such as the memory a
+            // copy reads from moving to another kind.
+            // SAFETY: made here and destroyed once; a launch in flight frees it when it ends.
+            unsafe { (api.graph_exec_destroy)(exec) };
+            exec = null_mut();
+        }
+    }
+    if exec.is_null() {
+        // SAFETY: the driver writes one handle; no flags.
+        check(unsafe { (api.graph_instantiate)(&mut exec, graph, 0) })?;
+    }
+    graphs.insert(0, (shape, exec));
+    if graphs.len() > GRAPHS
+        && let Some((_, last)) = graphs.pop()
+    {
+        // SAFETY: as above.
+        unsafe { (api.graph_exec_destroy)(last) };
+    }
+    Ok(exec)
+}
+
 impl Drop for Context {
     fn drop(&mut self) {
         let api = &self.cuda.api;
@@ -137,11 +264,27 @@ impl Drop for Context {
                 .get_mut()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        let captures = core::mem::take(
+            self.captures
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        let graphs = core::mem::take(
+            self.graphs
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
         // SAFETY: every buffer, kernel, batch and pending result holds this context, so none is
-        // left; the events, the stream and the context are destroyed once each, the events and
-        // the stream while the context is current.
+        // left; the executable graphs, the events, the streams and the context are destroyed
+        // once each, all but the context while it is current.
         unsafe {
             if !self.stream.is_null() && (api.ctx_push_current)(self.context) == CUDA_SUCCESS {
+                for &(_, exec) in &graphs {
+                    (api.graph_exec_destroy)(exec);
+                }
+                for &capture in &captures {
+                    (api.stream_destroy)(capture);
+                }
                 for set in &sets {
                     for &event in set.marks.iter().chain([&set.end]) {
                         if !event.is_null() {
@@ -238,6 +381,8 @@ impl CudaDevice {
             stream: null_mut(),
             stack: Mutex::new(0),
             events: Mutex::new(Vec::new()),
+            captures: Mutex::new(Vec::new()),
+            graphs: Mutex::new(Vec::new()),
         };
         let stream = cx.run(|api| {
             let (mut least, mut greatest) = (0, 0);
@@ -398,18 +543,56 @@ unsafe extern "system" fn set_done(done: *mut c_void) {
 // SAFETY: event handles may be used from any thread under their context.
 unsafe impl Send for EventSet {}
 
-/// Work being recorded. Operations start on the stream as soon as they are recorded.
+/// Work being recorded, captured into a graph that runs once the batch is submitted.
 #[derive(Debug)]
 pub struct CudaBatch {
     cx: Arc<Context>,
+    /// The stream capturing the work; null once the capture has ended.
+    capture: CUstream,
+    /// The kinds of the operations captured so far, in order, and those of their parameters
+    /// that an update cannot change, hashed (FNV-1a).
+    shape: u64,
     /// Taken by `submit`.
     events: Option<EventSet>,
     /// The fence to set once the batch's work is done, which `submit` queues after it.
     signal: Option<(CUexternalSemaphore, u64)>,
 }
 
+/// The kinds of operation a batch's graph is made of, as its shape counts them.
+#[derive(Debug, Clone, Copy)]
+enum Operation {
+    Copy = 1,
+    Fill,
+    Dispatch,
+    Timestamp,
+    CopyTexture,
+    WaitFence,
+}
+
+impl CudaBatch {
+    /// The shape of a batch with no operations.
+    const EMPTY: u64 = 0xcbf2_9ce4_8422_2325;
+
+    /// Adds an operation to the batch's shape, with those of its parameters that an update
+    /// cannot change.
+    fn add(&mut self, operation: Operation, fixed: &[u64]) {
+        for &value in [operation as u64].iter().chain(fixed) {
+            self.shape = (self.shape ^ value).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+}
+
 impl Drop for CudaBatch {
     fn drop(&mut self) {
+        if !self.capture.is_null() {
+            // Never submitted: nothing runs what it captured.
+            if let Ok(graph) = self.cx.end_capture(self.capture) {
+                let _ = self.cx.run(|api| {
+                    // SAFETY: the capture made the graph, destroyed here once.
+                    check(unsafe { (api.graph_destroy)(graph) })
+                });
+            }
+        }
         if let Some(set) = self.events.take() {
             self.cx.give_events(set);
         }
@@ -554,6 +737,7 @@ impl CudaDevice {
         self.cx.record(
             &mut set.end,
             CU_EVENT_BLOCKING_SYNC | CU_EVENT_DISABLE_TIMING,
+            None,
         )
     }
 }
@@ -633,8 +817,25 @@ impl Gpu for CudaDevice {
     }
 
     fn batch(&self) -> Result<CudaBatch, Error> {
+        let capture = self.cx.take_capture()?;
+        let begun = self.cx.run(|api| {
+            // SAFETY: the stream belongs to the current context and is not capturing: a batch
+            // ends its capture before the stream is handed back. Relaxed: the capture bars no
+            // thread from any call, so the host application's CUDA work is not affected.
+            check(unsafe { (api.stream_begin_capture)(capture, CU_STREAM_CAPTURE_MODE_RELAXED) })
+        });
+        if let Err(error) = begun {
+            self.cx
+                .captures
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(capture);
+            return Err(error);
+        }
         Ok(CudaBatch {
             cx: Arc::clone(&self.cx),
+            capture,
+            shape: CudaBatch::EMPTY,
             events: Some(self.cx.take_events()),
             signal: None,
         })
@@ -642,7 +843,7 @@ impl Gpu for CudaDevice {
 
     fn copy(
         &self,
-        _batch: &mut CudaBatch,
+        batch: &mut CudaBatch,
         from: &CudaBuffer,
         from_offset: usize,
         to: &CudaBuffer,
@@ -652,7 +853,7 @@ impl Gpu for CudaDevice {
         if !fits(from_offset, bytes, from.size) || !fits(to_offset, bytes, to.size) {
             return Err(Error::OutOfBounds);
         }
-        let stream = self.cx.stream;
+        let stream = batch.capture;
         self.cx.run(|api| {
             // SAFETY: both ranges lie inside their allocations (checked above). The addresses
             // are unified: the driver tells host from device memory itself.
@@ -664,12 +865,14 @@ impl Gpu for CudaDevice {
                     stream,
                 )
             })
-        })
+        })?;
+        batch.add(Operation::Copy, &[]);
+        Ok(())
     }
 
     fn fill(
         &self,
-        _batch: &mut CudaBatch,
+        batch: &mut CudaBatch,
         buffer: &CudaBuffer,
         offset: usize,
         bytes: usize,
@@ -681,28 +884,30 @@ impl Gpu for CudaDevice {
         if !fits(offset, bytes, buffer.size) {
             return Err(Error::OutOfBounds);
         }
-        let stream = self.cx.stream;
+        let stream = batch.capture;
         self.cx.run(|api| {
             // SAFETY: the range lies inside the allocation and is word-aligned (checked above).
             check(unsafe {
                 (api.memset_d32_async)(buffer.address + offset as u64, value, bytes / 4, stream)
             })
-        })
+        })?;
+        batch.add(Operation::Fill, &[]);
+        Ok(())
     }
 
     fn dispatch<P: KernelParams>(
         &self,
-        _batch: &mut CudaBatch,
+        batch: &mut CudaBatch,
         kernel: &CudaKernel,
         groups: [u32; 3],
         params: &P,
     ) -> Result<(), Error> {
-        let stream = self.cx.stream;
+        let stream = batch.capture;
         let mut args = [(params as *const P).cast_mut().cast::<c_void>()];
         let [x, y, z] = kernel.group;
         self.cx.run(|api| {
             // SAFETY: every kernel takes exactly one parameter, a struct laid out as `P`
-            // (`KernelParams`); the driver copies it before returning.
+            // (`KernelParams`); the driver copies it into the graph before returning.
             check(unsafe {
                 (api.launch_kernel)(
                     kernel.function,
@@ -718,7 +923,9 @@ impl Gpu for CudaDevice {
                     null_mut(),
                 )
             })
-        })
+        })?;
+        batch.add(Operation::Dispatch, &[]);
+        Ok(())
     }
 
     fn timestamp(&self, batch: &mut CudaBatch) -> Result<(), Error> {
@@ -727,12 +934,16 @@ impl Gpu for CudaDevice {
             set.marks.push(null_mut());
         }
         let event = set.marks.get_mut(set.used).ok_or(Error::OutOfBounds)?;
-        self.cx.record(event, CU_EVENT_DEFAULT)?;
+        self.cx
+            .record(event, CU_EVENT_DEFAULT, Some(batch.capture))?;
         set.used += 1;
+        batch.add(Operation::Timestamp, &[]);
         Ok(())
     }
 
     fn submit(&self, mut batch: CudaBatch) -> Result<CudaPending, Error> {
+        let capture = core::mem::replace(&mut batch.capture, null_mut());
+        self.cx.launch(self.cx.end_capture(capture)?, batch.shape)?;
         let signalled = match batch.signal.take() {
             Some((semaphore, value)) => self.signal(semaphore, value),
             None => Ok(()),
@@ -868,7 +1079,7 @@ impl Gpu for CudaDevice {
 
     fn copy_texture(
         &self,
-        _batch: &mut CudaBatch,
+        batch: &mut CudaBatch,
         texture: &CudaTexture,
         buffer: &CudaBuffer,
         offset: usize,
@@ -877,7 +1088,7 @@ impl Gpu for CudaDevice {
         let (width, height) = (texture.width, texture.height);
         let (row_bytes, rows) =
             texture_rows(texture.format, width, height, offset, pitch, buffer.size)?;
-        let stream = self.cx.stream;
+        let stream = batch.capture;
         self.cx.run(|api| {
             // SAFETY: plain data, zero for every field not set.
             let mut copy: CUDA_MEMCPY2D = unsafe { core::mem::zeroed() };
@@ -891,7 +1102,16 @@ impl Gpu for CudaDevice {
             // SAFETY: the rows lie inside the buffer (checked above), and the array is the
             // texture's, of that many rows of that many bytes.
             check(unsafe { (api.memcpy_2d_async)(&copy, stream) })
-        })
+        })?;
+        // The driver updates no copy out of an array, so the copy's every parameter is part of
+        // the shape: each texture and destination has an executable graph of its own.
+        let fixed = [
+            texture.array as u64,
+            buffer.address + offset as u64,
+            pitch as u64,
+        ];
+        batch.add(Operation::CopyTexture, &fixed);
+        Ok(())
     }
 
     unsafe fn import_fence(&self, handle: *mut c_void) -> Result<CudaFence, Error> {
@@ -913,11 +1133,11 @@ impl Gpu for CudaDevice {
 
     fn wait_fence(
         &self,
-        _batch: &mut CudaBatch,
+        batch: &mut CudaBatch,
         fence: &CudaFence,
         value: u64,
     ) -> Result<(), Error> {
-        let stream = self.cx.stream;
+        let stream = batch.capture;
         self.cx.run(|api| {
             // SAFETY: plain data, zero for every field but the value.
             let mut params: CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS = unsafe { core::mem::zeroed() };
@@ -926,7 +1146,9 @@ impl Gpu for CudaDevice {
             check(unsafe {
                 (api.wait_external_semaphores_async)(&fence.semaphore, &params, 1, stream)
             })
-        })
+        })?;
+        batch.add(Operation::WaitFence, &[]);
+        Ok(())
     }
 
     fn signal_fence(
@@ -990,5 +1212,45 @@ mod tests {
         // The smoke kernel needs none, which leaves the stack as it is.
         let _smoke = gpu.load(&smoke::KERNEL).unwrap();
         assert_eq!(stack(&gpu), reserved);
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn batches_of_one_shape_update_one_executable_graph() {
+        let gpu = CudaDevice::open(0).unwrap();
+        let (device, host) = (
+            gpu.alloc(64, Memory::Device).unwrap(),
+            gpu.alloc(64, Memory::Host).unwrap(),
+        );
+        let graphs = || gpu.cx.graphs.lock().unwrap().clone();
+        // `fills` fills of `value`, then a copy out: a shape for each count of fills.
+        let run = |fills: u32, value: u32| {
+            let mut batch = gpu.batch().unwrap();
+            for _ in 0..fills {
+                gpu.fill(&mut batch, &device, 0, 64, value).unwrap();
+            }
+            gpu.copy(&mut batch, &device, 0, &host, 0, 64).unwrap();
+            gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+            let mut out = [0; 64];
+            host.read(0, &mut out).unwrap();
+            let words = out.as_chunks::<4>().0;
+            assert!(
+                words.iter().all(|&word| u32::from_le_bytes(word) == value),
+                "{fills} fills of {value}"
+            );
+        };
+        run(1, 0);
+        let one = graphs()[0];
+        for value in 1..4 {
+            run(2, value + 10);
+            run(1, value);
+            // The batch's own values, through the same executable graph, updated.
+            assert_eq!(graphs()[0], one);
+        }
+        assert_eq!(graphs().len(), 2);
+        for fills in 3..20 {
+            run(fills, fills);
+        }
+        assert_eq!(graphs().len(), GRAPHS);
     }
 }

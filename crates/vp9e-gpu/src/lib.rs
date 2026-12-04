@@ -56,8 +56,7 @@ impl TextureFormat {
 /// resources outlive it: dropping its pending result hands them back to the runtime for the next
 /// batch, so a steady stream of batches allocates nothing.
 ///
-/// Some runtimes start recorded work before the batch is submitted, so dropping a batch does not
-/// cancel it.
+/// Recorded work starts only once its batch is submitted: dropping a batch discards it.
 pub trait Gpu {
     type Buffer: GpuBuffer;
     type Kernel;

@@ -2,6 +2,42 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.6: CUDA frames run as graphs
+
+- Measured first: on the RTX 5060 a 1080p P frame took about 0.9 ms longer with CUDA than with
+  Vulkan, nearly all of it in chains of short kernels that each wait for the one before. Holding
+  the stream until all of a frame's work was recorded changed nothing, so the host's launch rate
+  was not the cost: launching each kernel on its own was. The same work replayed as a CUDA graph
+  took the GPU as long as on Vulkan.
+- The CUDA runtime now captures each batch's work into a graph, on a stream of its own, and
+  launches it at submit as one executable graph. It keeps an executable graph for each shape of
+  batch: the kinds of its operations, in order, and a texture copy's parameters, which the driver
+  cannot update. A batch of a known shape updates that graph, in about 30 us against about 150 to
+  make one. A session makes a few at its start, and one for each input texture and frame slot
+  when it takes textures; from then on it updates them.
+- Recording a frame now costs the host about 0.25 ms (capture, update and launch), against
+  0.6-1.3 ms of launches before.
+- On both runtimes a batch's work now starts when it is submitted, and a batch dropped before it
+  is submitted runs nothing. The streams are unchanged.
+- P frames at 1080p on the 5060 with CUDA, two runs each, before -> now. Coding files, the host's
+  time from encode to lock (it includes the file encoder's readback), p50 / p95 / p99, and the
+  GPU's time at p50:
+
+  | | Host | GPU |
+  |---|---|---|
+  | Desktop, q 100 | 4.84-4.99 / 7.29-7.39 / 10.28-10.57 -> 4.51-4.57 / 6.98-7.21 / 10.09-10.72 ms | 4.05-4.19 -> 3.57-3.65 |
+  | Desktop, q 40 | 5.06-5.16 / 10.99-11.29 / 11.41-11.49 -> 4.76 / 10.89-10.93 / 11.12-11.18 | 4.28-4.39 -> 3.84-3.85 |
+  | Scrolling, q 100 | 4.77-4.91 / 5.74-5.91 / 5.97-6.16 -> 4.56-4.57 / 5.60-5.67 / 6.32-6.40 | 3.98-4.11 -> 3.64 |
+  | Slides, 8 Mbps | 2.14-2.24 / 5.10-5.20 / 7.59-7.88 -> 1.65-1.66 / 4.97-5.01 / 7.40-7.63 | 1.37-1.46 -> 0.75 |
+
+  The scrolling clip has 59 P frames, so its p99 is its first one, which makes the P frames'
+  executable graph (about 0.4 ms, once a session).
+- Live, capturing a 1080p display rendered on the 5060 while a picture pans across it, at 10 Mbps
+  for 900 frames: from a frame's acquisition to its bitstream, p50 / p95 / p99, 4.15-4.21 /
+  5.98-6.30 / 8.01-9.21 ms -> 3.64-3.66 / 6.07-6.24 / 8.28-9.50, the GPU's time at p50 3.86-3.89
+  -> 3.29. Each run made 6 to 12 executable graphs. The tails follow each run's frames, which
+  differ from run to run.
+
 ## 2026-12-04 - M6.3: a kernel for each inter pass
 
 - Measured first: the inter coder was one kernel for its seven passes, so every pass ran with

@@ -140,6 +140,54 @@ fn host_memory_fills_and_errors<G: Gpu>(gpu: &G) {
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
 }
 
+/// Each batch runs its own work: batches of one shape, each with its own parameters, and batches
+/// of another shape between them. A batch dropped unsubmitted runs nothing.
+fn batches_run_their_own_work<G: Gpu>(gpu: &G) {
+    let kernel = gpu.load(&smoke::KERNEL).unwrap();
+    let host = gpu.alloc(BYTES, Memory::Host).unwrap();
+    let devices = [
+        gpu.alloc(BYTES, Memory::Device).unwrap(),
+        gpu.alloc(BYTES, Memory::Device).unwrap(),
+    ];
+    let mut out = vec![0; BYTES];
+    for round in 0..4u32 {
+        let words: Vec<u32> = input().iter().map(|&word| word ^ round).collect();
+        host.write(0, &to_bytes(&words)).unwrap();
+        let device = &devices[round as usize % 2];
+        let mut batch = gpu.batch().unwrap();
+        gpu.copy(&mut batch, &host, 0, device, 0, BYTES).unwrap();
+        gpu.dispatch(&mut batch, &kernel, groups(), &params(device.address()))
+            .unwrap();
+        gpu.copy(&mut batch, device, 0, &host, 0, BYTES).unwrap();
+        gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+        host.read(0, &mut out).unwrap();
+        assert_eq!(from_bytes(&out), reference(&words), "round {round}");
+
+        let mut batch = gpu.batch().unwrap();
+        gpu.fill(&mut batch, device, 0, BYTES, round).unwrap();
+        gpu.copy(&mut batch, device, 0, &host, 0, BYTES).unwrap();
+        gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+        host.read(0, &mut out).unwrap();
+        assert!(
+            from_bytes(&out).iter().all(|&word| word == round),
+            "fill {round}"
+        );
+    }
+    let mut batch = gpu.batch().unwrap();
+    gpu.fill(&mut batch, &devices[0], 0, BYTES, 7).unwrap();
+    gpu.copy(&mut batch, &devices[0], 0, &host, 0, BYTES)
+        .unwrap();
+    drop(batch);
+    let mut batch = gpu.batch().unwrap();
+    gpu.timestamp(&mut batch).unwrap();
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+    host.read(0, &mut out).unwrap();
+    assert!(
+        from_bytes(&out).iter().all(|&word| word == 3),
+        "the dropped batch ran"
+    );
+}
+
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_matches_the_reference() {
@@ -151,6 +199,7 @@ fn cuda_matches_the_reference() {
         gpu.name()
     );
     host_memory_fills_and_errors(&gpu);
+    batches_run_their_own_work(&gpu);
     // The device is usable from any thread: each call makes its context current around itself.
     std::thread::scope(|s| {
         s.spawn(|| assert_eq!(round_trip(&gpu), reference(&input())));
@@ -173,6 +222,7 @@ fn every_vulkan_device_matches_the_reference() {
             gpu.name()
         );
         host_memory_fills_and_errors(&gpu);
+        batches_run_their_own_work(&gpu);
         // The device is usable from any thread: the queue is behind a lock, and each batch has
         // its own command pool.
         std::thread::scope(|s| {

@@ -12,12 +12,40 @@ use crate::library::{Library, entry_points};
 // The names are cuda.h's.
 #[allow(non_camel_case_types, non_snake_case)]
 pub mod extra {
-    use core::ffi::{c_int, c_uint, c_void};
+    use core::ffi::{c_int, c_uint, c_ulonglong, c_void};
 
     use crate::ffi::windows::cuda::{
         CUdeviceptr, CUevent, CUexternalMemoryHandleType, CUexternalSemaphoreHandleType,
         CUfunction, CUlimit, CUresult, CUstream,
     };
+
+    #[repr(C)]
+    #[derive(Debug, Copy, Clone)]
+    pub struct CUgraph_st {
+        _unused: [u8; 0],
+    }
+    pub type CUgraph = *mut CUgraph_st;
+    #[repr(C)]
+    #[derive(Debug, Copy, Clone)]
+    pub struct CUgraphNode_st {
+        _unused: [u8; 0],
+    }
+    pub type CUgraphNode = *mut CUgraphNode_st;
+    #[repr(C)]
+    #[derive(Debug, Copy, Clone)]
+    pub struct CUgraphExec_st {
+        _unused: [u8; 0],
+    }
+    pub type CUgraphExec = *mut CUgraphExec_st;
+    pub type CUstreamCaptureMode = c_int;
+    pub type CUgraphExecUpdateResult = c_int;
+    #[repr(C)]
+    #[derive(Debug, Copy, Clone)]
+    pub struct CUgraphExecUpdateResultInfo {
+        pub result: CUgraphExecUpdateResult,
+        pub errorNode: CUgraphNode,
+        pub errorFromNode: CUgraphNode,
+    }
 
     /// `cuInit`: the driver finds no device.
     pub const CUDA_ERROR_NO_DEVICE: CUresult = 100;
@@ -32,6 +60,11 @@ pub mod extra {
     pub const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
     /// `cuFuncGetAttribute`: the local memory each thread of a function uses, in bytes.
     pub const CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES: c_int = 3;
+    /// `cuStreamBeginCapture`: no thread is barred from calls that are unsafe during a capture.
+    pub const CU_STREAM_CAPTURE_MODE_RELAXED: CUstreamCaptureMode = 2;
+    /// `cuEventRecordWithFlags`: in a stream capture, a node of the graph that records the
+    /// event.
+    pub const CU_EVENT_RECORD_EXTERNAL: c_uint = 0x1;
 
     pub type tcuCtxGetLimit =
         Option<unsafe extern "C" fn(pvalue: *mut usize, limit: CUlimit) -> CUresult>;
@@ -68,6 +101,34 @@ pub mod extra {
     pub type tcuLaunchHostFunc = Option<
         unsafe extern "C" fn(hStream: CUstream, fn_: CUhostFn, userData: *mut c_void) -> CUresult,
     >;
+    pub type tcuEventRecordWithFlags =
+        Option<unsafe extern "C" fn(hEvent: CUevent, hStream: CUstream, flags: c_uint) -> CUresult>;
+    /// `cuStreamBeginCapture`, which `cuda.h` maps onto the `_v2` export.
+    pub type tcuStreamBeginCapture_v2 =
+        Option<unsafe extern "C" fn(hStream: CUstream, mode: CUstreamCaptureMode) -> CUresult>;
+    pub type tcuStreamEndCapture =
+        Option<unsafe extern "C" fn(hStream: CUstream, phGraph: *mut CUgraph) -> CUresult>;
+    /// `cuGraphInstantiate`, which `cuda.h` maps onto `cuGraphInstantiateWithFlags`.
+    pub type tcuGraphInstantiateWithFlags = Option<
+        unsafe extern "C" fn(
+            phGraphExec: *mut CUgraphExec,
+            hGraph: CUgraph,
+            flags: c_ulonglong,
+        ) -> CUresult,
+    >;
+    /// `cuGraphExecUpdate`, which `cuda.h` maps onto the `_v2` export.
+    pub type tcuGraphExecUpdate_v2 = Option<
+        unsafe extern "C" fn(
+            hGraphExec: CUgraphExec,
+            hGraph: CUgraph,
+            resultInfo: *mut CUgraphExecUpdateResultInfo,
+        ) -> CUresult,
+    >;
+    pub type tcuGraphLaunch =
+        Option<unsafe extern "C" fn(hGraphExec: CUgraphExec, hStream: CUstream) -> CUresult>;
+    pub type tcuGraphExecDestroy =
+        Option<unsafe extern "C" fn(hGraphExec: CUgraphExec) -> CUresult>;
+    pub type tcuGraphDestroy = Option<unsafe extern "C" fn(hGraph: CUgraph) -> CUresult>;
 }
 
 use extra::*;
@@ -109,9 +170,17 @@ entry_points! {
         stream_create_with_priority: tcuStreamCreateWithPriority = c"cuStreamCreateWithPriority",
         stream_destroy: tcuStreamDestroy_v2 = c"cuStreamDestroy_v2",
         stream_synchronize: tcuStreamSynchronize = c"cuStreamSynchronize",
+        stream_begin_capture: tcuStreamBeginCapture_v2 = c"cuStreamBeginCapture_v2",
+        stream_end_capture: tcuStreamEndCapture = c"cuStreamEndCapture",
+        graph_instantiate: tcuGraphInstantiateWithFlags = c"cuGraphInstantiateWithFlags",
+        graph_exec_update: tcuGraphExecUpdate_v2 = c"cuGraphExecUpdate_v2",
+        graph_launch: tcuGraphLaunch = c"cuGraphLaunch",
+        graph_exec_destroy: tcuGraphExecDestroy = c"cuGraphExecDestroy",
+        graph_destroy: tcuGraphDestroy = c"cuGraphDestroy",
         event_create: tcuEventCreate = c"cuEventCreate",
         event_destroy: tcuEventDestroy_v2 = c"cuEventDestroy_v2",
         event_record: tcuEventRecord = c"cuEventRecord",
+        event_record_with_flags: tcuEventRecordWithFlags = c"cuEventRecordWithFlags",
         event_query: tcuEventQuery = c"cuEventQuery",
         event_synchronize: tcuEventSynchronize = c"cuEventSynchronize",
         event_elapsed_time: tcuEventElapsedTime = c"cuEventElapsedTime",

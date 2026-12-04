@@ -1089,8 +1089,7 @@ impl<G: Gpu> Session<G> {
         let header = self.header(key, pick_q(&plan.pick, mbs));
         let mut header_bytes = [0u8; HEADER_ROOM];
         let (headers, bits) = write_headers_at(&header, TX_MODE, &mut header_bytes)?;
-        // Before anything is recorded: CUDA runs work as it is recorded, and the GPU rewrites a P
-        // frame's quantizer fields in these bytes.
+        // Before the frame's work: the GPU rewrites a P frame's quantizer fields in these bytes.
         slot.entropy
             .write_headers(header_bytes.get(..headers).ok_or(Error::InvalidParams)?)?;
         if key {
