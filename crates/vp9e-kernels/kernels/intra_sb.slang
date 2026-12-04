@@ -99,9 +99,11 @@ void add_costs(IntraFrame* f, uint plane, uint x, uint y, uint size, bool have_a
         uint i = k / size;
         uint j = k % size;
         int s = sample(source_plane(f, plane), stride, x + j, y + i);
+        [ForceUnroll]
         for (uint m = 0; m < 4; m++)
             cost[m] += uint(abs(s - predict(MODES[m], i, j, dc)));
     }
+    [ForceUnroll]
     for (uint m = 0; m < 4; m++)
         InterlockedAdd(g_cost[m], cost[m]);
     GroupMemoryBarrierWithGroupSync();

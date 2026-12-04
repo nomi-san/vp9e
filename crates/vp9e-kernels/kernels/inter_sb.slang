@@ -530,9 +530,11 @@ void add_intra_sads(InterFrame* f, uint* edges, uint plane, uint x, uint y, uint
         uint i = k / size;
         uint j = k % size;
         int v = sample(source_plane(f, plane), stride, x + j, y + i);
+        [ForceUnroll]
         for (uint m = 0; m < 4; m++)
             sads[m] += uint(abs(v - predict(INTRA_MODES[m], i, j, dc)));
     }
+    [ForceUnroll]
     for (uint m = 0; m < 4; m++)
         InterlockedAdd(g_cost[m], sads[m]);
     GroupMemoryBarrierWithGroupSync();
@@ -890,6 +892,7 @@ bool decide_intra(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
                    t);
     uint y_mode = DC_PRED;
     uint y_cost = 0xffffffffu;
+    [ForceUnroll]
     for (uint m = 0; m < 4; m++)
     {
         uint rate = reference.x + c.y_mode[SIZE_GROUP[size_code]][INTRA_MODES[m]];
@@ -908,6 +911,7 @@ bool decide_intra(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
                        n.has_above, n.has_left, t);
     uint uv_mode = DC_PRED;
     uint uv_cost = 0xffffffffu;
+    [ForceUnroll]
     for (uint m = 0; m < 4; m++)
     {
         uint cost = weigh(f, g_cost[m], c.uv_mode[y_mode][INTRA_MODES[m]]);
@@ -1176,6 +1180,7 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
         add_intra_sads(f, recon_plane(f, 0), 0, mi_col * 8, mi_row * 8, size, have_above,
                        have_left, t);
         uint best = 0xffffffffu;
+        [ForceUnroll]
         for (uint m = 0; m < 4; m++)
         {
             uint cost = weigh(f, g_cost[m], c.y_mode[SIZE_GROUP[cell & 0xf]][INTRA_MODES[m]]);
@@ -1190,6 +1195,7 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
             add_intra_sads(f, recon_plane(f, plane), plane, mi_col * 4, mi_row * 4, size / 2,
                            have_above, have_left, t);
         best = 0xffffffffu;
+        [ForceUnroll]
         for (uint m = 0; m < 4; m++)
         {
             uint cost = weigh(f, g_cost[m], c.uv_mode[y_mode][INTRA_MODES[m]]);

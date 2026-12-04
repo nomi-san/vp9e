@@ -1409,18 +1409,23 @@ public struct Quantizer
     public int quant[2];
 };
 
+// DC's and AC's values are chosen by a constant index: `q.dequant[k]` indexed the arrays of the
+// copy of `q` by a value, which put them in local memory (see forward_1d).
 public int quantize(int coeff, bool is32, Quantizer q, uint k)
 {
+    int dequant = k == 0 ? q.dequant[0] : q.dequant[1];
+    int round = k == 0 ? q.round[0] : q.round[1];
+    int quant = k == 0 ? q.quant[0] : q.quant[1];
     int a = abs(coeff);
     int magnitude = 0;
     if (is32)
     {
-        if (a >= (q.dequant[k] >> 2))
-            magnitude = (clamp(a + ((q.round[k] + 1) >> 1), -32768, 32767) * q.quant[k]) >> 15;
+        if (a >= (dequant >> 2))
+            magnitude = (clamp(a + ((round + 1) >> 1), -32768, 32767) * quant) >> 15;
     }
     else
     {
-        magnitude = (clamp(a + q.round[k], -32768, 32767) * q.quant[k]) >> 16;
+        magnitude = (clamp(a + round, -32768, 32767) * quant) >> 16;
     }
     return coeff < 0 ? -magnitude : magnitude;
 }
@@ -1428,7 +1433,7 @@ public int quantize(int coeff, bool is32, Quantizer q, uint k)
 // The decoder's dequantization (8.6.2): 32x32 coefficients are halved, truncating toward zero.
 public int dequantize(int level, bool is32, Quantizer q, uint k)
 {
-    return level * q.dequant[k] / (is32 ? 2 : 1);
+    return level * (k == 0 ? q.dequant[0] : q.dequant[1]) / (is32 ? 2 : 1);
 }
 
 // Whether any of the block's levels in g_levels is nonzero.

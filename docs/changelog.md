@@ -2,6 +2,22 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.3, step 6: the intra modes and the quantizer in registers
+
+- The kernels that code blocks still indexed a few small arrays by values known only at run
+  time, which puts them in local memory: the four intra modes' costs and list, in loops, and the
+  quantizer's DC and AC values, by coefficient. The loops are now unrolled and the quantizer picks
+  DC or AC by a constant index, with the same arithmetic. The intra coder's stack went from 24
+  bytes a thread to none, the inter coder's from 192 to 128. Reconstructions and streams are as
+  before.
+- On the Radeon iGPU deciding and coding a desktop P frame's inter blocks takes 16.7 ms at the
+  median, against 18.8, and the coding stage 50.0 / 83.5 / 99.6 ms at p50 / p95 / p99 against
+  51.7 / 86.6 / 103. The RTX 5060, on both runtimes, and the Arc A380 are unchanged within the
+  noise between runs.
+- Checked: on every runtime and device the transforms match the CPU reference, every frame of
+  the test streams matches the CPU reference encoder, and every frame codes the same stream as
+  before.
+
 ## 2026-12-04 - M6.3, step 5: the transforms specialized by size
 
 - Measured first: in a desktop P frame's coding stage on the RTX 5060, the transforms were most of

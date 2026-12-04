@@ -957,7 +957,7 @@ fn milliseconds_to_ns(ms: f32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vp9e_kernels::{intra_sb, smoke};
+    use vp9e_kernels::{inter_sb, smoke};
 
     fn stack(gpu: &CudaDevice) -> usize {
         gpu.cx
@@ -975,8 +975,8 @@ mod tests {
     fn each_thread_gets_the_stack_of_the_hungriest_loaded_kernel() {
         let gpu = CudaDevice::open(0).unwrap();
         assert_eq!(stack(&gpu), 0);
-        let intra = gpu.load(&intra_sb::KERNEL).unwrap();
-        let needed = gpu.cx.run(|api| local_size(api, intra.function)).unwrap();
+        let inter = gpu.load(&inter_sb::KERNEL).unwrap();
+        let needed = gpu.cx.run(|api| local_size(api, inter.function)).unwrap();
         assert!(needed > 0);
         // The driver may round the limit up, at most to a multiple of 16 bytes.
         let reserved = stack(&gpu);
