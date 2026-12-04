@@ -1,7 +1,7 @@
 //! The Vulkan runtime: one compute queue on one physical device, at the highest global priority
 //! the driver permits (D10), and on NVIDIA at a raised occupancy priority within our own work.
 //!
-//! Every object holds the device. A batch records into a command buffer of its own, with a full
+//! Every object holds the device. A batch records into a command buffer of its own, with a
 //! memory barrier between consecutive operations, so each sees the complete results of the ones
 //! before it, as on the CUDA stream. Submitting signals the device's timeline semaphore, which
 //! waiting and polling read.
@@ -838,13 +838,24 @@ impl Drop for VulkanPending {
 
 impl VulkanDevice {
     /// Every operation but the first waits for all writes of the ones before it.
+    ///
+    /// The operations are dispatches, buffer copies and fills, and copies from textures, so the
+    /// barrier names the compute and transfer stages and their reads and writes: every command
+    /// and all memory cost the RTX 5060 about 4.1 us a dependent dispatch, these about 1.2 (D63).
+    /// It names `SHADER_WRITE` and `SHADER_READ`, not their equals for storage buffers: the Arc
+    /// A380's driver makes no writes available for `SHADER_STORAGE_WRITE`.
     fn barrier(&self, commands: &mut Commands) {
         if commands.operations > 0 {
+            use vk::AccessFlags2 as A;
+            use vk::PipelineStageFlags2 as S;
+            let stages = S::COMPUTE_SHADER | S::ALL_TRANSFER;
             let barrier = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE);
+                .src_stage_mask(stages)
+                .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
+                .dst_stage_mask(stages)
+                .dst_access_mask(
+                    A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE,
+                );
             let barriers = [barrier];
             let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
             // SAFETY: the command buffer is recording, on this device.

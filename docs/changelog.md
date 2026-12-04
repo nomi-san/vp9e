@@ -2,6 +2,37 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.3: a narrower barrier between Vulkan operations
+
+- Measured first: Vulkan seemed to spend 2.6 times CUDA's time choosing and predicting the intra
+  blocks again once the inter blocks are coded. It does not. On NVIDIA's driver a timestamp
+  written after a dispatch can come before the dispatch's work is done, so the end of the pass
+  that codes the inter blocks showed up in the next span. With a memory barrier before every
+  timestamp, those intra rounds take 0.8 times CUDA's time.
+- What Vulkan does pay for is the barrier the runtime records before every operation, which named
+  every command and all memory: on the RTX 5060 about 4.1 us for each dispatch of a chain in which
+  every dispatch waits for the one before. The barrier now names what the runtime records,
+  dispatches and buffer and texture copies: the compute and transfer stages and their reads and
+  writes. Such a dispatch now costs about 1.2 us.
+- It names the shader accesses Vulkan 1.0 already had, `SHADER_WRITE` and `SHADER_READ`, rather
+  than the storage-buffer bits that the specification makes their equals: the Arc A380's driver
+  makes no shader writes available to a barrier that names only `SHADER_STORAGE_WRITE`, and its
+  entropy coder then read stale data under a bitrate.
+- P frames at 1080p, every stage, p50 / p95 / p99 before and now:
+
+  | | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|
+  | Desktop, q 100 | 5.29 / 8.03 / 10.8 -> 4.91 / 7.86 / 10.3 ms | 35.3 / 58.2 / 70.5 -> 35.0 / 57.8 / 71.4 | 86.9 / 141 / 163 -> 86.9 / 141 / 163 |
+  | Desktop, q 40 | 5.47 / 11.6 / 11.9 -> 5.10 / 11.2 / 11.3 | 37.1 / 66.0 / 72.6 -> 36.4 / 65.8 / 73.2 | 95.3 / 174 / 185 -> 95.4 / 174 / 184 |
+  | Scrolling, q 100 | 6.07 / 7.65 / 7.91 -> 5.67 / 7.28 / 7.58 | 47.2 / 60.2 / 64.4 -> 47.0 / 59.7 / 63.9 | 124 / 160 / 177 -> 124 / 160 / 177 |
+  | Slides, 8 Mbps | 1.14 / 5.17 / 8.24 -> 0.68 / 4.72 / 7.84 | 3.42 / 26.2 / 51.0 -> 3.30 / 26.1 / 50.9 | 9.59 / 60.3 / 132 -> 9.42 / 60.1 / 131 |
+
+  Most of the gain is in chains of short dispatches: on the 5060 a slide's loop filter takes 0.06
+  ms at the median, against 0.26, and its coding stage 0.29 against 0.49.
+- Checked: on every runtime and device every frame matches the CPU reference encoder, under a
+  bitrate too, and codes the same stream as before; Vulkan's streams are CUDA's byte for byte,
+  and libvpx and FFmpeg decode them to the same frames.
+
 ## 2026-12-04 - M6.3, step 6: the intra modes and the quantizer in registers
 
 - The kernels that code blocks still indexed a few small arrays by values known only at run
