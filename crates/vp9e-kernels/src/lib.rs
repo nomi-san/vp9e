@@ -468,7 +468,8 @@ pub mod inter_sb {
 }
 
 /// `kernels/loop_filter.slang`: the loop filter of a coded frame, in place, one workgroup per
-/// superblock and a dispatch per diagonal of 2 row + column, after `loop_filter_edges`.
+/// superblock and plane (its y) and a dispatch per diagonal of 2 row + column, after
+/// `loop_filter_edges`.
 pub mod loop_filter {
     use super::{CStr, Kernel, KernelParams};
 

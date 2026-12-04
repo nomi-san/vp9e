@@ -5,16 +5,18 @@
 // vertical edges and then the horizontal ones. A superblock's filters reach 8 samples into its
 // left and upper neighbours; the corner of its upper neighbour that it filters is also filtered by
 // the upper-right superblock's vertical edges. So a superblock follows its left and upper-right
-// neighbours, and here superblocks go in diagonals of 2 row + column, one 64-thread workgroup each,
-// a dispatch per diagonal. The superblocks of one diagonal touch samples 128 columns apart.
+// neighbours, and here superblocks go in diagonals of 2 row + column, a dispatch per diagonal.
+// The superblocks of one diagonal touch samples 128 columns apart. No plane's filters touch
+// another plane, so each superblock's three planes are filtered side by side, a 64-thread
+// workgroup each (the workgroup's y).
 //
 // Every edge point's level and filter size come from loop_filter_edges, which decides them for
 // all the superblocks at once first; a superblock where none filters leaves its samples as they
-// are and returns at once. For each plane, the superblock and the 8 rows above and 8 columns to
-// its left come into groupshared memory. Each thread filters one row across the vertical edges,
-// left to right, then, after a barrier, one column across the horizontal edges, top to bottom: a
-// vertical edge's filter reads and writes only its own row, a horizontal edge's only its own
-// column. Then the samples go back.
+// are and returns at once. The plane's superblock and the 8 rows above and 8 columns to its left
+// come into groupshared memory. Each thread filters one row across the vertical edges, left to
+// right, then, after a barrier, one column across the horizontal edges, top to bottom: a vertical
+// edge's filter reads and writes only its own row, a horizontal edge's only its own column. Then
+// the samples go back.
 
 import filter;
 
@@ -157,72 +159,69 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
     uint first_row = p.diagonal >= f.sb_cols ? (p.diagonal - f.sb_cols + 2) / 2 : 0;
     uint sb_row = first_row + group.x;
     uint sb_col = p.diagonal - 2 * sb_row;
-    // The superblock's decisions; the region's first barrier covers them.
+    // The superblock's decisions; the region's barrier covers them.
     uint at = (sb_row * f.sb_cols + sb_col) * EDGE_WORDS;
     if (f.edges[at + EDGE_WORDS - 1] == 0)
         return;
     for (uint k = t; k < EDGE_WORDS - 1; k += 64)
         g_edges[k] = f.edges[at + k];
 
-    for (uint plane = 0; plane < 3; plane++)
+    uint plane = group.y;
+    uint sub = plane > 0 ? 1 : 0;
+    uint size = 64 >> sub;
+    uint x0 = (sb_col * 64) >> sub;
+    uint y0 = (sb_row * 64) >> sub;
+    uint left = x0 > 0 ? 8 : 0;
+    uint top = y0 > 0 ? 8 : 0;
+    uint stride = f.stride_y >> sub;
+    uint* samples = plane_of(f, plane);
+
+    // The region, a word at a time.
+    uint words = (left + size) / 4;
+    for (uint k = t; k < words * (top + size); k += 64)
     {
-        uint sub = plane > 0 ? 1 : 0;
-        uint size = 64 >> sub;
-        uint x0 = (sb_col * 64) >> sub;
-        uint y0 = (sb_row * 64) >> sub;
-        uint left = x0 > 0 ? 8 : 0;
-        uint top = y0 > 0 ? 8 : 0;
-        uint stride = f.stride_y >> sub;
-        uint* samples = plane_of(f, plane);
+        uint r = k / words;
+        uint c = (k % words) * 4;
+        uint word = samples[(y0 - top + r) * (stride / 4) + (x0 - left + c) / 4];
+        for (uint b = 0; b < 4; b++)
+            g_s[r * REGION + c + b] = int((word >> (b * 8)) & 0xff);
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-        // The region, a word at a time.
-        uint words = (left + size) / 4;
-        for (uint k = t; k < words * (top + size); k += 64)
+    // Vertical edges: row t, left to right, in the superblock's 8x8 row `unit`.
+    if (t < size)
+    {
+        uint unit = (t << sub) >> 3;
+        for (uint edge = 0; edge < (16u >> sub); edge++)
         {
-            uint r = k / words;
-            uint c = (k % words) * 4;
-            uint word = samples[(y0 - top + r) * (stride / 4) + (x0 - left + c) / 4];
-            for (uint b = 0; b < 4; b++)
-                g_s[r * REGION + c + b] = int((word >> (b * 8)) & 0xff);
+            uint e = edge_point(plane, true, unit, edge);
+            if ((e & 63) > 0)
+                filter_line((top + t) * REGION + left + edge * 4, 1, e & 63, f.sharpness, e >> 6);
         }
-        GroupMemoryBarrierWithGroupSync();
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-        // Vertical edges: row t, left to right, in the superblock's 8x8 row `unit`.
-        if (t < size)
+    // Horizontal edges: column t, top to bottom, in the superblock's 8x8 column `unit`.
+    if (t < size)
+    {
+        uint unit = (t << sub) >> 3;
+        for (uint edge = 0; edge < (16u >> sub); edge++)
         {
-            uint unit = (t << sub) >> 3;
-            for (uint edge = 0; edge < (16u >> sub); edge++)
-            {
-                uint e = edge_point(plane, true, unit, edge);
-                if ((e & 63) > 0)
-                    filter_line((top + t) * REGION + left + edge * 4, 1, e & 63, f.sharpness, e >> 6);
-            }
+            uint e = edge_point(plane, false, unit, edge);
+            if ((e & 63) > 0)
+                filter_line((top + edge * 4) * REGION + left + t, int(REGION), e & 63, f.sharpness,
+                            e >> 6);
         }
-        GroupMemoryBarrierWithGroupSync();
+    }
+    GroupMemoryBarrierWithGroupSync();
 
-        // Horizontal edges: column t, top to bottom, in the superblock's 8x8 column `unit`.
-        if (t < size)
-        {
-            uint unit = (t << sub) >> 3;
-            for (uint edge = 0; edge < (16u >> sub); edge++)
-            {
-                uint e = edge_point(plane, false, unit, edge);
-                if ((e & 63) > 0)
-                    filter_line((top + edge * 4) * REGION + left + t, int(REGION), e & 63, f.sharpness,
-                                e >> 6);
-            }
-        }
-        GroupMemoryBarrierWithGroupSync();
-
-        for (uint k = t; k < words * (top + size); k += 64)
-        {
-            uint r = k / words;
-            uint c = (k % words) * 4;
-            uint word = 0;
-            for (uint b = 0; b < 4; b++)
-                word |= uint(g_s[r * REGION + c + b]) << (b * 8);
-            samples[(y0 - top + r) * (stride / 4) + (x0 - left + c) / 4] = word;
-        }
-        AllMemoryBarrierWithGroupSync();
+    for (uint k = t; k < words * (top + size); k += 64)
+    {
+        uint r = k / words;
+        uint c = (k % words) * 4;
+        uint word = 0;
+        for (uint b = 0; b < 4; b++)
+            word |= uint(g_s[r * REGION + c + b]) << (b * 8);
+        samples[(y0 - top + r) * (stride / 4) + (x0 - left + c) / 4] = word;
     }
 }

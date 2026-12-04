@@ -2,6 +2,27 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.4, step 2c: the loop filter's planes side by side
+
+- The loop filter filters each superblock's luma, U and V in workgroups of their own, side by
+  side, where one workgroup filtered them one after another: no plane's filters touch another
+  plane. On the RTX 5060 a diagonal of superblocks takes about 10.3 us once one is coded, against
+  18.5. Reconstructions and streams are as before.
+- The filter stage, p50 / p95 / p99 of P frames at 1080p, before and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 1.04 / 1.22 / 1.34 -> 0.71 / 0.84 / 0.91 ms | 0.95 / 1.15 / 1.20 -> 0.58 / 0.75 / 0.86 | 2.21 / 2.41 / 2.94 -> 1.31 / 1.38 / 1.85 | 2.32 / 2.51 / 3.42 -> 1.89 / 2.04 / 2.97 |
+  | Desktop, q 40 | 1.03 / 1.21 / 1.23 -> 0.73 / 0.83 / 0.89 | 0.96 / 1.23 / 1.27 -> 0.59 / 0.72 / 0.76 | 2.16 / 2.92 / 2.97 -> 1.28 / 1.80 / 1.89 | 2.31 / 3.22 / 3.64 -> 1.86 / 2.69 / 3.14 |
+  | Scrolling, q 100 | 1.14 / 1.35 / 1.37 -> 0.76 / 0.84 / 0.88 | 1.15 / 1.32 / 1.39 -> 0.66 / 0.82 / 0.84 | 2.76 / 2.94 / 2.94 -> 1.76 / 1.89 / 1.89 | 3.37 / 3.71 / 3.77 -> 2.90 / 3.24 / 3.31 |
+  | Slides, 8 Mbps | 0.65 / 1.00 / 1.21 -> 0.65 / 0.79 / 0.97 | 0.27 / 0.88 / 1.22 -> 0.27 / 0.55 / 0.73 | 0.16 / 1.95 / 2.95 -> 0.16 / 1.20 / 1.93 | 0.38 / 2.02 / 3.83 -> 0.42 / 1.61 / 3.35 |
+
+  Still frames keep their time, but on the Radeon iGPU, with its 2 compute units, where three
+  workgroups per superblock now return at once instead of one.
+- Checked: on every runtime and device the GPU filters every sample as the CPU reference does,
+  and codes the same streams as before. A third workgroup filtering U again instead of V, and
+  dispatches only two planes high, each make the tests fail.
+
 ## 2026-12-04 - M6.4, step 2b: the loop filter decides every edge first
 
 - A new kernel, `loop_filter_edges`, decides the filter at every edge point of every superblock

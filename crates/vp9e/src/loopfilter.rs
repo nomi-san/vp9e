@@ -122,10 +122,11 @@ impl<K> FrameFilter<K> {
                 diagonal: word(diagonal)?,
                 pad: 0,
             };
+            // A workgroup for each superblock's luma, U and V.
             gpu.dispatch(
                 batch,
                 &self.kernel,
-                [word(last - first + 1)?, 1, 1],
+                [word(last - first + 1)?, 3, 1],
                 &params,
             )?;
         }
