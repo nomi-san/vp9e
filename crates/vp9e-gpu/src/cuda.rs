@@ -975,8 +975,11 @@ mod tests {
     fn each_thread_gets_the_stack_of_the_hungriest_loaded_kernel() {
         let gpu = CudaDevice::open(0).unwrap();
         assert_eq!(stack(&gpu), 0);
-        let inter = gpu.load(&inter_sb::KERNEL).unwrap();
-        let needed = gpu.cx.run(|api| local_size(api, inter.function)).unwrap();
+        let candidates = gpu.load(&inter_sb::CANDIDATES).unwrap();
+        let needed = gpu
+            .cx
+            .run(|api| local_size(api, candidates.function))
+            .unwrap();
         assert!(needed > 0);
         // The driver may round the limit up, at most to a multiple of 16 bytes.
         let reserved = stack(&gpu);

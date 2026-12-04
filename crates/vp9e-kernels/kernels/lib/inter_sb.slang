@@ -1,4 +1,6 @@
-// Inter frame coding, one superblock per workgroup, in passes (`InterParams.pass`):
+// Inter frame coding, one superblock per workgroup, in passes, each a kernel of its own
+// (kernels/inter_sb_<pass>.slang, `run<PASS>`), which takes only the registers and groupshared
+// memory its pass needs:
 // - SETTLE, for the host's decisions: each block's vector as the decoder derives it, one
 //   anti-diagonal of superblocks per dispatch, as motion vector candidates lie above and to the
 //   left;
@@ -147,7 +149,7 @@ struct InterParams
     // For SETTLE and INTRA, the anti-diagonal of superblocks this dispatch codes: row + column;
     // for CHOOSE, the round from 0; for READY, the round from 1.
     uint diagonal;
-    uint pass;
+    uint pad;
 };
 
 static const uint PASS_SETTLE = 0;
@@ -1300,16 +1302,15 @@ bool has_intra(InterFrame* f, uint sb_row, uint sb_col, uint t)
     return group_sum(found, t) != 0;
 }
 
-[shader("compute")]
-[numthreads(32, 1, 1)]
-void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform InterParams p)
+// The pass PASS for the workgroup `group`, of 32 threads (kernels/inter_sb_<pass>.slang).
+void run<let PASS : uint>(uint3 group, uint3 local, InterParams p)
 {
     // Read through the pointer at every use (see tile_entropy).
     InterFrame* f = p.frame;
     uint t = local.x;
     uint sb_row;
     uint sb_col;
-    if (p.pass == PASS_SETTLE || p.pass == PASS_INTRA)
+    if (PASS == PASS_SETTLE || PASS == PASS_INTRA)
     {
         uint first_row = p.diagonal >= f.sb_cols ? p.diagonal - (f.sb_cols - 1) : 0;
         sb_row = first_row + group.x;
@@ -1341,7 +1342,7 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
     bool fixed = f.use_statics != 0 && (f.statics[sb_row * f.sb_cols + sb_col] & 1) != 0;
     if (fixed)
     {
-        if (p.pass != PASS_SETTLE && p.pass != PASS_CANDIDATES && p.pass != PASS_CODE)
+        if (PASS != PASS_SETTLE && PASS != PASS_CANDIDATES && PASS != PASS_CODE)
             return;
         for (uint k = t; k < 64; k += 32)
         {
@@ -1354,13 +1355,13 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
             }
         }
         AllMemoryBarrierWithGroupSync();
-        if (p.pass != PASS_CODE)
+        if (PASS != PASS_CODE)
             return;
     }
-    if ((p.pass == PASS_READY || p.pass == PASS_INTRA) && !has_intra(f, sb_row, sb_col, t))
+    if ((PASS == PASS_READY || PASS == PASS_INTRA) && !has_intra(f, sb_row, sb_col, t))
         return;
     bool decide = f.decide != 0 && !fixed;
-    if (p.pass == PASS_CANDIDATES && decide)
+    if (PASS == PASS_CANDIDATES && decide)
         area_vectors(f, sb_row, sb_col, t);
 
     // The superblock's cells in Z order: a block's first cell comes before every cell of the
@@ -1377,16 +1378,16 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
         uint mi_size = square_mi(cell & 0xf);
         if (mi_row % mi_size != 0 || mi_col % mi_size != 0)
             continue;
-        if (p.pass == PASS_SETTLE)
+        if (PASS == PASS_SETTLE)
             settle_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, t);
-        else if (p.pass == PASS_CODE)
+        else if (PASS == PASS_CODE)
             code_block(f, mi_row, mi_col, mi_size, tile_start, decide, t);
-        else if (p.pass == PASS_READY || p.pass == PASS_INTRA)
+        else if (PASS == PASS_READY || PASS == PASS_INTRA)
         {
             uint at = mi_row * f.mi_cols + mi_col;
             if (is_inter(cell) || f.choices[at * CHOICE_WORDS + CHOICE_CODED] != 0)
                 continue;
-            if (p.pass == PASS_READY)
+            if (PASS == PASS_READY)
             {
                 if (!ready(f, mi_row, mi_col, mi_size, tile_start, p.diagonal))
                     continue;
@@ -1398,9 +1399,9 @@ void inter_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
         }
         else if (!decide)
             continue;
-        else if (p.pass == PASS_CANDIDATES)
+        else if (PASS == PASS_CANDIDATES)
             start_block(f, mi_row, mi_col, mi_size, tile_start, t);
-        else if (p.pass == PASS_CHOOSE)
+        else if (PASS == PASS_CHOOSE)
             choose_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, p.diagonal, t);
         else
             relabel_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, t);

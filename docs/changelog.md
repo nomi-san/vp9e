@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.3: a kernel for each inter pass
+
+- Measured first: the inter coder was one kernel for its seven passes, so every pass ran with
+  what the heaviest of them needed: 255 registers, 17 KB of shared memory and a 128-byte stack,
+  about five 32-thread workgroups at a time on each of the RTX 5060's multiprocessors. Weighing
+  each block's candidate vectors needs 64 registers and 8 KB, choosing among them 56 registers
+  and no shared memory.
+- Each pass is now a kernel of its own, compiled from the same code with the pass fixed, so that
+  it takes only what it needs. The code inside each pass is unchanged, and so are the streams.
+  On the 5060 with CUDA, weighing candidates takes 305 us of a desktop P frame, against 414,
+  choosing vectors 225 against 457, and relabelling 39 against 76; on the Arc A380 the coding
+  stage takes half the time it did.
+- The coding stage, p50 / p95 / p99 of P frames at 1080p, before and now, measured with a
+  timestamp after every dispatch:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 2.71 / 5.14 / 8.37 -> 2.25 / 4.30 / 7.36 ms | 2.41 / 4.63 / 7.54 -> 2.02 / 4.50 / 6.70 | 22.8 / 43.0 / 55.1 -> 11.0 / 22.0 / 31.0 | 50.1 / 83.0 / 99.4 -> 30.0 / 54.4 / 69.6 |
+  | Desktop, q 40 | 2.76 / 8.61 / 9.24 -> 2.27 / 7.34 / 7.59 | 2.37 / 7.63 / 8.23 -> 1.99 / 7.29 / 7.40 | 24.1 / 50.0 / 57.0 -> 11.8 / 29.3 / 32.2 | 53.7 / 90.0 / 102 -> 34.3 / 65.1 / 71.5 |
+  | Scrolling, q 100 | 2.72 / 3.76 / 3.91 -> 1.99 / 2.69 / 2.75 | 2.45 / 3.34 / 3.67 -> 1.75 / 2.48 / 2.64 | 27.7 / 37.1 / 40.8 -> 11.7 / 16.4 / 18.9 | 68.3 / 90.4 / 100 -> 35.3 / 50.8 / 58.3 |
+  | Slides, 8 Mbps | 0.86 / 3.31 / 5.44 -> 0.87 / 2.66 / 4.71 | 0.49 / 2.74 / 4.54 -> 0.47 / 2.47 / 4.28 | 2.02 / 15.2 / 31.3 -> 1.55 / 10.2 / 19.5 | 6.40 / 32.0 / 61.7 -> 5.58 / 25.6 / 47.3 |
+
+- The first session after an install or a driver update compiles the kernels from SPIR-V: the
+  5060 now takes 2.1 s over the inter kernels, against 2.9, and the Arc 5.7 against 8.7, but the
+  Radeon iGPU about 30 s against 5, two of the small passes taking 12 s each there. Later sessions
+  load them from the driver's cache.
+- Checked: on every runtime and device every frame matches the CPU reference encoder and codes
+  the same stream as before.
+
 ## 2026-12-04 - M6.5, step 3: the fractional refinements read their samples once
 
 - The search refines each block's vector to half, quarter and eighth samples, each time weighing

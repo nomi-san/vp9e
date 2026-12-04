@@ -111,10 +111,17 @@ pub(crate) fn upload<G: Gpu, T: KernelParams>(gpu: &G, tables: &T) -> Result<G::
     Ok(buffer)
 }
 
-/// The inter coding kernel, loaded, and the tables it reads, in device memory.
+/// The inter coding kernels, one for each pass, loaded, and the tables they read, in device
+/// memory.
 #[derive(Debug)]
 pub struct InterCoder<K, B> {
-    kernel: K,
+    settle: K,
+    candidates: K,
+    choose: K,
+    code: K,
+    ready: K,
+    intra: K,
+    relabel: K,
     mvref: B,
     filters: B,
     /// The mode decision's costs, of the default probabilities, which every frame codes with (see
@@ -124,13 +131,19 @@ pub struct InterCoder<K, B> {
 }
 
 impl<K, B: GpuBuffer> InterCoder<K, B> {
-    /// Loads the kernel and uploads its tables, waiting for the upload.
+    /// Loads the kernels and uploads their tables, waiting for the upload.
     pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
         let filters = inter_sb::Filters {
             taps: SUBPEL_FILTERS.map(|filter| filter.map(|phase| phase.map(i32::from))),
         };
         Ok(Self {
-            kernel: gpu.load(&inter_sb::KERNEL)?,
+            settle: gpu.load(&inter_sb::SETTLE)?,
+            candidates: gpu.load(&inter_sb::CANDIDATES)?,
+            choose: gpu.load(&inter_sb::CHOOSE)?,
+            code: gpu.load(&inter_sb::CODE)?,
+            ready: gpu.load(&inter_sb::READY)?,
+            intra: gpu.load(&inter_sb::INTRA)?,
+            relabel: gpu.load(&inter_sb::RELABEL)?,
             mvref: upload(gpu, &mvref_tables())?,
             filters: upload(gpu, &filters)?,
             costs: upload(gpu, &mode_costs(&FrameContext::DEFAULT))?,
@@ -264,42 +277,37 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         // reconstruction, in rounds of those whose neighbours are coded, then those left in
         // order; and decided inter blocks relabelled.
         let decide = params.motion.is_some();
-        let pass = |diagonal, pass| inter_sb::Params {
+        let pass = |diagonal| inter_sb::Params {
             frame: out.frame.address(),
             diagonal,
-            pass,
+            pad: 0,
         };
-        let wavefront = |batch: &mut G::Batch, step| -> Result<(), Error> {
+        let wavefront = |batch: &mut G::Batch, kernel: &K| -> Result<(), Error> {
             for diagonal in 0..sb_rows + sb_cols - 1 {
                 let first = diagonal.saturating_sub(sb_cols - 1);
                 let last = diagonal.min(sb_rows - 1);
                 let groups = [word(last - first + 1)?, 1, 1];
-                gpu.dispatch(batch, &self.kernel, groups, &pass(word(diagonal)?, step))?;
+                gpu.dispatch(batch, kernel, groups, &pass(word(diagonal)?))?;
             }
             Ok(())
         };
         let superblocks = [word(sb_rows * sb_cols)?, 1, 1];
         if decide {
-            let candidates = pass(0, inter_sb::PASS_CANDIDATES);
-            gpu.dispatch(batch, &self.kernel, superblocks, &candidates)?;
+            gpu.dispatch(batch, &self.candidates, superblocks, &pass(0))?;
             for round in 0..CHOICE_ROUNDS {
                 gpu.copy(batch, &out.mvs, 0, &out.round_mvs, 0, cells)?;
-                let choose = pass(round, inter_sb::PASS_CHOOSE);
-                gpu.dispatch(batch, &self.kernel, superblocks, &choose)?;
+                gpu.dispatch(batch, &self.choose, superblocks, &pass(round))?;
             }
         } else {
-            wavefront(batch, inter_sb::PASS_SETTLE)?;
+            wavefront(batch, &self.settle)?;
         }
-        let code = pass(0, inter_sb::PASS_CODE);
-        gpu.dispatch(batch, &self.kernel, superblocks, &code)?;
+        gpu.dispatch(batch, &self.code, superblocks, &pass(0))?;
         for round in 1..=READY_ROUNDS {
-            let ready = pass(round, inter_sb::PASS_READY);
-            gpu.dispatch(batch, &self.kernel, superblocks, &ready)?;
+            gpu.dispatch(batch, &self.ready, superblocks, &pass(round))?;
         }
-        wavefront(batch, inter_sb::PASS_INTRA)?;
+        wavefront(batch, &self.intra)?;
         if decide {
-            let relabel = pass(0, inter_sb::PASS_RELABEL);
-            gpu.dispatch(batch, &self.kernel, superblocks, &relabel)?;
+            gpu.dispatch(batch, &self.relabel, superblocks, &pass(0))?;
         }
         Ok(())
     }

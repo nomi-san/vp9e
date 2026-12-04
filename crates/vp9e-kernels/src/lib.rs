@@ -304,32 +304,34 @@ pub mod mvref {
     const _: () = assert!(size_of::<Tables>() == (208 + 14 + 19) * 4);
 }
 
-/// `kernels/inter_sb.slang`: inter frame coding, one superblock per workgroup, in passes: the
-/// vectors of the host's decisions settled, one anti-diagonal of superblocks per dispatch; every
-/// decided blocks' candidate vectors weighed in one dispatch, then their vectors chosen in rounds,
-/// a dispatch each; every superblock's inter blocks coded in one dispatch; the intra blocks whose
-/// neighbours are coded, in rounds, a dispatch each, then those left, one anti-diagonal per
-/// dispatch; decided inter blocks relabelled with the cheapest mode for their vector in one
-/// dispatch.
+/// `kernels/lib/inter_sb.slang`: inter frame coding, one superblock per workgroup, in passes, each
+/// a kernel of its own (`kernels/inter_sb_<pass>.slang`), which takes only the registers and
+/// groupshared memory its pass needs: the vectors of the host's decisions settled, one
+/// anti-diagonal of superblocks per dispatch; every decided blocks' candidate vectors weighed in
+/// one dispatch, then their vectors chosen in rounds, a dispatch each; every superblock's inter
+/// blocks coded in one dispatch; the intra blocks whose neighbours are coded, in rounds, a
+/// dispatch each, then those left, one anti-diagonal per dispatch; decided inter blocks
+/// relabelled with the cheapest mode for their vector in one dispatch.
 pub mod inter_sb {
     use super::intra_sb::Quantizer;
     use super::{CStr, Kernel, KernelParams};
 
-    pub const KERNEL: Kernel = kernel!("inter_sb", group = [32, 1, 1]);
-
-    /// The passes, [`Params::pass`]: settle the vectors of the host's decisions, a dispatch per
-    /// anti-diagonal; weigh decided blocks' candidates, one dispatch, a workgroup per superblock
-    /// in raster order; choose decided blocks' vectors, a dispatch per round, each after a copy
-    /// of the vectors into [`Frame::round_mvs`]; code the inter blocks, one dispatch; code the
-    /// intra blocks whose neighbours are coded, a dispatch per round; code the intra blocks left,
-    /// a dispatch per anti-diagonal; relabel decided inter blocks, one dispatch.
-    pub const PASS_SETTLE: u32 = 0;
-    pub const PASS_CODE: u32 = 1;
-    pub const PASS_INTRA: u32 = 2;
-    pub const PASS_RELABEL: u32 = 3;
-    pub const PASS_CANDIDATES: u32 = 4;
-    pub const PASS_CHOOSE: u32 = 5;
-    pub const PASS_READY: u32 = 6;
+    /// Settles the vectors of the host's decisions, a dispatch per anti-diagonal.
+    pub const SETTLE: Kernel = kernel!("inter_sb_settle", group = [32, 1, 1]);
+    /// Weighs decided blocks' candidates, one dispatch, a workgroup per superblock in raster
+    /// order.
+    pub const CANDIDATES: Kernel = kernel!("inter_sb_candidates", group = [32, 1, 1]);
+    /// Chooses decided blocks' vectors, a dispatch per round, each after a copy of the vectors
+    /// into [`Frame::round_mvs`].
+    pub const CHOOSE: Kernel = kernel!("inter_sb_choose", group = [32, 1, 1]);
+    /// Codes the inter blocks, one dispatch.
+    pub const CODE: Kernel = kernel!("inter_sb_code", group = [32, 1, 1]);
+    /// Codes the intra blocks whose neighbours are coded, a dispatch per round.
+    pub const READY: Kernel = kernel!("inter_sb_ready", group = [32, 1, 1]);
+    /// Codes the intra blocks left, a dispatch per anti-diagonal.
+    pub const INTRA: Kernel = kernel!("inter_sb_intra", group = [32, 1, 1]);
+    /// Relabels decided inter blocks, one dispatch.
+    pub const RELABEL: Kernel = kernel!("inter_sb_relabel", group = [32, 1, 1]);
 
     /// `InterParams`.
     #[repr(C)]
@@ -340,7 +342,7 @@ pub mod inter_sb {
         /// For the passes that run on anti-diagonals: superblock row plus column of every
         /// superblock this dispatch codes. For CHOOSE, the round from 0; for READY, from 1.
         pub diagonal: u32,
-        pub pass: u32,
+        pub pad: u32,
     }
 
     // SAFETY: repr(C), an 8-byte address then two 4-byte words, no padding, the order of the
