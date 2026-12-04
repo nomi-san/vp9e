@@ -93,19 +93,21 @@ int filtered(int sum)
     return clamp((sum + 64) >> 7, 0, 255);
 }
 
-static const int2 RING[8] = { int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0), int2(1, 0),
-                              int2(-1, 1), int2(0, 1), int2(1, 1) };
-
 // Samples the workgroup reads many times, one phase at a time:
 // - the quarter-size search's: the 40x40 of LAST that its vectors reach (REACH), then the 8x8
 //   window of the source (WINDOW), as `at` reads them;
 // - a ring's predictions of the block from LAST, by the specification's two passes of the 8-tap
 //   filter: its candidates take three columns offsets and three row offsets, so the horizontal
 //   pass runs once for each column offset, over every row a candidate's vertical pass reads (24 at
-//   most: the candidates' first rows differ by one at most), 16 values a row.
+//   most: the candidates' first rows differ by one at most), 16 values a row (RINGS); then the
+//   samples of LAST that the horizontal pass reads, as `at` reads them, SPAN to a row (the column
+//   offsets' first taps differ by one at most).
 static const uint REACH = 40;
 static const uint WINDOW = REACH * REACH;
-static groupshared int g_samples[WINDOW + 64];
+static const uint RINGS = 3 * 24 * 16;
+static const uint SPAN = 24;
+// More than WINDOW + 64.
+static groupshared int g_samples[RINGS + 24 * SPAN];
 
 // The first of the rows the vertical pass of the 16x16 block whose top row is `y` reads for a
 // vector's row component `v`, in eighths of a sample.
@@ -219,47 +221,84 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
     GroupMemoryBarrierWithGroupSync();
 
     // Fractions: rings of half, quarter and eighth samples around the best so far, which keeps
-    // a tie.
+    // a tie. A ring's candidates are the 3x3 square of vectors `step` apart around it, its centre
+    // left out, in order. The block's source samples, four a thread, are read once for every ring.
     int2 mv = v * 8;
+    int source[4];
+    [ForceUnroll]
+    for (uint j = 0; j < 4; j++)
+    {
+        uint k = t + 64 * j;
+        source[j] = at(f.source0, f.stride0, int(bx) * 16 + int(k % 16), int(by) * 16 + int(k / 16),
+                       f.width0, f.height0);
+    }
     for (int step = 4; step >= 1; step /= 2)
     {
         if (step == 1 && f.allow_hp == 0)
             break;
         int top = first_row(int(by) * 16, mv.y - step);
         uint rows = uint(first_row(int(by) * 16, mv.y + step) - top) + 23;
-        for (uint k = t; k < 3 * rows * 16; k += 64)
+        // The first column offset's first tap: the leftmost sample the horizontal pass reads.
+        int left = ((((int(bx) * 16) << 4) + 2 * (mv.x - step)) >> 4) - 3;
+        for (uint k = t; k < rows * SPAN; k += 64)
+            g_samples[RINGS + k] = at(f.last0, f.stride0, left + int(k % SPAN), top + int(k / SPAN),
+                                      f.width0, f.height0);
+        GroupMemoryBarrierWithGroupSync();
+        [ForceUnroll]
+        for (uint column = 0; column < 3; column++)
         {
-            int start_x = ((int(bx) * 16) << 4) + 2 * (mv.x + (int(k / (rows * 16)) - 1) * step);
+            int start_x = ((int(bx) * 16) << 4) + 2 * (mv.x + (int(column) - 1) * step);
             uint kernel_x = (f.filter * 16 + uint(start_x & 15)) * 8;
-            int col = (start_x >> 4) - 3 + int(k % 16);
-            int row = top + int((k / 16) % rows);
-            int across = 0;
+            int taps[8];
+            [ForceUnroll]
             for (uint j = 0; j < 8; j++)
-                across += f.filters[kernel_x + j]
-                          * at(f.last0, f.stride0, col + int(j), row, f.width0, f.height0);
-            g_samples[k] = filtered(across);
+                taps[j] = f.filters[kernel_x + j];
+            uint shift = uint((start_x >> 4) - 3 - left);
+            for (uint k = t; k < rows * 16; k += 64)
+            {
+                uint from = RINGS + (k / 16) * SPAN + shift + k % 16;
+                int across = 0;
+                [ForceUnroll]
+                for (uint j = 0; j < 8; j++)
+                    across += taps[j] * g_samples[from + j];
+                g_samples[column * rows * 16 + k] = filtered(across);
+            }
         }
         clear_sads(t);
         uint sums[8];
+        [ForceUnroll]
         for (uint c = 0; c < 8; c++)
             sums[c] = 0;
-        for (uint k = t; k < 256; k += 64)
+        [ForceUnroll]
+        for (uint row = 0; row < 3; row++)
         {
-            int x = int(bx) * 16 + int(k % 16);
-            int y = int(by) * 16 + int(k / 16);
-            int s = at(f.source0, f.stride0, x, y, f.width0, f.height0);
-            for (uint c = 0; c < 8; c++)
+            int v = mv.y + (int(row) - 1) * step;
+            uint kernel_y = (f.filter * 16 + uint(((int(by) * 16 << 4) + 2 * v) & 15)) * 8;
+            int taps[8];
+            [ForceUnroll]
+            for (uint tap = 0; tap < 8; tap++)
+                taps[tap] = f.filters[kernel_y + tap];
+            uint first = uint(first_row(int(by) * 16, v) - top);
+            [ForceUnroll]
+            for (uint column = 0; column < 3; column++)
             {
-                int v = mv.y + RING[c].y * step;
-                uint kernel_y = (f.filter * 16 + uint(((int(by) * 16 << 4) + 2 * v) & 15)) * 8;
-                uint at_row = uint(RING[c].x + 1) * rows * 16
-                              + uint(first_row(int(by) * 16, v) - top + int(k / 16)) * 16 + k % 16;
-                int sum = 0;
-                for (uint tap = 0; tap < 8; tap++)
-                    sum += f.filters[kernel_y + tap] * g_samples[at_row + tap * 16];
-                sums[c] += uint(abs(s - filtered(sum)));
+                if (row == 1 && column == 1)
+                    continue;
+                uint c = row * 3 + column < 4 ? row * 3 + column : row * 3 + column - 1;
+                [ForceUnroll]
+                for (uint j = 0; j < 4; j++)
+                {
+                    uint k = t + 64 * j;
+                    uint at_row = column * rows * 16 + (first + k / 16) * 16 + k % 16;
+                    int sum = 0;
+                    [ForceUnroll]
+                    for (uint tap = 0; tap < 8; tap++)
+                        sum += taps[tap] * g_samples[at_row + tap * 16];
+                    sums[c] += uint(abs(source[j] - filtered(sum)));
+                }
             }
         }
+        [ForceUnroll]
         for (uint c = 0; c < 8; c++)
             InterlockedAdd(g_sad[c], sums[c]);
         GroupMemoryBarrierWithGroupSync();
@@ -269,7 +308,10 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         found = best & 0xf;
         cost = best >> 4;
         if (found > 0)
-            mv += RING[found - 1] * step;
+        {
+            uint cell = found - 1 < 4 ? found - 1 : found;
+            mv += int2(int(cell % 3) - 1, int(cell / 3) - 1) * step;
+        }
         GroupMemoryBarrierWithGroupSync();
     }
 

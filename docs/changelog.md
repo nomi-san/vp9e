@@ -2,6 +2,33 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.5, step 3: the fractional refinements read their samples once
+
+- The search refines each block's vector to half, quarter and eighth samples, each time weighing
+  the eight vectors around the best so far with the frame's 8-tap interpolation filter. Its
+  horizontal pass read the previous frame's sample under each tap from memory through a clamp to
+  the picture, and the tap itself from memory, for every value it filtered: about 9,200 reads for
+  some 600 distinct samples.
+- Each refinement now reads those samples into the workgroup's shared memory once, with the same
+  clamps, and the taps once for each column or row offset; the block's source samples are read
+  once for all three refinements. The eight candidates are walked as the 3x3 square around the
+  vector with its centre left out, the order they had, so every index is known when the kernel
+  is compiled. The sums and the choices are as before, so the vectors and streams are the same.
+- The search stage, p50 / p95 / p99 of P frames at 1080p, before and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 0.62 / 0.86 / 1.10 -> 0.55 / 0.76 / 0.98 ms | 0.62 / 0.71 / 1.22 -> 0.53 / 0.60 / 1.03 | 3.14 / 3.59 / 5.72 -> 2.35 / 2.67 / 4.23 | 17.0 / 19.6 / 31.3 -> 13.1 / 15.1 / 24.0 |
+  | Desktop, q 40 | 0.61 / 0.96 / 1.16 -> 0.54 / 0.83 / 1.01 | 0.62 / 0.99 / 1.18 -> 0.52 / 0.84 / 1.00 | 3.13 / 5.61 / 6.26 -> 2.31 / 3.69 / 4.46 | 16.8 / 27.5 / 33.2 -> 13.0 / 21.1 / 25.4 |
+  | Scrolling, q 100 | 1.09 / 1.25 / 1.29 -> 0.94 / 1.20 / 1.22 | 1.09 / 1.30 / 1.33 -> 0.92 / 1.07 / 1.11 | 5.54 / 6.36 / 6.41 -> 4.11 / 4.71 / 4.77 | 30.4 / 35.1 / 36.0 -> 23.3 / 26.8 / 27.5 |
+  | Slides, 8 Mbps | 0.07 / 0.52 / 1.23 -> 0.06 / 0.46 / 1.10 | 0.04 / 0.53 / 1.27 -> 0.05 / 0.45 / 1.07 | 0.19 / 2.66 / 6.46 -> 0.19 / 2.00 / 4.78 | 0.46 / 14.4 / 36.0 -> 0.46 / 11.1 / 27.5 |
+
+  The search takes about 2.1 us for each superblock it searches on the 5060, 9.2 on the Arc and
+  54 on the Radeon.
+- Checked: on every runtime and device the search finds the known vectors of shifted pictures
+  and the same vectors as every other runtime, and every frame codes the same stream as before.
+  7 deliberate errors in the refinements each make the checks fail.
+
 ## 2026-12-04 - M6.5, step 2: the motion search reads its quarter-size samples once
 
 - Measured first: on the RTX 5060 the motion search takes about 5.5 us for each superblock it
