@@ -2,6 +2,20 @@
 
 Working log, newest first.
 
+## 2026-12-04 - `capture` raises the system timer's resolution
+
+- While refinement is pending, `vp9e-cli capture` waits at most a frame interval for a new
+  desktop frame and otherwise codes the last one again. A wait that times out ends on the
+  system's tick, about 15.6 ms unless the process asks for less, so a 17 ms wait for a still
+  desktop lasted 31.5, and refinement frames came 31.5 ms apart with CUDA where they should come
+  19.5 apart: the interval and the frame's coding. The command now raises the timer's resolution
+  to a millisecond while it runs, and tells Windows 11 to keep honouring that for a console
+  without a window of its own, which it otherwise stops doing.
+- Measured first: the encoder's own waits end when the GPU signals, never on a timeout. The time
+  from submitting a frame to having its bytes, beyond the GPU's own time, is the same at the
+  default resolution and at a millisecond on every runtime and device, so the library leaves the
+  process's timer resolution to the application.
+
 ## 2026-12-04 - M6.3: a narrower barrier between Vulkan operations
 
 - Measured first: Vulkan seemed to spend 2.6 times CUDA's time choosing and predicting the intra

@@ -21,7 +21,13 @@ use vp9e_sys::ffi::windows::d3d11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
     ID3D11Texture2D,
 };
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetProcessInformation,
+};
 
 /// What to capture and how to code it.
 pub(crate) struct CaptureSettings {
@@ -75,8 +81,61 @@ pub(crate) fn now() -> i64 {
     count
 }
 
+/// The system timer at a millisecond while the capture runs. While refinement is pending the
+/// capture waits at most a frame interval for a new desktop frame, and a wait that times out ends
+/// on the system's tick, about 15.6 ms unless the process asks for less: a 17 ms wait for a still
+/// desktop lasted 31.5. The request is the process's own. From Windows 11 the system drops it for
+/// a process it takes to be out of sight, such as a console without a window of its own, unless
+/// the process says it controls that throttling and wants it off; that is merged into the
+/// process's power-throttling state, which a set replaces whole, and it stays.
+struct TimerResolution;
+
+impl TimerResolution {
+    fn raise() -> Self {
+        let size = u32::try_from(size_of::<PROCESS_POWER_THROTTLING_STATE>()).unwrap_or(0);
+        let mut state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: 0,
+            StateMask: 0,
+        };
+        // SAFETY: this process's pseudo-handle, and a structure of the size given.
+        let read = unsafe {
+            GetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw mut state).cast(),
+                size,
+            )
+        };
+        if read != 0 {
+            state.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+            state.StateMask &= !PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+            // SAFETY: as above; a refusal leaves the state as it was.
+            unsafe {
+                SetProcessInformation(
+                    GetCurrentProcess(),
+                    ProcessPowerThrottling,
+                    (&raw const state).cast(),
+                    size,
+                )
+            };
+        }
+        // SAFETY: a millisecond is within every system's range; a refusal leaves the resolution.
+        unsafe { timeBeginPeriod(1) };
+        Self
+    }
+}
+
+impl Drop for TimerResolution {
+    fn drop(&mut self) {
+        // SAFETY: pairs the request made in `raise`.
+        unsafe { timeEndPeriod(1) };
+    }
+}
+
 /// Captures `settings.frames` frames of the display `settings.output`.
 pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
+    let _timer = TimerResolution::raise();
     let d3d = |e: vp9e_sys::d3d11::HresultError| format!("Direct3D 11: HRESULT {:#010x}", e.0);
     let d3d11 = D3d11::load().map_err(|e| e.to_string())?;
     let mut found = None;

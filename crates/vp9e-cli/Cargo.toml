@@ -19,7 +19,11 @@ rusty_vp9.workspace = true
 vp9e = { path = "../vp9e" }
 vp9e-gpu = { path = "../vp9e-gpu" }
 vp9e-sys.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_Performance"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Media",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true
