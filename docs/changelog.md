@@ -2,6 +2,33 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.4, step 2b: the loop filter decides every edge first
+
+- A new kernel, `loop_filter_edges`, decides the filter at every edge point of every superblock
+  at once, before the wavefront: each point's level and filter size by the specification's
+  rules, one byte for the rows of an 8x8 unit across a vertical edge or its columns across a
+  horizontal one, and whether any point of the superblock filters. The wavefront reads its
+  superblock's decisions instead of working each point out from the mode-info grid, and a
+  superblock where nothing filters, as a static one, returns at once. Reconstructions and
+  streams are as before.
+- The filter stage, p50 / p95 / p99 of P frames at 1080p, before and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 1.79 / 1.91 / 1.99 -> 1.03 / 1.16 / 1.24 ms | 1.84 / 2.04 / 2.10 -> 0.94 / 1.13 / 1.26 | 4.53 / 4.57 / 4.80 -> 2.21 / 2.41 / 2.94 | 6.26 / 6.57 / 6.76 -> 2.32 / 2.51 / 3.42 |
+  | Desktop, q 40 | 1.80 / 2.01 / 2.15 -> 1.04 / 1.24 / 1.31 | 1.88 / 2.12 / 2.17 -> 0.95 / 1.21 / 1.26 | 4.52 / 4.80 / 4.83 -> 2.16 / 2.92 / 2.97 | 6.27 / 6.73 / 6.86 -> 2.31 / 3.22 / 3.64 |
+  | Scrolling, q 100 | 1.87 / 1.90 / 2.18 -> 1.14 / 1.28 / 1.34 | 1.90 / 2.02 / 2.05 -> 1.15 / 1.25 / 1.30 | 4.75 / 4.82 / 4.82 -> 2.76 / 2.94 / 2.94 | 6.68 / 6.83 / 6.86 -> 3.37 / 3.71 / 3.77 |
+  | Slides, 8 Mbps | 1.45 / 1.74 / 1.93 -> 0.64 / 1.00 / 1.21 | 1.50 / 1.83 / 1.98 -> 0.27 / 0.88 / 1.22 | 3.65 / 4.41 / 4.83 -> 0.16 / 1.95 / 2.95 | 5.70 / 6.18 / 6.90 -> 0.38 / 2.02 / 3.83 |
+
+  On the RTX 5060 a diagonal of superblocks takes 4 us while every superblock on it is static and
+  about 18.5 us once one is coded, against 25 and 31 us. A still frame's filter is now the 62
+  dispatches alone: 0.27 ms with Vulkan, and 0.63 ms with CUDA, where the GPU waits for each
+  launch. The Arc's still frames take 0.16 ms, against 2.94 before step 2a.
+- Checked: on every runtime and device the GPU filters every sample as the CPU reference does,
+  with superblocks that filter nothing beside ones that filter into them, and codes the same
+  streams as before. 10 deliberate errors in the decisions and their use each make the tests
+  fail.
+
 ## 2026-12-04 - M6.4, step 2a: the loop filter's samples in registers
 
 - Measured first: the loop filter runs one dispatch per diagonal of superblocks, 62 at 1080p,

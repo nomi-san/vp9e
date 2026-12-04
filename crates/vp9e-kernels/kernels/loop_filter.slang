@@ -8,114 +8,32 @@
 // neighbours, and here superblocks go in diagonals of 2 row + column, one 64-thread workgroup each,
 // a dispatch per diagonal. The superblocks of one diagonal touch samples 128 columns apart.
 //
-// For each plane, the superblock and the 8 rows above and 8 columns to its left come into
-// groupshared memory. Each thread filters one row across the vertical edges, left to right, then,
-// after a barrier, one column across the horizontal edges, top to bottom: a vertical edge's
-// filter reads and writes only its own row, a horizontal edge's only its own column. Then the
-// samples go back.
-//
-// Mode-info cells are intra_sb's and inter_sb's: block size in bits 0-3, skip in bit 4, the luma
-// mode in bits 8-11 (intra below 10, then NEARESTMV, NEARMV, ZEROMV, NEWMV), the segment id in
-// bits 16-18. Inter blocks predict from LAST.
+// Every edge point's level and filter size come from loop_filter_edges, which decides them for
+// all the superblocks at once first; a superblock where none filters leaves its samples as they
+// are and returns at once. For each plane, the superblock and the 8 rows above and 8 columns to
+// its left come into groupshared memory. Each thread filters one row across the vertical edges,
+// left to right, then, after a barrier, one column across the horizontal edges, top to bottom: a
+// vertical edge's filter reads and writes only its own row, a horizontal edge's only its own
+// column. Then the samples go back.
 
-struct FilterFrame
-{
-    // The reconstruction, 8-bit, four samples to a word.
-    uint* recon_y;
-    uint* recon_u;
-    uint* recon_v;
-    uint* grid;
-    // In a struct of its own: Slang 2026.23 fails an internal assertion (structType) on reading
-    // an array member of this struct, which also holds pointers, through its pointer.
-    FilterLevels* levels;
-    // Samples per luma row, a multiple of 64; chroma rows have half as many.
-    uint stride_y;
-    uint mi_rows;
-    uint mi_cols;
-    uint sb_cols;
-    // ONLY_4X4 0 to ALLOW_32X32 3.
-    uint tx_mode;
-    uint sharpness;
-};
-
-// The filter level of each segment, reference (intra, LAST, GOLDEN, ALTREF) and mode type (0 for
-// intra modes and ZEROMV, 1 for the other inter modes): LvlLookup.
-struct FilterLevels
-{
-    uint lvl[8][4][2];
-};
-
-struct FilterParams
-{
-    FilterFrame* frame;
-    // The diagonal of superblocks this dispatch filters: 2 row + column.
-    uint diagonal;
-    uint pad;
-};
-
-// Width and height in 8x8 units, the largest transform (TX_4X4 0 to TX_32X32 3), and the largest
-// in 4:2:0 chroma, by block size BLOCK_4X4 0 to BLOCK_64X64 12.
-static const uint W8[13] = { 1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8 };
-static const uint H8[13] = { 1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8 };
-static const uint MAX_TX[13] = { 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3 };
-static const uint UV_MAX_TX[13] = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3 };
-static const uint BLOCK_16X16 = 6;
-static const uint NEARESTMV = 10;
-static const uint ZEROMV = 12;
+import filter;
 
 // The region: up to 8 + 64 rows of 8 + 64 samples.
 static const uint REGION = 72;
 static groupshared int g_s[72 * 72];
+// The superblock's decisions, lib/filter's bytes.
+static groupshared uint g_edges[EDGE_WORDS - 1];
 
 uint* plane_of(FilterFrame* f, uint plane)
 {
     return plane == 0 ? f.recon_y : (plane == 1 ? f.recon_u : f.recon_v);
 }
 
-// How one point of an edge is filtered (8.8.2 to 8.8.4); lvl 0 for not at all.
-struct Edge
+// The decision of an edge point of the superblock: its level in bits 0-5, its filter size above.
+uint edge_point(uint plane, bool vertical, uint unit, uint edge)
 {
-    uint lvl;
-    // TX_4X4, TX_8X8 or TX_16X16: the narrow filter only, or the wide one over 8 or 16 too.
-    uint size;
-};
-
-// The point of the edge `edge` of the superblock in `plane` at (x, y), in luma coordinates.
-Edge edge_at(FilterFrame* f, uint plane, bool vertical, uint x, uint y, uint edge)
-{
-    Edge e;
-    e.lvl = 0;
-    e.size = 0;
-    uint sub = plane > 0 ? 1 : 0;
-    if (x >= 8 * f.mi_cols || y >= 8 * f.mi_rows || (vertical && x == 0) || (!vertical && y == 0))
-        return e;
-    uint loop_col = ((x >> 3) >> sub) << sub;
-    uint loop_row = ((y >> 3) >> sub) << sub;
-    uint cell = f.grid[loop_row * f.mi_cols + loop_col];
-    uint size = cell & 0xf;
-    uint tx = min(MAX_TX[size], f.tx_mode);
-    uint tx_sz = plane == 0 ? tx : (size < 3 ? 0 : min(tx, UV_MAX_TX[size]));
-    uint sb_size = sub == 0 ? size : max(size, BLOCK_16X16);
-    bool block_edge = vertical ? x % (8 * W8[sb_size]) == 0 : y % (8 * H8[sb_size]) == 0;
-    bool tx_edge = edge % (1u << tx_sz) == 0;
-    // The horizontal boundary of a chroma block that crosses the right edge of an image of an odd
-    // number of 8x8 columns.
-    if (!vertical && sub == 1 && f.mi_cols % 2 == 1 && edge % 2 == 1 && x + 8 >= f.mi_cols * 8)
-        tx_edge = false;
-    bool skip = ((cell >> 4) & 1) != 0;
-    uint y_mode = (cell >> 8) & 0xf;
-    bool intra = y_mode < NEARESTMV;
-    if (!block_edge && !(tx_edge && (intra || !skip)))
-        return e;
-
-    // 8.8.3: 4x4 transforms filter as 8x8 on 32-sample boundaries, 32x32 as 16x16, and chroma's
-    // widest stays inside the frame.
-    uint base = (tx_sz == 0 && edge % 8 == 0) ? 1 : min(tx_sz, 2u);
-    bool last = vertical ? (x >> 3) == f.mi_cols - 1 : (y >> 3) == f.mi_rows - 1;
-    e.size = (sub == 1 && base == 2 && last) ? 1 : base;
-    uint mode_type = (!intra && y_mode != ZEROMV) ? 1 : 0;
-    e.lvl = f.levels.lvl[(cell >> 16) & 7][intra ? 0 : 1][mode_type];
-    return e;
+    uint i = edge_byte(plane, vertical, unit, edge);
+    return (g_edges[i >> 2] >> ((i & 3) * 8)) & 0xff;
 }
 
 // filter4_clamp: a signed 8-bit value.
@@ -239,6 +157,12 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
     uint first_row = p.diagonal >= f.sb_cols ? (p.diagonal - f.sb_cols + 2) / 2 : 0;
     uint sb_row = first_row + group.x;
     uint sb_col = p.diagonal - 2 * sb_row;
+    // The superblock's decisions; the region's first barrier covers them.
+    uint at = (sb_row * f.sb_cols + sb_col) * EDGE_WORDS;
+    if (f.edges[at + EDGE_WORDS - 1] == 0)
+        return;
+    for (uint k = t; k < EDGE_WORDS - 1; k += 64)
+        g_edges[k] = f.edges[at + k];
 
     for (uint plane = 0; plane < 3; plane++)
     {
@@ -263,31 +187,29 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // Vertical edges: row t, left to right.
+        // Vertical edges: row t, left to right, in the superblock's 8x8 row `unit`.
         if (t < size)
         {
-            uint y = sb_row * 64 + (t << sub);
+            uint unit = (t << sub) >> 3;
             for (uint edge = 0; edge < (16u >> sub); edge++)
             {
-                uint x = sb_col * 64 + edge * (4u << sub);
-                Edge e = edge_at(f, plane, true, x, y, edge);
-                if (e.lvl > 0)
-                    filter_line((top + t) * REGION + left + edge * 4, 1, e.lvl, f.sharpness, e.size);
+                uint e = edge_point(plane, true, unit, edge);
+                if ((e & 63) > 0)
+                    filter_line((top + t) * REGION + left + edge * 4, 1, e & 63, f.sharpness, e >> 6);
             }
         }
         GroupMemoryBarrierWithGroupSync();
 
-        // Horizontal edges: column t, top to bottom.
+        // Horizontal edges: column t, top to bottom, in the superblock's 8x8 column `unit`.
         if (t < size)
         {
-            uint x = sb_col * 64 + (t << sub);
+            uint unit = (t << sub) >> 3;
             for (uint edge = 0; edge < (16u >> sub); edge++)
             {
-                uint y = sb_row * 64 + edge * (4u << sub);
-                Edge e = edge_at(f, plane, false, x, y, edge);
-                if (e.lvl > 0)
-                    filter_line((top + edge * 4) * REGION + left + t, int(REGION), e.lvl, f.sharpness,
-                                e.size);
+                uint e = edge_point(plane, false, unit, edge);
+                if ((e & 63) > 0)
+                    filter_line((top + edge * 4) * REGION + left + t, int(REGION), e & 63, f.sharpness,
+                                e >> 6);
             }
         }
         GroupMemoryBarrierWithGroupSync();

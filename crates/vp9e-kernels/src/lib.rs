@@ -468,13 +468,16 @@ pub mod inter_sb {
 }
 
 /// `kernels/loop_filter.slang`: the loop filter of a coded frame, in place, one workgroup per
-/// superblock and a dispatch per diagonal of 2 row + column.
+/// superblock and a dispatch per diagonal of 2 row + column, after `loop_filter_edges`.
 pub mod loop_filter {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("loop_filter", group = [64, 1, 1]);
 
-    /// `FilterParams`.
+    /// Words of [`Frame::edges`] per superblock: `lib/filter`'s `EDGE_WORDS`.
+    pub const EDGE_WORDS: usize = 97;
+
+    /// `FilterParams`, which `loop_filter_edges` takes too.
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
@@ -500,6 +503,9 @@ pub mod loop_filter {
         pub grid: u64,
         /// Device address of the frame's [`Levels`].
         pub levels: u64,
+        /// Device address of [`EDGE_WORDS`] words per superblock, in raster order: every edge
+        /// point's decision, which `loop_filter_edges` writes and `loop_filter` reads.
+        pub edges: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -510,10 +516,10 @@ pub mod loop_filter {
         pub sharpness: u32,
     }
 
-    // SAFETY: repr(C), five 8-byte addresses then six 4-byte words, no padding, the order of the
+    // SAFETY: repr(C), six 8-byte addresses then six 4-byte words, no padding, the order of the
     // Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 64);
+    const _: () = assert!(size_of::<Frame>() == 72);
 
     /// `FilterLevels`: the filter level by segment, reference and mode type.
     #[repr(C)]
@@ -525,6 +531,15 @@ pub mod loop_filter {
     // SAFETY: repr(C), an array of 32-bit words, no padding.
     unsafe impl KernelParams for Levels {}
     const _: () = assert!(size_of::<Levels>() == 256);
+}
+
+/// `kernels/loop_filter_edges.slang`: the loop filter's decision at every edge point of a coded
+/// frame, before `loop_filter`, one workgroup per superblock in raster order. Takes
+/// [`loop_filter::Params`].
+pub mod loop_filter_edges {
+    use super::{CStr, Kernel};
+
+    pub const KERNEL: Kernel = kernel!("loop_filter_edges", group = [64, 1, 1]);
 }
 
 /// `kernels/static_sb.slang`: whether each superblock's source is the previous frame's, sample

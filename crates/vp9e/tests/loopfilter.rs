@@ -1,7 +1,8 @@
 //! The GPU's loop filter against vp9e-ref's: on random pictures and random grids of blocks of
 //! every shape, intra and inter, skipped or not, in random segments with levels of their own, in
 //! every transform mode, with random levels, sharpness and adjustments, both must filter every
-//! sample alike, on every runtime.
+//! sample alike, on every runtime. Some superblocks filter nothing, as static ones do, beside
+//! superblocks that filter into them.
 
 #![cfg(windows)]
 
@@ -9,7 +10,7 @@ use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
 use vp9e_core::header::{LoopFilter, SegmentData, SegmentFeatures};
 use vp9e_core::loopfilter::{Deltas, levels};
-use vp9e_core::modes::BlockInfo;
+use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
@@ -98,6 +99,8 @@ fn vulkan_filters_as_the_reference() {
 fn filters_as_the_reference<G: Gpu>(gpu: &G) {
     let filter = FrameFilter::new(gpu).unwrap();
     let mut rng = Rng::new(0x6c6f_6f70);
+    // Frames whose static superblocks filter nothing while others filter.
+    let mut beside = 0;
     for (width, height) in SIZES {
         for tx_mode in TX_MODES {
             let layout = Layout::new(width, height, 0, tx_mode);
@@ -116,6 +119,29 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
                     }
                 }
             }
+            // A third of the superblocks inside the frame are static ones: every block skipped,
+            // ZEROMV from LAST, in segment 7, whose level is 0 before the adjustments.
+            let mut statics = 0;
+            for sb_row in 0..layout.mi_rows / 8 {
+                for sb_col in 0..layout.mi_cols / 8 {
+                    if rng.below(3) != 0 {
+                        continue;
+                    }
+                    statics += 1;
+                    for r in sb_row * 8..sb_row * 8 + 8 {
+                        for c in sb_col * 8..sb_col * 8 + 8 {
+                            let cell = &mut grid[r * layout.mi_cols + c];
+                            cell.skip = true;
+                            cell.segment_id = 7;
+                            cell.prediction = Prediction::Inter {
+                                reference: RefFrame::Last,
+                                mode: InterMode::Zero,
+                                mv: Mv::ZERO,
+                            };
+                        }
+                    }
+                }
+            }
             // Every sharpness, each with a random level, adjustments and segment levels.
             for sharpness in 0..8 {
                 let lf = LoopFilter {
@@ -127,8 +153,9 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
                 let absolute = rng.below(2) == 0;
                 let segments = SegmentData {
                     absolute,
-                    features: std::array::from_fn(|_| SegmentFeatures {
+                    features: std::array::from_fn(|segment| SegmentFeatures {
                         alt_lf: match rng.below(3) {
+                            _ if segment == 7 => Some(if absolute { 0 } else { -63 }),
                             0 => None,
                             _ if absolute => Some(rng.pick(&[0, 9, 40, 63])),
                             _ => Some(rng.pick(&[-63, -9, -1, 0, 2, 20])),
@@ -137,6 +164,12 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
                     }),
                 };
                 let levels = levels(&lf, &deltas, Some(&segments));
+                if statics > 0
+                    && levels[7][1][0] == 0
+                    && levels.iter().flatten().flatten().any(|&l| l > 0)
+                {
+                    beside += 1;
+                }
                 let mut expected = picture.clone();
                 loop_filter(&mut expected, &grid, &layout, &levels, lf.sharpness);
                 let params = FilterParams {
@@ -161,4 +194,8 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
             }
         }
     }
+    assert!(
+        beside >= 50,
+        "only {beside} frames had static superblocks filtering nothing"
+    );
 }

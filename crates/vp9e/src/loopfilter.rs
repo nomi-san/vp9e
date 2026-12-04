@@ -1,10 +1,10 @@
-//! The loop filter on the GPU (specification 8.8): a coded frame's reconstruction filtered in
-//! place, superblocks on one diagonal of 2 row + column at a time, as `kernels/loop_filter.slang`
-//! explains.
+//! The loop filter on the GPU (specification 8.8): every edge point's decision for the whole frame
+//! at once, then a coded frame's reconstruction filtered in place, superblocks on one diagonal of
+//! 2 row + column at a time, as `kernels/loop_filter.slang` explains.
 
 use vp9e_core::compressed::TxMode;
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
-use vp9e_kernels::{loop_filter, param_bytes};
+use vp9e_kernels::{loop_filter, loop_filter_edges, param_bytes};
 
 use crate::frame::FrameOutput;
 use crate::intra::word;
@@ -21,15 +21,17 @@ pub struct FilterParams {
     pub tx_mode: TxMode,
 }
 
-/// The loop filter kernel, loaded.
+/// The loop filter kernels, loaded.
 #[derive(Debug)]
 pub struct FrameFilter<K> {
+    edges: K,
     kernel: K,
 }
 
 impl<K> FrameFilter<K> {
     pub fn new<G: Gpu<Kernel = K>>(gpu: &G) -> Result<Self, Error> {
         Ok(Self {
+            edges: gpu.load(&loop_filter_edges::KERNEL)?,
             kernel: gpu.load(&loop_filter::KERNEL)?,
         })
     }
@@ -78,6 +80,7 @@ impl<K> FrameFilter<K> {
                         + u64::try_from(frame_size).map_err(|_| Error::OutOfBounds)?
                 }
             },
+            edges: out.filter_edges.address(),
             stride_y: word(out.recon.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,
@@ -92,6 +95,17 @@ impl<K> FrameFilter<K> {
         out.filter_staging.write(frame_size, param_bytes(&levels))?;
         let bytes = frame_size + size_of::<loop_filter::Levels>();
         gpu.copy(batch, &out.filter_staging, 0, &out.filter, 0, bytes)?;
+        let params = loop_filter::Params {
+            frame: out.filter.address(),
+            diagonal: 0,
+            pad: 0,
+        };
+        gpu.dispatch(
+            batch,
+            &self.edges,
+            [word(sb_rows * sb_cols)?, 1, 1],
+            &params,
+        )?;
         // Superblocks (row, column) with 2 row + column on the diagonal, the column in the frame.
         for diagonal in 0..2 * (sb_rows - 1) + sb_cols {
             let first = if diagonal >= sb_cols {

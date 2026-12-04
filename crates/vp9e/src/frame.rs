@@ -105,6 +105,8 @@ pub struct FrameOutput<B> {
     /// The loop filter's parameters, and where the host writes them first.
     pub(crate) filter: B,
     pub(crate) filter_staging: B,
+    /// The loop filter's decision at every edge point (`loop_filter::Frame::edges`).
+    pub(crate) filter_edges: B,
 }
 
 impl<B: GpuBuffer> FrameOutput<B> {
@@ -124,6 +126,7 @@ impl<B: GpuBuffer> FrameOutput<B> {
         let cells = width.div_ceil(8) * height.div_ceil(8);
         let params = size_of::<intra_sb::Frame>().max(size_of::<inter_sb::Frame>());
         let filter = size_of::<loop_filter::Frame>() + size_of::<loop_filter::Levels>();
+        let superblocks = width.div_ceil(64) * height.div_ceil(64);
         Ok(Self {
             recon,
             levels,
@@ -136,6 +139,7 @@ impl<B: GpuBuffer> FrameOutput<B> {
             staging: gpu.alloc(params, Memory::Host)?,
             filter: gpu.alloc(filter, Memory::Device)?,
             filter_staging: gpu.alloc(filter, Memory::Host)?,
+            filter_edges: gpu.alloc(superblocks * loop_filter::EDGE_WORDS * 4, Memory::Device)?,
         })
     }
 }
