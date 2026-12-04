@@ -96,11 +96,16 @@ int filtered(int sum)
 static const int2 RING[8] = { int2(-1, -1), int2(0, -1), int2(1, -1), int2(-1, 0), int2(1, 0),
                               int2(-1, 1), int2(0, 1), int2(1, 1) };
 
-// A ring's predictions of the block from LAST, by the specification's two passes of the 8-tap
-// filter: its candidates take three columns offsets and three row offsets, so the horizontal pass
-// runs once for each column offset, over every row a candidate's vertical pass reads (24 at most:
-// the candidates' first rows differ by one at most), 16 values a row.
-static groupshared int g_rows[3 * 24 * 16];
+// Samples the workgroup reads many times, one phase at a time:
+// - the quarter-size search's: the 40x40 of LAST that its vectors reach (REACH), then the 8x8
+//   window of the source (WINDOW), as `at` reads them;
+// - a ring's predictions of the block from LAST, by the specification's two passes of the 8-tap
+//   filter: its candidates take three columns offsets and three row offsets, so the horizontal
+//   pass runs once for each column offset, over every row a candidate's vertical pass reads (24 at
+//   most: the candidates' first rows differ by one at most), 16 values a row.
+static const uint REACH = 40;
+static const uint WINDOW = REACH * REACH;
+static groupshared int g_samples[WINDOW + 64];
 
 // The first of the rows the vertical pass of the 16x16 block whose top row is `y` reads for a
 // vector's row component `v`, in eighths of a sample.
@@ -128,22 +133,27 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         return;
     }
 
-    // Quarter size: every vector within +-16, an 8x8 window around the block's 4x4.
+    // Quarter size: every vector within +-16, an 8x8 window around the block's 4x4, its samples
+    // and those of LAST that the vectors reach read once.
     int wx = int(bx) * 4 - 2;
     int wy = int(by) * 4 - 2;
+    for (uint k = t; k < WINDOW; k += 64)
+        g_samples[k] = at(f.last2, f.stride2, wx - 16 + int(k % REACH), wy - 16 + int(k / REACH),
+                          f.width2, f.height2);
+    g_samples[WINDOW + t] = at(f.source2, f.stride2, wx + int(t % 8), wy + int(t / 8), f.width2,
+                               f.height2);
+    GroupMemoryBarrierWithGroupSync();
     uint best = 0xffffffffu;
     for (uint i = t; i < 33 * 33; i += 64)
     {
         int dx = int(i % 33) - 16;
         int dy = int(i / 33) - 16;
+        // The vector's sample of LAST for the window's first.
+        uint first = (i / 33) * REACH + i % 33;
         uint sad = 0;
+        [ForceUnroll]
         for (uint k = 0; k < 64; k++)
-        {
-            int x = wx + int(k % 8);
-            int y = wy + int(k / 8);
-            sad += uint(abs(at(f.source2, f.stride2, x, y, f.width2, f.height2)
-                            - at(f.last2, f.stride2, x + dx, y + dy, f.width2, f.height2)));
-        }
+            sad += uint(abs(g_samples[WINDOW + k] - g_samples[first + (k / 8) * REACH + k % 8]));
         uint length = uint(abs(dx) + abs(dy));
         best = min(best, (sad << 17) | (length << 11) | i);
     }
@@ -227,7 +237,7 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
             for (uint j = 0; j < 8; j++)
                 across += f.filters[kernel_x + j]
                           * at(f.last0, f.stride0, col + int(j), row, f.width0, f.height0);
-            g_rows[k] = filtered(across);
+            g_samples[k] = filtered(across);
         }
         clear_sads(t);
         uint sums[8];
@@ -246,7 +256,7 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
                               + uint(first_row(int(by) * 16, v) - top + int(k / 16)) * 16 + k % 16;
                 int sum = 0;
                 for (uint tap = 0; tap < 8; tap++)
-                    sum += f.filters[kernel_y + tap] * g_rows[at_row + tap * 16];
+                    sum += f.filters[kernel_y + tap] * g_samples[at_row + tap * 16];
                 sums[c] += uint(abs(s - filtered(sum)));
             }
         }

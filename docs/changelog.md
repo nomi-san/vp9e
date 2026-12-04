@@ -2,6 +2,34 @@
 
 Working log, newest first.
 
+## 2026-12-04 - M6.5, step 2: the motion search reads its quarter-size samples once
+
+- Measured first: on the RTX 5060 the motion search takes about 5.5 us for each superblock it
+  searches, static ones costing nothing, and three quarters of that is the exhaustive search at a
+  quarter of the size: every vector within 16 quarter-size samples, 1089 for each 16x16 block,
+  each summing 64 absolute differences, and each difference read both of its samples from memory
+  through a clamp to the picture. The fractional refinements take most of the rest.
+- Each block now reads the 8x8 window of its source and the 40x40 of the previous frame that its
+  vectors reach into the workgroup's shared memory once, with the same clamps, and sums every
+  vector's differences from there. The vectors, the order they are weighed in and the ties are
+  as before, so the vectors and the streams are the same. The fractional refinements' rows use
+  the same memory, so a workgroup's shared memory stays as it was.
+- The search stage, p50 / p95 / p99 of P frames at 1080p, before and now:
+
+  | | RTX 5060, CUDA | RTX 5060, Vulkan | Arc A380 | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop, q 100 | 1.38 / 1.60 / 2.50 -> 0.62 / 0.78 / 1.18 ms | 1.32 / 1.54 / 2.56 -> 0.62 / 0.71 / 1.24 | 8.78 / 10.3 / 16.6 -> 3.14 / 3.59 / 5.66 | 26.9 / 31.2 / 50.0 -> 16.9 / 19.6 / 31.3 |
+  | Desktop, q 40 | 1.38 / 2.40 / 2.62 -> 0.62 / 0.97 / 1.18 | 1.31 / 2.29 / 2.54 -> 0.62 / 0.99 / 1.23 | 8.80 / 13.9 / 16.8 -> 3.11 / 5.01 / 6.02 | 26.7 / 43.9 / 53.1 -> 16.8 / 27.5 / 33.2 |
+  | Scrolling, q 100 | 2.47 / 2.97 / 3.01 -> 1.09 / 1.23 / 1.40 | 2.41 / 2.73 / 2.88 -> 1.10 / 1.32 / 1.34 | 15.8 / 18.7 / 19.2 -> 5.55 / 6.37 / 6.49 | 48.6 / 56.0 / 57.4 -> 30.4 / 35.1 / 36.0 |
+  | Slides, 8 Mbps | 0.07 / 1.14 / 2.81 -> 0.06 / 0.53 / 1.25 | 0.04 / 1.12 / 2.74 -> 0.04 / 0.53 / 1.27 | 0.20 / 7.31 / 18.4 -> 0.19 / 2.66 / 6.48 | 0.38 / 22.8 / 57.4 -> 0.46 / 14.4 / 36.0 |
+
+  The search now takes about 2.4 us for each superblock it searches on the 5060, 12.6 on the Arc
+  and 71 on the Radeon. On the Radeon a still slide's early returns take a little longer, the
+  search's workgroups holding more registers.
+- Checked: on every runtime and device the search finds the known vectors of shifted pictures
+  and the same vectors as every other runtime, and every frame codes the same stream as before.
+  6 deliberate errors in the window each make the checks fail.
+
 ## 2026-12-04 - `capture` raises the system timer's resolution
 
 - While refinement is pending, `vp9e-cli capture` waits at most a frame interval for a new
