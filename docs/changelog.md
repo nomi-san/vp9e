@@ -2,6 +2,19 @@
 
 Working log, newest first.
 
+## 2026-12-05 - M6.3: AMD compiles the inter coder in a third of the time
+
+- A test run that compiled the inter coder's kernels for the first time on a Radeon integrated
+  GPU used 42 GB of RAM. Compiling the SETTLE and RELABEL kernels from SPIR-V took AMD's Vulkan
+  driver about 10 GB and 13 s each, and it compiles for each program until that program has
+  cached the result, so seven tests starting at once compiled them seven times over.
+- Measured variant by variant: every lookup in a small constant array indexed by the block size,
+  two in each of the four motion vector clamps the candidate search makes, cost the compiler
+  about 2.5 GB and 3 s.
+- The block sizes' widths and heights are now packed into two constants and shifted out. SETTLE
+  compiles in 2.3 s with 0.5 GB, RELABEL in 2.4 s with 0.45 GB, and all 27 kernels in 12.3 s on
+  the Radeon, from 34-35 s. The same tests at once now peak at 3.2 GB. The streams are unchanged.
+
 ## 2026-12-05 - M6.3: a P frame's intra blocks are coded as soon as their neighbours are
 
 - Measured first: on the RTX 5060 the slowest P frames of the desktop clips were one content

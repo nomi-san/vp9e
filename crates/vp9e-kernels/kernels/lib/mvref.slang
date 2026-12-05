@@ -73,9 +73,18 @@ public uint pack_mv(int2 mv)
 static const int MV_BORDER = 128;
 static const int MODE_BORDER = (160 - 4) << 3;
 
-// Each block size's width and height in 8x8 units, at least one.
-static const uint MI_WIDTH[13] = { 1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8 };
-static const uint MI_HEIGHT[13] = { 1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8 };
+// Each block size's width and height in 8x8 units, at least one: 1, 1, 1, 1, 1, 2, 2, 2, 4, 4,
+// 4, 8, 8 and 1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8, held as their log2, two bits a size from the
+// lowest. Shifts of a constant, not arrays: AMD's Vulkan compiler took about 2.5 GB and 3 s for
+// every lookup in a constant array indexed by the size, 10 GB and 13 s for the inter coder's
+// SETTLE and RELABEL kernels.
+static const uint MI_WIDTH_LOG2 = 0x3ea5400u;
+static const uint MI_HEIGHT_LOG2 = 0x3b99100u;
+
+uint mi_extent(uint log2s, uint size)
+{
+    return 1u << ((log2s >> (2 * size)) & 3);
+}
 
 // add_mv_ref_list: up to two vectors, a vector equal to the first not listed again.
 void add(inout int2 list[2], inout uint count, int2 mv)
@@ -103,8 +112,8 @@ int clamp_component(int v, uint mi, uint count, uint extent, int border)
 
 int2 clamp_mv(int2 mv, uint mi_row, uint mi_col, uint size, MvRefSource s, int border)
 {
-    return int2(clamp_component(mv.x, mi_row, s.mi_rows, MI_HEIGHT[size], border),
-                clamp_component(mv.y, mi_col, s.mi_cols, MI_WIDTH[size], border));
+    return int2(clamp_component(mv.x, mi_row, s.mi_rows, mi_extent(MI_HEIGHT_LOG2, size), border),
+                clamp_component(mv.y, mi_col, s.mi_cols, mi_extent(MI_WIDTH_LOG2, size), border));
 }
 
 // use_mv_hp: both components shorter than COMPANDED_MVREF_THRESH, 8 samples.
