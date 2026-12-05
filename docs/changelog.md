@@ -2,6 +2,38 @@
 
 Working log, newest first.
 
+## 2026-12-05 - M6: compression against libvpx and NVENC
+
+- Measured at 1080p, at 2, 4, 8 and 16 Mbps with a one-frame and a one-second VBV, against
+  libvpx's VP9 encoder in realtime mode (speed 8, screen tuning, cyclic refresh) and NVENC's
+  H.264, HEVC and AV1 encoders (p4, ultra-low-latency tuning, CBR), every frame measured with
+  libvmaf. The clips: slides, a still desktop, a desktop with an animation, scrolling text and a
+  pan; and from AOM's common test conditions three game recordings (Minecraft, Euro Truck
+  Simulator 2 and StarCraft II), an IDE in use and Wikipedia in a browser (both at 30 fps), and,
+  composed here, a video player's window over a desktop.
+- Each encoder's BD-rate against vp9e with a one-frame VBV, PSNR-Y / VMAF (negative: fewer bits
+  than vp9e for the same quality; n/a: the curves do not overlap):
+
+  | Clip | libvpx | NVENC H.264 | NVENC HEVC | NVENC AV1 |
+  |---|---|---|---|---|
+  | Slides | +26 / +55% | n/a / +85% | n/a / n/a | n/a / +40% |
+  | Still desktop | -13 / -18% | +10 / +44% | -16 / +12% | -33 / -14% |
+  | Wikipedia | -16 / -23% | -34 / +11% | -44 / -18% | -50 / -40% |
+  | IDE | -18 / -20% | -41 / -18% | n/a / -33% | n/a / -47% |
+  | Video in a desktop | -33 / -38% | -27 / -5% | -41 / -21% | -53 / -44% |
+  | Euro Truck Simulator 2 | -38 / -41% | -33 / -25% | -46 / -43% | -51 / -47% |
+  | Minecraft | -47 / -50% | -44 / -39% | -59 / -53% | -63 / -59% |
+  | StarCraft II | -54 / -56% | -62 / -55% | -69 / -63% | -72 / -67% |
+  | Desktop animation | -55 / -57% | -67 / -56% | -75 / -59% | -79 / -70% |
+  | Pan | -64 / -72% | -72 / -66% | -78 / -70% | -82 / -74% |
+  | Scrolling | -66 / -71% | -69 / -62% | -76 / -67% | -79 / -71% |
+
+- Text that holds still is where vp9e leads: its refinement brings each slide to a high quality
+  within the bitrate. On everything else vp9e needs 1.2 to 3 times the bits libvpx needs for the
+  same quality, the least on mostly still text and the most on scrolling and pans. vp9e codes
+  every block that changes as a 16x16 block, with the largest transform it allows and four intra
+  modes; choosing block and transform sizes is the next work on compression.
+
 ## 2026-12-05 - M6.3: AMD compiles the inter coder in a third of the time
 
 - A test run that compiled the inter coder's kernels for the first time on a Radeon integrated
