@@ -71,8 +71,17 @@ use crate::replace::{FrameReplace, GREY, Restore, copy, fill};
 use crate::source::{Converter, GpuPicture, Nv12Layout};
 use crate::statics::{ChangeDetector, StaticMap, segmentation};
 
-/// The largest transform every frame allows.
-const TX_MODE: TxMode = TxMode::Allow32x32;
+/// The largest transform a frame allows: 32x32 on key frames, 8x8 on P frames. A P frame's
+/// residual coded in 8x8 transforms took 6-37% fewer bits for the same quality than in its blocks'
+/// largest on every kind of content measured (text, desktops, video, games, scrolling), as
+/// libvpx's realtime mode codes textured residuals in 8x8 transforms.
+pub fn tx_mode(key: bool) -> TxMode {
+    if key {
+        TxMode::Allow32x32
+    } else {
+        TxMode::Allow8x8
+    }
+}
 
 /// The P frames' interpolation filter.
 const FILTER: InterpFilter = InterpFilter::Regular;
@@ -656,7 +665,7 @@ fn grey_key_frame(
         .collect();
     let frame = Frame {
         header: frame_header(width, height, tiles, true, 255),
-        tx_mode: TX_MODE,
+        tx_mode: tx_mode(true),
         probs: &FrameContext::DEFAULT,
         blocks: &blocks,
         levels: None,
@@ -1088,7 +1097,7 @@ impl<G: Gpu> Session<G> {
         };
         let header = self.header(key, pick_q(&plan.pick, mbs));
         let mut header_bytes = [0u8; HEADER_ROOM];
-        let (headers, bits) = write_headers_at(&header, TX_MODE, &mut header_bytes)?;
+        let (headers, bits) = write_headers_at(&header, tx_mode(key), &mut header_bytes)?;
         // Before the frame's work: the GPU rewrites a P frame's quantizer fields in these bytes.
         slot.entropy
             .write_headers(header_bytes.get(..headers).ok_or(Error::InvalidParams)?)?;
@@ -1109,7 +1118,7 @@ impl<G: Gpu> Session<G> {
                 seg.data.as_ref().filter(|_| seg.enabled),
             ),
             sharpness: header.loop_filter.sharpness,
-            tx_mode: TX_MODE,
+            tx_mode: tx_mode(key),
         };
 
         let gpu = &self.gpu;
@@ -1135,7 +1144,7 @@ impl<G: Gpu> Session<G> {
             gpu.timestamp(&mut batch)?;
             let params = IntraFrameParams {
                 partition: &self.key_blocks,
-                tx_mode: TX_MODE,
+                tx_mode: tx_mode(key),
                 tiles: self.tiles,
                 quantization,
             };
@@ -1192,7 +1201,7 @@ impl<G: Gpu> Session<G> {
                 last: &prev.out.recon,
                 prev: Some(&prev.out),
                 tiles: self.tiles,
-                tx_mode: TX_MODE,
+                tx_mode: tx_mode(key),
                 quantization,
                 picked: Some(&slot.pick.picked),
                 filter: FILTER,
@@ -1216,7 +1225,7 @@ impl<G: Gpu> Session<G> {
         gpu.timestamp(&mut batch)?;
         let frame = EntropyFrame {
             header: &header,
-            tx_mode: TX_MODE,
+            tx_mode: tx_mode(key),
             blocks: &slot.out,
             prev: (!key).then_some(&prev.out),
             map: Some(&self.statics),

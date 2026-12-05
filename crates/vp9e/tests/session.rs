@@ -17,9 +17,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use vp9e::rate::{Rate, Vbv};
-use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket};
+use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket, tx_mode};
 use vp9e::statics::STATIC_SEGMENT;
-use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::write_headers;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
@@ -388,7 +387,7 @@ fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
             "{what}: frame {n}"
         );
         let mut written = [0u8; 1024];
-        let len = write_headers(&header, TxMode::Allow32x32, &mut written).unwrap();
+        let len = write_headers(&header, tx_mode(output.info().key), &mut written).unwrap();
         assert_eq!(
             &output.bytes()[..len],
             &written[..len],

@@ -17,7 +17,7 @@ use vp9e::loopfilter::{FilterParams, FrameFilter};
 use vp9e::rate::{Rate, RateMode};
 use vp9e::session::{
     Content, Error as SessionError, Input, Picture as SessionPicture, Readback, Session,
-    SessionParams,
+    SessionParams, tx_mode,
 };
 use vp9e::source::GpuPicture;
 use vp9e::statics::{SETTLE_FRAMES, static_block};
@@ -378,10 +378,10 @@ impl Checker {
         coded: &Coded,
         header: FrameHeader,
     ) -> Result<(), String> {
-        let tx_mode = TxMode::Allow32x32;
+        let key = matches!(header.frame_type, FrameType::Key);
+        let tx_mode = tx_mode(key);
         let layout = Layout::new(self.width, self.height, header.tiles.log2_cols, tx_mode);
         let quantization = header.quantization;
-        let key = matches!(header.frame_type, FrameType::Key);
         if key {
             self.deltas = Deltas::DEFAULT;
             self.ages.fill(0);

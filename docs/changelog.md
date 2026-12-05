@@ -2,6 +2,46 @@
 
 Working log, newest first.
 
+## 2026-12-05 - M6.3: P frames code 8x8 transforms
+
+- Measured first: vp9e coded every block of a P frame with the largest transform the block
+  allowed, 16x16 for the 16x16 blocks changed content is coded in. Coded with 8x8 transforms, the
+  same blocks took fewer bits for the same quality on every clip of the compression report, and
+  blocks of other fixed sizes did not come near it. libvpx's realtime mode likewise codes a
+  textured residual in 8x8 transforms and keeps the larger ones for flat residuals.
+- P frames now allow transforms up to 8x8; key frames keep 32x32. Sessions export the rule
+  (`session::tx_mode`), which the command-line encoder's `--check` and the session tests use.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / VMAF (negative: fewer bits
+  for the same quality):
+
+  | Clip | Now |
+  |---|---|
+  | Slides | -23 / -23% |
+  | Still desktop | -21 / -21% |
+  | Wikipedia | -29 / -25% |
+  | IDE | -25 / -20% |
+  | Video in a desktop | -13 / -10% |
+  | Desktop animation | -32 / -31% |
+  | Scrolling | -31 / -32% |
+  | Pan | -37 / -40% |
+  | Euro Truck Simulator 2 | -6 / -6% |
+  | Minecraft | -6 / -7% |
+  | StarCraft II | -17 / -13% |
+
+  Against libvpx's realtime mode vp9e now needs fewer bits for the same PSNR-Y on the still
+  desktop, Wikipedia, the IDE and slides (libvpx needs 17%, 27%, 24% and 92% more), and libvpx's
+  lead on moving content falls from 55-66% to 31-48%.
+- A 16x16 block now codes six transform blocks one after another instead of three. P frames at
+  1080p on the RTX 5060, the GPU's time, p50 / p95 / p99, two runs each, before -> now: the
+  desktop at q 100 with CUDA 3.37-3.38 / 4.98-5.04 / 5.73-5.78 -> 3.30-3.31 / 5.16-5.17 /
+  5.99-6.06 ms, with Vulkan 3.43-3.44 / 5.18-5.59 / 5.94-7.40 -> 3.22-3.27 / 5.29-5.52 /
+  5.80-6.91; the slides at 8 Mbps with CUDA 0.66 / 2.69-2.71 / 4.18-4.30 -> 0.66 / 3.25-3.34 /
+  4.65-4.82. Fewer bits shorten entropy coding as the transforms lengthen coding. Captured live
+  (a 1080p display on the 5060 while a picture pans across it, 10 Mbps, 900 frames), from a
+  frame's acquisition to its bitstream, p50 / p99: CUDA 3.31-3.35 / 4.62-4.66 -> 3.35-3.44 /
+  4.71 ms, Vulkan 3.45-3.54 / 5.10-5.20 -> 3.41-3.55 / 4.86-5.49, within the runs' spread.
+- Every P frame's bytes change; the streams decode alike in libvpx and FFmpeg.
+
 ## 2026-12-05 - M6: compression against libvpx and NVENC
 
 - Measured at 1080p, at 2, 4, 8 and 16 Mbps with a one-frame and a one-second VBV, against
