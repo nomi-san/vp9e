@@ -30,6 +30,7 @@ use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
+use vp9e_kernels::inter_sb;
 use vp9e_ref::encoder::{
     Layout, Picture, blocks_in_order, encode_inter_frame, encode_key_frame, nonzero_maps,
     superblock_changes,
@@ -192,7 +193,14 @@ fn code_on_gpu<G: Gpu>(
     let nonzero: Vec<_> = out.nonzero.iter().map(&mut read).collect();
     let grid = read(&out.grid);
     let mvs = read(&out.mvs);
+    let counters = read(&out.intra_counters);
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+    if let Kind::Inter(_) = kind {
+        // Every intra block was queued once its neighbours were coded, each counted down exactly
+        // as often as PREPARE counted, and no wait ran out.
+        let status = words(&bytes_of::<G>(&counters)).nth(inter_sb::INTRA_STATUS);
+        assert_eq!(status, Some(0), "the intra blocks' status");
+    }
 
     let mut picture = Picture::new(width, height, 0);
     for (plane, host) in picture.planes.iter_mut().zip(&recon) {

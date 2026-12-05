@@ -1,6 +1,6 @@
-// Inter frame coding, one superblock per workgroup, in passes, each a kernel of its own
-// (kernels/inter_sb_<pass>.slang, `run<PASS>`), which takes only the registers and groupshared
-// memory its pass needs:
+// Inter frame coding in passes, each a kernel of its own (kernels/inter_sb_<pass>.slang), which
+// takes only the registers and groupshared memory its pass needs; all but PREPARE and INTRA code
+// one superblock per workgroup (`run<PASS>`):
 // - SETTLE, for the host's decisions: each block's vector as the decoder derives it, one
 //   anti-diagonal of superblocks per dispatch, as motion vector candidates lie above and to the
 //   left;
@@ -10,10 +10,13 @@
 //   their vector, each round reading the round before's vectors from a copy;
 // - CODE, every superblock in one dispatch: every inter block's prediction and residual, with
 //   `decide` its skip flag and whether intra beats it; intra blocks only labelled;
-// - READY, every superblock in one dispatch per round: the intra blocks whose neighbours above,
-//   to the left and above left are coded, whose prediction reads their final reconstruction;
-// - INTRA, one anti-diagonal per dispatch: the intra blocks READY left, in order; superblocks
-//   without one return at once;
+// - PREPARE, a workgroup per superblock: each intra block's intra neighbours above, to the left
+//   and above left, whose final reconstruction its prediction reads, counted, and the blocks
+//   with none queued;
+// - INTRA, a few hundred workgroups in one dispatch (intra_dataflow): each intra block coded once
+//   its neighbours are, the workgroups taking the blocks from the queue in the order they became
+//   ready and, a block done, counting down the blocks that read it and queueing those that reach
+//   zero;
 // - RELABEL, with `decide`, every superblock in one dispatch: each inter block takes the cheapest
 //   mode that predicts with its vector from its final candidates.
 //
@@ -100,7 +103,7 @@ struct InterFrame
     uint* grid;
     uint* mvs;
     // A copy of mvs, which the CHOOSE pass reads while it rewrites mvs; and CHOICE_WORDS words
-    // per cell (start_block, choose_block, the READY pass).
+    // per cell (start_block, choose_block).
     uint* round_mvs;
     uint* choices;
     // The previous frame's cells and vectors, read when use_prev is set.
@@ -116,6 +119,12 @@ struct InterFrame
     uint* statics;
     // The scans (lib/tx_block's inverse_scan_at).
     uint* scans;
+    // The intra blocks' order (PREPARE, INTRA): per cell, at an intra block's first, its intra
+    // neighbours not yet coded; the blocks in the order they became ready, INTRA_EMPTY until
+    // queued; and the INTRA_ counters, zero at the start.
+    uint* intra_waits;
+    uint* intra_queue;
+    uint* intra_counters;
     // Samples per luma row, a multiple of 64; chroma rows have half as many.
     uint stride_y;
     uint mi_rows;
@@ -146,19 +155,32 @@ struct InterFrame
 struct InterParams
 {
     InterFrame* frame;
-    // For SETTLE and INTRA, the anti-diagonal of superblocks this dispatch codes: row + column;
-    // for CHOOSE, the round from 0; for READY, the round from 1.
+    // For SETTLE, the anti-diagonal of superblocks this dispatch codes: row + column; for
+    // CHOOSE, the round from 0.
     uint diagonal;
     uint pad;
 };
 
 static const uint PASS_SETTLE = 0;
 static const uint PASS_CODE = 1;
-static const uint PASS_INTRA = 2;
 static const uint PASS_RELABEL = 3;
 static const uint PASS_CANDIDATES = 4;
 static const uint PASS_CHOOSE = 5;
-static const uint PASS_READY = 6;
+
+// The intra blocks' counters (InterFrame::intra_counters): the queue's slots taken by INTRA's
+// workgroups and filled, the status (nonzero if a wait ran out, 1, a block was queued twice, 2,
+// the queue held a cell past the grid, 4, or a block was counted down past zero, 8: never,
+// unless something is broken; the frame is then replaced, kernels/replace_frame.slang), and the
+// intra blocks PREPARE counted.
+static const uint INTRA_TAKEN = 0;
+static const uint INTRA_FILLED = 1;
+static const uint INTRA_STATUS = 2;
+static const uint INTRA_TOTAL = 3;
+static const uint INTRA_EMPTY = 0xffffffffu;
+// The most times a workgroup polls a queue slot before it gives up: no wait measured on NVIDIA,
+// AMD or Intel GPUs came near it, while a wait that hangs still ends well before the operating
+// system's 2 s watchdog.
+static const uint INTRA_POLLS = 1u << 16;
 
 uint* source_plane(InterFrame* f, uint plane)
 {
@@ -517,14 +539,19 @@ uint inter_sad(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, int2 mv, u
 
 // Adds to g_cost[m] the sum of absolute differences between the source square at (x, y) of a
 // plane and its prediction by INTRA_MODES[m] from the edges of `edges`, the source's or the
-// reconstruction's, for each m.
-void add_intra_sads(InterFrame* f, uint* edges, uint plane, uint x, uint y, uint size,
-                    bool have_above, bool have_left, uint t)
+// reconstruction's, for each m. SHARED edges are read coherently: other workgroups of the same
+// dispatch wrote them.
+void add_intra_sads<let SHARED : bool>(InterFrame* f, uint* edges, uint plane, uint x, uint y,
+                                       uint size, bool have_above, bool have_left, uint t)
 {
     uint s = plane > 0 ? 1 : 0;
     uint stride = f.stride_y >> s;
-    load_edges(edges, stride, x, y, size, have_above, have_left,
-               ((f.mi_cols * 8) >> s) - 1, ((f.mi_rows * 8) >> s) - 1, t);
+    uint max_x = ((f.mi_cols * 8) >> s) - 1;
+    uint max_y = ((f.mi_rows * 8) >> s) - 1;
+    if (SHARED)
+        load_shared_edges(edges, stride, x, y, size, have_above, have_left, max_x, max_y, t);
+    else
+        load_edges(edges, stride, x, y, size, have_above, have_left, max_x, max_y, t);
     int dc = dc_value(size, have_above, have_left);
     uint sads[4] = { 0, 0, 0, 0 };
     for (uint k = t; k < size * size; k += 32)
@@ -634,12 +661,10 @@ static const uint CANDIDATES = 7;
 
 // `choices` holds CHOICE_WORDS words per cell, from a decided block's first cell's: each
 // candidate's luma sum of absolute differences, then the cost of the block's choice, then the
-// area's two vectors (candidates 5 and 6, packed; 0 where there is none). In every cell of every
-// block, CHOICE_CODED: for an intra block, the READY round that coded it, 0 until one does.
-static const uint CHOICE_WORDS = 11;
+// area's two vectors (candidates 5 and 6, packed; 0 where there is none).
+static const uint CHOICE_WORDS = 10;
 static const uint CHOICE_COST = 7;
 static const uint CHOICE_AREA = 8;
-static const uint CHOICE_CODED = 10;
 
 static groupshared uint g_area[2];
 
@@ -890,8 +915,8 @@ bool decide_intra(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     uint2 reference = reference_costs(c, n);
     uint size = mi_size * 8;
     clear_costs(t);
-    add_intra_sads(f, source_plane(f, 0), 0, mi_col * 8, mi_row * 8, size, n.has_above, n.has_left,
-                   t);
+    add_intra_sads<false>(f, source_plane(f, 0), 0, mi_col * 8, mi_row * 8, size, n.has_above,
+                          n.has_left, t);
     uint y_mode = DC_PRED;
     uint y_cost = 0xffffffffu;
     [ForceUnroll]
@@ -909,8 +934,8 @@ bool decide_intra(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
         return false;
     clear_costs(t);
     for (uint plane = 1; plane < 3; plane++)
-        add_intra_sads(f, source_plane(f, plane), plane, mi_col * 4, mi_row * 4, size / 2,
-                       n.has_above, n.has_left, t);
+        add_intra_sads<false>(f, source_plane(f, plane), plane, mi_col * 4, mi_row * 4, size / 2,
+                              n.has_above, n.has_left, t);
     uint uv_mode = DC_PRED;
     uint uv_cost = 0xffffffffu;
     [ForceUnroll]
@@ -1044,51 +1069,6 @@ void settle_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     AllMemoryBarrierWithGroupSync();
 }
 
-// Marks the block coded by READY round `round` (0: not coded), in every cell it covers inside the
-// frame.
-void mark_coded(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint round, uint t)
-{
-    for (uint k = t; k < mi_size * mi_size; k += 32)
-    {
-        uint r = mi_row + k / mi_size;
-        uint c = mi_col + k % mi_size;
-        if (r < f.mi_rows && c < f.mi_cols)
-            f.choices[(r * f.mi_cols + c) * CHOICE_WORDS + CHOICE_CODED] = round;
-    }
-    AllMemoryBarrierWithGroupSync();
-}
-
-// Whether the block of cell (r, c) was coded before READY round `round`: an inter block by CODE,
-// an intra block by an earlier round.
-bool coded_before(InterFrame* f, uint r, uint c, uint round)
-{
-    uint at = r * f.mi_cols + c;
-    if (is_inter(f.grid[at]))
-        return true;
-    uint mark = f.choices[at * CHOICE_WORDS + CHOICE_CODED];
-    return mark != 0 && mark < round;
-}
-
-// Whether the intra block can be coded in READY round `round`: every neighbour its prediction
-// reads, above (the row its width spans), to the left (the column its height spans) and above
-// left, coded before the round. Edges past the frame or the tile's left edge are not read.
-bool ready(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start, uint round)
-{
-    bool have_above = mi_row > 0;
-    bool have_left = mi_col > tile_start;
-    bool coded = true;
-    for (uint k = 0; k < mi_size; k++)
-    {
-        if (have_above && mi_col + k < f.mi_cols && !coded_before(f, mi_row - 1, mi_col + k, round))
-            coded = false;
-        if (have_left && mi_row + k < f.mi_rows && !coded_before(f, mi_row + k, mi_col - 1, round))
-            coded = false;
-    }
-    if (have_above && have_left && !coded_before(f, mi_row - 1, mi_col - 1, round))
-        coded = false;
-    return coded;
-}
-
 // Codes the block (CODE pass): an inter block's prediction from LAST with its vector (with
 // `decide`, the one CHOOSE left); with `decide` the skip choice, and where the residual is worth
 // coding, whether intra beats the vector's cost (decide_intra); an inter block's residual in every
@@ -1097,7 +1077,6 @@ bool ready(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_star
 void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
                 bool decide, uint t)
 {
-    mark_coded(f, mi_row, mi_col, mi_size, 0, t);
     uint at = mi_row * f.mi_cols + mi_col;
     uint cell = f.grid[at];
     if (!is_inter(cell))
@@ -1179,8 +1158,8 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
         ModeCosts* c = f.costs;
         uint size = mi_size * 8;
         clear_costs(t);
-        add_intra_sads(f, recon_plane(f, 0), 0, mi_col * 8, mi_row * 8, size, have_above,
-                       have_left, t);
+        add_intra_sads<true>(f, recon_plane(f, 0), 0, mi_col * 8, mi_row * 8, size, have_above,
+                             have_left, t);
         uint best = 0xffffffffu;
         [ForceUnroll]
         for (uint m = 0; m < 4; m++)
@@ -1194,8 +1173,8 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
         }
         clear_costs(t);
         for (uint plane = 1; plane < 3; plane++)
-            add_intra_sads(f, recon_plane(f, plane), plane, mi_col * 4, mi_row * 4, size / 2,
-                           have_above, have_left, t);
+            add_intra_sads<true>(f, recon_plane(f, plane), plane, mi_col * 4, mi_row * 4,
+                                 size / 2, have_above, have_left, t);
         best = 0xffffffffu;
         [ForceUnroll]
         for (uint m = 0; m < 4; m++)
@@ -1232,7 +1211,8 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
                     continue;
                 bool above = have_above || ty > 0;
                 bool left = have_left || tx_x > 0;
-                load_edges(recon, stride, x, y, step, above, left, limit_x - 1, limit_y - 1, t);
+                load_shared_edges(recon, stride, x, y, step, above, left, limit_x - 1,
+                                  limit_y - 1, t);
                 predict_intra(mode, step, dc_value(step, above, left), t);
                 if (skip)
                 {
@@ -1285,21 +1265,236 @@ void relabel_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint t
     }
 }
 
-// Whether the superblock holds an intra block READY has not coded (READY and INTRA passes), the
-// same answer in every thread.
-bool has_intra(InterFrame* f, uint sb_row, uint sb_col, uint t)
+// The first mi column of the tile that holds mi column `col` (libvpx's get_tile_offset).
+uint tile_start_at(uint col, uint sb_cols, uint mi_cols, uint tile_cols_log2)
 {
-    uint found = 0;
-    for (uint k = t; k < 64; k += 32)
+    uint start = 0;
+    for (uint tile = 1; tile < (1u << tile_cols_log2); tile++)
     {
-        uint r = sb_row * 8 + k / 8;
-        uint c = sb_col * 8 + k % 8;
-        uint at = r * f.mi_cols + c;
-        if (r < f.mi_rows && c < f.mi_cols && !is_inter(f.grid[at])
-            && f.choices[at * CHOICE_WORDS + CHOICE_CODED] == 0)
-            found = 1;
+        uint s = min(((tile * sb_cols) >> tile_cols_log2) * 8, mi_cols);
+        if (s <= col)
+            start = s;
     }
-    return group_sum(found, t) != 0;
+    return start;
+}
+
+// The PREPARE pass (kernels/inter_sb_prepare.slang), a 64-thread workgroup per superblock, a
+// thread per cell: at each intra block's first cell, the intra blocks whose final reconstruction
+// its prediction reads, each counted once: those above it (the row its width spans), to its left
+// (the column its height spans, unless it starts its tile) and above left. INTRA codes every
+// intra block, so none is coded yet. The blocks with none are queued, and every one counted.
+// The fields are read into locals before any loop (see lib/entropy's tile_of).
+void prepare_intra(uint3 group, uint3 local, InterParams p)
+{
+    InterFrame* f = p.frame;
+    uint* grid = f.grid;
+    uint mi_rows = f.mi_rows;
+    uint mi_cols = f.mi_cols;
+    uint sb_cols = f.sb_cols;
+    uint tile_cols_log2 = f.tile_cols_log2;
+    uint* waits = f.intra_waits;
+    uint* queue = f.intra_queue;
+    uint* counters = f.intra_counters;
+    uint r = (group.x / sb_cols) * 8 + local.x / 8;
+    uint c = (group.x % sb_cols) * 8 + local.x % 8;
+    if (r >= mi_rows || c >= mi_cols)
+        return;
+    uint cell = grid[r * mi_cols + c];
+    uint size = square_mi(cell & 0xf);
+    if (is_inter(cell) || r % size != 0 || c % size != 0)
+        return;
+    bool above = r > 0;
+    bool left = c > tile_start_at(c, sb_cols, mi_cols, tile_cols_log2);
+    uint count = 0;
+    if (above)
+    {
+        // Each block above from the first of its columns over this one.
+        uint end = min(c + size, mi_cols);
+        for (uint k = c; k < end;)
+        {
+            uint other = grid[(r - 1) * mi_cols + k];
+            uint s = square_mi(other & 0xf);
+            if (!is_inter(other))
+                count++;
+            k = k - k % s + s;
+        }
+    }
+    if (left)
+    {
+        uint end = min(r + size, mi_rows);
+        for (uint k = r; k < end;)
+        {
+            uint other = grid[k * mi_cols + c - 1];
+            uint s = square_mi(other & 0xf);
+            if (!is_inter(other))
+                count++;
+            k = k - k % s + s;
+        }
+    }
+    if (above && left)
+    {
+        // Above left, unless that block reaches over this one's column or row, counted there.
+        uint other = grid[(r - 1) * mi_cols + c - 1];
+        uint s = square_mi(other & 0xf);
+        bool counted = (c - 1) - (c - 1) % s + s > c || (r - 1) - (r - 1) % s + s > r;
+        if (!is_inter(other) && !counted)
+            count++;
+    }
+    waits[r * mi_cols + c] = count;
+    InterlockedAdd(counters[INTRA_TOTAL], 1u);
+    if (count == 0)
+    {
+        uint fill;
+        InterlockedAdd(counters[INTRA_FILLED], 1u, fill);
+        uint previous;
+        InterlockedExchange(queue[fill], r * mi_cols + c, previous);
+    }
+}
+
+// Counts the intra block at cell `at` down, a neighbour of it coded; queues it if that was the
+// last, after a fence, so that what every neighbour released comes with it. A block counted down
+// more often than PREPARE counted, or queued twice (never), sets the status instead, and is not
+// written past the queue.
+void count_down(uint* waits, uint* queue, uint* counters, uint at, uint total)
+{
+    uint before;
+    InterlockedAdd(waits[at], 0xffffffffu, before);
+    if (before == 0)
+        InterlockedOr(counters[INTRA_STATUS], 8u);
+    if (before != 1)
+        return;
+    DeviceMemoryBarrier();
+    uint fill;
+    InterlockedAdd(counters[INTRA_FILLED], 1u, fill);
+    if (fill < total)
+    {
+        uint previous;
+        InterlockedExchange(queue[fill], at, previous);
+    }
+    else
+        InterlockedOr(counters[INTRA_STATUS], 2u);
+}
+
+// Counts down the intra blocks that read the coded intra block at (r, c) of `size`: those below
+// it, those to its right if it does not end its tile, and the one whose above-left neighbour it
+// is, each once, as prepare_intra counted them.
+void release_intra(uint* grid, uint* waits, uint* queue, uint* counters, uint r, uint c, uint size,
+                   uint mi_rows, uint mi_cols, uint sb_cols, uint tile_cols_log2, uint total)
+{
+    uint below = r + size;
+    uint right = c + size;
+    if (below < mi_rows)
+    {
+        // A block below starts on that row: one starting above it would overlap this one.
+        uint end = min(right, mi_cols);
+        for (uint k = c; k < end;)
+        {
+            uint other = grid[below * mi_cols + k];
+            uint s = square_mi(other & 0xf);
+            uint first = k - k % s;
+            if (!is_inter(other))
+                count_down(waits, queue, counters, below * mi_cols + first, total);
+            k = first + s;
+        }
+    }
+    if (right < mi_cols && tile_start_at(right, sb_cols, mi_cols, tile_cols_log2) != right)
+    {
+        uint end = min(below, mi_rows);
+        for (uint k = r; k < end;)
+        {
+            uint other = grid[k * mi_cols + right];
+            uint s = square_mi(other & 0xf);
+            uint first = k - k % s;
+            if (!is_inter(other))
+                count_down(waits, queue, counters, first * mi_cols + right, total);
+            k = first + s;
+        }
+        if (below < mi_rows)
+        {
+            uint other = grid[below * mi_cols + right];
+            uint s = square_mi(other & 0xf);
+            if (!is_inter(other) && below % s == 0 && right % s == 0)
+                count_down(waits, queue, counters, below * mi_cols + right, total);
+        }
+    }
+}
+
+static groupshared uint g_intra_block;
+static groupshared uint g_intra_stop;
+
+// The INTRA pass (kernels/inter_sb_intra.slang), any number of 32-thread workgroups: each takes
+// the next slot of the queue PREPARE started and waits for it to be filled, then codes that
+// block (intra_block), whose neighbours are coded, and counts down the blocks that read it. The
+// fences make a block's reconstruction visible to the workgroups that code those blocks. A wait
+// that runs out (never: a block's neighbours are always coded by then) sets the status, and
+// every workgroup then stops; PREPARE's counted blocks are all taken when none is left.
+void intra_dataflow(uint3 local, InterParams p)
+{
+    InterFrame* f = p.frame;
+    uint t = local.x;
+    uint* grid = f.grid;
+    uint mi_rows = f.mi_rows;
+    uint mi_cols = f.mi_cols;
+    uint sb_cols = f.sb_cols;
+    uint tile_cols_log2 = f.tile_cols_log2;
+    uint* waits = f.intra_waits;
+    uint* queue = f.intra_queue;
+    uint* counters = f.intra_counters;
+    bool decide = f.decide != 0;
+    uint total = counters[INTRA_TOTAL];
+    for (;;)
+    {
+        if (t == 0)
+        {
+            uint slot;
+            InterlockedAdd(counters[INTRA_TAKEN], 1u, slot);
+            uint at = INTRA_EMPTY;
+            uint stop = slot >= total ? 1u : 0u;
+            for (uint n = 0; stop == 0; n++)
+            {
+                InterlockedOr(queue[slot], 0u, at);
+                if (at != INTRA_EMPTY)
+                    break;
+                if ((n & 255) == 255)
+                {
+                    uint status;
+                    InterlockedOr(counters[INTRA_STATUS], 0u, status);
+                    if (status != 0 || n >= INTRA_POLLS)
+                    {
+                        InterlockedOr(counters[INTRA_STATUS], 1u);
+                        stop = 1;
+                    }
+                }
+            }
+            if (stop == 0 && at >= mi_rows * mi_cols)
+            {
+                InterlockedOr(counters[INTRA_STATUS], 4u);
+                stop = 1;
+            }
+            // Acquire: the block's neighbours' reconstruction, released before they counted it
+            // down.
+            DeviceMemoryBarrier();
+            g_intra_block = at;
+            g_intra_stop = stop;
+        }
+        AllMemoryBarrierWithGroupSync();
+        if (g_intra_stop != 0)
+            return;
+        uint at = g_intra_block;
+        uint mi_row = at / mi_cols;
+        uint mi_col = at % mi_cols;
+        uint mi_size = square_mi(grid[at] & 0xf);
+        uint tile_start = tile_start_at(mi_col, sb_cols, mi_cols, tile_cols_log2);
+        intra_block(f, mi_row, mi_col, mi_size, tile_start, decide, t);
+        AllMemoryBarrierWithGroupSync();
+        if (t == 0)
+        {
+            // Release: the block's reconstruction, before the blocks that read it count down.
+            DeviceMemoryBarrier();
+            release_intra(grid, waits, queue, counters, mi_row, mi_col, mi_size, mi_rows, mi_cols,
+                          sb_cols, tile_cols_log2, total);
+        }
+    }
 }
 
 // The pass PASS for the workgroup `group`, of 32 threads (kernels/inter_sb_<pass>.slang).
@@ -1310,7 +1505,7 @@ void run<let PASS : uint>(uint3 group, uint3 local, InterParams p)
     uint t = local.x;
     uint sb_row;
     uint sb_col;
-    if (PASS == PASS_SETTLE || PASS == PASS_INTRA)
+    if (PASS == PASS_SETTLE)
     {
         uint first_row = p.diagonal >= f.sb_cols ? p.diagonal - (f.sb_cols - 1) : 0;
         sb_row = first_row + group.x;
@@ -1358,8 +1553,6 @@ void run<let PASS : uint>(uint3 group, uint3 local, InterParams p)
         if (PASS != PASS_CODE)
             return;
     }
-    if ((PASS == PASS_READY || PASS == PASS_INTRA) && !has_intra(f, sb_row, sb_col, t))
-        return;
     bool decide = f.decide != 0 && !fixed;
     if (PASS == PASS_CANDIDATES && decide)
         area_vectors(f, sb_row, sb_col, t);
@@ -1382,21 +1575,6 @@ void run<let PASS : uint>(uint3 group, uint3 local, InterParams p)
             settle_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, t);
         else if (PASS == PASS_CODE)
             code_block(f, mi_row, mi_col, mi_size, tile_start, decide, t);
-        else if (PASS == PASS_READY || PASS == PASS_INTRA)
-        {
-            uint at = mi_row * f.mi_cols + mi_col;
-            if (is_inter(cell) || f.choices[at * CHOICE_WORDS + CHOICE_CODED] != 0)
-                continue;
-            if (PASS == PASS_READY)
-            {
-                if (!ready(f, mi_row, mi_col, mi_size, tile_start, p.diagonal))
-                    continue;
-                intra_block(f, mi_row, mi_col, mi_size, tile_start, decide, t);
-                mark_coded(f, mi_row, mi_col, mi_size, p.diagonal, t);
-            }
-            else
-                intra_block(f, mi_row, mi_col, mi_size, tile_start, decide, t);
-        }
         else if (!decide)
             continue;
         else if (PASS == PASS_CANDIDATES)

@@ -2,6 +2,41 @@
 
 Working log, newest first.
 
+## 2026-12-05 - M6.3: a P frame's intra blocks are coded as soon as their neighbours are
+
+- Measured first: on the RTX 5060 the slowest P frames of the desktop clips were one content
+  change, 1400-1800 intra 16x16 blocks, and coding those blocks took 4-4.8 ms of each. They were
+  coded in fixed rounds of the blocks whose neighbours were coded, then one anti-diagonal of
+  superblocks at a time, each superblock's blocks one after another, about 13 us each.
+- Now a short pass counts, for each intra block, the intra blocks it predicts from (above, to
+  the left within its tile, and above left) and queues those with none. One dispatch of 256
+  workgroups then takes blocks from the queue, codes each, and counts down the blocks that read
+  it, queueing every block whose count reaches zero. A frame's intra blocks now take as long as
+  their longest chain of blocks that each read the one before.
+- A workgroup reads the edges other workgroups of the same dispatch reconstructed with atomic
+  loads: with plain loads, Vulkan on NVIDIA read samples from stale cache lines. Key frames, and
+  the mode decision that weighs intra against inter from the source, keep plain loads.
+- Every wait for a block is bounded. A wait that runs out, or a count that disagrees, sets a
+  status word, and the frame is then replaced as a frame over the size cap is. No test or run has
+  set it. The replacement kernel is tested on every device for each status bit, and the inter
+  tests check the status after every P frame.
+- The streams are unchanged.
+- P frames at 1080p, the GPU's time, p50 / p95 / p99, before -> now, two runs each on the 5060:
+
+  | | CUDA | Vulkan |
+  |---|---|---|
+  | Desktop, q 100 | 3.53-3.63 / 6.12-6.14 / 9.09-9.35 -> 3.25-3.34 / 5.11-5.18 / 5.57-5.75 ms | 3.77-3.81 / 6.22-6.40 / 9.15-9.31 -> 3.40-3.52 / 5.25-5.69 / 5.69-6.42 |
+  | Desktop, q 40 | 3.73-3.83 / 9.77-9.98 / 10.24-10.27 -> 3.55 / 6.04-6.21 / 6.38-6.39 | 3.92-4.07 / 9.78-10.20 / 9.95-11.16 -> 3.60-3.63 / 6.19-6.25 / 6.39-6.53 |
+  | Scrolling, q 100 | 3.51-3.61 / 4.58-4.83 / 4.76-5.04 -> 3.47-3.49 / 4.44 / 4.77-4.80 | 3.61-3.71 / 4.81-4.85 / 5.10-5.29 -> 3.44-3.46 / 4.34-4.38 / 4.65-4.80 |
+  | Slides, 8 Mbps | 0.67-0.75 / 3.92-4.08 / 6.39-6.46 -> 0.66-0.67 / 2.64-2.73 / 4.36-4.51 | 0.66-0.67 / 3.97-3.98 / 6.12-6.13 -> 0.58-0.59 / 2.63-2.75 / 4.18 |
+
+  One run each, the desktop at q 100: Intel Arc A380 16.82 / 29.13 / 38.81 -> 15.79 / 25.42 /
+  28.25 ms, the Radeon integrated GPU 53.31 / 95.61 / 118.81 -> 50.34 / 88.61 / 104.26.
+- Live, capturing a 1080p display rendered on the 5060 while a picture pans across it, at 10 Mbps
+  for 900 frames, two runs each: from a frame's acquisition to its bitstream, p50 / p95 / p99,
+  CUDA 3.65-3.71 / 5.63-6.05 / 7.64-7.78 -> 3.24-3.35 / 4.14-4.24 / 4.62-4.80 ms, Vulkan
+  3.78-3.86 / 5.49-6.09 / 7.37-7.79 -> 3.48-3.53 / 4.39-4.47 / 5.13-5.24.
+
 ## 2026-12-04 - M6.6: CUDA frames run as graphs
 
 - Measured first: on the RTX 5060 a 1080p P frame took about 0.9 ms longer with CUDA than with

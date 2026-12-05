@@ -326,9 +326,12 @@ pub mod inter_sb {
     pub const CHOOSE: Kernel = kernel!("inter_sb_choose", group = [32, 1, 1]);
     /// Codes the inter blocks, one dispatch.
     pub const CODE: Kernel = kernel!("inter_sb_code", group = [32, 1, 1]);
-    /// Codes the intra blocks whose neighbours are coded, a dispatch per round.
-    pub const READY: Kernel = kernel!("inter_sb_ready", group = [32, 1, 1]);
-    /// Codes the intra blocks left, a dispatch per anti-diagonal.
+    /// Counts each intra block's intra neighbours and queues the blocks with none, one dispatch,
+    /// a 64-thread workgroup per superblock, after [`Frame::intra_queue`] is filled with
+    /// `u32::MAX` and [`Frame::intra_counters`] with 0.
+    pub const PREPARE: Kernel = kernel!("inter_sb_prepare", group = [64, 1, 1]);
+    /// Codes every intra block once its neighbours are, one dispatch of any number of
+    /// workgroups that take the blocks from PREPARE's queue as they become ready.
     pub const INTRA: Kernel = kernel!("inter_sb_intra", group = [32, 1, 1]);
     /// Relabels decided inter blocks, one dispatch.
     pub const RELABEL: Kernel = kernel!("inter_sb_relabel", group = [32, 1, 1]);
@@ -339,8 +342,8 @@ pub mod inter_sb {
     pub struct Params {
         /// Device address of the frame's [`Frame`].
         pub frame: u64,
-        /// For the passes that run on anti-diagonals: superblock row plus column of every
-        /// superblock this dispatch codes. For CHOOSE, the round from 0; for READY, from 1.
+        /// For SETTLE, which runs on anti-diagonals: superblock row plus column of every
+        /// superblock this dispatch codes. For CHOOSE, the round from 0.
         pub diagonal: u32,
         pub pad: u32,
     }
@@ -385,8 +388,7 @@ pub mod inter_sb {
         pub grid: u64,
         pub mvs: u64,
         /// A copy of `mvs` the CHOOSE passes read while they rewrite `mvs`, as many words; and
-        /// eleven words per cell: each decided block's candidates, and which READY round coded
-        /// each intra block.
+        /// ten words per cell: each decided block's candidates.
         pub round_mvs: u64,
         pub choices: u64,
         /// The previous frame's cells and vectors, read when `use_prev` is set.
@@ -404,6 +406,12 @@ pub mod inter_sb {
         pub statics: u64,
         /// Device address of a [`super::tx_block::Scans`].
         pub scans: u64,
+        /// The intra blocks' order, PREPARE's and INTRA's: a word per cell (the neighbours an
+        /// intra block still waits for, at its first cell), a queue of a word per cell, and
+        /// [`INTRA_COUNTERS`] words.
+        pub intra_waits: u64,
+        pub intra_queue: u64,
+        pub intra_counters: u64,
         /// Samples per luma row, a multiple of 64.
         pub stride_y: u32,
         pub mi_rows: u32,
@@ -432,10 +440,17 @@ pub mod inter_sb {
         pub quant_uv: Quantizer,
     }
 
-    // SAFETY: repr(C), twenty-five 8-byte addresses, sixteen 4-byte words and two structs of six
+    // SAFETY: repr(C), twenty-eight 8-byte addresses, sixteen 4-byte words and two structs of six
     // 4-byte words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 328);
+    const _: () = assert!(size_of::<Frame>() == 352);
+
+    /// The intra blocks' counters, [`Frame::intra_counters`]: the queue's slots taken and filled,
+    /// the status, and the blocks PREPARE counted (lib/inter_sb's `INTRA_` constants).
+    pub const INTRA_COUNTERS: usize = 4;
+    /// The status: not 0 if INTRA went wrong (a wait ran out, a block was queued twice or counted
+    /// down past zero; never), which the frame is replaced for.
+    pub const INTRA_STATUS: usize = 2;
 
     /// `ModeCosts`, read from a buffer: in 1/512 bits, the cost of every choice the mode decision
     /// weighs.
@@ -1148,14 +1163,17 @@ pub mod replace_frame {
         pub length: u64,
         /// Device address of `count` [`Range`]s.
         pub ranges: u64,
+        /// With `check_status` not 0, device address of the inter coder's status word: a frame
+        /// whose status is not 0 is marked and replaced as one over the cap.
+        pub status: u64,
         pub count: u32,
-        pub pad: u32,
+        pub check_status: u32,
     }
 
-    // SAFETY: repr(C), two 8-byte addresses then two 4-byte words, no padding, the order of the
+    // SAFETY: repr(C), three 8-byte addresses then two 4-byte words, no padding, the order of the
     // Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 24);
+    const _: () = assert!(size_of::<Params>() == 32);
 
     /// `Range`: `words` words copied from `from` to `to`, or filled with `fill` when it is not 0.
     #[repr(C)]

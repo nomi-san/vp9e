@@ -152,88 +152,103 @@
 .global .align 8 .u64 _ZN46_INTERNAL_00000000_15_default_program_122402572nv6target5sm_90E = 90;
 
 .visible .entry replace_frame(
-	.param .align 8 .b8 replace_frame_param_0[24]
+	.param .align 8 .b8 replace_frame_param_0[32]
 )
 {
-	.reg .pred 	%p<11>;
-	.reg .b32 	%r<26>;
-	.reg .b64 	%rd<18>;
+	.reg .pred 	%p<15>;
+	.reg .b32 	%r<30>;
+	.reg .b64 	%rd<20>;
 	// demoted variable
 	.shared .align 4 .u32 g_over_0;
 
-	ld.param.v2.u32 	{%r13, %r14}, [replace_frame_param_0+16];
-	ld.param.u64 	%rd7, [replace_frame_param_0+8];
-	ld.param.u64 	%rd6, [replace_frame_param_0];
+	ld.param.v2.u32 	{%r16, %r17}, [replace_frame_param_0+24];
+	ld.param.u64 	%rd9, [replace_frame_param_0+16];
+	ld.param.u64 	%rd8, [replace_frame_param_0+8];
+	ld.param.u64 	%rd7, [replace_frame_param_0];
+	cvta.to.global.u64 	%rd1, %rd7;
 	mov.u32 	%r1, %tid.x;
 	setp.ne.s32 	%p1, %r1, 0;
-	@%p1 bra 	$L__BB0_2;
+	@%p1 bra 	$L__BB0_5;
 
-	cvta.to.global.u64 	%rd8, %rd6;
-	ld.global.u32 	%r15, [%rd8];
-	shr.u32 	%r16, %r15, 31;
-	st.shared.u32 	[g_over_0], %r16;
+	ld.global.u32 	%r26, [%rd1];
+	setp.lt.s32 	%p2, %r26, 0;
+	setp.eq.s32 	%p3, %r17, 0;
+	or.pred  	%p4, %p3, %p2;
+	@%p4 bra 	$L__BB0_4;
 
-$L__BB0_2:
-	bar.sync 	0;
-	ld.shared.u32 	%r17, [g_over_0];
-	setp.eq.s32 	%p2, %r17, 0;
-	setp.eq.s32 	%p3, %r13, 0;
-	or.pred  	%p4, %p2, %p3;
-	@%p4 bra 	$L__BB0_12;
+	cvta.to.global.u64 	%rd10, %rd9;
+	ld.global.u32 	%r18, [%rd10];
+	setp.eq.s32 	%p5, %r18, 0;
+	@%p5 bra 	$L__BB0_4;
 
-	cvta.to.global.u64 	%rd1, %rd7;
-	mov.u32 	%r23, 0;
+	or.b32  	%r26, %r26, -2147483648;
+	st.global.u32 	[%rd1], %r26;
 
 $L__BB0_4:
-	cvt.u64.u32 	%rd2, %r23;
-	mul.wide.u32 	%rd9, %r23, 24;
-	add.s64 	%rd10, %rd1, %rd9;
-	add.s64 	%rd3, %rd10, 8;
-	ld.global.u64 	%rd11, [%rd10+8];
-	cvta.to.global.u64 	%rd4, %rd11;
-	ld.global.v2.u32 	{%r19, %r20}, [%rd10+16];
-	setp.eq.s32 	%p5, %r20, 0;
-	@%p5 bra 	$L__BB0_8;
+	shr.u32 	%r19, %r26, 31;
+	st.shared.u32 	[g_over_0], %r19;
 
-	setp.ge.u32 	%p6, %r1, %r19;
-	@%p6 bra 	$L__BB0_11;
+$L__BB0_5:
+	bar.sync 	0;
+	ld.shared.u32 	%r20, [g_over_0];
+	setp.eq.s32 	%p6, %r20, 0;
+	setp.eq.s32 	%p7, %r16, 0;
+	or.pred  	%p8, %p6, %p7;
+	@%p8 bra 	$L__BB0_15;
 
-	mov.u32 	%r24, %r1;
+	cvta.to.global.u64 	%rd2, %rd8;
+	mov.u32 	%r27, 0;
 
 $L__BB0_7:
-	mul.wide.u32 	%rd12, %r24, 4;
-	add.s64 	%rd13, %rd4, %rd12;
-	st.global.u32 	[%rd13], %r20;
-	add.s32 	%r24, %r24, 256;
-	setp.lt.u32 	%p7, %r24, %r19;
-	@%p7 bra 	$L__BB0_7;
-	bra.uni 	$L__BB0_11;
+	cvt.u64.u32 	%rd3, %r27;
+	mul.wide.u32 	%rd11, %r27, 24;
+	add.s64 	%rd12, %rd2, %rd11;
+	add.s64 	%rd4, %rd12, 8;
+	ld.global.u64 	%rd13, [%rd12+8];
+	cvta.to.global.u64 	%rd5, %rd13;
+	ld.global.v2.u32 	{%r22, %r23}, [%rd12+16];
+	setp.eq.s32 	%p9, %r23, 0;
+	@%p9 bra 	$L__BB0_11;
 
-$L__BB0_8:
-	setp.ge.u32 	%p8, %r1, %r19;
-	@%p8 bra 	$L__BB0_11;
+	setp.ge.u32 	%p10, %r1, %r22;
+	@%p10 bra 	$L__BB0_14;
 
-	ld.global.u64 	%rd14, [%rd3+-8];
-	cvta.to.global.u64 	%rd5, %rd14;
-	mov.u32 	%r25, %r1;
+	mov.u32 	%r28, %r1;
 
 $L__BB0_10:
-	mul.wide.u32 	%rd15, %r25, 4;
-	add.s64 	%rd16, %rd5, %rd15;
-	ld.global.u32 	%r21, [%rd16];
-	add.s64 	%rd17, %rd4, %rd15;
-	st.global.u32 	[%rd17], %r21;
-	add.s32 	%r25, %r25, 256;
-	setp.lt.u32 	%p9, %r25, %r19;
-	@%p9 bra 	$L__BB0_10;
+	mul.wide.u32 	%rd14, %r28, 4;
+	add.s64 	%rd15, %rd5, %rd14;
+	st.global.u32 	[%rd15], %r23;
+	add.s32 	%r28, %r28, 256;
+	setp.lt.u32 	%p11, %r28, %r22;
+	@%p11 bra 	$L__BB0_10;
+	bra.uni 	$L__BB0_14;
 
 $L__BB0_11:
-	cvt.u32.u64 	%r22, %rd2;
-	add.s32 	%r23, %r22, 1;
-	setp.lt.u32 	%p10, %r23, %r13;
-	@%p10 bra 	$L__BB0_4;
+	setp.ge.u32 	%p12, %r1, %r22;
+	@%p12 bra 	$L__BB0_14;
 
-$L__BB0_12:
+	ld.global.u64 	%rd16, [%rd4+-8];
+	cvta.to.global.u64 	%rd6, %rd16;
+	mov.u32 	%r29, %r1;
+
+$L__BB0_13:
+	mul.wide.u32 	%rd17, %r29, 4;
+	add.s64 	%rd18, %rd6, %rd17;
+	ld.global.u32 	%r24, [%rd18];
+	add.s64 	%rd19, %rd5, %rd17;
+	st.global.u32 	[%rd19], %r24;
+	add.s32 	%r29, %r29, 256;
+	setp.lt.u32 	%p13, %r29, %r22;
+	@%p13 bra 	$L__BB0_13;
+
+$L__BB0_14:
+	cvt.u32.u64 	%r25, %rd3;
+	add.s32 	%r27, %r25, 1;
+	setp.lt.u32 	%p14, %r27, %r16;
+	@%p14 bra 	$L__BB0_7;
+
+$L__BB0_15:
 	ret;
 
 }

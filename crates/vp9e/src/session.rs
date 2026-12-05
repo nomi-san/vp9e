@@ -1230,9 +1230,15 @@ impl<G: Gpu> Session<G> {
             .get(index)
             .and_then(|r| r.get(usize::from(key)))
             .ok_or(Error::InvalidParams)?;
-        coders
-            .replace
-            .record(gpu, &mut batch, slot.entropy.length_address(), restore)?;
+        // An inter frame whose intra blocks went wrong (never) is replaced too.
+        let status = (!key).then(|| slot.out.intra_status());
+        coders.replace.record(
+            gpu,
+            &mut batch,
+            slot.entropy.length_address(),
+            status,
+            restore,
+        )?;
         gpu.timestamp(&mut batch)?;
         if let Some(back) = &slot.readback {
             let out = &slot.out;

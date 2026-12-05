@@ -94,10 +94,17 @@ pub struct FrameOutput<B> {
     /// [`block_info`]).
     pub grid: B,
     pub mvs: B,
-    /// The inter coder's own: a copy of `mvs` it reads while it rewrites them, and eleven words
-    /// per cell for its choice of vectors and its rounds of intra blocks.
+    /// The inter coder's own: a copy of `mvs` it reads while it rewrites them, and ten words per
+    /// cell for its choice of vectors.
     pub(crate) round_mvs: B,
     pub(crate) choices: B,
+    /// The inter coder's order of intra blocks: a word per cell for the neighbours each still
+    /// waits for, a queue of as many words, and four counters (lib/inter_sb's `INTRA_`).
+    pub(crate) intra_waits: B,
+    pub(crate) intra_queue: B,
+    /// After an inter frame, `vp9e_kernels::inter_sb::INTRA_STATUS` is 0 unless its intra blocks
+    /// went wrong.
+    pub intra_counters: B,
     /// The coding kernel's frame parameters.
     pub(crate) frame: B,
     /// Where the host writes the frame parameters, and any decisions, before they are copied.
@@ -134,13 +141,22 @@ impl<B: GpuBuffer> FrameOutput<B> {
             grid: gpu.alloc(cells * 4, Memory::Device)?,
             mvs: gpu.alloc(cells * 4, Memory::Device)?,
             round_mvs: gpu.alloc(cells * 4, Memory::Device)?,
-            choices: gpu.alloc(cells * 11 * 4, Memory::Device)?,
+            choices: gpu.alloc(cells * 10 * 4, Memory::Device)?,
+            intra_waits: gpu.alloc(cells * 4, Memory::Device)?,
+            intra_queue: gpu.alloc(cells * 4, Memory::Device)?,
+            intra_counters: gpu.alloc(inter_sb::INTRA_COUNTERS * 4, Memory::Device)?,
             frame: gpu.alloc(params, Memory::Device)?,
             staging: gpu.alloc(params, Memory::Host)?,
             filter: gpu.alloc(filter, Memory::Device)?,
             filter_staging: gpu.alloc(filter, Memory::Host)?,
             filter_edges: gpu.alloc(superblocks * loop_filter::EDGE_WORDS * 4, Memory::Device)?,
         })
+    }
+
+    /// The device address of the inter coder's status word for the frame's intra blocks: not 0
+    /// if they went wrong (never), and the frame is then replaced ([`crate::replace`]).
+    pub(crate) fn intra_status(&self) -> u64 {
+        self.intra_counters.address() + (inter_sb::INTRA_STATUS * 4) as u64
     }
 }
 

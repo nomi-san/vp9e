@@ -4,9 +4,9 @@
 //! then choose among them in rounds, half of the blocks at a time, so that neighbours can agree.
 //! Every superblock then predicts its inter blocks from LAST and codes their residual, decided
 //! blocks choosing skip and intra. The intra blocks, which predict from their neighbours' final
-//! reconstruction, are coded in rounds, each coding those whose neighbours are coded, and those
-//! longer chains leave one anti-diagonal at a time. Each decided inter block then takes the
-//! cheapest mode that gives its vector from its final candidates.
+//! reconstruction, are then each coded once those neighbours are, in one dispatch whose
+//! workgroups take them from a queue as they become ready. Each decided inter block then takes
+//! the cheapest mode that gives its vector from its final candidates.
 
 use vp9e_core::bool_coder::Prob;
 use vp9e_core::compressed::TxMode;
@@ -63,9 +63,11 @@ pub struct InterFrameParams<'a, B> {
 /// chooses at least once, and a vector a block takes reaches the blocks beside it the next round.
 const CHOICE_ROUNDS: u32 = 4;
 
-/// The rounds in which intra blocks whose neighbours are coded are coded, each a chain's next
-/// block; the anti-diagonals after them code what longer chains leave.
-const READY_ROUNDS: u32 = 12;
+/// The workgroups that code the intra blocks in one dispatch: at least as many as a 1080p frame's
+/// 8x8 intra blocks can ever have ready at once (240, an anti-diagonal in each of four tiles), and
+/// few enough that those left with nothing to take cost little (with no intra block, 512 took 4
+/// us on an RTX 5060 and 4096 took 17).
+const INTRA_GROUPS: u32 = 256;
 
 /// VP9's motion vector prediction tables, as the kernels read them.
 pub(crate) fn mvref_tables() -> mvref::Tables {
@@ -119,7 +121,7 @@ pub struct InterCoder<K, B> {
     candidates: K,
     choose: K,
     code: K,
-    ready: K,
+    prepare: K,
     intra: K,
     relabel: K,
     mvref: B,
@@ -141,7 +143,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             candidates: gpu.load(&inter_sb::CANDIDATES)?,
             choose: gpu.load(&inter_sb::CHOOSE)?,
             code: gpu.load(&inter_sb::CODE)?,
-            ready: gpu.load(&inter_sb::READY)?,
+            prepare: gpu.load(&inter_sb::PREPARE)?,
             intra: gpu.load(&inter_sb::INTRA)?,
             relabel: gpu.load(&inter_sb::RELABEL)?,
             mvref: upload(gpu, &mvref_tables())?,
@@ -210,6 +212,9 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             searched: params.motion.map_or(0, |m| m.vectors.address()),
             statics: params.statics.map_or(0, |s| s.statics.address()),
             scans: self.scans.address(),
+            intra_waits: out.intra_waits.address(),
+            intra_queue: out.intra_queue.address(),
+            intra_counters: out.intra_counters.address(),
             stride_y: word(source.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,
@@ -274,8 +279,9 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         // The host's vectors settled in order, or decided blocks' candidates weighed and their
         // vectors chosen, each round reading a copy of the round before's; then every superblock's
         // inter blocks coded at once; the intra blocks, which predict from their neighbours' final
-        // reconstruction, in rounds of those whose neighbours are coded, then those left in
-        // order; and decided inter blocks relabelled.
+        // reconstruction, each once those neighbours are: their neighbours counted and those with
+        // none queued, then INTRA_GROUPS workgroups taking them from the queue as they become
+        // ready; and decided inter blocks relabelled.
         let decide = params.motion.is_some();
         let pass = |diagonal| inter_sb::Params {
             frame: out.frame.address(),
@@ -302,10 +308,10 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             wavefront(batch, &self.settle)?;
         }
         gpu.dispatch(batch, &self.code, superblocks, &pass(0))?;
-        for round in 1..=READY_ROUNDS {
-            gpu.dispatch(batch, &self.ready, superblocks, &pass(round))?;
-        }
-        wavefront(batch, &self.intra)?;
+        gpu.fill(batch, &out.intra_queue, 0, out.intra_queue.size(), u32::MAX)?;
+        gpu.fill(batch, &out.intra_counters, 0, out.intra_counters.size(), 0)?;
+        gpu.dispatch(batch, &self.prepare, superblocks, &pass(0))?;
+        gpu.dispatch(batch, &self.intra, [INTRA_GROUPS, 1, 1], &pass(0))?;
         if decide {
             gpu.dispatch(batch, &self.relabel, superblocks, &pass(0))?;
         }

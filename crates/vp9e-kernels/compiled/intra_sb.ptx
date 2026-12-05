@@ -19,9 +19,9 @@
 // g_block_0 has been demoted
 // g_temp_0 has been demoted
 .global .align 4 .b8 MODES_0[16] = {0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 9, 0, 0, 0};
-// g_cost_0 has been demoted
 // g_above_0 has been demoted
 // g_left_0 has been demoted
+// g_cost_0 has been demoted
 // g_pred_0 has been demoted
 // g_levels_0 has been demoted
 // g_nonzero_0 has been demoted
@@ -180,11 +180,11 @@
 	// demoted variable
 	.shared .align 4 .b8 g_temp_0[4096];
 	// demoted variable
-	.shared .align 4 .b8 g_cost_0[32];
-	// demoted variable
 	.shared .align 4 .b8 g_above_0[260];
 	// demoted variable
 	.shared .align 4 .b8 g_left_0[256];
+	// demoted variable
+	.shared .align 4 .b8 g_cost_0[32];
 	// demoted variable
 	.shared .align 4 .b8 g_pred_0[4096];
 	// demoted variable

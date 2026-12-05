@@ -35,25 +35,52 @@ public int sample(uint* plane, uint stride, uint x, uint y)
     return int((plane[y * (stride / 4) + x / 4] >> ((x % 4) * 8)) & 0xff);
 }
 
+// The 8-bit sample at (x, y), read atomically with SHARED: a coherent read of a word another
+// workgroup of the same dispatch wrote (lib/inter_sb's INTRA pass), which a plain load can find
+// stale in a cache that has not seen that write.
+int edge_sample<let SHARED : bool>(uint* plane, uint stride, uint x, uint y)
+{
+    if (!SHARED)
+        return sample(plane, stride, x, y);
+    uint word;
+    InterlockedOr(plane[y * (stride / 4) + x / 4], 0u, word);
+    return int((word >> ((x % 4) * 8)) & 0xff);
+}
+
+void load_edges_of<let SHARED : bool>(uint* recon, uint stride, uint x, uint y, uint size,
+                                      bool have_above, bool have_left, uint max_x, uint max_y,
+                                      uint t)
+{
+    for (uint i = t; i < size; i += 32)
+    {
+        g_above[1 + i] =
+            have_above ? edge_sample<SHARED>(recon, stride, min(max_x, x + i), y - 1) : 127;
+        g_left[i] = have_left ? edge_sample<SHARED>(recon, stride, x - 1, min(max_y, y + i)) : 129;
+    }
+    if (t == 0)
+    {
+        if (have_above && have_left)
+            g_above[0] = edge_sample<SHARED>(recon, stride, min(max_x, x - 1), y - 1);
+        else
+            g_above[0] = have_above ? 129 : 127;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
 // Loads the edges of a size x size square at (x, y) of a plane into g_above and g_left, by the
 // specification's rules: 127 above and 129 to the left where there is nothing, positions past
 // the mode-info-aligned frame clamped to its last column and row.
 public void load_edges(uint* recon, uint stride, uint x, uint y, uint size, bool have_above,
                        bool have_left, uint max_x, uint max_y, uint t)
 {
-    for (uint i = t; i < size; i += 32)
-    {
-        g_above[1 + i] = have_above ? sample(recon, stride, min(max_x, x + i), y - 1) : 127;
-        g_left[i] = have_left ? sample(recon, stride, x - 1, min(max_y, y + i)) : 129;
-    }
-    if (t == 0)
-    {
-        if (have_above && have_left)
-            g_above[0] = sample(recon, stride, min(max_x, x - 1), y - 1);
-        else
-            g_above[0] = have_above ? 129 : 127;
-    }
-    GroupMemoryBarrierWithGroupSync();
+    load_edges_of<false>(recon, stride, x, y, size, have_above, have_left, max_x, max_y, t);
+}
+
+// load_edges for edges that other workgroups of the same dispatch wrote, read coherently.
+public void load_shared_edges(uint* recon, uint stride, uint x, uint y, uint size,
+                              bool have_above, bool have_left, uint max_x, uint max_y, uint t)
+{
+    load_edges_of<true>(recon, stride, x, y, size, have_above, have_left, max_x, max_y, t);
 }
 
 // The DC value of a size x size square from the loaded edges (8.5.1).

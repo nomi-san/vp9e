@@ -76,19 +76,22 @@ impl<K> FrameReplace<K> {
     }
 
     /// Records the restore of `restore`'s ranges if the frame whose gathered length word is at
-    /// `length` came out marked.
+    /// `length` came out marked, or, for an inter frame, if its coder's status word at `status`
+    /// is set ([`crate::frame::FrameOutput::intra_status`]), which the restore then marks.
     pub fn record<G: Gpu<Kernel = K>>(
         &self,
         gpu: &G,
         batch: &mut G::Batch,
         length: u64,
+        status: Option<u64>,
         restore: &Restore<G::Buffer>,
     ) -> Result<(), Error> {
         let params = replace_frame::Params {
             length,
             ranges: restore.ranges.address(),
+            status: status.unwrap_or(0),
             count: restore.count,
-            pad: 0,
+            check_status: u32::from(status.is_some()),
         };
         gpu.dispatch(batch, &self.kernel, [1, 1, 1], &params)
     }
