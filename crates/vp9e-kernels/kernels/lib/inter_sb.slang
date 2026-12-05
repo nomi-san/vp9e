@@ -148,6 +148,10 @@ struct InterFrame
     uint use_statics;
     // A static block's cell without its size: segment, skip and ZEROMV.
     uint static_cell;
+    // With `decide`, where the PARTITION pass runs: the bits it takes a merge into a 32x32 block
+    // and into a 64x64 block to save.
+    uint merge32;
+    uint merge64;
     Quantizer quant_y;
     Quantizer quant_uv;
 };
@@ -535,6 +539,38 @@ uint inter_sad(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, int2 mv, u
         }
     }
     return group_sum(sad, t);
+}
+
+static groupshared uint g_quarters[4];
+
+// The luma sums of absolute differences of the four 16x16 quarters, in raster order, of the 32x32
+// block at (mi_row, mi_col) predicted from LAST with the whole-sample vector `mv` as one block, as
+// inter_sad predicts it: LAST's samples, its edges repeated (whole_sample). The prediction's clamp
+// keeps a whole-sample luma vector whole, as every bound it clamps to is a whole sample. A
+// thread's samples lie in one column of the block, so in two of the quarters.
+uint4 quarter_sads(InterFrame* f, uint mi_row, uint mi_col, int2 mv, uint t)
+{
+    InterSource src = inter_source(f, 0, mi_row, mi_col, 4, mv);
+    uint upper = 0;
+    uint lower = 0;
+    for (uint r = 0; r < 32; r++)
+    {
+        int s = sample(f.source_y, f.stride_y, mi_col * 8 + t, mi_row * 8 + r);
+        uint d = uint(abs(s - whole_sample(f, src, t, r)));
+        if (r < 16)
+            upper += d;
+        else
+            lower += d;
+    }
+    if (t < 4)
+        g_quarters[t] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    InterlockedAdd(g_quarters[t / 16], upper);
+    InterlockedAdd(g_quarters[2 + t / 16], lower);
+    GroupMemoryBarrierWithGroupSync();
+    uint4 sums = uint4(g_quarters[0], g_quarters[1], g_quarters[2], g_quarters[3]);
+    GroupMemoryBarrierWithGroupSync();
+    return sums;
 }
 
 // Adds to g_cost[m] the sum of absolute differences between the source square at (x, y) of a
@@ -1262,6 +1298,158 @@ void relabel_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint t
         uint c = mi_col + k % mi_size;
         if (r < f.mi_rows && c < f.mi_cols)
             f.grid[r * f.mi_cols + c] = (cell & ~0xf00u) | (mode << 8);
+    }
+}
+
+static groupshared uint g_quadrant_mv[4];
+static groupshared uint g_quadrant_sum[4];
+// A merged quadrant's sum not taken: its blocks share one vector.
+static const uint NOT_SUMMED = 0xffffffffu;
+
+// The motion search's vector for the 16x16 block holding cell (r, c) as PARTITION prices it:
+// searched_at's, rounded to the nearest whole sample (halves up), whose predictions take no filter.
+int2 priced_at(InterFrame* f, uint r, uint c)
+{
+    return ((searched_at(f, r, c) + 4) >> 3) << 3;
+}
+
+// The PARTITION pass (kernels/inter_sb_partition.slang), a workgroup per superblock, before
+// CANDIDATES on decided frames that merge blocks: a changed superblock's 16x16 blocks merged where
+// one vector predicts them about as well as each one's own does. A quadrant whose four blocks are
+// 16x16 blocks of the host's grid, and whose lower and right halves start inside the frame (the
+// bitstream codes it whole only then), is predicted as one 32x32 block (quarter_sads) with each of
+// its blocks' vectors as priced_at gives them, each block's quarter sum counted; it becomes one
+// 32x32 block when the vector whose sums total least (the earliest of equals) totals no more than
+// the blocks' sums at their own vectors plus merge32 bits, weighed by sad_per_bit as CANDIDATES
+// weighs rate. A superblock whose four quadrants merged becomes one 64x64 block likewise: at each
+// quadrant's vector, every quadrant's sum as one 32x32 block, against the quadrants' own plus
+// merge64 bits. Blocks or quadrants that share one vector merge without a sum, as theirs equals
+// their own; a quadrant's sum is taken when the superblock needs it. Static superblocks, whose
+// blocks CANDIDATES writes, are left as they are. Every decision comes from group sums, so the
+// workgroup takes it as one.
+void partition_superblock(uint3 group, uint3 local, InterParams p)
+{
+    // Read through the pointer at every use (see tile_entropy).
+    InterFrame* f = p.frame;
+    uint t = local.x;
+    uint sb_cols = f.sb_cols;
+    uint mi_rows = f.mi_rows;
+    uint mi_cols = f.mi_cols;
+    uint r0 = (group.x / sb_cols) * 8;
+    uint c0 = (group.x % sb_cols) * 8;
+    if (f.use_statics != 0 && (f.statics[group.x] & 1) != 0)
+        return;
+    uint penalty32 = f.merge32 * f.sad_per_bit;
+    uint penalty64 = f.merge64 * f.sad_per_bit;
+    uint merged = 0;
+    for (uint k = 0; k < 4; k++)
+    {
+        uint r = r0 + (k / 2) * 4;
+        uint c = c0 + (k % 2) * 4;
+        if (r + 2 >= mi_rows || c + 2 >= mi_cols)
+            continue;
+        bool sizes = true;
+        for (uint j = 0; j < 4; j++)
+            sizes = sizes && (f.grid[(r + (j / 2) * 2) * mi_cols + c + (j % 2) * 2] & 0xf) == 6;
+        if (!sizes)
+            continue;
+        int2 first = priced_at(f, r, c);
+        bool one = true;
+        for (uint j = 1; j < 4; j++)
+            one = one && all(priced_at(f, r + (j / 2) * 2, c + (j % 2) * 2) == first);
+        uint own = 0;
+        uint best = 0xffffffffu;
+        int2 best_mv = first;
+        if (!one)
+        {
+            for (uint i = 0; i < 4; i++)
+            {
+                int2 v = priced_at(f, r + (i / 2) * 2, c + (i % 2) * 2);
+                bool tried = false;
+                for (uint e = 0; e < i; e++)
+                    tried = tried || all(priced_at(f, r + (e / 2) * 2, c + (e % 2) * 2) == v);
+                if (tried)
+                    continue;
+                uint4 quarters = quarter_sads(f, r, c, v, t);
+                uint sum = 0;
+                [ForceUnroll]
+                for (uint j = 0; j < 4; j++)
+                {
+                    sum += quarters[j];
+                    if (all(priced_at(f, r + (j / 2) * 2, c + (j % 2) * 2) == v))
+                        own += quarters[j];
+                }
+                if (sum < best)
+                {
+                    best = sum;
+                    best_mv = v;
+                }
+            }
+        }
+        if (one || best <= own + penalty32)
+        {
+            merged |= 1u << k;
+            if (t == 0)
+            {
+                g_quadrant_mv[k] = pack_mv(best_mv);
+                g_quadrant_sum[k] = one ? NOT_SUMMED : best;
+            }
+        }
+    }
+    if (merged == 0)
+        return;
+    GroupMemoryBarrierWithGroupSync();
+    bool merge64 = false;
+    if (merged == 0xf)
+    {
+        uint w0 = g_quadrant_mv[0];
+        merge64 = g_quadrant_mv[1] == w0 && g_quadrant_mv[2] == w0 && g_quadrant_mv[3] == w0;
+        if (!merge64)
+        {
+            for (uint k = 0; k < 4; k++)
+            {
+                if (g_quadrant_sum[k] == NOT_SUMMED)
+                {
+                    uint sum = inter_sad(f, r0 + (k / 2) * 4, c0 + (k % 2) * 4, 4,
+                                         unpack_mv(g_quadrant_mv[k]), t);
+                    GroupMemoryBarrierWithGroupSync();
+                    if (t == 0)
+                        g_quadrant_sum[k] = sum;
+                    GroupMemoryBarrierWithGroupSync();
+                }
+            }
+            uint own = g_quadrant_sum[0] + g_quadrant_sum[1] + g_quadrant_sum[2] + g_quadrant_sum[3];
+            uint best = 0xffffffffu;
+            for (uint m = 0; m < 4; m++)
+            {
+                uint w = g_quadrant_mv[m];
+                bool tried = false;
+                for (uint e = 0; e < m; e++)
+                    tried = tried || g_quadrant_mv[e] == w;
+                if (tried)
+                    continue;
+                uint sum = 0;
+                for (uint k = 0; k < 4; k++)
+                {
+                    if (g_quadrant_mv[k] == w)
+                        sum += g_quadrant_sum[k];
+                    else
+                        sum += inter_sad(f, r0 + (k / 2) * 4, c0 + (k % 2) * 4, 4, unpack_mv(w), t);
+                }
+                best = min(best, sum);
+            }
+            merge64 = best <= own + penalty64;
+        }
+    }
+    for (uint k = t; k < 64; k += 32)
+    {
+        uint r = r0 + k / 8;
+        uint c = c0 + k % 8;
+        uint quadrant = ((k / 8) / 4) * 2 + (k % 8) / 4;
+        if (r >= mi_rows || c >= mi_cols || ((merged >> quadrant) & 1) == 0)
+            continue;
+        uint at = r * mi_cols + c;
+        f.grid[at] = (f.grid[at] & ~0xfu) | (merge64 ? 12u : 9u);
     }
 }
 

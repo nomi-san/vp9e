@@ -324,6 +324,10 @@ pub mod inter_sb {
     /// Chooses decided blocks' vectors, a dispatch per round, each after a copy of the vectors
     /// into [`Frame::round_mvs`].
     pub const CHOOSE: Kernel = kernel!("inter_sb_choose", group = [32, 1, 1]);
+    /// Merges a changed superblock's 16x16 blocks where one of their search vectors predicts them
+    /// about as well as their own, one dispatch, before [`CANDIDATES`] on decided frames that
+    /// merge blocks.
+    pub const PARTITION: Kernel = kernel!("inter_sb_partition", group = [32, 1, 1]);
     /// Codes the inter blocks, one dispatch.
     pub const CODE: Kernel = kernel!("inter_sb_code", group = [32, 1, 1]);
     /// Counts each intra block's intra neighbours and queues the blocks with none, one dispatch,
@@ -436,14 +440,18 @@ pub mod inter_sb {
         /// edges allow, whose cells are this cell with their size in bits 0-3.
         pub use_statics: u32,
         pub static_cell: u32,
+        /// With `decide`, where [`PARTITION`] runs: the bits it takes a merge into a 32x32 block
+        /// and into a 64x64 block to save, weighed by `sad_per_bit`; each at most 2^16.
+        pub merge32: u32,
+        pub merge64: u32,
         pub quant_y: Quantizer,
         pub quant_uv: Quantizer,
     }
 
-    // SAFETY: repr(C), twenty-eight 8-byte addresses, sixteen 4-byte words and two structs of six
+    // SAFETY: repr(C), thirty 8-byte addresses, eighteen 4-byte words and two structs of six
     // 4-byte words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 352);
+    const _: () = assert!(size_of::<Frame>() == 360);
 
     /// The intra blocks' counters, [`Frame::intra_counters`]: the queue's slots taken and filled,
     /// the status, and the blocks PREPARE counted (lib/inter_sb's `INTRA_` constants).

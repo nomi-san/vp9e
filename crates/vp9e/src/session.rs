@@ -59,7 +59,7 @@ use vp9e_kernels::rate_pick::Picked;
 
 use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM};
 use crate::frame::{Decisions, FrameOutput};
-use crate::inter::{InterCoder, InterFrameParams};
+use crate::inter::{InterCoder, InterFrameParams, Merge};
 use crate::intra::kernel_quantizer;
 use crate::intra::partition;
 use crate::intra::{IntraCoder, IntraFrameParams};
@@ -89,6 +89,14 @@ const FILTER: InterpFilter = InterpFilter::Regular;
 /// P frames code vectors in quarter samples: blocks choose their vectors side by side, before the
 /// candidates that decide whether a NEWMV vector may keep an eighth are final.
 const HIGH_PRECISION_MV: bool = false;
+
+/// What P frames' merges of 16x16 blocks into 32x32 and 64x64 blocks must save ([`Merge`]): of 16
+/// to 64 bits, these gained the most on games, scrolling and pans without costing text, desktops
+/// or video (D89).
+const MERGE: Merge = Merge {
+    bits32: 48,
+    bits64: 32,
+};
 
 /// The timestamps a frame records: before and after each of its six stages.
 const TIMESTAMPS: usize = 7;
@@ -1206,6 +1214,7 @@ impl<G: Gpu> Session<G> {
                 picked: Some(&slot.pick.picked),
                 filter: FILTER,
                 allow_high_precision_mv: HIGH_PRECISION_MV,
+                merge: Some(MERGE),
             };
             coders
                 .inter

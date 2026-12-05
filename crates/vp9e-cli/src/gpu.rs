@@ -394,7 +394,8 @@ impl Checker {
                 let FrameType::Inter(inter) = header.frame_type else {
                     return Err("a P frame without inter parameters".into());
                 };
-                // Static superblocks hold static blocks, the others the 16x16 blocks.
+                // Static superblocks hold static blocks, the others the 16x16 blocks, some merged
+                // into 32x32 and 64x64 blocks.
                 let changes = superblock_changes(
                     source,
                     prev_source,
@@ -434,8 +435,10 @@ impl Checker {
                 }
                 let cells = coded.grid.iter().enumerate().all(|(i, block)| {
                     let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
+                    let merged = self.blocks[i] == BlockSize::B16x16
+                        && matches!(block.size, BlockSize::B32x32 | BlockSize::B64x64);
                     fixed[r / 8 * sb_cols + c / 8]
-                        || (block.segment_id == 0 && block.size == self.blocks[i])
+                        || (block.segment_id == 0 && (block.size == self.blocks[i] || merged))
                 });
                 if !cells {
                     return Err("the coded superblocks hold other blocks".into());
@@ -583,6 +586,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 picked: None,
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
+                merge: None,
             };
             let kind = Kind::Inter(params);
             let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;

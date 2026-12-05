@@ -6,7 +6,7 @@ use std::ops::Range;
 use vp9e_core::block::{BlockSize, Partition, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::tile_offset;
-use vp9e_core::header::{InterParams, Quantization};
+use vp9e_core::header::{InterParams, InterpFilter, Quantization};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, tx_type};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
 use vp9e_core::rate::Change;
@@ -153,6 +153,158 @@ pub fn superblock_changes(
             }
         })
         .collect()
+}
+
+/// Merges `grid`'s 16x16 blocks where one of their search vectors predicts them about as well as
+/// their own, as the GPU's decided P frames do. A quadrant of a superblock whose four blocks are
+/// 16x16 blocks, and whose lower and right halves start inside the frame (the bitstream codes it
+/// whole only there), is predicted as one 32x32 block with each of its blocks' vectors, without the
+/// eighth-sample bit (dropped toward zero) and then rounded to the nearest whole sample (halves
+/// up), each block's quarter of the luma sum of absolute differences counted ([`quarter_sads`]);
+/// it becomes one 32x32 block when the vector whose sums total least (the earliest of equals)
+/// totals no more than the blocks' sums at their own vectors plus `penalty32`. A superblock whose
+/// four quadrants merged becomes one 64x64 block likewise: at the quadrants' vectors, every
+/// quadrant's sum as one 32x32 block, the least total against the quadrants' own plus
+/// `penalty64`. `vectors` holds the search's vectors for the frame's 16x16 blocks in raster order;
+/// predictions are `last`'s with `filter`, compared with `source`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the frame, its pictures and the rule's terms"
+)]
+pub fn merge_blocks(
+    grid: &mut [BlockInfo],
+    layout: &Layout,
+    source: &Picture,
+    last: &Picture,
+    vectors: &[Mv],
+    filter: InterpFilter,
+    penalty32: u32,
+    penalty64: u32,
+) {
+    let (mi_rows, mi_cols) = (layout.mi_rows, layout.mi_cols);
+    let whole = |v: i16| ((v - v.signum() * (v & 1) + 4) >> 3) << 3;
+    let searched = |r: usize, c: usize| {
+        let mv = vectors[r / 2 * mi_cols.div_ceil(2) + c / 2];
+        Mv {
+            row: whole(mv.row),
+            col: whole(mv.col),
+        }
+    };
+    let mut scratch = last.clone();
+    let mut quarters = |r: usize, c: usize, mv: Mv| {
+        quarter_sads(source, last, &mut scratch, layout, r, c, mv, filter)
+    };
+    for r0 in (0..mi_rows).step_by(8) {
+        for c0 in (0..mi_cols).step_by(8) {
+            let quadrants = [(r0, c0), (r0, c0 + 4), (r0 + 4, c0), (r0 + 4, c0 + 4)];
+            // Each merged quadrant's vector and sum.
+            let mut merged: [Option<(Mv, u32)>; 4] = [None; 4];
+            for (k, &(r, c)) in quadrants.iter().enumerate() {
+                let blocks = [(r, c), (r, c + 2), (r + 2, c), (r + 2, c + 2)];
+                if r + 2 >= mi_rows
+                    || c + 2 >= mi_cols
+                    || blocks
+                        .iter()
+                        .any(|&(rr, cc)| grid[rr * mi_cols + cc].size != BlockSize::B16x16)
+                {
+                    continue;
+                }
+                let (mut own, mut best) = (0, None::<(Mv, u32)>);
+                for (i, &(vr, vc)) in blocks.iter().enumerate() {
+                    let v = searched(vr, vc);
+                    if blocks[..i].iter().any(|&(er, ec)| searched(er, ec) == v) {
+                        continue;
+                    }
+                    let sums = quarters(r, c, v);
+                    for (&(rr, cc), s) in blocks.iter().zip(sums) {
+                        if searched(rr, cc) == v {
+                            own += s;
+                        }
+                    }
+                    let sum = sums.iter().sum();
+                    if best.is_none_or(|(_, b)| sum < b) {
+                        best = Some((v, sum));
+                    }
+                }
+                merged[k] = best.filter(|&(_, sum)| sum <= own + penalty32);
+            }
+            let whole = if let [Some(a), Some(b), Some(c), Some(d)] = merged {
+                let quadrant = [a, b, c, d];
+                let own: u32 = quadrant.iter().map(|q| q.1).sum();
+                let mut best = u32::MAX;
+                for (m, &(w, _)) in quadrant.iter().enumerate() {
+                    if quadrant[..m].iter().any(|q| q.0 == w) {
+                        continue;
+                    }
+                    let mut sum = 0;
+                    for (&(r, c), &(v, s)) in quadrants.iter().zip(&quadrant) {
+                        sum += if v == w {
+                            s
+                        } else {
+                            quarters(r, c, w).iter().sum()
+                        };
+                    }
+                    best = best.min(sum);
+                }
+                best <= own + penalty64
+            } else {
+                false
+            };
+            for (&(r, c), merged) in quadrants.iter().zip(merged) {
+                if merged.is_none() {
+                    continue;
+                }
+                for rr in r..(r + 4).min(mi_rows) {
+                    for cell in &mut grid[rr * mi_cols + c..rr * mi_cols + (c + 4).min(mi_cols)] {
+                        cell.size = if whole {
+                            BlockSize::B64x64
+                        } else {
+                            BlockSize::B32x32
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The luma sums of absolute differences between `source` and the prediction from `last` with
+/// `mv` of the 32x32 block at (mi_row, mi_col), as [`predict_inter`] predicts it into `scratch`,
+/// over each of its 16x16 quarters in raster order, past the frame's edge too.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pictures, the block and its prediction"
+)]
+fn quarter_sads(
+    source: &Picture,
+    last: &Picture,
+    scratch: &mut Picture,
+    layout: &Layout,
+    mi_row: usize,
+    mi_col: usize,
+    mv: Mv,
+    filter: InterpFilter,
+) -> [u32; 4] {
+    predict_inter(
+        scratch,
+        last,
+        layout,
+        mi_row,
+        mi_col,
+        BlockSize::B32x32,
+        mv,
+        filter,
+    );
+    let stride = source.strides[0];
+    let mut sums = [0; 4];
+    for y in 0..32 {
+        for x in 0..32 {
+            let at = (mi_row * 8 + y) * stride + mi_col * 8 + x;
+            sums[y / 16 * 2 + x / 16] +=
+                u32::from(source.planes[0][at].abs_diff(scratch.planes[0][at]));
+        }
+    }
+    sums
 }
 
 /// What the frame's blocks share.

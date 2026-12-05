@@ -1,12 +1,14 @@
 //! Inter frames on the GPU, for decisions the host makes or that the kernel makes from the motion
 //! search. The host's vectors are settled as the decoder will derive them, one anti-diagonal of
-//! superblocks at a time. Decided blocks weigh their candidate vectors, every superblock at once,
-//! then choose among them in rounds, half of the blocks at a time, so that neighbours can agree.
-//! Every superblock then predicts its inter blocks from LAST and codes their residual, decided
-//! blocks choosing skip and intra. The intra blocks, which predict from their neighbours' final
-//! reconstruction, are then each coded once those neighbours are, in one dispatch whose
-//! workgroups take them from a queue as they become ready. Each decided inter block then takes
-//! the cheapest mode that gives its vector from its final candidates.
+//! superblocks at a time. Decided superblocks first merge their 16x16 blocks into larger ones
+//! where one of their search vectors predicts them about as well. Decided blocks weigh their
+//! candidate vectors, every superblock at once, then choose among them in rounds, half of the
+//! blocks at a time, so that neighbours can agree. Every superblock then predicts its inter blocks
+//! from LAST and codes their residual, decided blocks choosing skip and intra. The intra blocks,
+//! which predict from their neighbours' final reconstruction, are then each coded once those
+//! neighbours are, in one dispatch whose workgroups take them from a queue as they become ready.
+//! Each decided inter block then takes the cheapest mode that gives its vector from its final
+//! candidates.
 
 use vp9e_core::bool_coder::Prob;
 use vp9e_core::compressed::TxMode;
@@ -57,6 +59,23 @@ pub struct InterFrameParams<'a, B> {
     /// The frame's interpolation filter, not `Switchable`.
     pub filter: InterpFilter,
     pub allow_high_precision_mv: bool,
+    /// With `motion`: the 16x16 blocks of `decisions` to merge into 32x32 and 64x64 blocks where
+    /// one of their search vectors predicts them about as well as their own ([`Merge`]).
+    pub merge: Option<Merge>,
+}
+
+/// What a merge must save for the kernel to make it. A changed superblock's quadrant of four
+/// 16x16 blocks becomes one 32x32 block when one of their search vectors (without the
+/// eighth-sample bit) predicts the quadrant's luma with a sum of absolute differences no larger
+/// than the blocks' own vectors do plus `bits32` bits, weighed by the frame's `sad_per_bit` as
+/// the mode decision weighs rate; a superblock of four merged quadrants becomes one 64x64 block
+/// likewise at one of the quadrants' vectors, with `bits64`. Blocks with one vector merge even at
+/// 0. A block merges only where the frame's edges let the bitstream code it whole. From 2^16 up,
+/// every block merges that may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Merge {
+    pub bits32: u32,
+    pub bits64: u32,
 }
 
 /// The rounds in which decided blocks choose their vectors, each round half of them: each
@@ -120,6 +139,7 @@ pub struct InterCoder<K, B> {
     settle: K,
     candidates: K,
     choose: K,
+    partition: K,
     code: K,
     prepare: K,
     intra: K,
@@ -142,6 +162,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             settle: gpu.load(&inter_sb::SETTLE)?,
             candidates: gpu.load(&inter_sb::CANDIDATES)?,
             choose: gpu.load(&inter_sb::CHOOSE)?,
+            partition: gpu.load(&inter_sb::PARTITION)?,
             code: gpu.load(&inter_sb::CODE)?,
             prepare: gpu.load(&inter_sb::PREPARE)?,
             intra: gpu.load(&inter_sb::INTRA)?,
@@ -184,6 +205,10 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             return Err(Error::OutOfBounds);
         }
         let prev = params.prev.unwrap_or(out);
+        let merge = params.merge.unwrap_or(Merge {
+            bits32: 0,
+            bits64: 0,
+        });
         let frame = inter_sb::Frame {
             source_y: source.planes[0].address(),
             source_u: source.planes[1].address(),
@@ -231,6 +256,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             rdmult: cost::rdmult(params.quantization.base_q_idx),
             use_statics: u32::from(params.statics.is_some()),
             static_cell: static_cell(),
+            merge32: merge.bits32.min(1 << 16),
+            merge64: merge.bits64.min(1 << 16),
             quant_y: kernel_quantizer(quantizer(&params.quantization, 0)),
             quant_uv: kernel_quantizer(quantizer(&params.quantization, 1)),
         };
@@ -276,12 +303,13 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         {
             gpu.fill(batch, plane, 0, plane.size(), 0)?;
         }
-        // The host's vectors settled in order, or decided blocks' candidates weighed and their
-        // vectors chosen, each round reading a copy of the round before's; then every superblock's
-        // inter blocks coded at once; the intra blocks, which predict from their neighbours' final
-        // reconstruction, each once those neighbours are: their neighbours counted and those with
-        // none queued, then INTRA_GROUPS workgroups taking them from the queue as they become
-        // ready; and decided inter blocks relabelled.
+        // The host's vectors settled in order, or decided superblocks' 16x16 blocks merged and
+        // their blocks' candidates weighed and their vectors chosen, each round reading a copy of
+        // the round before's; then every superblock's inter blocks coded at once; the intra
+        // blocks, which predict from their neighbours' final reconstruction, each once those
+        // neighbours are: their neighbours counted and those with none queued, then INTRA_GROUPS
+        // workgroups taking them from the queue as they become ready; and decided inter blocks
+        // relabelled.
         let decide = params.motion.is_some();
         let pass = |diagonal| inter_sb::Params {
             frame: out.frame.address(),
@@ -299,6 +327,9 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         };
         let superblocks = [word(sb_rows * sb_cols)?, 1, 1];
         if decide {
+            if params.merge.is_some() {
+                gpu.dispatch(batch, &self.partition, superblocks, &pass(0))?;
+            }
             gpu.dispatch(batch, &self.candidates, superblocks, &pass(0))?;
             for round in 0..CHOICE_ROUNDS {
                 gpu.copy(batch, &out.mvs, 0, &out.round_mvs, 0, cells)?;

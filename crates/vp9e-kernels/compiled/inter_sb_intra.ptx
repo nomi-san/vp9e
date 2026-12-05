@@ -2681,8 +2681,8 @@ $L__BB0_245:
 	setp.ne.s32 	%p496, %r9118, 0;
 	ld.global.u64 	%rd167, [%rd955];
 	ld.global.u64 	%rd168, [%rd2+88];
-	add.s64 	%rd633, %rd1, 328;
-	add.s64 	%rd634, %rd1, 304;
+	add.s64 	%rd633, %rd1, 336;
+	add.s64 	%rd634, %rd1, 312;
 	mov.u32 	%r9160, 0;
 	selp.b64 	%rd635, %rd634, %rd633, %p124;
 	ld.global.u32 	%r384, [%rd635];

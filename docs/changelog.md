@@ -2,6 +2,52 @@
 
 Working log, newest first.
 
+## 2026-12-05 - M6.3: P frames merge blocks that move together
+
+- Measured first: P frames coded changed content in 16x16 blocks only. Coded in 32x32 blocks
+  throughout, the games, scrolling and pans took 8-16% fewer bits for the same quality and text
+  and desktops up to 21% more, so the size has to follow the content. Merging the 16x16 blocks
+  whose motion search found the same vector merged almost nothing: the search's vectors agree in
+  0.1-2% of a game's 32x32 quadrants.
+- A pass before the mode decision prices each merge. A quadrant of four 16x16 blocks becomes one
+  32x32 block where one of its blocks' search vectors, rounded to a whole sample, predicts the
+  quadrant's luma with a sum of absolute differences no larger than the blocks' own vectors do
+  plus 48 bits, weighed as the mode decision weighs rate; a superblock of four merged quadrants
+  becomes one 64x64 block likewise, at 32 bits. Priced at the vectors' own subsample positions,
+  the pass took 0.3-0.9 ms of a P frame for one or two points more compression; at whole samples
+  it takes no interpolation. A CPU reference applies the same rule, and a test holds the GPU to
+  it on made-up vectors on CUDA and every Vulkan device.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / VMAF (negative: fewer bits
+  for the same quality):
+
+  | Clip | Now |
+  |---|---|
+  | Slides | -1.2 / -1.3% |
+  | Still desktop | +0.5 / -0.3% |
+  | Wikipedia | -2.4 / -2.8% |
+  | IDE | -0.9 / -1.5% |
+  | Video in a desktop | -0.2 / -0.2% |
+  | Desktop animation | -3.3 / -6.3% |
+  | Scrolling | -11.3 / -15.8% |
+  | Pan | -10.6 / -15.2% |
+  | Euro Truck Simulator 2 | -14.2 / -21.8% |
+  | Minecraft | -12.1 / -17.9% |
+  | StarCraft II | -13.4 / -22.2% |
+
+  libvpx's realtime mode now needs 20-42% fewer bits than vp9e for the same PSNR-Y on moving
+  content, from 31-48%, and 15-94% more on still desktops, text and slides.
+- P frames at 1080p on the RTX 5060, the GPU's time, p50 / p99, two runs each, before -> now: the
+  desktop at q 100 with CUDA 3.18 / 6.06 -> 3.54-3.55 / 6.19-6.53 ms, with Vulkan 3.21-3.22 /
+  5.86-5.92 -> 3.48-3.58 / 6.16-6.52; the scroll with CUDA 3.31-3.37 / 4.55-5.02 -> 3.27-3.32 /
+  4.74-4.85; Minecraft at q 100 with CUDA 6.45-6.46 / 7.78-7.85 -> 6.71-6.74 / 8.66-9.93; the
+  slides at 8 Mbps p99 4.59-4.66 -> 5.94-6.68 with CUDA. A merged block that is not skipped codes
+  every transform block it holds, and one that turns intra codes them one after another, which
+  lengthens the frames that change most. Captured live (a 1080p display on the 5060 while a
+  picture pans across it, 10 Mbps, 900 frames), from a frame's acquisition to its bitstream, p50 /
+  p99: CUDA 3.37-3.45 / 4.79-4.83 -> 3.49-3.58 / 4.52-4.70 ms, Vulkan 3.45-3.56 / 4.66-5.23 ->
+  3.55-3.66 / 4.99-5.57.
+- Every P frame's bytes change; the streams decode alike in libvpx and FFmpeg.
+
 ## 2026-12-05 - M6.3: P frames code 8x8 transforms
 
 - Measured first: vp9e coded every block of a P frame with the largest transform the block
