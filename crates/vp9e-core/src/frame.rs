@@ -2,13 +2,17 @@
 //! order, each but the last preceded by its size as a 4-byte big-endian integer (libvpx's
 //! `vp9_pack_bitstream` and `encode_tiles`).
 
+use core::ops::Range;
+
 use crate::bits::BitWriter;
 use crate::bool_coder::BoolWriter;
 use crate::compressed::{CompressedHeader, InterCompressed, ReferenceMode, TxMode};
-use crate::header::{FrameHeader, FrameType, InterpFilter, QuantizerBits};
+use crate::header::{FrameHeader, FrameType, InterpFilter};
 use crate::modes::BlockInfo;
-use crate::probs::FrameContext;
+use crate::probs::{FrameContext, Table};
+use crate::sink::{Coder, Counter};
 use crate::tile::{SegmentMap, TileContext, write_tile};
+use crate::updates::{Counts, choose};
 use crate::{WriteError, check};
 
 /// One plane's quantized coefficient levels: each transform block's levels in raster order at
@@ -27,6 +31,9 @@ pub struct Frame<'a> {
     /// The probabilities the frame starts from: the defaults after a reset (key frames, error
     /// resilience, `reset_frame_context`), otherwise those stored in slot `frame_context_idx`.
     pub probs: &'a FrameContext,
+    /// Whether the frame updates them where its own symbols say it pays ([`crate::updates`]),
+    /// rather than coding with them as they are.
+    pub updates: bool,
     /// The mode-info grid: `height / 8` rows of `width / 8` cells, rounded up, each holding the
     /// decisions of the block that covers it.
     pub blocks: &'a [BlockInfo],
@@ -58,30 +65,56 @@ fn write_uncompressed(
     header: &FrameHeader,
     out: &mut [u8],
     compressed_size: u16,
-) -> Result<(usize, QuantizerBits), WriteError> {
+) -> Result<usize, WriteError> {
     let mut w = BitWriter::new(out);
-    let bits = header.write(&mut w, compressed_size)?;
-    Ok((w.finish()?, bits))
+    header.write(&mut w, compressed_size)?;
+    Ok(w.finish()?)
+}
+
+/// Writes the uncompressed header of a frame whose compressed header takes `compressed_size`
+/// bytes, and returns its length, which does not depend on that size: what a GPU coder, which
+/// writes the compressed header itself, needs from the host.
+pub fn write_uncompressed_header(
+    header: &FrameHeader,
+    compressed_size: u16,
+    out: &mut [u8],
+) -> Result<usize, WriteError> {
+    write_uncompressed(header, out, compressed_size)
 }
 
 /// Writes the uncompressed and compressed headers of a frame whose blocks take transform sizes
-/// under `tx_mode`, and returns their length. The tiles follow them: [`Frame::write`] codes them
-/// itself, a GPU coder appends its own.
+/// under `tx_mode`, and returns their length: the frame starts from probabilities `start` and
+/// codes its tiles with `coded`, its compressed header updating each in which they differ. The
+/// tiles follow the headers.
 pub fn write_headers(
     header: &FrameHeader,
     tx_mode: TxMode,
+    start: &FrameContext,
+    coded: &FrameContext,
     out: &mut [u8],
 ) -> Result<usize, WriteError> {
-    write_headers_at(header, tx_mode, out).map(|(len, _)| len)
+    let compressed = compressed_header(header, tx_mode)?;
+    // The uncompressed header ends with the compressed header's size, and its own length does
+    // not depend on that size: write it once to find where the compressed header starts, then
+    // again with the size.
+    let header_len = write_uncompressed(header, out, 0)?;
+    let compressed_len = compressed.write(
+        start,
+        coded,
+        out.get_mut(header_len..).ok_or(WriteError::Overflow)?,
+    )?;
+    let size = u16::try_from(compressed_len)
+        .map_err(|_| WriteError::OutOfRange("compressed header size"))?;
+    write_uncompressed(header, out, size)?;
+    Ok(header_len + compressed_len)
 }
 
-/// [`write_headers`], also saying where the quantizer fields sit. The compressed header does not
-/// depend on them: a lossless frame, whose would, is never rewritten to another quantizer.
-pub fn write_headers_at(
+/// What the compressed header of a frame whose blocks take transform sizes under `tx_mode`
+/// carries, refusing what the encoder does not write.
+fn compressed_header(
     header: &FrameHeader,
     tx_mode: TxMode,
-    out: &mut [u8],
-) -> Result<(usize, QuantizerBits), WriteError> {
+) -> Result<CompressedHeader, WriteError> {
     let h = header;
     check(
         tx_mode != TxMode::Select,
@@ -111,22 +144,32 @@ pub fn write_headers_at(
             })
         }
     };
-    let compressed = CompressedHeader {
+    Ok(CompressedHeader {
         tx_mode,
         lossless: h.quantization.lossless(),
         inter,
-    };
+    })
+}
 
-    // The uncompressed header ends with the compressed header's size, and its own length does
-    // not depend on that size: write it once to find where the compressed header starts, then
-    // again with the size.
-    let (header_len, _) = write_uncompressed(h, out, 0)?;
-    let compressed_len =
-        compressed.write(out.get_mut(header_len..).ok_or(WriteError::Overflow)?)?;
-    let size = u16::try_from(compressed_len)
-        .map_err(|_| WriteError::OutOfRange("compressed header size"))?;
-    let (_, bits) = write_uncompressed(h, out, size)?;
-    Ok((header_len + compressed_len, bits))
+/// The mi rows and columns of each tile of a frame of `mi_rows` by `mi_cols` cells, raster
+/// order, and whether it is the last.
+fn tiles(
+    header: &FrameHeader,
+    mi_rows: usize,
+    mi_cols: usize,
+) -> impl Iterator<Item = (Range<usize>, Range<usize>, bool)> {
+    let (rows_log2, cols_log2) = (header.tiles.log2_rows, header.tiles.log2_cols);
+    let (tile_rows, tile_cols) = (1usize << rows_log2, 1usize << cols_log2);
+    (0..tile_rows).flat_map(move |tile_row| {
+        let rows = tile_offset(tile_row, mi_rows, rows_log2)
+            ..tile_offset(tile_row + 1, mi_rows, rows_log2);
+        (0..tile_cols).map(move |tile_col| {
+            let cols = tile_offset(tile_col, mi_cols, cols_log2)
+                ..tile_offset(tile_col + 1, mi_cols, cols_log2);
+            let last = tile_row + 1 == tile_rows && tile_col + 1 == tile_cols;
+            (rows.clone(), cols, last)
+        })
+    })
 }
 
 impl Frame<'_> {
@@ -162,8 +205,7 @@ impl Frame<'_> {
                     .is_some_and(|ids| ids.len() == self.blocks.len()),
             WriteError::Inconsistent("inter segment ids without the previous map"),
         )?;
-        let mut len = write_headers(h, self.tx_mode, out)?;
-
+        let compressed = compressed_header(h, self.tx_mode)?;
         let (sign_bias, allow_high_precision_mv) = match h.frame_type {
             FrameType::Key => ([false; 4], false),
             FrameType::Inter(p) => (
@@ -183,7 +225,7 @@ impl Frame<'_> {
             mi_cols,
             key_frame: matches!(h.frame_type, FrameType::Key),
             probs: self.probs,
-            // `write_headers` refused segmentation without features.
+            // `compressed_header` refused segmentation without features.
             segments: seg
                 .data
                 .as_ref()
@@ -200,29 +242,43 @@ impl Frame<'_> {
             sign_bias,
             allow_high_precision_mv,
         };
-        let (rows_log2, cols_log2) = (h.tiles.log2_rows, h.tiles.log2_cols);
-        let (tile_rows, tile_cols) = (1usize << rows_log2, 1usize << cols_log2);
-        for tile_row in 0..tile_rows {
-            let rows = tile_offset(tile_row, mi_rows, rows_log2)
-                ..tile_offset(tile_row + 1, mi_rows, rows_log2);
-            for tile_col in 0..tile_cols {
-                let cols = tile_offset(tile_col, mi_cols, cols_log2)
-                    ..tile_offset(tile_col + 1, mi_cols, cols_log2);
-                let last = tile_row + 1 == tile_rows && tile_col + 1 == tile_cols;
-                let size_len = if last { 0 } else { 4 };
-                let mut w =
-                    BoolWriter::new(out.get_mut(len + size_len..).ok_or(WriteError::Overflow)?);
-                write_tile(&mut w, &cx, rows.clone(), cols, bits)?;
-                let tile_len = w.finish()?;
-                if !last {
-                    let size =
-                        u32::try_from(tile_len).map_err(|_| WriteError::OutOfRange("tile size"))?;
-                    out.get_mut(len..len + 4)
-                        .ok_or(WriteError::Overflow)?
-                        .copy_from_slice(&size.to_be_bytes());
-                }
-                len += size_len + tile_len;
+        // The frame's own counts choose its updates; then the headers, and the tiles coded with
+        // the probabilities chosen.
+        let coded = if self.updates {
+            let mut counts = Counts::ZERO;
+            for (rows, cols, _) in tiles(h, mi_rows, mi_cols) {
+                let mut counter = Counter {
+                    counts: &mut counts,
+                };
+                write_tile(&mut counter, &cx, rows, cols, &mut [])?;
             }
+            choose(self.probs, &counts, &compressed)
+        } else {
+            *self.probs
+        };
+        let cx = TileContext {
+            probs: &coded,
+            ..cx
+        };
+        let table = Table::new(&coded);
+        let mut len = write_headers(h, self.tx_mode, self.probs, &coded, out)?;
+        for (rows, cols, last) in tiles(h, mi_rows, mi_cols) {
+            let size_len = if last { 0 } else { 4 };
+            let mut w = BoolWriter::new(out.get_mut(len + size_len..).ok_or(WriteError::Overflow)?);
+            let mut coder = Coder {
+                w: &mut w,
+                table: &table,
+            };
+            write_tile(&mut coder, &cx, rows, cols, bits)?;
+            let tile_len = w.finish()?;
+            if !last {
+                let size =
+                    u32::try_from(tile_len).map_err(|_| WriteError::OutOfRange("tile size"))?;
+                out.get_mut(len..len + 4)
+                    .ok_or(WriteError::Overflow)?
+                    .copy_from_slice(&size.to_be_bytes());
+            }
+            len += size_len + tile_len;
         }
         Ok(len)
     }
@@ -329,48 +385,6 @@ mod tests {
             }),
         };
         h
-    }
-
-    /// Writes `value` into `bits` bits of `out` from bit `at`, most significant first.
-    fn patch(out: &mut [u8], at: usize, bits: usize, value: u32) {
-        for i in 0..bits {
-            let (bit, byte) = (at + i, (at + i) / 8);
-            let mask = 0x80 >> (bit % 8);
-            if (value >> (bits - 1 - i)) & 1 != 0 {
-                out[byte] |= mask;
-            } else {
-                out[byte] &= !mask;
-            }
-        }
-    }
-
-    #[test]
-    fn headers_rewritten_at_their_quantizer_bits_are_headers_written_there() {
-        let mut rng = Rng::new(0x7175_616e_7469_7a65);
-        for &(width, height) in &SIZES {
-            for key in [true, false] {
-                let mut h = if key {
-                    header(width, height, FrameType::Key, &mut rng)
-                } else {
-                    copy_header(width, height, &mut rng)
-                };
-                h.loop_filter.deltas = (rng.below(2) == 0).then(Default::default);
-                let (q, level) = (1 + rng.below(255) as u8, rng.below(64) as u8);
-                let mut written = [0u8; 256];
-                let (len, bits) = write_headers_at(&h, TxMode::Allow32x32, &mut written).unwrap();
-                patch(&mut written, bits.loop_filter_level, 6, level.into());
-                patch(&mut written, bits.base_q_idx, 8, q.into());
-                h.quantization.base_q_idx = q;
-                h.loop_filter.level = level;
-                let mut direct = [0u8; 256];
-                let direct_len = write_headers(&h, TxMode::Allow32x32, &mut direct).unwrap();
-                assert_eq!(
-                    &written[..len],
-                    &direct[..direct_len],
-                    "{width}x{height} {key}"
-                );
-            }
-        }
     }
 
     type MakeBlock<'a> = &'a mut dyn FnMut(&mut Rng, BlockSize, usize, usize) -> BlockInfo;
@@ -524,6 +538,7 @@ mod tests {
             header,
             tx_mode: TxMode::Allow32x32,
             probs: &FrameContext::DEFAULT,
+            updates: true,
             blocks: &grid.cells,
             levels: None,
             prev_blocks: None,
@@ -572,6 +587,7 @@ mod tests {
                     header: h,
                     tx_mode: TxMode::Allow32x32,
                     probs: &FrameContext::DEFAULT,
+                    updates: false,
                     blocks: &grid.cells,
                     levels: None,
                     prev_blocks: None,
@@ -579,7 +595,9 @@ mod tests {
                 }
                 .write_counting(&mut out, &mut bits)
                 .unwrap();
-                let headers = write_headers(&h, TxMode::Allow32x32, &mut [0; 4096]).unwrap();
+                let fc = &FrameContext::DEFAULT;
+                let headers =
+                    write_headers(&h, TxMode::Allow32x32, fc, fc, &mut [0; 4096]).unwrap();
                 let tiles = 1i64 << (h.tiles.log2_rows + h.tiles.log2_cols);
                 let tile_bits = (len - headers) as i64 * 8 - 32 * (tiles - 1);
                 assert!(bits.iter().all(|&b| b != u32::MAX), "{width}x{height}");
@@ -640,6 +658,132 @@ mod tests {
         }
     }
 
+    /// An inter frame predicting from slot 0, without segmentation.
+    fn plain_inter_header(width: u32, height: u32, rng: &mut Rng) -> FrameHeader {
+        let refs = [0, 1, 2].map(|slot| RefSlot {
+            slot,
+            sign_bias: false,
+        });
+        header(
+            width,
+            height,
+            FrameType::Inter(InterParams {
+                refresh: 1,
+                refs,
+                size_from_ref: Some(0),
+                allow_high_precision_mv: false,
+                interp_filter: InterpFilter::Regular,
+            }),
+            rng,
+        )
+    }
+
+    /// Coefficient levels for each plane of a frame, in planes padded to whole superblocks:
+    /// mostly zero, the rest small.
+    fn random_levels(width: u32, height: u32, rng: &mut Rng) -> [(Vec<i32>, usize); 3] {
+        let (w, h) = (
+            mi_count(width).div_ceil(8) * 64,
+            mi_count(height).div_ceil(8) * 64,
+        );
+        [(w, h), (w / 2, h / 2), (w / 2, h / 2)].map(|(pw, ph)| {
+            let levels = (0..pw * ph)
+                .map(|_| {
+                    if rng.below(12) == 0 {
+                        rng.below(5) as i32 - 2
+                    } else {
+                        0
+                    }
+                })
+                .collect();
+            (levels, pw)
+        })
+    }
+
+    #[test]
+    fn updates_change_the_bytes_not_the_pictures() {
+        let mut rng = Rng::new(0x7570_6461_7465);
+        let (mut with, mut without) = (0, 0);
+        for (width, height) in SIZES {
+            let mut decoders = [Vp9Decoder::new(), Vp9Decoder::new()];
+            let modes = any_mode(true, true);
+            let key = Grid::random(width, height, &mut rng, &mut |rng, size, _, _| BlockInfo {
+                size,
+                skip: rng.below(3) == 0,
+                segment_id: 0,
+                prediction: Prediction::Intra {
+                    y: pick(rng, modes),
+                    uv: pick(rng, modes),
+                },
+            });
+            let inter = Grid::random(width, height, &mut rng, &mut |rng, size, _, _| {
+                let prediction = match rng.below(4) {
+                    0 => Prediction::Intra {
+                        y: pick(rng, modes),
+                        uv: pick(rng, modes),
+                    },
+                    1 => Prediction::Inter {
+                        reference: RefFrame::Last,
+                        mode: InterMode::Zero,
+                        mv: Mv::ZERO,
+                    },
+                    _ => Prediction::Inter {
+                        reference: RefFrame::Last,
+                        mode: InterMode::New,
+                        mv: Mv {
+                            row: 2 * (rng.below(33) as i16 - 16),
+                            col: 2 * (rng.below(33) as i16 - 16),
+                        },
+                    },
+                };
+                BlockInfo {
+                    size,
+                    skip: rng.below(3) == 0,
+                    segment_id: 0,
+                    prediction,
+                }
+            });
+            let frames = [
+                (header(width, height, FrameType::Key, &mut rng), &key, None),
+                (
+                    plain_inter_header(width, height, &mut rng),
+                    &inter,
+                    Some(&key.cells[..]),
+                ),
+            ];
+            for (h, grid, prev) in frames {
+                let levels = random_levels(width, height, &mut rng);
+                let [y, u, v] = &levels;
+                let coded = [true, false].map(|updates| {
+                    let frame = Frame {
+                        header: h,
+                        tx_mode: TxMode::Allow32x32,
+                        probs: &FrameContext::DEFAULT,
+                        updates,
+                        blocks: &grid.cells,
+                        levels: Some([y, u, v].map(|(levels, stride)| Levels {
+                            levels,
+                            stride: *stride,
+                        })),
+                        prev_blocks: prev,
+                        prev_segment_ids: None,
+                    };
+                    let mut out = vec![0; 65536 + 1024 * grid.cells.len()];
+                    let len = frame.write(&mut out).unwrap();
+                    out.truncate(len);
+                    out
+                });
+                with += coded[0].len();
+                without += coded[1].len();
+                let [a, b] = [0, 1].map(|i| planes(&decode(&mut decoders[i], &coded[i])));
+                assert!(a == b, "{width}x{height} {:?}", h.frame_type);
+            }
+        }
+        assert!(
+            with < without,
+            "{with} bytes with updates, {without} without"
+        );
+    }
+
     #[test]
     fn what_cannot_be_coded_is_refused() {
         let mut rng = Rng::new(7);
@@ -650,6 +794,7 @@ mod tests {
                 header: h,
                 tx_mode: TxMode::Allow32x32,
                 probs: &FrameContext::DEFAULT,
+                updates: true,
                 blocks,
                 levels: None,
                 prev_blocks: None,
@@ -698,6 +843,7 @@ mod tests {
             },
             tx_mode: TxMode::Allow32x32,
             probs: &FrameContext::DEFAULT,
+            updates: true,
             blocks: &grid.cells,
             levels: None,
             prev_blocks: Some(&grid.cells),

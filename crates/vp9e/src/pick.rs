@@ -1,11 +1,9 @@
 //! A P frame's quantizer, and the superblocks it codes, chosen on the GPU once change detection
 //! has classified them (D38, D41, D45): [`vp9e_core::rate::pick_frame`], by
-//! `kernels/rate_pick.slang`. The kernel writes the quantizer and its loop filter level into the
-//! frame's header, what depends on the quantizer where the coding and filter kernels read it, and
-//! the static superblocks and last quantizers into the [`StaticMap`]; the host reads the choice
-//! back with the frame.
+//! `kernels/rate_pick.slang`. The kernel writes what depends on the quantizer where the coding and
+//! filter kernels read it, and the static superblocks and last quantizers into the [`StaticMap`];
+//! the host reads the choice back with the frame, and writes its header.
 
-use vp9e_core::header::QuantizerBits;
 use vp9e_core::rate::{Choice, FramePick, Pick, RECODE_MB_BITS};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{param_bytes, rate_pick};
@@ -73,15 +71,6 @@ impl<B: GpuBuffer> PickOutput<B> {
     }
 }
 
-/// Where a frame's headers are: the host buffer, the byte they start at, and where their
-/// quantizer fields sit.
-#[derive(Debug, Clone, Copy)]
-pub struct HeaderAt {
-    pub address: u64,
-    pub byte: usize,
-    pub bits: QuantizerBits,
-}
-
 impl<K, B: GpuBuffer> QuantizerPick<K, B> {
     pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G, table: &Table) -> Result<Self, Error> {
         Ok(Self {
@@ -92,22 +81,16 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
 
     /// Records the choice of the quantizer of a frame of `mi_rows` by `mi_cols` 8x8 blocks, and
     /// of the superblocks it codes, from the classification and last quantizers `statics` holds by
-    /// now, as `pick` describes it: into `out`, into the headers at `header`, and into
-    /// `statics`.
+    /// now, as `pick` describes it: into `out` and into `statics`.
     ///
     /// The host writes the parameters into `out`'s staging memory now, so no earlier recording
     /// into the same `out` may still be in flight.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "one call per frame, each argument distinct"
-    )]
     pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
         batch: &mut G::Batch,
         statics: &StaticMap<B>,
         pick: &Pick,
-        header: HeaderAt,
         (mi_rows, mi_cols): (usize, usize),
         out: &PickOutput<B>,
     ) -> Result<(), Error> {
@@ -147,7 +130,6 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             table: self.table.address(),
             picked: out.picked.address(),
             result: out.result.address(),
-            header: header.address,
             target: pick.target,
             limit: pick.cap / 2,
             fixed,
@@ -161,15 +143,11 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             range_high: range.1.into(),
             beyond_worst: beyond_worst.into(),
             recode_bits: RECODE_MB_BITS.unsigned_abs(),
-            header_byte: word(header.byte)?,
-            lf_bit: word(header.bits.loop_filter_level)?,
-            q_bit: word(header.bits.base_q_idx)?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,
             sb_cols: word(sb_cols)?,
             sb_count: word(sb_rows * sb_cols)?,
             refinement_scale: pick.refinement_scale,
-            pad: 0,
         };
         let mut bits = [0u8; 256 * 4];
         for (to, from) in bits

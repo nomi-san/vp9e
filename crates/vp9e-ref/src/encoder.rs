@@ -859,6 +859,7 @@ mod tests {
                     header: key_header(width, height, tiles, 60),
                     tx_mode,
                     probs: &FrameContext::DEFAULT,
+                    updates: true,
                     blocks: &grid,
                     levels: None,
                     prev_blocks: None,

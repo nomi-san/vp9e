@@ -19,9 +19,8 @@
 //   quantizer; at the refinement factor, then the re-coding of its macroblocks.
 //
 // The kernel then copies what depends on the quantizer from the session's table for the frame's
-// coding and filter kernels, writes the quantizer and its loop filter level into the frame's
-// header, marks the superblocks the frame leaves static, and sets the last quantizer of those it
-// codes.
+// coding and filter kernels, marks the superblocks the frame leaves static, and sets the last
+// quantizer of those it codes.
 //
 // One 256-thread workgroup. Each thread takes a contiguous run of superblocks, so raster order is
 // the order of the threads, then of each run; every sum is of integers, the same in any order.
@@ -53,8 +52,6 @@ struct PickFrame
     // before the refinement factor; the unchanged superblocks the frame codes; the superblocks
     // left with something to gain; the macroblocks of the unchanged superblocks it codes.
     uint* result;
-    // The frame's headers, in host memory, from byte `header_byte`.
-    uint* header;
     // The frame's target, and the largest size its prediction may reach: half the cap. Bits.
     int64_t target;
     int64_t limit;
@@ -76,18 +73,12 @@ struct PickFrame
     uint beyond_worst;
     // What re-coding a macroblock costs before any residual, scaled by 2^9.
     uint recode_bits;
-    // Where the headers start in `header`, and where the loop filter level (6 bits) and the
-    // quantizer index (8 bits) sit in them, in bits from that start.
-    uint header_byte;
-    uint lf_bit;
-    uint q_bit;
     uint mi_rows;
     uint mi_cols;
     uint sb_cols;
     uint sb_count;
     // The refinement factor, 16.16.
     uint refinement_scale;
-    uint pad;
 };
 
 struct PickParams
@@ -96,8 +87,6 @@ struct PickParams
 };
 
 static const uint PICKED_WORDS = 80;
-// The word of a table entry that holds the loop filter level.
-static const uint LF_LEVEL_WORD = 14;
 // libvpx's FRAME_OVERHEAD_BITS and BPER_MB_NORMBITS.
 static const int64_t OVERHEAD_BITS = 200;
 static const uint MB_BITS = 9;
@@ -254,22 +243,6 @@ uint rank_of(uint kind, uint last, uint q)
     if (last == q && (kind & 1) == 0)
         return 255 - q;
     return NONE;
-}
-
-// Writes the low `bits` bits of `value`, most significant first, from bit `at` of the bytes that
-// `words` holds four to a word.
-void write_bits(uint* words, uint at, uint bits, uint value)
-{
-    for (uint i = 0; i < bits; i++)
-    {
-        uint bit = at + i;
-        uint byte = bit / 8;
-        uint mask = 1u << ((byte % 4) * 8 + 7 - bit % 8);
-        if (((value >> (bits - 1 - i)) & 1) != 0)
-            words[byte / 4] |= mask;
-        else
-            words[byte / 4] &= ~mask;
-    }
 }
 
 [shader("compute")]
@@ -518,9 +491,6 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         f.result[3] = g_refined;
         f.result[4] = g_pending;
         f.result[5] = g_recoded;
-        uint start = f.header_byte * 8;
-        write_bits(f.header, start + f.lf_bit, 6, f.table[q * PICKED_WORDS + LF_LEVEL_WORD]);
-        write_bits(f.header, start + f.q_bit, 8, q);
     }
     GroupMemoryBarrierWithGroupSync();
     if (t < PICKED_WORDS)

@@ -5,7 +5,8 @@
 //! negated symbol.
 
 use crate::block::{BlockSize, TxSize, TxType};
-use crate::bool_coder::{BoolWriter, Prob};
+use crate::bool_coder::Prob;
+use crate::sink::Sink;
 
 /// Intra prediction modes, in libvpx's order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -197,16 +198,25 @@ pub(crate) const MV_FR_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
 /// A block's segment id, 0 to 7.
 pub(crate) const SEGMENT_TREE: [i8; 14] = [2, 4, 6, 8, 10, 12, 0, -1, -2, -3, -4, -5, -6, -7];
 
-/// Codes `leaf` with `tree` and the probabilities of its nodes (`probs[node / 2]`).
-pub(crate) fn write_tree(w: &mut BoolWriter<'_>, tree: &[i8], probs: &[Prob], leaf: u8) {
-    walk_tree(tree, probs, leaf, |bit, prob| w.write(bit, prob));
+/// Codes `leaf` with `tree` and the probabilities of its nodes (`probs[node / 2]`), which no
+/// header updates.
+pub(crate) fn write_tree(w: &mut impl Sink, tree: &[i8], probs: &[Prob], leaf: u8) {
+    walk_tree(tree, leaf, |bit, node| {
+        w.fixed(bit, probs.get(node).copied().unwrap_or(128));
+    });
+}
+
+/// Codes `leaf` with `tree`, the probability of node `node / 2` in slot `first + node / 2`
+/// ([`crate::probs::slot`]).
+pub(crate) fn write_tree_at(w: &mut impl Sink, tree: &[i8], first: usize, leaf: u8) {
+    walk_tree(tree, leaf, |bit, node| w.slot(bit, first + node));
 }
 
 /// What coding `leaf` as [`write_tree`] does costs ([`crate::cost`]).
 pub(crate) fn tree_cost(tree: &[i8], probs: &[Prob], leaf: u8) -> u32 {
     let mut cost = 0;
-    walk_tree(tree, probs, leaf, |bit, prob| {
-        cost += crate::cost::bit(prob, bit)
+    walk_tree(tree, leaf, |bit, node| {
+        cost += crate::cost::bit(probs.get(node).copied().unwrap_or(128), bit);
     });
     cost
 }
@@ -214,13 +224,13 @@ pub(crate) fn tree_cost(tree: &[i8], probs: &[Prob], leaf: u8) -> u32 {
 /// How many bits [`write_tree`] codes for `leaf`.
 pub(crate) fn tree_bits(tree: &[i8], leaf: u8) -> usize {
     let mut bits = 0;
-    walk_tree(tree, &[], leaf, |_, _| bits += 1);
+    walk_tree(tree, leaf, |_, _| bits += 1);
     bits
 }
 
-/// Calls `each` with every bit on the path from the root of `tree` to `leaf`, and the probability
-/// the bit is coded with.
-fn walk_tree(tree: &[i8], probs: &[Prob], leaf: u8, mut each: impl FnMut(bool, Prob)) {
+/// Calls `each` with every bit on the path from the root of `tree` to `leaf`, and the node it is
+/// coded at (`index / 2`, which numbers the tree's probabilities).
+fn walk_tree(tree: &[i8], leaf: u8, mut each: impl FnMut(bool, usize)) {
     let mut path = [false; 16];
     let Some(len) = find(tree, 0, -i16::from(leaf), &mut path, 0) else {
         debug_assert!(false, "leaf {leaf} is not in the tree");
@@ -228,7 +238,7 @@ fn walk_tree(tree: &[i8], probs: &[Prob], leaf: u8, mut each: impl FnMut(bool, P
     };
     let mut node = 0usize;
     for &bit in path.iter().take(len) {
-        each(bit, probs.get(node / 2).copied().unwrap_or(128));
+        each(bit, node / 2);
         node = tree
             .get(node + usize::from(bit))
             .map_or(0, |&n| usize::from(n.unsigned_abs()));
@@ -260,7 +270,10 @@ fn find(tree: &[i8], node: usize, leaf: i16, path: &mut [bool; 16], depth: usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bool_coder::BoolWriter;
     use crate::bool_coder::tests::SpecDecoder;
+    use crate::probs::{FrameContext, Table};
+    use crate::sink::Coder;
 
     /// libvpx's `vpx_read_tree`.
     fn read_tree(d: &mut SpecDecoder<'_>, tree: &[i8], probs: &[Prob]) -> u8 {
@@ -286,8 +299,13 @@ mod tests {
         ] {
             let mut buf = [0u8; 128];
             let mut w = BoolWriter::new(&mut buf);
+            let table = Table::new(&FrameContext::DEFAULT);
+            let mut coder = Coder {
+                w: &mut w,
+                table: &table,
+            };
             for leaf in 0..leaves {
-                write_tree(&mut w, tree, &probs, leaf);
+                write_tree(&mut coder, tree, &probs, leaf);
             }
             let len = w.finish().unwrap();
             let mut d = SpecDecoder::new(&buf[..len]);

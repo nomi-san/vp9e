@@ -5,17 +5,27 @@
 //! tile's start, and each chunk adds its symbols' contributions into the tile's bytes, which take
 //! their carries last. The tiles are gathered into host memory as the frame carries them. A frame
 //! whose symbols, or coded bytes, do not fit in [`EntropyOutput`]'s room for them is coded by one
-//! thread per tile generating and coding its symbols as they come. The host writes the frame's
-//! headers ([`vp9e_core::frame::write_headers`]) and appends the tiles after them.
+//! thread per tile generating and coding its symbols as they come.
+//!
+//! The symbols coded with a probability the compressed header can update carry its slot
+//! ([`vp9e_core::probs::slot`]) rather than the probability. On the parallel path they are counted
+//! per slot, the frame's probabilities chosen from the counts ([`vp9e_core::updates`]), and the
+//! bool coder looks each slot up as it reads the symbols; a frame on the serial path has no counts
+//! and codes with the defaults. The GPU writes the compressed header, where it ends at the tiles;
+//! the host writes the uncompressed header before it once the frame is done
+//! ([`EntropyOutput::frame`]).
 
 use vp9e_core::compressed::TxMode;
+use vp9e_core::cost::PROB_COST;
 use vp9e_core::header::{FrameHeader, FrameType, SegmentFeatures, Segmentation};
-use vp9e_core::probs::FrameContext;
+use vp9e_core::probs::{FrameContext, Table, slot};
 use vp9e_core::tables::{mode, scan, token};
+use vp9e_core::updates::{MAP_TABLE, UPDATE_BITS};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{
-    entropy_contribute, entropy_group, entropy_modes, entropy_output, entropy_scan, entropy_spec,
-    entropy_tokens, entropy_walk, gather_tiles, param_bytes, tile_entropy,
+    entropy_choose, entropy_contribute, entropy_count, entropy_group, entropy_header,
+    entropy_modes, entropy_output, entropy_scan, entropy_spec, entropy_tokens, entropy_walk,
+    gather_tiles, param_bytes, tile_entropy,
 };
 
 use crate::frame::FrameOutput;
@@ -50,6 +60,16 @@ const STRIDE_GROUPS: usize = 1024;
 /// and LAYOUT_ words).
 const TILE_WORDS: usize = 10;
 const LAYOUT_WORDS: usize = 7;
+
+/// Symbol words entropy_count's workgroups take at a time (its CHUNK_WORDS), and the most of its
+/// workgroups, which take the frame's in turns.
+const COUNT_WORDS: usize = 4096;
+const COUNT_GROUPS: usize = 64;
+
+/// entropy_choose's workgroups: one per coefficient transform size, one for the rest.
+const CHOOSE_GROUPS: u32 = 5;
+
+const _: () = assert!(slot::COUNT == entropy_choose::SLOTS);
 
 /// The room an [`EntropyOutput`] has for the parallel path: a frame with more bool symbols, or
 /// whose tiles code to more bytes, takes the serial path.
@@ -136,34 +156,27 @@ fn tables() -> Box<tile_entropy::Tables> {
         kf_y_mode: mode::KF_Y_MODE_PROBS.map(|above| above.map(|left| widen(&left))),
         kf_uv_mode: mode::KF_UV_MODE_PROBS.map(|row| widen(&row)),
         kf_partition: mode::KF_PARTITION_PROBS.map(|row| widen(&row)),
+        uv_mode: FrameContext::DEFAULT.uv_mode.map(|row| widen(&row)),
     })
 }
 
-/// The probabilities of `context` that the tile kernel codes with.
-fn probs(context: &FrameContext) -> tile_entropy::Probs {
-    let [vertical, horizontal] = context.mv.comps;
-    tile_entropy::Probs {
-        coef: context.coef.map(|size| {
-            size.map(|plane| plane.map(|inter| inter.map(|band| band.map(|c| widen(&c)))))
-        }),
-        skip: widen(&context.skip),
+/// libvpx's tables the update choice and the compressed header read.
+fn update_tables() -> entropy_choose::UpdateTables {
+    entropy_choose::UpdateTables {
+        prob_cost: PROB_COST.map(u32::from),
+        update_bits: UPDATE_BITS.map(u32::from),
+        map_table: MAP_TABLE.map(u32::from),
         pad: 0,
-        partition: context.partition.map(|row| widen(&row)),
-        y_mode: context.y_mode.map(|row| widen(&row)),
-        uv_mode: context.uv_mode.map(|row| widen(&row)),
-        is_inter: widen(&context.is_inter),
-        single_ref: context.single_ref.map(|row| widen(&row)),
-        inter_mode: context.inter_mode.map(|row| widen(&row)),
-        mv_joints: widen(&context.mv.joints),
-        mv_sign: [vertical.sign, horizontal.sign].map(u32::from),
-        mv_classes: [widen(&vertical.classes), widen(&horizontal.classes)],
-        mv_class0: [vertical.class0[0], horizontal.class0[0]].map(u32::from),
-        mv_bits: [widen(&vertical.bits), widen(&horizontal.bits)],
-        mv_class0_fp: [vertical.class0_fp, horizontal.class0_fp].map(|fp| fp.map(|r| widen(&r))),
-        mv_fp: [widen(&vertical.fp), widen(&horizontal.fp)],
-        mv_class0_hp: [vertical.class0_hp, horizontal.class0_hp].map(u32::from),
-        mv_hp: [vertical.hp, horizontal.hp].map(u32::from),
     }
+}
+
+/// The probabilities every frame starts from, a word per slot.
+fn default_probs() -> Vec<u8> {
+    Table::new(&FrameContext::DEFAULT)
+        .0
+        .iter()
+        .flat_map(|&p| u32::from(p).to_le_bytes())
+        .collect()
 }
 
 /// The frame's segmentation, as the tile kernel reads it.
@@ -205,13 +218,18 @@ pub struct EntropyFrame<'a, B> {
     pub map: Option<&'a StaticMap<B>>,
 }
 
-/// Room for a frame's headers in [`EntropyOutput`]'s host memory, before its tiles.
-pub const HEADER_ROOM: usize = 1024;
+/// Room for a frame's headers in [`EntropyOutput`]'s host memory, before its tiles: a
+/// compressed header that updates every probability of a key frame takes about 3.4 KB, and the
+/// uncompressed header a few dozen bytes.
+pub const HEADER_ROOM: usize = 4096;
 
-/// The words before the headers' room in [`EntropyOutput`]'s host memory: the gathered length,
-/// then the bits of the frame's changed superblocks and of its refined ones, then the path that
-/// coded it.
-const HEAD: usize = 16;
+/// The bytes before the headers' room in [`EntropyOutput`]'s host memory: the gathered length,
+/// the bits of the frame's changed superblocks and of its refined ones, the path that coded it,
+/// the compressed header's length and whether the frame's symbols were counted, a word each; then
+/// padding.
+const HEAD: usize = 32;
+const COMPRESSED_LENGTH: usize = 16;
+const COUNTED: usize = 20;
 
 /// Where one frame's tiles are coded, and gathered for the host.
 #[derive(Debug)]
@@ -233,6 +251,11 @@ pub struct EntropyOutput<B> {
     group_starts: B,
     sb_starts: B,
     digits: B,
+    /// The frame's counts, per slot the symbols coded 0 and those coded 1, zero between frames;
+    /// its probabilities, a word per slot; and [`HEADER_ROOM`] bytes for its compressed header.
+    slot_counts: B,
+    probs: B,
+    scratch: B,
     /// The frame's 8x8 cells, rows and columns.
     mi_rows: usize,
     mi_cols: usize,
@@ -242,9 +265,9 @@ pub struct EntropyOutput<B> {
     sizes: B,
     /// Each tile's bits of changed superblocks and of refined ones, two words each.
     parts: B,
-    /// In host memory: the gathered length in the first word, the parts' bits in the next two and
-    /// the path in the fourth, then [`HEADER_ROOM`] bytes whose end the host fills with the
-    /// frame's headers, then the tiles.
+    /// In host memory: [`HEAD`] bytes, then [`HEADER_ROOM`] bytes that end with the frame's
+    /// headers, the compressed header the GPU writes and the uncompressed header the host writes
+    /// before it, then the tiles.
     gathered: B,
     /// The tile kernel's frame parameters, and where the host writes them first.
     frame: B,
@@ -319,6 +342,9 @@ impl<B: GpuBuffer> EntropyOutput<B> {
             group_starts: gpu.alloc(8 * groups, Memory::Device)?,
             sb_starts: gpu.alloc(4 * superblocks, Memory::Device)?,
             digits: gpu.alloc(4 * digits, Memory::Device)?,
+            slot_counts: gpu.alloc(8 * slot::COUNT, Memory::Device)?,
+            probs: gpu.alloc(4 * slot::COUNT, Memory::Device)?,
+            scratch: gpu.alloc(HEADER_ROOM, Memory::Device)?,
             mi_rows,
             mi_cols,
             slots: gpu.alloc(tiles * capacity, Memory::Device)?,
@@ -336,54 +362,62 @@ impl<B: GpuBuffer> EntropyOutput<B> {
             chunks,
             groups,
         };
-        // The gather clears the digits each frame uses.
+        // The gather clears the digits each frame uses, entropy_choose the counts.
         let mut batch = gpu.batch()?;
         gpu.fill(&mut batch, &out.digits, 0, out.digits.size(), 0)?;
+        gpu.fill(&mut batch, &out.slot_counts, 0, out.slot_counts.size(), 0)?;
         gpu.wait(&gpu.submit(batch)?)?;
         Ok(out)
     }
 
-    /// Once the work recorded into this output is done: appends the tiles to `out`, as the frame
-    /// carries them after its headers, and returns their length. `None`, with nothing appended,
-    /// if a tile did not fit in its slot.
+    /// Once the work recorded into this output is done: appends the compressed header and the
+    /// tiles to `out`, as the frame carries them after its uncompressed header, and returns their
+    /// length. `None`, with nothing appended, if a tile did not fit in its slot.
     pub fn read(&self, out: &mut Vec<u8>) -> Result<Option<usize>, Error> {
         let Some(length) = self.tiles_length()? else {
             return Ok(None);
         };
-        let start = out.len();
-        out.resize(start + length, 0);
-        self.gathered.read(HEAD + HEADER_ROOM, &mut out[start..])?;
-        Ok(Some(length))
-    }
-
-    /// Writes a frame's headers where they end at its tiles, so that [`Self::frame`] needs no
-    /// copy. No work recorded into this output may be in flight.
-    pub fn write_headers(&self, headers: &[u8]) -> Result<(), Error> {
+        let compressed = self.compressed_length()?;
         let at = HEADER_ROOM
-            .checked_sub(headers.len())
+            .checked_sub(compressed)
             .ok_or(Error::OutOfBounds)?;
-        self.gathered.write(HEAD + at, headers)
+        let start = out.len();
+        out.resize(start + compressed + length, 0);
+        self.gathered.read(HEAD + at, &mut out[start..])?;
+        Ok(Some(compressed + length))
     }
 
-    /// The device address of the host memory the headers are written into, and the byte at which
-    /// `headers` bytes of them start.
-    pub fn headers_at(&self, headers: usize) -> Result<(u64, usize), Error> {
-        let at = HEADER_ROOM.checked_sub(headers).ok_or(Error::OutOfBounds)?;
-        Ok((self.gathered.address(), HEAD + at))
+    /// Once the work recorded into this output is done: the length of the frame's compressed
+    /// header, which its uncompressed header carries.
+    pub fn compressed_length(&self) -> Result<usize, Error> {
+        let mut word = [0; 4];
+        self.gathered.read(COMPRESSED_LENGTH, &mut word)?;
+        usize::try_from(u32::from_le_bytes(word)).map_err(|_| Error::OutOfBounds)
     }
 
-    /// Once the work recorded into this output is done: the whole frame in place, its `headers`
-    /// bytes of headers ([`Self::write_headers`]) and its tiles. `None` if a tile did not fit in
-    /// its slot.
+    /// Once the work recorded into this output is done: whether the frame's symbols were counted
+    /// and its probabilities chosen from the counts, which happens where its symbols fit in the
+    /// parallel path's room, whichever path codes them (see [`Self::parallel`]).
+    pub fn counted(&self) -> Result<bool, Error> {
+        let mut word = [0; 4];
+        self.gathered.read(COUNTED, &mut word)?;
+        Ok(u32::from_le_bytes(word) != 0)
+    }
+
+    /// Once the work recorded into this output is done: writes the frame's uncompressed header,
+    /// `uncompressed`, where it ends at the compressed header, and returns the whole frame in
+    /// place, its headers and its tiles. `None` if a tile did not fit in its slot.
     ///
     /// # Safety
     ///
     /// No work recorded into this output may be in flight, or recorded, while the slice lives.
-    pub unsafe fn frame(&self, headers: usize) -> Result<Option<&[u8]>, Error> {
+    pub unsafe fn frame(&self, uncompressed: &[u8]) -> Result<Option<&[u8]>, Error> {
         let Some(length) = self.tiles_length()? else {
             return Ok(None);
         };
+        let headers = uncompressed.len() + self.compressed_length()?;
         let at = HEADER_ROOM.checked_sub(headers).ok_or(Error::OutOfBounds)?;
+        self.gathered.write(HEAD + at, uncompressed)?;
         // SAFETY: nothing writes this output while the slice lives (the caller's contract).
         unsafe { self.gathered.host_bytes(HEAD + at, headers + length) }.map(Some)
     }
@@ -459,6 +493,9 @@ pub struct EntropyCoder<K, B> {
     scan: K,
     tile: K,
     tokens: K,
+    count: K,
+    choose: K,
+    header: K,
     spec: K,
     group: K,
     walk: K,
@@ -466,9 +503,10 @@ pub struct EntropyCoder<K, B> {
     output: K,
     gather: K,
     tables: B,
-    /// The default probabilities, which every frame codes with: key frames reset them, and no
-    /// frame refreshes them.
-    probs: B,
+    /// The probabilities every frame starts from, a word per slot: key frames reset them, and no
+    /// frame refreshes them; and libvpx's tables for choosing their updates.
+    defaults: B,
+    updates: B,
     mvref: B,
 }
 
@@ -476,16 +514,19 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
     /// Loads the kernels and uploads their tables, waiting for the upload.
     pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
         let tables = tables();
-        let probs = probs(&FrameContext::DEFAULT);
-        let (tables, probs) = (param_bytes(&*tables), param_bytes(&probs));
-        let staging = gpu.alloc(tables.len() + probs.len(), Memory::Host)?;
+        let defaults = default_probs();
+        let tables = param_bytes(&*tables);
+        let staging = gpu.alloc(tables.len() + defaults.len(), Memory::Host)?;
         staging.write(0, tables)?;
-        staging.write(tables.len(), probs)?;
+        staging.write(tables.len(), &defaults)?;
         let coder = Self {
             modes: gpu.load(&entropy_modes::KERNEL)?,
             scan: gpu.load(&entropy_scan::KERNEL)?,
             tile: gpu.load(&tile_entropy::KERNEL)?,
             tokens: gpu.load(&entropy_tokens::KERNEL)?,
+            count: gpu.load(&entropy_count::KERNEL)?,
+            choose: gpu.load(&entropy_choose::KERNEL)?,
+            header: gpu.load(&entropy_header::KERNEL)?,
             spec: gpu.load(&entropy_spec::KERNEL)?,
             group: gpu.load(&entropy_group::KERNEL)?,
             walk: gpu.load(&entropy_walk::KERNEL)?,
@@ -493,7 +534,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             output: gpu.load(&entropy_output::KERNEL)?,
             gather: gpu.load(&gather_tiles::KERNEL)?,
             tables: gpu.alloc(tables.len(), Memory::Device)?,
-            probs: gpu.alloc(probs.len(), Memory::Device)?,
+            defaults: gpu.alloc(defaults.len(), Memory::Device)?,
+            updates: upload(gpu, &update_tables())?,
             mvref: upload(gpu, &mvref_tables())?,
         };
         let mut batch = gpu.batch()?;
@@ -502,9 +544,9 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             &mut batch,
             &staging,
             tables.len(),
-            &coder.probs,
+            &coder.defaults,
             0,
-            probs.len(),
+            defaults.len(),
         )?;
         gpu.wait(&gpu.submit(batch)?)?;
         Ok(coder)
@@ -524,8 +566,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         self.record_within(gpu, batch, frame, out, u32::MAX)
     }
 
-    /// [`Self::record`], the tiles gathered only if they take at most `limit` bytes; a frame
-    /// whose tiles take more is marked instead ([`EntropyOutput::over`]).
+    /// [`Self::record`], the tiles gathered only if they and the compressed header take at most
+    /// `limit` bytes; a frame whose take more is marked instead ([`EntropyOutput::over`]).
     pub fn record_within<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
@@ -566,7 +608,7 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             nonzero_u: blocks.nonzero[1].address(),
             nonzero_v: blocks.nonzero[2].address(),
             tables: self.tables.address(),
-            probs: self.probs.address(),
+            probs: out.probs.address(),
             mvref: self.mvref.address(),
             segments: out.frame.address()
                 + u64::try_from(frame_bytes).map_err(|_| Error::OutOfBounds)?,
@@ -628,6 +670,49 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         gpu.dispatch(batch, &self.modes, [groups(superblocks), 1, 1], &modes(1))?;
         let jobs = word(6 * out.mi_rows * out.mi_cols)?;
         gpu.dispatch(batch, &self.tokens, [groups(jobs), 1, 1], &frame_at)?;
+        // Count the symbols per slot, choose the frame's probabilities from the counts, and write
+        // its compressed header.
+        let count_groups = word(
+            (out.symbol_capacity as usize / 2)
+                .div_ceil(COUNT_WORDS)
+                .clamp(1, COUNT_GROUPS),
+        )?;
+        let counts = entropy_count::Params {
+            frame: out.frame.address(),
+            counts: out.slot_counts.address(),
+            groups: count_groups,
+            pad: 0,
+        };
+        gpu.dispatch(batch, &self.count, [count_groups, 1, 1], &counts)?;
+        let choose = entropy_choose::Params {
+            frame: out.frame.address(),
+            counts: out.slot_counts.address(),
+            defaults: self.defaults.address(),
+            tables: self.updates.address(),
+        };
+        gpu.dispatch(batch, &self.choose, [CHOOSE_GROUPS, 1, 1], &choose)?;
+        let compound_allowed = match frame.header.frame_type {
+            FrameType::Key => false,
+            FrameType::Inter(p) => p.refs.iter().any(|r| r.sign_bias != p.refs[0].sign_bias),
+        };
+        let at = |offset: usize| {
+            u64::try_from(offset)
+                .map(|offset| out.gathered.address() + offset)
+                .map_err(|_| Error::OutOfBounds)
+        };
+        let header = entropy_header::Params {
+            frame: out.frame.address(),
+            defaults: self.defaults.address(),
+            tables: self.updates.address(),
+            scratch: out.scratch.address(),
+            out: at(HEAD)?,
+            length: at(COMPRESSED_LENGTH)?,
+            scratch_bytes: word(HEADER_ROOM)?,
+            room: word(HEADER_ROOM)?,
+            lossless: u32::from(frame.header.quantization.lossless()),
+            compound_allowed: u32::from(compound_allowed),
+        };
+        gpu.dispatch(batch, &self.header, [1, 1, 1], &header)?;
         // Workgroups that take `work` items in turns, `per` items to a group at once.
         let turns = |work: usize, per: u32| word(work.div_ceil(per as usize).min(STRIDE_GROUPS));
         let stride = |stride| entropy_spec::Params {
@@ -674,5 +759,118 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             limit,
         };
         gpu.dispatch(batch, &self.gather, [GATHER_GROUPS, 1, 1], &gather)
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use vp9e_core::compressed::{CompressedHeader, InterCompressed, ReferenceMode};
+    use vp9e_core::updates::{Counts, choose};
+    use vp9e_gpu::cuda::CudaDevice;
+    use vp9e_gpu::vulkan::VulkanInstance;
+    use vp9e_ref::streams::Rng;
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn cuda_choices_from_large_counts_are_the_cpu_choices() {
+        choices_from_large_counts_are_the_cpu_choices(&CudaDevice::open(0).unwrap());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn vulkan_choices_from_large_counts_are_the_cpu_choices() {
+        let instance = VulkanInstance::new().unwrap();
+        for device in instance.physical_devices().unwrap() {
+            choices_from_large_counts_are_the_cpu_choices(&instance.open(device).unwrap());
+        }
+    }
+
+    /// entropy_choose alone, from counts the frames the other tests code do not reach: up to 2^24
+    /// symbols a side per slot, so that a decision's counts are shifted down before they are
+    /// costed, as a dense frame's are. The frame's table is the CPU's choice, on a key frame and on
+    /// inter frames with and without high-precision vectors, and the counts are cleared.
+    fn choices_from_large_counts_are_the_cpu_choices<G: Gpu>(gpu: &G) {
+        let coder = EntropyCoder::new(gpu).unwrap();
+        let mut rng = Rng::new(0x0063_686f_6f73_6531);
+        let words = 4 * slot::COUNT;
+        let frame_bytes = size_of::<tile_entropy::Frame>();
+        let probs = gpu.alloc(words, Memory::Device).unwrap();
+        let counts = gpu.alloc(2 * words, Memory::Device).unwrap();
+        let frame = gpu.alloc(frame_bytes, Memory::Device).unwrap();
+        let staging = gpu.alloc(3 * words + frame_bytes, Memory::Host).unwrap();
+        for (tx_mode, inter) in [
+            (TxMode::Allow32x32, None),
+            (TxMode::Allow8x8, Some(true)),
+            (TxMode::Allow16x16, Some(false)),
+        ] {
+            let mut sampled = Counts::ZERO;
+            for n in &mut sampled.0 {
+                let bits = rng.below(25);
+                *n = [0; 2].map(|_| u32::try_from(rng.below(1 << bits)).unwrap());
+            }
+            let header = CompressedHeader {
+                tx_mode,
+                lossless: false,
+                inter: inter.map(|allow_high_precision_mv| InterCompressed {
+                    switchable_interp: false,
+                    compound_allowed: false,
+                    reference_mode: ReferenceMode::Single,
+                    allow_high_precision_mv,
+                }),
+            };
+            let params = tile_entropy::Frame {
+                tables: coder.tables.address(),
+                probs: probs.address(),
+                tx_mode: tx_mode.largest() as u32,
+                inter: u32::from(inter.is_some()),
+                allow_hp: u32::from(inter == Some(true)),
+                ..Default::default()
+            };
+            // Staged: the counts, then the frame's parameters after room for the table read back.
+            let bytes: Vec<u8> = sampled
+                .0
+                .iter()
+                .flatten()
+                .flat_map(|n| n.to_le_bytes())
+                .collect();
+            staging.write(0, &bytes).unwrap();
+            staging.write(3 * words, param_bytes(&params)).unwrap();
+            let mut batch = gpu.batch().unwrap();
+            gpu.copy(&mut batch, &staging, 0, &counts, 0, bytes.len())
+                .unwrap();
+            gpu.copy(&mut batch, &staging, 3 * words, &frame, 0, frame_bytes)
+                .unwrap();
+            let choice = entropy_choose::Params {
+                frame: frame.address(),
+                counts: counts.address(),
+                defaults: coder.defaults.address(),
+                tables: coder.updates.address(),
+            };
+            gpu.dispatch(&mut batch, &coder.choose, [CHOOSE_GROUPS, 1, 1], &choice)
+                .unwrap();
+            gpu.copy(&mut batch, &probs, 0, &staging, 0, words).unwrap();
+            gpu.copy(&mut batch, &counts, 0, &staging, words, 2 * words)
+                .unwrap();
+            gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+            let mut out = vec![0; 3 * words];
+            staging.read(0, &mut out).unwrap();
+            let expected = Table::new(&choose(&FrameContext::DEFAULT, &sampled, &header));
+            let table = out[..words]
+                .chunks(4)
+                .map(|w| u32::from_le_bytes(w.try_into().unwrap()));
+            for (s, (want, got)) in expected.0.iter().zip(table).enumerate() {
+                assert_eq!(
+                    u32::from(*want),
+                    got,
+                    "{} {tx_mode:?}: slot {s}",
+                    gpu.name()
+                );
+            }
+            assert!(
+                out[words..].iter().all(|&b| b == 0),
+                "the counts are cleared"
+            );
+        }
     }
 }

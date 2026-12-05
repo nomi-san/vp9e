@@ -41,7 +41,7 @@ use vp9e_core::bits::BitWriter;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost;
-use vp9e_core::frame::{Frame, write_headers_at};
+use vp9e_core::frame::{Frame, write_uncompressed_header};
 use vp9e_core::header::write_show_existing;
 use vp9e_core::header::{
     ColorConfig, ColorSpace, FrameHeader, FrameType, InterParams, InterpFilter, LoopFilter,
@@ -65,7 +65,7 @@ use crate::intra::partition;
 use crate::intra::{IntraCoder, IntraFrameParams};
 use crate::loopfilter::{FilterParams, FrameFilter};
 use crate::motion::{MotionOutput, MotionParams, MotionSearch};
-use crate::pick::{HeaderAt, PickOutput, QuantizerPick, Table};
+use crate::pick::{PickOutput, QuantizerPick, Table};
 use crate::rate::Rate;
 use crate::replace::{FrameReplace, GREY, Restore, copy, fill};
 use crate::source::{Converter, GpuPicture, Nv12Layout};
@@ -335,6 +335,10 @@ pub struct Readback<'a> {
     /// as [`crate::frame::block_info`] reads them.
     pub cells: &'a [u8],
     pub mvs: &'a [u8],
+    /// Whether the frame's probabilities were chosen from its own symbols' counts, which happens
+    /// where its symbols fit the entropy coder's room: what the CPU writer is told to write the
+    /// same bytes ([`vp9e_core::frame::Frame::updates`]).
+    pub updates: bool,
 }
 
 /// An encoded frame locked by [`Session::lock_raw`], held in its slot until [`Session::unlock`].
@@ -401,6 +405,7 @@ impl<G: Gpu> Output<'_, G> {
             ],
             cells: view(&buffers.cells)?,
             mvs: view(&buffers.mvs)?,
+            updates: slot.entropy.counted()?,
         }))
     }
 }
@@ -422,8 +427,6 @@ enum SlotState<P> {
         pending: P,
         info: FrameInfo,
         header: FrameHeader,
-        /// The headers' length, before the tiles.
-        headers: usize,
         /// What the rate control charged the frame, and, for a key frame, the macroblocks its
         /// prediction is worth, in 256ths.
         target: i64,
@@ -583,8 +586,7 @@ fn p_frame_table() -> Box<Table> {
             quant_uv: kernel_quantizer(quantizer(&quantization, 1)),
             sad_per_bit: cost::sad_per_bit(q),
             rdmult: cost::rdmult(q),
-            lf_level: lf.level.into(),
-            pad: 0,
+            pad: [0; 2],
             levels: Levels {
                 lvl: levels(&lf, &deltas, seg.data.as_ref().filter(|_| seg.enabled))
                     .map(|r| r.map(|m| m.map(u32::from))),
@@ -675,6 +677,7 @@ fn grey_key_frame(
         header: frame_header(width, height, tiles, true, 255),
         tx_mode: tx_mode(true),
         probs: &FrameContext::DEFAULT,
+        updates: true,
         blocks: &blocks,
         levels: None,
         prev_blocks: None,
@@ -1104,11 +1107,10 @@ impl<G: Gpu> Session<G> {
             (rate.plan(key, input.timestamp), rate.mbs())
         };
         let header = self.header(key, pick_q(&plan.pick, mbs));
-        let mut header_bytes = [0u8; HEADER_ROOM];
-        let (headers, bits) = write_headers_at(&header, tx_mode(key), &mut header_bytes)?;
-        // Before the frame's work: the GPU rewrites a P frame's quantizer fields in these bytes.
-        slot.entropy
-            .write_headers(header_bytes.get(..headers).ok_or(Error::InvalidParams)?)?;
+        // The uncompressed header's length, which neither the quantizer nor the compressed
+        // header's length changes: the cap leaves the rest to the compressed header and the
+        // tiles. The host writes it once the frame is done (`finish`).
+        let headers = write_uncompressed_header(&header, 0, &mut [0u8; HEADER_ROOM])?;
         if key {
             state.deltas = Deltas::DEFAULT;
         }
@@ -1168,25 +1170,13 @@ impl<G: Gpu> Session<G> {
                 &prev.out,
                 &self.statics,
             )?;
-            let (address, byte) = slot.entropy.headers_at(headers)?;
             let mi = (
                 self.params.height.div_ceil(8),
                 self.params.width.div_ceil(8),
             );
-            let at = HeaderAt {
-                address,
-                byte,
-                bits,
-            };
-            coders.pick.record(
-                gpu,
-                &mut batch,
-                &self.statics,
-                &plan.pick,
-                at,
-                mi,
-                &slot.pick,
-            )?;
+            coders
+                .pick
+                .record(gpu, &mut batch, &self.statics, &plan.pick, mi, &slot.pick)?;
             gpu.timestamp(&mut batch)?;
             let search = MotionParams {
                 filter: FILTER,
@@ -1286,7 +1276,6 @@ impl<G: Gpu> Session<G> {
                 times: StageTimes::default(),
             },
             header,
-            headers,
             target: plan.target,
             effective_mbs: mbs << 8,
             picked: !key,
@@ -1359,7 +1348,6 @@ impl<G: Gpu> Session<G> {
             pending,
             info,
             header,
-            headers,
             target,
             effective_mbs,
             picked,
@@ -1406,7 +1394,7 @@ impl<G: Gpu> Session<G> {
             },
             ..*info
         };
-        let (mut header, headers, target) = (*header, *headers, *target);
+        let (mut header, target) = (*header, *target);
         let (mut effective_mbs, mut parts) = (*effective_mbs, None);
         if *picked {
             let chosen = slot.pick.result()?;
@@ -1423,16 +1411,24 @@ impl<G: Gpu> Session<G> {
             });
             info.refinement_pending = chosen.pending > 0;
         }
+        // The uncompressed header, with the quantizer the frame was coded at and the length of
+        // the compressed header the GPU wrote, before it.
+        let compressed = slot.entropy.compressed_length()?;
+        let mut uncompressed = [0u8; HEADER_ROOM];
+        let size = u16::try_from(compressed).map_err(|_| Error::InvalidParams)?;
+        let headers = write_uncompressed_header(&header, size, &mut uncompressed)?;
+        let uncompressed = uncompressed.get(..headers).ok_or(Error::InvalidParams)?;
         // SAFETY: the frame's work is done, and no other is recorded into the slot until the
         // output, which borrows the bytes, drops and frees it, or until a raw lock is unlocked.
-        let gathered = unsafe { slot.entropy.frame(headers) }.and_then(|bytes| match bytes {
+        let gathered = unsafe { slot.entropy.frame(uncompressed) }.and_then(|bytes| match bytes {
             Some(bytes) => Ok((bytes, bytes.len(), false)),
             // Over the cap: the frame's replacement goes out, and the rate control learns from
             // the frame as it was coded.
             None => {
                 let tiles = slot.entropy.over()?.unwrap_or(0);
                 let (repeat, grey) = self.replacements.split_at(1.min(self.replacements.len()));
-                Ok((if info.key { grey } else { repeat }, headers + tiles, true))
+                let coded = headers + compressed + tiles;
+                Ok((if info.key { grey } else { repeat }, coded, true))
             }
         });
         let (bytes, coded, replaced) = match gathered {

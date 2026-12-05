@@ -12,7 +12,7 @@ use vp9e::intra::{IntraCoder, IntraFrameParams};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
-use vp9e_core::frame::{Frame, Levels, write_headers};
+use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
 use vp9e_core::header::{Quantization, TileLayout, tile_cols_log2_range};
 use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
@@ -41,8 +41,11 @@ struct Coded {
     levels: [Vec<i32>; 3],
     nonzero: [Vec<u32>; 3],
     grid: Vec<BlockInfo>,
-    /// The headers the host wrote, then the tiles the GPU coded.
+    /// The uncompressed header the host wrote, then the compressed header and the tiles the GPU
+    /// coded.
     frame: Vec<u8>,
+    /// Whether the GPU chose its probabilities from its symbols' counts.
+    updates: bool,
 }
 
 fn bytes_of<G: Gpu>(buffer: &G::Buffer) -> Vec<u8> {
@@ -110,8 +113,9 @@ fn code_on_gpu<G: Gpu>(
     for (plane, host) in picture.planes.iter_mut().zip(&recon) {
         host.read(0, plane).unwrap();
     }
+    let compressed = u16::try_from(entropy_out.compressed_length().unwrap()).unwrap();
     let mut frame = vec![0; 1024];
-    let len = write_headers(&header, params.tx_mode, &mut frame).unwrap();
+    let len = write_uncompressed_header(&header, compressed, &mut frame).unwrap();
     frame.truncate(len);
     entropy_out
         .read(&mut frame)
@@ -134,6 +138,7 @@ fn code_on_gpu<G: Gpu>(
             .map(|(c, v)| block_info(u32::from_le_bytes(c), u32::from_le_bytes(v)).unwrap())
             .collect(),
         frame,
+        updates: entropy_out.counted().unwrap(),
     }
 }
 
@@ -248,6 +253,7 @@ fn key_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     header: key_header(width, height, tiles, base_q_idx),
                     tx_mode,
                     probs: &FrameContext::DEFAULT,
+                    updates: gpu_coded.updates,
                     blocks: &gpu_coded.grid,
                     levels: Some(levels),
                     prev_blocks: None,

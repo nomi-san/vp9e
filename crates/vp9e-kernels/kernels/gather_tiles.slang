@@ -2,7 +2,8 @@
 // each tile but the last preceded by its size as a 4-byte big-endian integer. The buffer is
 // normally host memory, so the result needs no further copy. The host cannot know the length
 // when it dispatches, so each thread makes every `threads`th 32-bit word of the output. The
-// length goes into `length`; a frame whose tiles take more than `limit` bytes, or whose tile
+// length goes into `length`; a frame whose tiles take more than `limit` bytes less its compressed
+// header's, whose length entropy_header put in the fifth word of `length`, or whose tile
 // overflowed its slot, is not gathered, and its length goes in with the top bit set, the
 // overflowing tile counted at its slot's capacity. The two words after the length take the bits
 // of the frame's changed superblocks and of its refined ones, summed over the tiles' `parts`,
@@ -27,7 +28,7 @@ struct GatherParams
     uint capacity;
     // The threads dispatched.
     uint threads;
-    // The most bytes the tiles may take.
+    // The most bytes the compressed header and the tiles may take.
     uint limit;
 };
 
@@ -49,7 +50,7 @@ void gather_tiles(uint3 id: SV_DispatchThreadID, uniform GatherParams p)
         overflow = overflow || size == 0xffffffffu;
         total += (t + 1 < p.tiles ? 4 : 0) + (size == 0xffffffffu ? p.capacity : size);
     }
-    bool over = overflow || total > p.limit;
+    bool over = overflow || total + p.length[4] > p.limit;
     for (uint i = id.x; i < p.layout[5]; i += p.threads)
         p.digits[i] = 0;
     if (id.x == 0)

@@ -20,7 +20,7 @@ use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, stat
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost::sad_per_bit;
-use vp9e_core::frame::{Frame, Levels, write_headers};
+use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
 use vp9e_core::header::{
     FrameHeader, FrameType, InterParams, InterpFilter, Quantization, TileLayout,
     tile_cols_log2_range,
@@ -69,8 +69,11 @@ struct Coded {
     levels: [Vec<i32>; 3],
     nonzero: [Vec<u32>; 3],
     grid: Vec<BlockInfo>,
-    /// The headers the host wrote, then the tiles the GPU coded.
+    /// The uncompressed header the host wrote, then the compressed header and the tiles the GPU
+    /// coded.
     bytes: Vec<u8>,
+    /// Whether the GPU chose its probabilities from its symbols' counts.
+    updates: bool,
 }
 
 fn bytes_of<G: Gpu>(buffer: &G::Buffer) -> Vec<u8> {
@@ -217,8 +220,9 @@ fn code_on_gpu<G: Gpu>(
     for (plane, host) in picture.planes.iter_mut().zip(&recon) {
         host.read(0, plane).unwrap();
     }
+    let compressed = u16::try_from(entropy_out.compressed_length().unwrap()).unwrap();
     let mut bytes = vec![0; 1024];
-    let len = write_headers(header, tx_mode, &mut bytes).unwrap();
+    let len = write_uncompressed_header(header, compressed, &mut bytes).unwrap();
     bytes.truncate(len);
     entropy_out
         .read(&mut bytes)
@@ -237,6 +241,7 @@ fn code_on_gpu<G: Gpu>(
             .map(|(cell, mv)| block_info(cell, mv).unwrap())
             .collect(),
         bytes,
+        updates: entropy_out.counted().unwrap(),
     }
 }
 
@@ -259,6 +264,7 @@ fn cpu_bytes(
         header,
         tx_mode,
         probs: &FrameContext::DEFAULT,
+        updates: coded.updates,
         blocks: &coded.grid,
         levels: Some(levels),
         prev_blocks: prev,

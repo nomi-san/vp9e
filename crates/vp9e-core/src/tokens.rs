@@ -4,9 +4,10 @@
 //! vp9/encoder/vp9_bitstream.c).
 
 use crate::block::{TxSize, TxType};
-use crate::bool_coder::{BoolWriter, Prob};
-use crate::modes::{tree_bits, write_tree};
-use crate::probs::CoefProbs;
+use crate::bool_coder::Prob;
+use crate::modes::{tree_bits, write_tree_at};
+use crate::probs::slot;
+use crate::sink::Sink;
 use crate::tables::{scan, token};
 use crate::{WriteError, check};
 
@@ -116,22 +117,27 @@ pub fn token_symbols(size: TxSize, tx_type: TxType, levels: &[i32]) -> usize {
 
 /// What the tokens of one transform block are coded with.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct TokenContext<'a> {
+pub(crate) struct TokenContext {
     pub(crate) size: TxSize,
     pub(crate) tx_type: TxType,
-    /// The coefficient probabilities of this transform size, plane type and prediction.
-    pub(crate) probs: &'a [[[Prob; 3]; 6]; 6],
+    /// Luma 0, chroma 1.
+    pub(crate) plane_type: usize,
+    pub(crate) inter: bool,
     /// 0, 1 or 2: how many of the transform blocks above and to the left have coefficients.
     pub(crate) ctx: usize,
 }
 
-/// Writes the tokens of one transform block, whose levels are `levels` in raster order, and
-/// returns whether any level is nonzero.
+/// Writes the tokens of one transform block, whose levels are `levels` in raster order, with the
+/// frame's coefficient probabilities, and returns whether any level is nonzero.
 pub(crate) fn write_tokens(
-    w: &mut BoolWriter<'_>,
-    cx: &TokenContext<'_>,
+    w: &mut impl Sink,
+    cx: &TokenContext,
     levels: &[i32],
 ) -> Result<bool, WriteError> {
+    check(
+        cx.ctx <= 2,
+        WriteError::Inconsistent("a token context above 2"),
+    )?;
     let scan = scan(cx.size, cx.tx_type);
     let count = scan.order.len();
     let at = |c: usize| -> Result<i32, WriteError> {
@@ -161,14 +167,20 @@ pub(crate) fn write_tokens(
             let b = usize::from(*entry(scan.neighbors, 2 * c + 1)?);
             (1 + usize::from(*entry(&cache, a)?) + usize::from(*entry(&cache, b)?)) >> 1
         };
-        let probs = entry(entry(cx.probs, band)?, ctx)?;
+        let context = slot::coef(
+            cx.size as usize,
+            cx.plane_type,
+            usize::from(cx.inter),
+            band,
+            ctx,
+        );
         if c == eob {
             // The block ends before its last position: one "no more coefficients".
-            w.write(false, probs[0]);
+            w.slot(false, context);
             break;
         }
         if check_eob {
-            w.write(true, probs[0]);
+            w.slot(true, context);
         }
         let level = at(c)?;
         let magnitude = level.unsigned_abs();
@@ -177,15 +189,8 @@ pub(crate) fn write_tokens(
             WriteError::OutOfRange("coefficient level"),
         )?;
         let token = token_of(magnitude);
-        let row = usize::from(probs[2])
-            .checked_sub(1)
-            .ok_or(WriteError::Inconsistent("a zero probability"))?;
-        let pareto = entry(&token::PARETO8_FULL, row)?;
-        let node_probs = [
-            probs[1], probs[2], pareto[0], pareto[1], pareto[2], pareto[3], pareto[4], pareto[5],
-            pareto[6], pareto[7],
-        ];
-        write_tree(w, &TOKEN_TREE, &node_probs, token);
+        // The token tree's nodes are the context's from node 1 on: zero, one, then the tail.
+        write_tree_at(w, &TOKEN_TREE, context + 1, token);
         *entry_mut(&mut cache, usize::from(*entry(scan.order, c)?))? =
             *entry(&token::ENERGY_CLASS, usize::from(token))?;
         if token == ZERO_TOKEN {
@@ -197,10 +202,10 @@ pub(crate) fn write_tokens(
             let extra = magnitude - base;
             let bits = cat_probs.len();
             for (e, &p) in cat_probs.iter().enumerate() {
-                w.write((extra >> (bits - 1 - e)) & 1 == 1, p);
+                w.fixed((extra >> (bits - 1 - e)) & 1 == 1, p);
             }
         }
-        w.write_bit(level < 0);
+        w.bit(level < 0);
         check_eob = true;
     }
     Ok(eob > 0)
@@ -212,25 +217,13 @@ fn entry_mut<T>(table: &mut [T], index: usize) -> Result<&mut T, WriteError> {
         .ok_or(WriteError::Inconsistent("table index out of range"))
 }
 
-/// The coefficient probabilities of a transform size, plane type (luma 0, chroma 1) and
-/// prediction (intra 0, inter 1).
-pub(crate) fn coef_probs(
-    probs: &[CoefProbs; 4],
-    size: TxSize,
-    plane_type: usize,
-    inter: bool,
-) -> Result<&[[[Prob; 3]; 6]; 6], WriteError> {
-    entry(
-        entry(entry(probs, size as usize)?, plane_type)?,
-        usize::from(inter),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bool_coder::BoolWriter;
     use crate::bool_coder::tests::SpecDecoder;
-    use crate::probs::FrameContext;
+    use crate::probs::{FrameContext, Table};
+    use crate::sink::Coder;
     use crate::test_rng::Rng;
     use std::vec::Vec;
 
@@ -310,8 +303,25 @@ mod tests {
         }
     }
 
-    /// Reads the tokens of one transform block back with the specification's syntax (6.4.24).
-    fn read_tokens(d: &mut SpecDecoder<'_>, cx: &TokenContext<'_>) -> Vec<i32> {
+    /// Every coefficient probability the tiles read at random, so that each is read only where
+    /// it belongs; band 0's padding contexts stay 0.
+    fn random_coef(rng: &mut Rng) -> FrameContext {
+        let mut fc = FrameContext::DEFAULT;
+        for size in &mut fc.coef {
+            for bands in size.iter_mut().flatten() {
+                for (band, contexts) in bands.iter_mut().enumerate() {
+                    for nodes in contexts.iter_mut().take(if band == 0 { 3 } else { 6 }) {
+                        *nodes = core::array::from_fn(|_| 1 + rng.below(255) as u8);
+                    }
+                }
+            }
+        }
+        fc
+    }
+
+    /// Reads the tokens of one transform block back with the specification's syntax (6.4.24),
+    /// with the probabilities of `fc`.
+    fn read_tokens(d: &mut SpecDecoder<'_>, cx: &TokenContext, fc: &FrameContext) -> Vec<i32> {
         let scan = scan(cx.size, cx.tx_type);
         let n = scan.order.len();
         let mut levels = std::vec![0i32; n];
@@ -331,7 +341,7 @@ mod tests {
                 let nb = spec_neighbors(cx.size, cx.tx_type, pos, c);
                 (1 + usize::from(cache[nb[0]]) + usize::from(cache[nb[1]])) >> 1
             };
-            let probs = cx.probs[band][ctx];
+            let probs = fc.coef[cx.size as usize][cx.plane_type][usize::from(cx.inter)][band][ctx];
             if check_eob && !d.read(probs[0]) {
                 break;
             }
@@ -378,12 +388,17 @@ mod tests {
     #[test]
     fn token_symbols_counts_what_the_syntax_reads() {
         let fc = FrameContext::DEFAULT;
+        let table = Table::new(&fc);
         let mut rng = Rng::new(0x7379_6d62);
         for size in SIZES {
             for tx_type in TYPES {
                 let n = size.width() * size.width();
                 let mut buf = std::vec![0u8; 1 << 20];
                 let mut w = BoolWriter::new(&mut buf);
+                let mut coder = Coder {
+                    w: &mut w,
+                    table: &table,
+                };
                 let mut blocks = Vec::new();
                 for _ in 0..40 {
                     let eob = rng.below(n as u64 + 1) as usize;
@@ -406,17 +421,18 @@ mod tests {
                     let cx = TokenContext {
                         size,
                         tx_type,
-                        probs: coef_probs(&fc.coef, size, 0, false).unwrap(),
+                        plane_type: 0,
+                        inter: false,
                         ctx: rng.below(3) as usize,
                     };
-                    write_tokens(&mut w, &cx, &levels).unwrap();
+                    write_tokens(&mut coder, &cx, &levels).unwrap();
                     blocks.push((cx, levels));
                 }
                 let len = w.finish().unwrap();
                 let mut d = SpecDecoder::new(&buf[..len]);
                 for (cx, levels) in &blocks {
                     let before = d.reads;
-                    read_tokens(&mut d, cx);
+                    read_tokens(&mut d, cx, &fc);
                     assert_eq!(
                         d.reads - before,
                         token_symbols(size, tx_type, levels),
@@ -429,8 +445,9 @@ mod tests {
 
     #[test]
     fn random_blocks_read_back_with_the_specification_syntax() {
-        let fc = FrameContext::DEFAULT;
         let mut rng = Rng::new(0x746f_6b65);
+        let fc = random_coef(&mut rng);
+        let table = Table::new(&fc);
         for size in SIZES {
             for tx_type in TYPES {
                 for inter in [false, true] {
@@ -438,6 +455,10 @@ mod tests {
                     let mut blocks = Vec::new();
                     let mut buf = std::vec![0u8; 1 << 20];
                     let mut w = BoolWriter::new(&mut buf);
+                    let mut coder = Coder {
+                        w: &mut w,
+                        table: &table,
+                    };
                     for _ in 0..40 {
                         // Mostly small levels, some zero runs, a few large ones, a short tail.
                         let eob = rng.below(n as u64 + 1) as usize;
@@ -461,17 +482,22 @@ mod tests {
                         let cx = TokenContext {
                             size,
                             tx_type,
-                            probs: coef_probs(&fc.coef, size, usize::from(inter), inter).unwrap(),
+                            plane_type: usize::from(inter),
+                            inter,
                             ctx: rng.below(3) as usize,
                         };
-                        let nonzero = write_tokens(&mut w, &cx, &levels).unwrap();
+                        let nonzero = write_tokens(&mut coder, &cx, &levels).unwrap();
                         assert_eq!(nonzero, levels.iter().any(|&l| l != 0));
                         blocks.push((cx, levels));
                     }
                     let len = w.finish().unwrap();
                     let mut d = SpecDecoder::new(&buf[..len]);
                     for (cx, levels) in &blocks {
-                        assert_eq!(&read_tokens(&mut d, cx), levels, "{size:?} {tx_type:?}");
+                        assert_eq!(
+                            &read_tokens(&mut d, cx, &fc),
+                            levels,
+                            "{size:?} {tx_type:?}"
+                        );
                     }
                 }
             }

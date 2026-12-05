@@ -46,9 +46,11 @@ pub mod mvref;
 pub mod probs;
 pub mod quant;
 pub mod rate;
+mod sink;
 pub mod tables;
 mod tile;
 pub mod tokens;
+pub mod updates;
 
 use core::fmt;
 

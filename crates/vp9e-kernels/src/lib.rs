@@ -741,7 +741,8 @@ pub mod tile_entropy {
         pub nonzero_v: u64,
         /// Device address of a [`Tables`].
         pub tables: u64,
-        /// Device address of a [`Probs`].
+        /// Device address of the frame's probabilities, a word per slot (`vp9e_core::probs::slot`),
+        /// which `entropy_choose` writes.
         pub probs: u64,
         /// Device address of a [`super::mvref::Tables`].
         pub mvref: u64,
@@ -860,46 +861,123 @@ pub mod tile_entropy {
         pub kf_y_mode: [[[u32; 9]; 10]; 10],
         pub kf_uv_mode: [[u32; 9]; 10],
         pub kf_partition: [[u32; 3]; 16],
+        /// Inter frames' chroma modes by luma mode, which no header updates.
+        pub uv_mode: [[u32; 9]; 10],
     }
 
     // SAFETY: repr(C), arrays of 32-bit words only, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Tables {}
-    const _: () = assert!(size_of::<Tables>() == 10_275 * 4);
+    const _: () = assert!(size_of::<Tables>() == 10_365 * 4);
+}
 
-    /// One transform size's coefficient probabilities, `[plane type][inter][band][context][node]`.
-    pub type CoefProbs = [[[[[u32; 3]; 6]; 6]; 2]; 2];
+/// `kernels/entropy_count.slang`: on the parallel path, how often the frame's symbols code each
+/// probability its compressed header can update, workgroups taking the symbols in turns.
+pub mod entropy_count {
+    use super::{CStr, Kernel, KernelParams};
 
-    /// `EntropyProbs`: the probabilities a frame codes with.
+    pub const KERNEL: Kernel = kernel!("entropy_count", group = [256, 1, 1]);
+
+    /// `CountParams`.
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
-    pub struct Probs {
-        /// By transform size from 4x4.
-        pub coef: [CoefProbs; 4],
-        pub skip: [u32; 3],
+    pub struct Params {
+        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        pub frame: u64,
+        /// Device address of the frame's counts: per slot, the symbols coded 0 and those coded
+        /// 1, zero before the frame.
+        pub counts: u64,
+        /// The workgroups dispatched.
+        pub groups: u32,
         pub pad: u32,
-        /// Inter frames only, from here on.
-        pub partition: [[u32; 3]; 16],
-        /// Intra luma modes by block size group, chroma modes by luma mode.
-        pub y_mode: [[u32; 9]; 4],
-        pub uv_mode: [[u32; 9]; 10],
-        pub is_inter: [u32; 4],
-        pub single_ref: [[u32; 2]; 5],
-        pub inter_mode: [[u32; 3]; 7],
-        /// Motion vectors: the joint, then each component's, vertical first.
-        pub mv_joints: [u32; 3],
-        pub mv_sign: [u32; 2],
-        pub mv_classes: [[u32; 10]; 2],
-        pub mv_class0: [u32; 2],
-        pub mv_bits: [[u32; 10]; 2],
-        pub mv_class0_fp: [[[u32; 3]; 2]; 2],
-        pub mv_fp: [[u32; 3]; 2],
-        pub mv_class0_hp: [u32; 2],
-        pub mv_hp: [u32; 2],
     }
 
-    // SAFETY: repr(C), arrays of 32-bit words only, no padding, the order of the Slang struct.
-    unsafe impl KernelParams for Probs {}
-    const _: () = assert!(size_of::<Probs>() == 2010 * 4);
+    // SAFETY: repr(C), two 8-byte addresses then two 4-byte words, no padding, the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 24);
+}
+
+/// `kernels/entropy_choose.slang`: the frame's probability updates from its counts, in five
+/// workgroups: one per coefficient transform size, one for the rest.
+pub mod entropy_choose {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("entropy_choose", group = [512, 1, 1]);
+
+    /// The slots of lib/entropy: the probabilities a frame's compressed header can update and
+    /// the coefficient tails, a word each in a frame's table.
+    pub const SLOTS: usize = 6527;
+
+    /// `ChooseParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        pub frame: u64,
+        /// Device address of the frame's counts, which the kernel clears.
+        pub counts: u64,
+        /// Device address of the probabilities every frame starts from, a word per slot.
+        pub defaults: u64,
+        /// Device address of an [`UpdateTables`].
+        pub tables: u64,
+    }
+
+    // SAFETY: repr(C), four 8-byte addresses, the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 32);
+
+    /// `UpdateTables` (lib/updates): libvpx's probability costs, delta bits and delta map, every
+    /// entry a 32-bit word.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct UpdateTables {
+        pub prob_cost: [u32; 256],
+        pub update_bits: [u32; 255],
+        pub map_table: [u32; 254],
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), arrays of 32-bit words and one more, no padding, the Slang struct.
+    unsafe impl KernelParams for UpdateTables {}
+    const _: () = assert!(size_of::<UpdateTables>() == 766 * 4);
+}
+
+/// `kernels/entropy_header.slang`: the frame's compressed header from its probabilities, one
+/// workgroup describing each probability's symbols and one of its threads coding them, into host
+/// memory where it ends at the tiles.
+pub mod entropy_header {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("entropy_header", group = [256, 1, 1]);
+
+    /// `HeaderParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        pub frame: u64,
+        /// Device address of the probabilities every frame starts from, a word per slot.
+        pub defaults: u64,
+        /// Device address of a [`super::entropy_choose::UpdateTables`].
+        pub tables: u64,
+        /// Device address of `scratch_bytes` for the header's bytes.
+        pub scratch: u64,
+        /// Device address, in host memory, of `room` bytes that end where the tiles start.
+        pub out: u64,
+        /// Device address, in host memory, of two words: the header's length, and whether the
+        /// frame's symbols were counted.
+        pub length: u64,
+        pub scratch_bytes: u32,
+        pub room: u32,
+        /// Nonzero for a lossless frame, and for an inter frame whose references' sign biases
+        /// differ.
+        pub lossless: u32,
+        pub compound_allowed: u32,
+    }
+
+    // SAFETY: repr(C), six 8-byte addresses then four 4-byte words, no padding, the Slang
+    // struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 64);
 }
 
 /// `kernels/entropy_modes.slang`: the entropy coder's parallel path, one thread per superblock,
@@ -1084,8 +1162,6 @@ pub mod rate_pick {
         /// superblocks coded, the superblocks left with something to gain, the macroblocks of the
         /// unchanged superblocks coded.
         pub result: u64,
-        /// The frame's headers, in host memory, from byte `header_byte`.
-        pub header: u64,
         /// The frame's target, and half the cap on its size, in bits.
         pub target: i64,
         pub limit: i64,
@@ -1103,23 +1179,18 @@ pub mod rate_pick {
         pub beyond_worst: u32,
         /// What re-coding a macroblock costs before any residual, scaled by 2^9.
         pub recode_bits: u32,
-        pub header_byte: u32,
-        /// The loop filter level's and the quantizer index's bits, from the headers' start.
-        pub lf_bit: u32,
-        pub q_bit: u32,
         pub mi_rows: u32,
         pub mi_cols: u32,
         pub sb_cols: u32,
         pub sb_count: u32,
         /// The refinement factor, 16.16.
         pub refinement_scale: u32,
-        pub pad: u32,
     }
 
-    // SAFETY: repr(C), ten 8-byte addresses, two 8-byte integers, twenty 4-byte words, no
+    // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, sixteen 4-byte words, no
     // padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 176);
+    const _: () = assert!(size_of::<Frame>() == 152);
 
     /// The words of a frame's result.
     pub const RESULT_WORDS: usize = 6;
@@ -1132,17 +1203,13 @@ pub mod rate_pick {
         pub quant_uv: Quantizer,
         pub sad_per_bit: u32,
         pub rdmult: u32,
-        /// The frame's loop filter level, which the header carries.
-        pub lf_level: u32,
-        pub pad: u32,
+        pub pad: [u32; 2],
         pub levels: Levels,
     }
 
-    // SAFETY: repr(C), 4-byte words throughout, no padding; `LF_LEVEL_WORD` in the kernel is
-    // `lf_level`'s word.
+    // SAFETY: repr(C), 4-byte words throughout, no padding.
     unsafe impl KernelParams for Picked {}
     const _: () = assert!(size_of::<Picked>() == 80 * 4);
-    const _: () = assert!(core::mem::offset_of!(Picked, lf_level) == 14 * 4);
 
     /// A [`Picked`] for each quantizer index, read from a buffer.
     #[repr(C)]

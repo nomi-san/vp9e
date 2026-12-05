@@ -1,6 +1,5 @@
 //! The GPU's choice of a P frame's quantizer and of the superblocks it codes against the host's,
-//! `vp9e_core::rate::pick_frame`, on random changes, last quantizers, histories, picks, tables and
-//! headers,
+//! `vp9e_core::rate::pick_frame`, on random changes, last quantizers, histories, picks and tables,
 //! with rounds whose prediction sits exactly at half the cap, whose refinement exactly fills the
 //! budget or falls a bit short of it, whose budget runs out among the unsettled superblocks at the
 //! frame's quantizer, whose target pays exactly one superblock of a smaller step, and whose
@@ -9,9 +8,8 @@
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
-use vp9e::pick::{HeaderAt, PickOutput, QuantizerPick, Table};
+use vp9e::pick::{PickOutput, QuantizerPick, Table};
 use vp9e::statics::StaticMap;
-use vp9e_core::header::QuantizerBits;
 use vp9e_core::rate::{
     Change, Choice, History, Pick, Superblock, Window, pick_frame, refinement_cost, refinement_q,
 };
@@ -43,7 +41,7 @@ fn word(rng: &mut Rng) -> u32 {
     rng.next_u64() as u32
 }
 
-/// A table of random words, but for loop filter levels a header can carry.
+/// A table of random words.
 fn random_table(rng: &mut Rng) -> Box<Table> {
     let entry = |rng: &mut Rng| {
         let quantizer = |rng: &mut Rng| Quantizer {
@@ -60,8 +58,7 @@ fn random_table(rng: &mut Rng) -> Box<Table> {
             quant_uv: quantizer(rng),
             sad_per_bit: word(rng),
             rdmult: word(rng),
-            lf_level: rng.below(64) as u32,
-            pad: word(rng),
+            pad: [word(rng), word(rng)],
             levels: Levels { lvl },
         }
     };
@@ -161,13 +158,6 @@ fn write_words<G: Gpu>(gpu: &G, buffer: &G::Buffer, words: &[u32]) {
     gpu.copy(&mut batch, &host, 0, buffer, 0, bytes.len())
         .unwrap();
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
-}
-
-fn bits_at(bytes: &[u8], at: usize, count: usize) -> u32 {
-    (0..count).fold(0, |v, i| {
-        let bit = at + i;
-        (v << 1) | u32::from(bytes[bit / 8] >> (7 - bit % 8) & 1)
-    })
 }
 
 /// Change detection's word for a superblock.
@@ -402,7 +392,6 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let table = random_table(&mut rng);
     let kernel = QuantizerPick::new(gpu, &table).unwrap();
     let out = PickOutput::new(gpu).unwrap();
-    let header = gpu.alloc(256, Memory::Host).unwrap();
     let (mut partial, mut whole, mut none, mut done) = (0, 0, 0, 0);
     for round in 0..200 {
         let (width, height) = match round % 3 {
@@ -434,26 +423,9 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         let history: Vec<u32> = superblocks.iter().map(|sb| sb.history.word()).collect();
         write_words(gpu, &map.history, &history);
 
-        let mut before = [0u8; 256];
-        for b in &mut before {
-            *b = rng.below(256) as u8;
-        }
-        header.write(0, &before).unwrap();
-        let byte = rng.below(16) as usize;
-        let lf_bit = rng.below(300) as usize;
-        let bits = QuantizerBits {
-            loop_filter_level: lf_bit,
-            base_q_idx: lf_bit + 6 + rng.below(200) as usize,
-        };
-        let at = HeaderAt {
-            address: header.address(),
-            byte,
-            bits,
-        };
-
         let mut batch = gpu.batch().unwrap();
         kernel
-            .record(gpu, &mut batch, &map, &pick, at, (mi_rows, mi_cols), &out)
+            .record(gpu, &mut batch, &map, &pick, (mi_rows, mi_cols), &out)
             .unwrap();
         gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
 
@@ -517,25 +489,6 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             param_bytes(&table.picked[usize::from(q)]),
             "{what}: the table entry"
         );
-        let mut after = [0u8; 256];
-        header.read(0, &mut after).unwrap();
-        let start = 8 * byte;
-        let level = table.picked[usize::from(q)].lf_level;
-        assert_eq!(bits_at(&after, start + bits.loop_filter_level, 6), level);
-        assert_eq!(bits_at(&after, start + bits.base_q_idx, 8), u32::from(q));
-        // Every other bit as it was.
-        let field = |bit: usize| {
-            let lf = start + bits.loop_filter_level;
-            let qi = start + bits.base_q_idx;
-            (lf..lf + 6).contains(&bit) || (qi..qi + 8).contains(&bit)
-        };
-        for bit in (0..256 * 8).filter(|&bit| !field(bit)) {
-            assert_eq!(
-                bits_at(&after, bit, 1),
-                bits_at(&before, bit, 1),
-                "{what}: bit {bit}"
-            );
-        }
     }
     // The rounds took refinement whole, in part and not at all, and some had nothing left.
     assert!(

@@ -1,7 +1,9 @@
 //! The probabilities a frame codes its symbols with (the "frame context"), and the defaults that
-//! key frames and error-resilient frames start from.
+//! key frames and error-resilient frames start from; and the same probabilities by slot, as the
+//! tiles are coded with them.
 
 use crate::bool_coder::Prob;
+use crate::tables::token::PARETO8_FULL;
 use crate::tables::{coef, mode, mv};
 
 /// Coefficient probabilities of one transform size, `[plane type][is inter][band][context][node]`.
@@ -77,6 +79,122 @@ impl FrameContext {
         partition: mode::DEFAULT_PARTITION_PROBS,
         mv: default_mv(),
     };
+}
+
+/// The numbering of every probability a frame's compressed header can update, and of each
+/// coefficient context's Pareto tail, which follows its pivot (node 2): a frame's [`Table`] and
+/// [`crate::updates::Counts`] hold one entry per slot. The GPU kernels number them alike.
+pub mod slot {
+    /// Coefficients, [`COEF_NODES`] per context, `[tx size][plane type][is inter][band][context]`:
+    /// node 0 says whether more coefficients follow, 1 whether the token is zero, 2 whether it is
+    /// one (the pivot), 3 to 10 the rest of the token tree (the tail). Band 0's contexts 3 to 5
+    /// are never coded.
+    pub const COEF: usize = 0;
+    pub const COEF_NODES: usize = 11;
+    pub const SKIP: usize = COEF + 4 * 2 * 2 * 6 * 6 * COEF_NODES;
+    pub const IS_INTER: usize = SKIP + 3;
+    /// `[context][node]`.
+    pub const SINGLE_REF: usize = IS_INTER + 4;
+    /// `[context][node]`.
+    pub const INTER_MODE: usize = SINGLE_REF + 5 * 2;
+    /// Inter frames' luma modes, `[size group][node]`.
+    pub const Y_MODE: usize = INTER_MODE + 7 * 3;
+    /// Inter frames' partitions, `[context][node]`.
+    pub const PARTITION: usize = Y_MODE + 4 * 9;
+    pub const MV_JOINTS: usize = PARTITION + 16 * 3;
+    /// Each motion vector component's, vertical first, [`MV_COMPONENT`] apart, at these offsets.
+    pub const MV: usize = MV_JOINTS + 3;
+    pub const MV_COMPONENT: usize = 33;
+    pub const MV_SIGN: usize = 0;
+    pub const MV_CLASSES: usize = 1;
+    pub const MV_CLASS0: usize = 11;
+    pub const MV_BITS: usize = 12;
+    /// `[integer][node]`.
+    pub const MV_CLASS0_FP: usize = 22;
+    pub const MV_FP: usize = 28;
+    pub const MV_CLASS0_HP: usize = 31;
+    pub const MV_HP: usize = 32;
+    pub const COUNT: usize = MV + 2 * MV_COMPONENT;
+
+    /// The first slot (node 0) of a coefficient context.
+    pub const fn coef(tx: usize, plane: usize, inter: usize, band: usize, ctx: usize) -> usize {
+        COEF + ((((tx * 2 + plane) * 2 + inter) * 6 + band) * 6 + ctx) * COEF_NODES
+    }
+
+    /// The first slot of a motion vector component's probabilities, 0 vertical.
+    pub const fn mv(component: usize) -> usize {
+        MV + component * MV_COMPONENT
+    }
+}
+
+/// A frame's probabilities by [`slot`], as its tiles are coded with them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Table(pub [Prob; slot::COUNT]);
+
+impl Table {
+    /// The probabilities of `context`, each coefficient context's tail from the Pareto table row
+    /// of its pivot (`vp9_model_to_full_probs`). Band 0's padding contexts, whose probabilities
+    /// are 0, stay 0.
+    pub fn new(context: &FrameContext) -> Self {
+        let mut table = [0; slot::COUNT];
+        let mut put = |at: usize, probs: &[Prob]| {
+            for (to, &p) in table.iter_mut().skip(at).zip(probs) {
+                *to = p;
+            }
+        };
+        for (tx, size) in context.coef.iter().enumerate() {
+            for (plane, refs) in size.iter().enumerate() {
+                for (inter, bands) in refs.iter().enumerate() {
+                    for (band, contexts) in bands.iter().enumerate() {
+                        for (ctx, &nodes) in contexts.iter().enumerate() {
+                            let at = slot::coef(tx, plane, inter, band, ctx);
+                            put(at, &nodes);
+                            let tail = usize::from(nodes[2])
+                                .checked_sub(1)
+                                .and_then(|row| PARETO8_FULL.get(row));
+                            if let Some(tail) = tail {
+                                put(at + 3, tail);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        put(slot::SKIP, &context.skip);
+        put(slot::IS_INTER, &context.is_inter);
+        for (ctx, nodes) in context.single_ref.iter().enumerate() {
+            put(slot::SINGLE_REF + 2 * ctx, nodes);
+        }
+        for (ctx, nodes) in context.inter_mode.iter().enumerate() {
+            put(slot::INTER_MODE + 3 * ctx, nodes);
+        }
+        for (group, nodes) in context.y_mode.iter().enumerate() {
+            put(slot::Y_MODE + 9 * group, nodes);
+        }
+        for (ctx, nodes) in context.partition.iter().enumerate() {
+            put(slot::PARTITION + 3 * ctx, nodes);
+        }
+        put(slot::MV_JOINTS, &context.mv.joints);
+        for (component, p) in context.mv.comps.iter().enumerate() {
+            let at = slot::mv(component);
+            put(at + slot::MV_SIGN, &[p.sign]);
+            put(at + slot::MV_CLASSES, &p.classes);
+            put(at + slot::MV_CLASS0, &p.class0);
+            put(at + slot::MV_BITS, &p.bits);
+            put(at + slot::MV_CLASS0_FP, &p.class0_fp[0]);
+            put(at + slot::MV_CLASS0_FP + 3, &p.class0_fp[1]);
+            put(at + slot::MV_FP, &p.fp);
+            put(at + slot::MV_CLASS0_HP, &[p.class0_hp]);
+            put(at + slot::MV_HP, &[p.hp]);
+        }
+        Self(table)
+    }
+
+    /// The probability in `slot`.
+    pub fn get(&self, slot: usize) -> Prob {
+        debug_assert!(slot < slot::COUNT, "slot {slot}");
+        self.0.get(slot).copied().unwrap_or(128)
+    }
 }
 
 const fn default_mv() -> MvProbs {

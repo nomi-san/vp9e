@@ -117,6 +117,8 @@ mod tests {
     use super::*;
     use crate::bool_coder::BoolWriter;
     use crate::modes::write_tree;
+    use crate::probs::{FrameContext, Table};
+    use crate::sink::Coder;
 
     #[test]
     fn the_table_is_its_formula() {
@@ -177,12 +179,17 @@ mod tests {
         let costs = mv_classes(&probs);
         let mut buf = std::vec![0u8; 1 << 16];
         let mut w = BoolWriter::new(&mut buf);
+        let table = Table::new(&FrameContext::DEFAULT);
+        let mut coder = Coder {
+            w: &mut w,
+            table: &table,
+        };
         let mut total = 0u32;
         let mut x = 12345u32;
         for _ in 0..20000 {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
             let leaf = u8::try_from((x >> 16) % 11).unwrap();
-            write_tree(&mut w, &MV_CLASS_TREE, &probs, leaf);
+            write_tree(&mut coder, &MV_CLASS_TREE, &probs, leaf);
             total += costs[usize::from(leaf)];
         }
         let bytes = f64::from(u32::try_from(w.finish().unwrap()).unwrap());

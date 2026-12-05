@@ -24,6 +24,7 @@ void tile_entropy(uint3 group: SV_GroupID, uniform EntropyParams params)
 
     BoolWriter w;
     w.buf = f.output + tile * (f.capacity / 4);
+    w.table = f.probs;
     w.capacity = f.capacity;
     w.pos = 0;
     w.low = 0;

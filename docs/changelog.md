@@ -2,6 +2,64 @@
 
 Working log, newest first.
 
+## 2026-12-06 - M6.3: forward probability updates
+
+- Measured first: every frame coded its symbols with VP9's default probabilities. With
+  probabilities fitted to each frame's own symbols and sent as forward updates in its compressed
+  header, P frames would take 3-37% fewer bits, the most on scrolling and pans and the least on
+  text. Fitted to the frame before's symbols instead, they save far less: captures alternate
+  frames that move with frames that repeat.
+- Each frame now counts its symbols per probability on the GPU, chooses the updates that pay by
+  libvpx's rules, and codes with them. A probability's new value is searched from its counts'
+  own probability back toward the old one; a coefficient context's third node is searched with
+  the Pareto tail that follows from it; motion vector probabilities take update_mv's 7-bit odd
+  values; and a transform size's coefficient updates are kept only where together they pay for
+  all its flags. Three passes follow the tokens: one counts the symbols, one chooses the updates
+  (a workgroup per transform size and one for the rest), and one writes the compressed header,
+  the workgroup describing each probability's flag and delta and one thread bool-coding them.
+  The bool coders read the chosen probabilities from the frame's table. The host writes the
+  uncompressed header once the frame is done, with the compressed header's length
+  (`vp9e_core::frame::write_uncompressed_header`; `EntropyOutput::frame` returns the whole frame
+  in place). A frame whose symbols do not fit the parallel path's room codes with the defaults.
+- `vp9e_core` makes the same choice (`updates::choose`) and writes the header with its updates
+  (`CompressedHeader::write`, against the context the frame starts from); `Frame::write` counts,
+  chooses and codes with the result. The GPU's bytes equal the CPU's on random frames under every
+  transform mode and tile layout, on CUDA and every Vulkan device; so does its choice alone,
+  from counts as large as a dense frame's.
+- At a fixed quantizer the pictures do not change, only the bytes: the regression streams decode
+  to the same pictures frame for frame in 9-14% fewer bytes.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / VMAF (negative: fewer bits
+  for the same quality):
+
+  | Clip | Now |
+  |---|---|
+  | Slides | -10.7 / -10.8% |
+  | Still desktop | -10.7 / -10.7% |
+  | Wikipedia | -11.5 / -9.1% |
+  | IDE | -8.7 / -8.5% |
+  | Video in a desktop | -2.3 / -2.4% |
+  | Desktop animation | -11.5 / -11.8% |
+  | Scrolling | -25.7 / -22.1% |
+  | Pan | -29.8 / -27.7% |
+  | Euro Truck Simulator 2 | -15.3 / -15.6% |
+  | Minecraft | -16.2 / -16.7% |
+  | StarCraft II | -16.3 / -17.9% |
+
+  libvpx's realtime mode now needs 12-23% fewer bits than vp9e for the same PSNR-Y on moving
+  content, from 20-42%, and as many on the pan; and 30-124% more on still desktops, text and
+  slides, from 15-94%.
+- P frames at 1080p on the RTX 5060, the GPU's time, p50 / p99, two runs each, before -> now: the
+  desktop at q 100 with CUDA 3.50-3.51 / 6.18 -> 3.67-3.68 / 6.41-6.42 ms, with Vulkan 3.48-3.49 /
+  6.17-6.18 -> 3.63-3.65 / 6.36-6.37; the scroll with CUDA 3.25-3.26 / 4.74-4.75 -> 3.37 /
+  4.95-5.00; Minecraft at q 100 with CUDA 6.65-6.66 / 8.65-8.67 -> 6.80-6.82 / 8.89-8.93; the
+  slides at 8 Mbps p50 0.59 -> 0.63. Of a P frame's p50, counting takes 0.01-0.02 ms, choosing
+  0.01-0.06 and the header 0.03-0.14, its bool coding on one thread. The header first ran on one
+  thread throughout, which waited on each probability it read: 0.1-0.33 ms.
+- Captured live (a 1080p display on the 5060 while a picture pans across it, 10 Mbps, 900
+  frames), from a frame's acquisition to its bitstream, p50 / p99: CUDA 3.48-3.49 / 4.60-5.17 ->
+  3.63-3.64 / 5.14-5.26 ms, Vulkan 3.55-3.60 / 5.60-5.84 -> 3.73-3.77 / 5.82.
+- Every frame's bytes change; the streams decode alike in libvpx and FFmpeg.
+
 ## 2026-12-05 - M6.3: P frames merge blocks that move together
 
 - Measured first: P frames coded changed content in 16x16 blocks only. Coded in 32x32 blocks

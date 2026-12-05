@@ -37,33 +37,45 @@ public struct EntropyTables
     public uint kf_y_mode[10][10][9];
     public uint kf_uv_mode[10][9];
     public uint kf_partition[16][3];
+    // Inter frames' chroma modes by luma mode, which no header updates.
+    public uint uv_mode[10][9];
 };
 
-public struct EntropyProbs
+// The slots of the probabilities a frame's compressed header can update, and of each coefficient
+// context's Pareto tail (vp9e-core's probs::slot, numbered alike). A symbol coded with one of
+// them carries SLOT_CODE + its slot where a probability would go: the frame's table
+// (EntropyFrame.probs) holds the probability, and the coders look it up (BoolWriter, entropy_spec)
+// once entropy_count has counted the symbols and entropy_choose has filled the table.
+public static const uint SLOT_CODE = 256;
+// Coefficients, COEF_NODES per context, [tx size][plane type][is inter][band][context]: node 0
+// says whether more coefficients follow, 1 whether the token is zero, 2 whether it is one (the
+// pivot), 3 to 10 the rest of the token tree (the tail).
+public static const uint COEF_NODES = 11;
+public static const uint SLOT_SKIP = 4 * 2 * 2 * 6 * 6 * COEF_NODES;
+public static const uint SLOT_IS_INTER = SLOT_SKIP + 3;
+public static const uint SLOT_SINGLE_REF = SLOT_IS_INTER + 4;
+public static const uint SLOT_INTER_MODE = SLOT_SINGLE_REF + 5 * 2;
+public static const uint SLOT_Y_MODE = SLOT_INTER_MODE + 7 * 3;
+public static const uint SLOT_PARTITION = SLOT_Y_MODE + 4 * 9;
+public static const uint SLOT_MV_JOINTS = SLOT_PARTITION + 16 * 3;
+// Each motion vector component's, vertical first, MV_COMPONENT apart, at these offsets.
+public static const uint SLOT_MV = SLOT_MV_JOINTS + 3;
+public static const uint MV_COMPONENT = 33;
+public static const uint MV_SIGN = 0;
+public static const uint MV_CLASSES = 1;
+public static const uint MV_CLASS0 = 11;
+public static const uint MV_BITS = 12;
+public static const uint MV_CLASS0_FP = 22;
+public static const uint MV_FP = 28;
+public static const uint MV_CLASS0_HP = 31;
+public static const uint MV_HP = 32;
+public static const uint SLOTS = SLOT_MV + 2 * MV_COMPONENT;
+
+// The code of a coefficient context's node 0.
+public uint coef_code(uint tx, uint plane, uint inter, uint band, uint ctx)
 {
-    // [transform size][plane type][inter][band][context][node]
-    public uint coef[4][2][2][6][6][3];
-    public uint skip[3];
-    public uint pad;
-    // Inter frames only.
-    public uint partition[16][3];
-    // Intra luma modes by block size group, chroma modes by luma mode.
-    public uint y_mode[4][9];
-    public uint uv_mode[10][9];
-    public uint is_inter[4];
-    public uint single_ref[5][2];
-    public uint inter_mode[7][3];
-    // Motion vectors: the joint, then each component's, vertical first.
-    public uint mv_joints[3];
-    public uint mv_sign[2];
-    public uint mv_classes[2][10];
-    public uint mv_class0[2];
-    public uint mv_bits[2][10];
-    public uint mv_class0_fp[2][2][3];
-    public uint mv_fp[2][3];
-    public uint mv_class0_hp[2];
-    public uint mv_hp[2];
-};
+    return SLOT_CODE + ((((tx * 2 + plane) * 2 + inter) * 6 + band) * 6 + ctx) * COEF_NODES;
+}
 
 // The frame's segmentation: whether it is on, its map update, and what each segment fixes. A
 // cell's segment id is in its bits 16-18. The previous frame's cells must hold the decoder's
@@ -100,7 +112,9 @@ public struct EntropyFrame
     public uint* nonzero_u;
     public uint* nonzero_v;
     public EntropyTables* tables;
-    public EntropyProbs* probs;
+    // The frame's probabilities, a word per slot (SLOTS of them): its updated ones once
+    // entropy_choose has run.
+    public uint* probs;
     public MvRefTables* mvref;
     public Segments* segments;
     // `capacity` bytes per tile, tile after tile in raster order.
@@ -121,7 +135,8 @@ public struct EntropyFrame
     public uint* last_q;
     // The parallel path (entropy_modes, entropy_scan, entropy_tokens, then the bool coder of
     // lib/coder): the frame's bool symbols, `symbol_capacity` of them, two a word, the first in
-    // the low half, each (prob << 1) | bit, or 0 where a writer pads its run to whole words, which
+    // the low half, each (prob << 1) | bit, prob a slot's code until entropy_spec looks it up,
+    // or 0 where a writer pads its run to whole words, which
     // no other writer then shares; per superblock in tile order (superblock_order), two words of
     // counts, its symbols and its transform blocks, and two of firsts, where they start; three
     // words per transform block, the token writer's jobs; the frame's layout: its symbols, 1 where
@@ -211,10 +226,19 @@ void put_path<W : ISymbols>(inout W w, uint length, uint code, uint nodes, uint 
         w.put(((code >> i) & 1) != 0, probs[(nodes >> (4 * i)) & 0xf]);
 }
 
-// libvpx's vpx_writer, writing bytes into 32-bit words. Tokens it writes in place.
+// The leaf of a tree from its code table, node n coded with slot code `first + n`.
+void put_path_at<W : ISymbols>(inout W w, uint length, uint code, uint nodes, uint first)
+{
+    for (uint i = 0; i < length; i++)
+        w.put(((code >> i) & 1) != 0, first + ((nodes >> (4 * i)) & 0xf));
+}
+
+// libvpx's vpx_writer, writing bytes into 32-bit words, a slot's code looked up in `table`.
+// Tokens it writes in place.
 public struct BoolWriter : ICoder
 {
     public uint* buf;
+    public uint* table;
     public uint capacity;
     public uint pos;
     public uint low;
@@ -260,8 +284,9 @@ public struct BoolWriter : ICoder
             set(uint(i), get(uint(i)) + 1);
     }
 
-    [mutating] public void put(bool bit, uint prob)
+    [mutating] public void put(bool bit, uint code)
     {
+        uint prob = code >= SLOT_CODE ? table[code - SLOT_CODE] : code;
         uint split = 1 + (((range - 1) * prob) >> 8);
         uint lo = bit ? low + split : low;
         uint rg = bit ? range - split : split;
@@ -304,6 +329,13 @@ public struct BoolWriter : ICoder
     {
         for (uint i = 0; i < 32; i++)
             put(false, 128);
+        return close();
+    }
+
+    // What finish does after its 32 zero bits, for a caller that coded them itself: the padding
+    // that keeps the last byte from reading as a superframe index marker, and the length.
+    [mutating] public uint close()
+    {
         if (pos > 0 && (get(pos - 1) & 0xe0) == 0xc0)
             push(0);
         return pos;
@@ -489,25 +521,19 @@ public bool write_tokens<W : ISymbols>(inout W w, EntropyFrame* f, uint plane, u
             ctx = (1 + energy_of(t, levels[(y + a / n) * stride + x + a % n])
                    + energy_of(t, levels[(y + b / n) * stride + x + b % n])) >> 1;
         }
-        uint p0 = f.probs.coef[tx][ptype][inter][band][ctx][0];
-        uint p1 = f.probs.coef[tx][ptype][inter][band][ctx][1];
-        uint p2 = f.probs.coef[tx][ptype][inter][band][ctx][2];
+        uint code = coef_code(tx, ptype, inter, band, ctx);
         if (c == eob)
         {
-            w.put(false, p0);
+            w.put(false, code);
             break;
         }
         if (check_eob)
-            w.put(true, p0);
+            w.put(true, code);
         int level = levels[(y + pos / n) * stride + x + pos % n];
         uint magnitude = uint(abs(level));
         uint token = token_of(magnitude);
-        uint probs[10];
-        probs[0] = p1;
-        probs[1] = p2;
-        for (uint k = 0; k < 8; k++)
-            probs[2 + k] = t.pareto[p2 - 1][k];
-        put_path(w, TOKEN_LENGTH[token], TOKEN_BITS[token], TOKEN_NODES[token], probs);
+        // The token tree's nodes are the context's from node 1 on: zero, one, then the tail.
+        put_path_at(w, TOKEN_LENGTH[token], TOKEN_BITS[token], TOKEN_NODES[token], code + 1);
         if (token == 0)
         {
             check_eob = false;
@@ -613,7 +639,7 @@ void write_intra_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
     write_segment_id(w, f, mi_row, mi_col, tile_start, me);
     uint ctx = (has_above && block_skip(above) ? 1 : 0) + (has_left && block_skip(left) ? 1 : 0);
     if (!segment_skips(f, me))
-        w.put(block_skip(me), f.probs.skip[ctx]);
+        w.put(block_skip(me), SLOT_CODE + SLOT_SKIP + ctx);
 
     uint above_mode = has_above ? y_mode(above) : 0;
     uint left_mode = has_left ? y_mode(left) : 0;
@@ -646,7 +672,7 @@ void write_three<W : ISymbols>(inout W w, uint leaf, uint p0, uint p1, uint p2)
 // class, integer bits, fractional bits and, with use_hp, the eighth-sample bit.
 void write_mv_component<W : ISymbols>(inout W w, EntropyFrame* f, uint comp, int value, bool use_hp)
 {
-    EntropyProbs* p = f.probs;
+    uint at = SLOT_CODE + SLOT_MV + comp * MV_COMPONENT;
     uint z = uint(abs(value)) - 1;
     // Class 0 covers 0..16, class c from 2 << (c + 2), up to class 10.
     uint c = 0;
@@ -657,25 +683,22 @@ void write_mv_component<W : ISymbols>(inout W w, EntropyFrame* f, uint comp, int
     uint integer = offset >> 3;
     uint fraction = (offset >> 1) & 3;
     uint hp = offset & 1;
-    w.put(value < 0, p.mv_sign[comp]);
-    uint probs[10];
-    for (uint k = 0; k < 10; k++)
-        probs[k] = p.mv_classes[comp][k];
-    put_path(w, MV_CLASS_LENGTH[c], MV_CLASS_BITS[c], MV_CLASS_NODES[c], probs);
+    w.put(value < 0, at + MV_SIGN);
+    put_path_at(w, MV_CLASS_LENGTH[c], MV_CLASS_BITS[c], MV_CLASS_NODES[c], at + MV_CLASSES);
     if (c == 0)
     {
-        w.put(integer == 1, p.mv_class0[comp]);
-        write_three(w, fraction, p.mv_class0_fp[comp][integer][0], p.mv_class0_fp[comp][integer][1],
-                    p.mv_class0_fp[comp][integer][2]);
+        w.put(integer == 1, at + MV_CLASS0);
+        uint fp = at + MV_CLASS0_FP + 3 * integer;
+        write_three(w, fraction, fp, fp + 1, fp + 2);
     }
     else
     {
         for (uint i = 0; i < c; i++)
-            w.put(((integer >> i) & 1) != 0, p.mv_bits[comp][i]);
-        write_three(w, fraction, p.mv_fp[comp][0], p.mv_fp[comp][1], p.mv_fp[comp][2]);
+            w.put(((integer >> i) & 1) != 0, at + MV_BITS + i);
+        write_three(w, fraction, at + MV_FP, at + MV_FP + 1, at + MV_FP + 2);
     }
     if (use_hp)
-        w.put(hp == 1, c == 0 ? p.mv_class0_hp[comp] : p.mv_hp[comp]);
+        w.put(hp == 1, at + (c == 0 ? MV_CLASS0_HP : MV_HP));
 }
 
 // One block of an inter frame (vp9e-core's write_inter_frame_block and write_motion): skip,
@@ -683,7 +706,6 @@ void write_mv_component<W : ISymbols>(inout W w, EntropyFrame* f, uint comp, int
 void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_row, uint mi_col,
                              uint tile_start, uint tile_end)
 {
-    EntropyProbs* p = f.probs;
     uint me = cell(f, mi_row, mi_col);
     bool has_above = mi_row > 0;
     bool has_left = mi_col > tile_start;
@@ -693,7 +715,7 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
     write_segment_id(w, f, mi_row, mi_col, tile_start, me);
     uint ctx = (has_above && block_skip(above) ? 1 : 0) + (has_left && block_skip(left) ? 1 : 0);
     if (!segment_skips(f, me))
-        w.put(block_skip(me), p.skip[ctx]);
+        w.put(block_skip(me), SLOT_CODE + SLOT_SKIP + ctx);
 
     // is_inter's context: how many of the neighbors there are intra.
     bool above_intra = !is_inter(above);
@@ -707,19 +729,18 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
     // A segment that fixes the reference implies it.
     bool implied_reference = segment_reference(f, me) != NO_REFERENCE;
     if (!implied_reference)
-        w.put(inter, p.is_inter[inter_ctx]);
+        w.put(inter, SLOT_CODE + SLOT_IS_INTER + inter_ctx);
 
     uint size = block_size(me);
     if (!inter)
     {
         uint y = y_mode(me);
+        put_path_at(w, INTRA_MODE_LENGTH[y], INTRA_MODE_BITS[y], INTRA_MODE_NODES[y],
+                    SLOT_CODE + SLOT_Y_MODE + 9 * SIZE_GROUP[size]);
         uint probs[10];
         for (uint k = 0; k < 9; k++)
-            probs[k] = p.y_mode[SIZE_GROUP[size]][k];
+            probs[k] = f.tables.uv_mode[y][k];
         probs[9] = 128;
-        write_intra_mode(w, y, probs);
-        for (uint k = 0; k < 9; k++)
-            probs[k] = p.uv_mode[y][k];
         write_intra_mode(w, uv_mode(me), probs);
     }
     else
@@ -745,7 +766,7 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
             ref_ctx = intra ? 2 : 4 * (has_above ? above_last : left_last);
         }
         if (!implied_reference)
-            w.put(false, p.single_ref[ref_ctx][0]);
+            w.put(false, SLOT_CODE + SLOT_SINGLE_REF + 2 * ref_ctx);
 
         MvRefSource s;
         s.grid = f.grid;
@@ -760,9 +781,9 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
         MvRefs refs = find_mv_refs(s, mi_row, mi_col, size, tile_start, tile_end);
         // The inter mode tree, ZEROMV first: ZEROMV 0, NEARESTMV 10, NEARMV 110, NEWMV 111.
         uint mode = y_mode(me);
-        uint m0 = p.inter_mode[refs.mode_context][0];
-        uint m1 = p.inter_mode[refs.mode_context][1];
-        uint m2 = p.inter_mode[refs.mode_context][2];
+        uint m0 = SLOT_CODE + SLOT_INTER_MODE + 3 * refs.mode_context;
+        uint m1 = m0 + 1;
+        uint m2 = m0 + 2;
         // A skip segment implies ZEROMV.
         if (!segment_skips(f, me))
         {
@@ -777,8 +798,9 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
         if (mode == NEWMV)
         {
             int2 diff = unpack_mv(f.mvs[mi_row * f.mi_cols + mi_col]) - refs.nearest;
-            write_three(w, (diff.y != 0 ? 1 : 0) | (diff.x != 0 ? 2 : 0), p.mv_joints[0],
-                        p.mv_joints[1], p.mv_joints[2]);
+            uint joints = SLOT_CODE + SLOT_MV_JOINTS;
+            write_three(w, (diff.y != 0 ? 1 : 0) | (diff.x != 0 ? 2 : 0), joints, joints + 1,
+                        joints + 2);
             if (diff.x != 0)
                 write_mv_component(w, f, 0, diff.x, refs.use_hp);
             if (diff.y != 0)
@@ -827,10 +849,11 @@ public void write_superblock<C : ICoder>(inout C w, EntropyFrame* f, uint sb_row
         uint above = r > 0 ? (above_context_of(block_size(cell(f, r - 1, c))) >> level) & 1 : 0;
         uint left = c > col_start ? (left_context_of(block_size(cell(f, r, c - 1))) >> level) & 1 : 0;
         uint ctx = left * 2 + above + level * 4;
-        // Inter frames take the frame context's partition probabilities, key frames their own.
-        uint p0 = f.inter != 0 ? f.probs.partition[ctx][0] : f.tables.kf_partition[ctx][0];
-        uint p1 = f.inter != 0 ? f.probs.partition[ctx][1] : f.tables.kf_partition[ctx][1];
-        uint p2 = f.inter != 0 ? f.probs.partition[ctx][2] : f.tables.kf_partition[ctx][2];
+        // Inter frames take the frame's partition probabilities, key frames their own.
+        uint first = SLOT_CODE + SLOT_PARTITION + 3 * ctx;
+        uint p0 = f.inter != 0 ? first : f.tables.kf_partition[ctx][0];
+        uint p1 = f.inter != 0 ? first + 1 : f.tables.kf_partition[ctx][1];
+        uint p2 = f.inter != 0 ? first + 2 : f.tables.kf_partition[ctx][2];
         if (has_rows && has_cols)
         {
             w.put(partition != NONE, p0);

@@ -17,9 +17,9 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use vp9e::rate::{Rate, Vbv};
-use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket, tx_mode};
+use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket};
 use vp9e::statics::STATIC_SEGMENT;
-use vp9e_core::frame::write_headers;
+use vp9e_core::frame::write_uncompressed_header;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -203,7 +203,9 @@ fn decodes_as_coded(frames: &[Coded], what: &str) {
 
 /// Noise against a cap of 5% of the raw picture: the key frame comes out grey, P frames come out
 /// as the frame before, until the quantizer, which the cap raises, brings them under it; a key
-/// frame asked for midway is replaced too. No frame is larger than the cap.
+/// frame asked for midway is replaced too. A flat key frame before it sets the key frames' rate
+/// model low, so that the noise overshoots its prediction: one the model predicts comes in under
+/// the cap. No frame is larger than the cap.
 fn frames_over_the_cap_are_replaced<G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x6361_7070_6564);
@@ -219,8 +221,12 @@ fn frames_over_the_cap_are_replaced<G: Gpu>(open: impl Fn() -> G) {
     )
     .unwrap();
     let what = format!("{width}x{height} on {}", session.gpu().name());
+    let still = flat(width, height, 90);
     let order: Vec<(&Source, bool)> = (0..10)
-        .map(|n| (&sources[n % sources.len()], n == 6))
+        .map(|n| match n {
+            5 => (&still, true),
+            _ => (&sources[n % sources.len()], n == 6),
+        })
         .collect();
     let frames = code(&session, &order);
     let cap = width * height * 3 / 2 * 5 / 100;
@@ -241,8 +247,8 @@ fn frames_over_the_cap_are_replaced<G: Gpu>(open: impl Fn() -> G) {
     // After a grey key frame, a grey picture has nothing to code: every superblock is unchanged
     // and settled, its blocks all skipped, and goes into the static segment.
     let grey = flat(width, height, 128);
-    let after = code(&session, &[(&sources[0], true)]);
-    assert!(after[0].1, "{what}: the key frame came out");
+    let after = code(&session, &[(&still, true), (&sources[0], true)]);
+    assert!(after[1].1, "{what}: the key frame came out");
     let input = Input {
         picture: nv12(&grey, width),
         timestamp: 99,
@@ -386,12 +392,17 @@ fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
             header.quantization.base_q_idx,
             "{what}: frame {n}"
         );
+        // The uncompressed header, with the compressed header's length the frame says.
+        let dims = [(width as u32, height as u32); 8];
+        let mut reader = rusty_vp9::BitReader::new(output.bytes());
+        let parsed = rusty_vp9::parse_uncompressed_header(&mut reader, &dims).unwrap();
+        let compressed = u16::try_from(parsed.header_size).unwrap();
         let mut written = [0u8; 1024];
-        let len = write_headers(&header, tx_mode(output.info().key), &mut written).unwrap();
+        let len = write_uncompressed_header(&header, compressed, &mut written).unwrap();
         assert_eq!(
             &output.bytes()[..len],
             &written[..len],
-            "{what}: frame {n}'s headers"
+            "{what}: frame {n}'s uncompressed header"
         );
         recons.push(visible(back.recon, back.strides, width, height));
         frames.push(output.bytes().to_vec());

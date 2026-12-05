@@ -45,6 +45,13 @@ upstream and regenerate what derives from them.
   `encode_mv_component` (`vp9/encoder/vp9_encodemv.c`).
 - `crates/vp9e-core/src/tokens.rs`: token coding follows `tokenize_b`
   (`vp9/encoder/vp9_tokenize.c`) and `pack_mb_tokens` (`vp9/encoder/vp9_bitstream.c`).
+- `crates/vp9e-core/src/updates.rs`: the forward probability updates, ported from
+  `vp9/encoder/vp9_subexp.c` (the savings searches, `remap_prob`, `update_bits`, the delta's
+  subexponential code), `update_coef_probs_common` (`vp9/encoder/vp9_bitstream.c`, its two-loop
+  rule) and `update_mv` (`vp9/encoder/vp9_encodemv.c`); `crates/vp9e-core/src/compressed.rs`
+  writes them in `write_compressed_header`'s order.
+- `crates/vp9e-kernels/kernels/lib/updates.slang`, `entropy_choose.slang` and
+  `entropy_header.slang`: the port of `updates.rs` and `compressed.rs` above.
 - `crates/vp9e-ref/src/fdct.rs`: the forward transforms, ported from `vp9/encoder/vp9_dct.c` and
   `vpx_dsp/fwd_txfm.c`.
 - `crates/vp9e-core/src/quant.rs`: the quantizer's rounding factors, from `vp9_init_quantizer`

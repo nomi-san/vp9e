@@ -3,38 +3,33 @@
 //! reference, as a joint, then each nonzero component's sign, magnitude class, integer bits, two
 //! fractional bits and, where coded, an eighth-sample bit.
 
-use crate::bool_coder::BoolWriter;
-use crate::modes::{MV_CLASS_TREE, MV_FR_TREE, MV_JOINT_TREE, Mv, write_tree};
-use crate::probs::{MvComponentProbs, MvProbs};
+use crate::modes::{MV_CLASS_TREE, MV_FR_TREE, MV_JOINT_TREE, Mv, write_tree_at};
+use crate::probs::slot;
+use crate::sink::Sink;
 use crate::{WriteError, check};
 
 /// The largest magnitude a component of a difference can have: class 10's largest offset, plus 1.
 const MAX_MAGNITUDE: u32 = 1 << 14;
 
-/// Codes `diff`. With `use_hp` false the decoder takes each eighth-sample bit as 1, so every
-/// nonzero component must then be even.
-pub(crate) fn write_mv(
-    w: &mut BoolWriter<'_>,
-    diff: Mv,
-    probs: &MvProbs,
-    use_hp: bool,
-) -> Result<(), WriteError> {
+/// Codes `diff` with the frame's motion vector probabilities. With `use_hp` false the decoder
+/// takes each eighth-sample bit as 1, so every nonzero component must then be even.
+pub(crate) fn write_mv(w: &mut impl Sink, diff: Mv, use_hp: bool) -> Result<(), WriteError> {
     let joint = u8::from(diff.col != 0) | (u8::from(diff.row != 0) << 1);
-    write_tree(w, &MV_JOINT_TREE, &probs.joints, joint);
+    write_tree_at(w, &MV_JOINT_TREE, slot::MV_JOINTS, joint);
     if diff.row != 0 {
-        write_component(w, diff.row, &probs.comps[0], use_hp)?;
+        write_component(w, diff.row, slot::mv(0), use_hp)?;
     }
     if diff.col != 0 {
-        write_component(w, diff.col, &probs.comps[1], use_hp)?;
+        write_component(w, diff.col, slot::mv(1), use_hp)?;
     }
     Ok(())
 }
 
-/// One nonzero component.
+/// One nonzero component, whose probabilities start at slot `at`.
 fn write_component(
-    w: &mut BoolWriter<'_>,
+    w: &mut impl Sink,
     value: i16,
-    probs: &MvComponentProbs,
+    at: usize,
     use_hp: bool,
 ) -> Result<(), WriteError> {
     let magnitude = i32::from(value).unsigned_abs();
@@ -48,30 +43,29 @@ fn write_component(
     let offset = z - if class == 0 { 0 } else { 2 << (class + 2) };
     let [low, ..] = offset.to_le_bytes();
     let (integer, fraction, hp) = (offset >> 3, (low >> 1) & 3, low & 1);
-    w.write(value < 0, probs.sign);
-    write_tree(w, &MV_CLASS_TREE, &probs.classes, class);
+    w.slot(value < 0, at + slot::MV_SIGN);
+    write_tree_at(w, &MV_CLASS_TREE, at + slot::MV_CLASSES, class);
     if class == 0 {
-        w.write(integer == 1, probs.class0[0]);
-        let fp = probs
-            .class0_fp
-            .get(integer as usize)
-            .ok_or(WriteError::OutOfRange("motion vector difference"))?;
-        write_tree(w, &MV_FR_TREE, fp, fraction);
+        check(
+            integer <= 1,
+            WriteError::OutOfRange("motion vector difference"),
+        )?;
+        w.slot(integer == 1, at + slot::MV_CLASS0);
+        let fp = at + slot::MV_CLASS0_FP + 3 * integer as usize;
+        write_tree_at(w, &MV_FR_TREE, fp, fraction);
     } else {
-        for (i, &prob) in probs.bits.iter().enumerate().take(usize::from(class)) {
-            w.write((integer >> i) & 1 == 1, prob);
+        for i in 0..usize::from(class) {
+            w.slot((integer >> i) & 1 == 1, at + slot::MV_BITS + i);
         }
-        write_tree(w, &MV_FR_TREE, &probs.fp, fraction);
+        write_tree_at(w, &MV_FR_TREE, at + slot::MV_FP, fraction);
     }
     if use_hp {
-        w.write(
-            hp == 1,
-            if class == 0 {
-                probs.class0_hp
-            } else {
-                probs.hp
-            },
-        );
+        let hp_slot = if class == 0 {
+            slot::MV_CLASS0_HP
+        } else {
+            slot::MV_HP
+        };
+        w.slot(hp == 1, at + hp_slot);
     } else {
         check(
             hp == 1,
@@ -86,8 +80,10 @@ fn write_component(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bool_coder::BoolWriter;
     use crate::bool_coder::tests::SpecDecoder;
-    use crate::probs::FrameContext;
+    use crate::probs::{FrameContext, MvComponentProbs, MvProbs, Table};
+    use crate::sink::Coder;
     use crate::test_rng::Rng;
 
     fn read_tree(d: &mut SpecDecoder<'_>, tree: &[i8], probs: &[u8]) -> u32 {
@@ -148,10 +144,34 @@ mod tests {
         (row, col)
     }
 
+    /// Every motion vector probability at random, so that each is read only where it belongs.
+    fn random_probs(rng: &mut Rng) -> MvProbs {
+        let mut p = || 1 + rng.below(255) as u8;
+        let mut component = || MvComponentProbs {
+            sign: p(),
+            classes: core::array::from_fn(|_| p()),
+            class0: [p()],
+            bits: core::array::from_fn(|_| p()),
+            class0_fp: [core::array::from_fn(|_| p()), core::array::from_fn(|_| p())],
+            fp: core::array::from_fn(|_| p()),
+            class0_hp: p(),
+            hp: p(),
+        };
+        let comps = [component(), component()];
+        MvProbs {
+            joints: core::array::from_fn(|_| 1 + rng.below(255) as u8),
+            comps,
+        }
+    }
+
     #[test]
     fn differences_read_back_through_the_specification() {
-        let probs = FrameContext::DEFAULT.mv;
         let mut rng = Rng::new(0x6d76);
+        let context = FrameContext {
+            mv: random_probs(&mut rng),
+            ..FrameContext::DEFAULT
+        };
+        let (probs, table) = (context.mv, Table::new(&context));
         let mut diffs = std::vec::Vec::new();
         for _ in 0..2000 {
             // Every class: magnitudes spread over 1..=16384 on a log scale, and zeros.
@@ -180,6 +200,10 @@ mod tests {
         for use_hp in [true, false] {
             let mut buf = std::vec![0u8; 1 << 16];
             let mut w = BoolWriter::new(&mut buf);
+            let mut coder = Coder {
+                w: &mut w,
+                table: &table,
+            };
             let mut written = std::vec::Vec::new();
             for &diff in &diffs {
                 // Without high precision only even differences are codable.
@@ -191,7 +215,7 @@ mod tests {
                         col: diff.col & !1,
                     }
                 };
-                write_mv(&mut w, diff, &probs, use_hp).unwrap();
+                write_mv(&mut coder, diff, use_hp).unwrap();
                 written.push(diff);
             }
             let len = w.finish().unwrap();
@@ -207,11 +231,15 @@ mod tests {
     fn odd_differences_need_high_precision() {
         let mut buf = [0u8; 64];
         let mut w = BoolWriter::new(&mut buf);
-        let probs = FrameContext::DEFAULT.mv;
+        let table = Table::new(&FrameContext::DEFAULT);
+        let mut coder = Coder {
+            w: &mut w,
+            table: &table,
+        };
         assert!(matches!(
-            write_mv(&mut w, Mv { row: 3, col: 0 }, &probs, false),
+            write_mv(&mut coder, Mv { row: 3, col: 0 }, false),
             Err(WriteError::Inconsistent(_))
         ));
-        assert!(write_mv(&mut w, Mv { row: 4, col: -2 }, &probs, false).is_ok());
+        assert!(write_mv(&mut coder, Mv { row: 4, col: -2 }, false).is_ok());
     }
 }

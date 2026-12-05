@@ -23,19 +23,19 @@
 use core::ops::Range;
 
 use crate::block::{BlockSize, Partition};
-use crate::bool_coder::{BoolWriter, Prob};
 use crate::compressed::TxMode;
 use crate::frame::Levels;
 use crate::header::{MAX_SEGMENTS, SegmentFeatures, SegmentMapUpdate};
 use crate::modes::{
     BlockInfo, INTER_MODE_TREE, INTRA_MODE_TREE, InterMode, IntraMode, Mv, PARTITION_TREE,
-    Prediction, RefFrame, SEGMENT_TREE, tx_type, write_tree,
+    Prediction, RefFrame, SEGMENT_TREE, tx_type, write_tree, write_tree_at,
 };
 use crate::mv::write_mv;
 use crate::mvref::{MvRefContext, find_mv_refs};
-use crate::probs::FrameContext;
+use crate::probs::{FrameContext, slot};
+use crate::sink::Sink;
 use crate::tables::mode::{KF_PARTITION_PROBS, KF_UV_MODE_PROBS, KF_Y_MODE_PROBS};
-use crate::tokens::{TokenContext, coef_probs, write_tokens};
+use crate::tokens::{TokenContext, write_tokens};
 use crate::{WriteError, check};
 
 /// What every tile of a frame reads.
@@ -46,6 +46,8 @@ pub(crate) struct TileContext<'a> {
     pub(crate) mi_rows: usize,
     pub(crate) mi_cols: usize,
     pub(crate) key_frame: bool,
+    /// The context the frame codes with, for the probabilities no header updates (inter frames'
+    /// chroma modes); the rest come through the sink, by slot.
     pub(crate) probs: &'a FrameContext,
     /// Each segment's features, when segmentation is enabled.
     pub(crate) segments: Option<&'a [SegmentFeatures; MAX_SEGMENTS]>,
@@ -74,10 +76,11 @@ pub(crate) struct SegmentMap<'a> {
     pub(crate) prev: &'a [u8],
 }
 
-/// Writes the tile covering mi rows `rows` and mi columns `cols`, and each of its superblocks'
-/// bits ([`BoolWriter::position`]) into `bits`, raster order over the frame, where it has room.
+/// Writes the tile covering mi rows `rows` and mi columns `cols` into `w`, and each of its
+/// superblocks' bits ([`Sink::position`]) into `bits`, raster order over the frame, where it has
+/// room.
 pub(crate) fn write_tile(
-    w: &mut BoolWriter<'_>,
+    w: &mut impl Sink,
     cx: &TileContext<'_>,
     rows: Range<usize>,
     cols: Range<usize>,
@@ -111,14 +114,14 @@ fn entry<T>(table: &[T], index: usize) -> Result<&T, WriteError> {
 
 const EDGE: WriteError = WriteError::Inconsistent("a partition the frame edge does not allow");
 
-struct Tile<'a, 'w> {
-    w: &'a mut BoolWriter<'w>,
+struct Tile<'a, S> {
+    w: &'a mut S,
     cx: &'a TileContext<'a>,
     col_start: usize,
     col_end: usize,
 }
 
-impl Tile<'_, '_> {
+impl<S: Sink> Tile<'_, S> {
     fn cell(&self, mi_row: usize, mi_col: usize) -> Result<&BlockInfo, WriteError> {
         entry(self.cx.grid, mi_row * self.cx.mi_cols + mi_col)
     }
@@ -159,26 +162,35 @@ impl Tile<'_, '_> {
             .left(mi_row, mi_col)?
             .map_or(0, |b| (b.size.partition_context().1 >> level) & 1);
         let ctx = usize::from(left * 2 + above) + usize::from(level) * 4;
-        let probs: &[Prob; 3] = if self.cx.key_frame {
-            entry(&KF_PARTITION_PROBS, ctx)?
+        // Key frames code partitions with fixed probabilities, inter frames with the frame's.
+        let fixed = if self.cx.key_frame {
+            Some(entry(&KF_PARTITION_PROBS, ctx)?)
         } else {
-            entry(&self.cx.probs.partition, ctx)?
+            None
+        };
+        let first = slot::PARTITION + 3 * ctx;
+        let code_node = |w: &mut S, node: usize, bit: bool| match fixed {
+            Some(probs) => w.fixed(bit, probs.get(node).copied().unwrap_or(128)),
+            None => w.slot(bit, first + node),
         };
         match (has_rows, has_cols) {
-            (true, true) => write_tree(self.w, &PARTITION_TREE, probs, partition as u8),
+            (true, true) => match fixed {
+                Some(probs) => write_tree(self.w, &PARTITION_TREE, probs, partition as u8),
+                None => write_tree_at(self.w, &PARTITION_TREE, first, partition as u8),
+            },
             (false, true) => {
                 check(
                     matches!(partition, Partition::Horz | Partition::Split),
                     EDGE,
                 )?;
-                self.w.write(partition == Partition::Split, probs[1]);
+                code_node(self.w, 1, partition == Partition::Split);
             }
             (true, false) => {
                 check(
                     matches!(partition, Partition::Vert | Partition::Split),
                     EDGE,
                 )?;
-                self.w.write(partition == Partition::Split, probs[2]);
+                code_node(self.w, 2, partition == Partition::Split);
             }
             (false, false) => check(partition == Partition::Split, EDGE)?,
         }
@@ -275,7 +287,7 @@ impl Tile<'_, '_> {
         } else {
             let ctx = usize::from(above.is_some_and(|b| b.skip))
                 + usize::from(left.is_some_and(|b| b.skip));
-            self.w.write(block.skip, *entry(&self.cx.probs.skip, ctx)?);
+            self.w.slot(block.skip, slot::SKIP + ctx);
         }
         let above_mode = above.map_or(IntraMode::Dc, |b| b.context_mode());
         let left_mode = left.map_or(IntraMode::Dc, |b| b.context_mode());
@@ -333,7 +345,7 @@ impl Tile<'_, '_> {
                     let left =
                         mi_col > self.col_start && self.segment_predicted(mi_row, mi_col - 1)?;
                     let ctx = usize::from(above) + usize::from(left);
-                    self.w.write(id == predicted, *entry(&pred_probs, ctx)?);
+                    self.w.fixed(id == predicted, *entry(&pred_probs, ctx)?);
                     if id == predicted {
                         return Ok(());
                     }
@@ -404,7 +416,8 @@ impl Tile<'_, '_> {
             let cx = TokenContext {
                 size,
                 tx_type: tx_type(plane, size, self.cx.lossless, block.prediction),
-                probs: coef_probs(&self.cx.probs.coef, size, ss, inter)?,
+                plane_type: ss,
+                inter,
                 ctx: 0,
             };
             for y in (0..h4).step_by(step) {
@@ -527,7 +540,7 @@ fn single_ref_p1_context(above: Option<&BlockInfo>, left: Option<&BlockInfo>) ->
     }
 }
 
-impl Tile<'_, '_> {
+impl<S: Sink> Tile<'_, S> {
     /// A block of an inter frame (libvpx's `pack_inter_mode_mvs`): skip, intra or inter, then
     /// either the intra modes or the reference, the inter mode and the motion vector, then the
     /// residual. Segment features imply what they fix and it is not coded. Single references,
@@ -549,7 +562,7 @@ impl Tile<'_, '_> {
         } else {
             let ctx = usize::from(above.is_some_and(|b| b.skip))
                 + usize::from(left.is_some_and(|b| b.skip));
-            self.w.write(block.skip, *entry(&self.cx.probs.skip, ctx)?);
+            self.w.slot(block.skip, slot::SKIP + ctx);
         }
         let implied_reference = match features.ref_frame {
             Some(reference) => {
@@ -562,14 +575,14 @@ impl Tile<'_, '_> {
             None => {
                 let ctx = is_inter_context(above.as_ref(), left.as_ref());
                 let inter = block.reference() != RefFrame::Intra;
-                self.w.write(inter, *entry(&self.cx.probs.is_inter, ctx)?);
+                self.w.slot(inter, slot::IS_INTER + ctx);
                 false
             }
         };
         match block.prediction {
             Prediction::Intra { y, uv } => {
-                let y_probs = entry(&self.cx.probs.y_mode, block.size.size_group())?;
-                write_tree(self.w, &INTRA_MODE_TREE, y_probs, y as u8);
+                let y_first = slot::Y_MODE + 9 * block.size.size_group();
+                write_tree_at(self.w, &INTRA_MODE_TREE, y_first, y as u8);
                 let uv_probs = entry(&self.cx.probs.uv_mode, y as usize)?;
                 write_tree(self.w, &INTRA_MODE_TREE, uv_probs, uv as u8);
             }
@@ -584,8 +597,7 @@ impl Tile<'_, '_> {
                         WriteError::Unsupported("references other than LAST"),
                     )?;
                     let ctx = single_ref_p1_context(above.as_ref(), left.as_ref());
-                    self.w
-                        .write(false, entry(&self.cx.probs.single_ref, ctx)?[0]);
+                    self.w.slot(false, slot::SINGLE_REF + 2 * ctx);
                 }
                 self.write_motion(mi_row, mi_col, block, features, reference, mode, mv)?;
             }
@@ -628,8 +640,12 @@ impl Tile<'_, '_> {
                 WriteError::Inconsistent("a skip segment implies ZEROMV"),
             )?;
         } else {
-            let probs = entry(&self.cx.probs.inter_mode, refs.mode_context)?;
-            write_tree(self.w, &INTER_MODE_TREE, probs, mode as u8);
+            check(
+                refs.mode_context < 7,
+                WriteError::Inconsistent("an inter mode context above 6"),
+            )?;
+            let first = slot::INTER_MODE + 3 * refs.mode_context;
+            write_tree_at(self.w, &INTER_MODE_TREE, first, mode as u8);
         }
         let implied = match mode {
             InterMode::Nearest => refs.nearest,
@@ -649,7 +665,7 @@ impl Tile<'_, '_> {
                     row: diff(mv.row, refs.nearest.row)?,
                     col: diff(mv.col, refs.nearest.col)?,
                 };
-                return write_mv(self.w, diff, &self.cx.probs.mv, refs.use_hp);
+                return write_mv(self.w, diff, refs.use_hp);
             }
         };
         check(

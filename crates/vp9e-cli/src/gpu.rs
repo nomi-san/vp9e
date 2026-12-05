@@ -23,7 +23,7 @@ use vp9e::source::GpuPicture;
 use vp9e::statics::{SETTLE_FRAMES, static_block};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
-use vp9e_core::frame::{Frame, Levels, write_headers};
+use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
 use vp9e_core::header::{FrameHeader, FrameType};
 use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::BlockInfo;
@@ -47,8 +47,11 @@ struct Coded {
     recon: Picture,
     levels: [Vec<i32>; 3],
     grid: Vec<BlockInfo>,
-    /// The headers the host wrote, then the tiles the GPU coded.
+    /// The uncompressed header the host wrote, then the compressed header and the tiles the GPU
+    /// coded.
     frame: Vec<u8>,
+    /// Whether the GPU chose its probabilities from its symbols' counts.
+    updates: bool,
 }
 
 /// How `vp9e-cli encode` codes a sequence. Frame `n`'s timestamp is `n`.
@@ -166,6 +169,7 @@ fn cpu_bytes(
         header,
         tx_mode,
         probs: &FrameContext::DEFAULT,
+        updates: coded.updates,
         blocks: &coded.grid,
         levels: Some(levels),
         prev_blocks: prev,
@@ -328,6 +332,7 @@ fn coded_of(
         levels,
         grid,
         frame: frame.to_vec(),
+        updates: back.updates,
     })
 }
 
@@ -477,6 +482,7 @@ impl Checker {
                 levels: coded.levels.clone(),
                 grid: coded.grid.clone(),
                 frame: Vec::new(),
+                updates: coded.updates,
             },
             source.clone(),
         ));
@@ -721,8 +727,11 @@ impl<G: Gpu> Coders<G> {
             .map(|(cell, mv)| block_info(cell, mv).ok_or("a malformed mode-info cell"))
             .collect::<Result<Vec<_>, _>>()?;
 
+        let compressed = tile_out.compressed_length().map_err(gpu_error)?;
+        let compressed = u16::try_from(compressed).map_err(|_| "a compressed header too long")?;
         let mut frame = vec![0; 1024];
-        let len = write_headers(header, tx_mode, &mut frame).map_err(|e| format!("{e:?}"))?;
+        let len = write_uncompressed_header(header, compressed, &mut frame)
+            .map_err(|e| format!("{e:?}"))?;
         frame.truncate(len);
         tile_out
             .read(&mut frame)
@@ -735,6 +744,7 @@ impl<G: Gpu> Coders<G> {
                 .map_err(|_| "three level planes".to_owned())?,
             grid: cells,
             frame,
+            updates: tile_out.counted().map_err(gpu_error)?,
         })
     }
 }
