@@ -2,8 +2,10 @@
 //! `vp9e_core::rate::pick_frame`, on random changes, last quantizers, histories, picks and tables,
 //! with rounds whose prediction sits exactly at half the cap, whose refinement exactly fills the
 //! budget or falls a bit short of it, whose budget runs out among the unsettled superblocks at the
-//! frame's quantizer, whose target pays exactly one superblock of a smaller step, and whose
-//! superblocks have all settled at the floor.
+//! frame's quantizer, whose target pays exactly one superblock of a smaller step, whose
+//! superblocks have all settled at the floor, and whose changed macroblocks would take a quantizer
+//! mid-table while unchanged superblocks wait at coarser ones, so that refinement's demand moves
+//! it, or where superblocks would only settle at that quantizer, the floor, which nothing moves.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -11,7 +13,8 @@
 use vp9e::pick::{PickOutput, QuantizerPick, Table};
 use vp9e::statics::StaticMap;
 use vp9e_core::rate::{
-    Change, Choice, History, Pick, Superblock, Window, pick_frame, refinement_cost, refinement_q,
+    Change, Choice, History, Pick, Superblock, Window, pick_frame, pick_q, refinement_cost,
+    refinement_q,
 };
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -387,12 +390,63 @@ fn converged(pick: &mut Pick, superblocks: &mut [Superblock]) {
     }
 }
 
+/// Makes `pick` a frame under a bitrate whose changed macroblocks would take a quantizer in the
+/// middle of the table with the whole target, while unchanged superblocks wait at coarser ones:
+/// refinement's demand moves their quantizer. With `settling`, nothing waits above the floor,
+/// which is that quantizer, and superblocks there would settle: no demand moves it.
+fn reserve(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng, settling: bool) {
+    let mut at = 1 + rng.below(1 << 24) as i64;
+    for b in &mut pick.bits_per_mb {
+        *b = at as i32;
+        at -= (at * rng.below(40) as i64) / 1000;
+    }
+    let mid = 40 + rng.below(160) as u8;
+    for sb in superblocks.iter_mut() {
+        sb.change = match rng.below(4) {
+            0 | 1 => Change::Changed,
+            2 => Change::Unsettled,
+            _ => Change::Settled,
+        };
+        if settling {
+            sb.last_q = sb.last_q.min(mid);
+            if rng.below(2) == 0 {
+                sb.last_q = mid;
+            }
+        } else if rng.below(2) == 0 {
+            sb.last_q = mid + 1 + rng.below(u64::from(254 - mid)) as u8;
+        }
+    }
+    let changed: u32 = superblocks
+        .iter()
+        .filter(|sb| sb.change == Change::Changed)
+        .map(|sb| sb.mbs)
+        .sum();
+    let floor = if settling {
+        mid
+    } else {
+        1 + rng.below(40) as u8
+    };
+    pick.choice = Choice::Regulate {
+        best: 1,
+        worst: 255,
+        window: None,
+        range: (floor, 255),
+        beyond_worst: false,
+    };
+    pick.cap = i64::MAX / 4;
+    pick.target = (i64::from(pick.bits_per_mb[usize::from(mid)]) * i64::from(changed)) >> 9;
+    if settling {
+        // Twice the changed macroblocks' bits at mid: a finer quantizer, held at the floor.
+        pick.target *= 2;
+    }
+}
+
 fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x7069_636b_5f71);
     let table = random_table(&mut rng);
     let kernel = QuantizerPick::new(gpu, &table).unwrap();
     let out = PickOutput::new(gpu).unwrap();
-    let (mut partial, mut whole, mut none, mut done) = (0, 0, 0, 0);
+    let (mut partial, mut whole, mut none, mut done, mut reserved, mut held) = (0, 0, 0, 0, 0, 0);
     for round in 0..200 {
         let (width, height) = match round % 3 {
             0 => (1920, 1080),
@@ -413,6 +467,8 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             _ if round % 13 == 2 => exact_top(&mut pick, &mut superblocks, &mut rng),
             _ if round % 13 == 5 => settling_overflow(&mut pick, &mut superblocks),
             _ if round % 13 == 11 => exact_step(&mut pick, &mut superblocks, &mut rng),
+            _ if round % 4 == 1 => reserve(&mut pick, &mut superblocks, &mut rng, false),
+            _ if round % 8 == 3 => reserve(&mut pick, &mut superblocks, &mut rng, true),
             _ => {}
         }
         let map = StaticMap::new(gpu, width, height).unwrap();
@@ -476,6 +532,28 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         if got.pending == 0 {
             done += 1;
         }
+        // Refinement's demand moved the changed macroblocks' quantizer.
+        if matches!(pick.choice, Choice::Regulate { .. })
+            && got.changed_mbs > 0
+            && q != pick_q(&pick, got.changed_mbs)
+        {
+            reserved += 1;
+        }
+        // Superblocks would settle at the floor, the frame's quantizer, with nothing waiting
+        // above it: no demand moved the changed macroblocks' quantizer.
+        if let Choice::Regulate { range, .. } = pick.choice
+            && got.changed_mbs > 0
+            && q == range.0
+            && superblocks
+                .iter()
+                .all(|sb| sb.change == Change::Changed || sb.last_q <= range.0)
+            && superblocks
+                .iter()
+                .any(|sb| sb.change == Change::Unsettled && sb.last_q == q)
+        {
+            assert_eq!(q, pick_q(&pick, got.changed_mbs), "{what}");
+            held += 1;
+        }
         match (taken, candidates) {
             (0, 0) => {}
             (0, _) => none += 1,
@@ -490,10 +568,12 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             "{what}: the table entry"
         );
     }
-    // The rounds took refinement whole, in part and not at all, and some had nothing left.
+    // The rounds took refinement whole, in part and not at all, and some had nothing left; in
+    // some, refinement's demand moved the quantizer, and in some superblocks would only settle.
     assert!(
-        partial > 10 && whole > 10 && none > 10 && done > 3,
-        "{}: {partial} partial, {whole} whole, {none} none, {done} done",
+        partial > 10 && whole > 10 && none > 10 && done > 3 && reserved > 10 && held > 3,
+        "{}: {partial} partial, {whole} whole, {none} none, {done} done, {reserved} reserved, \
+         {held} held",
         gpu.name()
     );
 }

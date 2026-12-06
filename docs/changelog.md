@@ -2,6 +2,54 @@
 
 Working log, newest first.
 
+## 2026-12-06 - M6.3: refinement takes its share of frames that change
+
+- Measured first: a still desktop around a playing video stayed coarse for the whole clip. Under
+  a bitrate a P frame's changed content took the whole target and refinement only what it left,
+  at the frame's quantizer. At 2 Mbps the desktop around the video averaged 22.2 dB while the
+  video reached 36.2, where libvpx's cyclic refresh brings both to 31-32.
+- While unchanged superblocks wait for refinement, a P frame's changed macroblocks now take their
+  quantizer from the target less refinement's demand at it: what every superblock the frame may
+  refine would cost, at most three quarters of the target. The demand is found twice from the
+  quantizer the whole target gives, as a coarser quantizer lowers it; refinement then spends what
+  the changed macroblocks leave, as before. libvpx's cyclic refresh weighs its refreshed segment
+  into the base quantizer's estimate the same way. On the GPU the pick kernel's workgroup sums
+  the demand; `vp9e_core::rate::pick_frame` makes the same choice.
+- A superblock's refinement is priced at the bits of its last coding times the step to the new
+  quantizer over that coding's own step. A refinement by a few indices (255 to 253, in a frame
+  whose buffer had drained) left a tiny step there and priced the next refinement at many times
+  its bits, ahead of every other superblock, which stalled refinement for the rest of a clip. A
+  refinement's own step now counts as at least half a fresh coding's at its quantizer.
+- A first rule priced the demand once, at the quantizer the whole target gives, and let
+  refinement spend at least that: the frame then coded coarser, where some of the superblocks it
+  had kept bits for were no longer refinable, and undershot its bitrate by up to a quarter.
+- The GPU's choice equals the CPU's on random frames, among them frames whose demand moves the
+  quantizer and frames where superblocks would only settle at the floor, on CUDA and every Vulkan
+  device.
+- Video in a desktop: at 2 Mbps the desktop 29.5 dB (was 22.2), 36.0 by the last frame (was
+  23.9), the video 33.5 (was 36.2), at 8% fewer bits; at 4 Mbps the desktop 36.7 (was 31.5), the
+  video level. BD-rate against the previous build with a one-frame VBV, PSNR-Y / VMAF (negative:
+  fewer bits for the same quality):
+
+  | Clip | Now |
+  |---|---|
+  | Video in a desktop | -18.7 / -20.8% |
+  | Desktop animation | -1.3 / -1.1% |
+  | Pan | -1.4 / +0.9% |
+  | Scrolling | -0.5 / +1.2% |
+  | Wikipedia | -0.7 / +0.9% |
+  | IDE | +0.8 / -0.0% |
+  | StarCraft II | +0.3 / -0.8% |
+
+  Slides, the still desktop, Minecraft and Euro Truck Simulator 2 code as before. Every clip's
+  bitrate stays within 0.92-1.03 of the previous build's.
+- The pick kernel takes 18-20 us of a P frame's p50 on the RTX 5060 with CUDA, 2-6 more than
+  before; 31-45 on the RX 9060 XT and 56-67 on a Radeon iGPU with Vulkan, up to 19 more.
+- Captured live (a 1080p display on the 5060 while a picture pans across it, 10 Mbps, 900
+  frames), from a frame's acquisition to its bitstream, p50 / p99: CUDA 3.82-3.84 / 5.09-5.48 ->
+  3.70-3.74 / 5.05-5.18 ms, Vulkan 3.84-3.88 / 5.12-5.68 -> 3.69-3.80 / 5.16-5.77. The streams
+  decode alike in libvpx and FFmpeg.
+
 ## 2026-12-06 - M6.3: forward probability updates
 
 - Measured first: every frame coded its symbols with VP9's default probabilities. With

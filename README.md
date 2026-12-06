@@ -20,12 +20,13 @@ or BGRA textures of an application's Direct3D 11 device without passing them thr
 through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight, and
 `vp9e-cli capture` codes a display live through Desktop Duplication. Sessions code at a constant
 quantizer or a constant bitrate, by libvpx's one-pass CBR, and no frame comes out larger than
-hardware decoders take. Under a bitrate, what a frame's changes leave of its budget refines the
-superblocks that stopped changing at a coarse quantizer, the coarsest first, down to the
-session's minimum quantizer (40 by default), so a slide shown after a change sharpens instead of
-staying as coarse as the frame that brought it; each frame says whether refinement is pending, so
-a capture that codes only changed frames, as `vp9e-cli capture` does, codes its last one again
-until it is done.
+hardware decoders take. Under a bitrate, each frame's budget refines the superblocks that stopped
+changing at a coarse quantizer, the coarsest first, down to the session's minimum quantizer (40 by
+default): a frame's changes leave refinement what it would cost, up to three quarters of the
+budget. So a slide shown after a change sharpens instead of staying as coarse as the frame that
+brought it, and a still desktop around a playing video sharpens while it plays; each frame says
+whether refinement is pending, so a capture that codes only changed frames, as `vp9e-cli capture`
+does, codes its last one again until it is done.
 
 ## Requirements
 

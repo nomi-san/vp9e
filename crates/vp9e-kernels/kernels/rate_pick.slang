@@ -1,6 +1,6 @@
 // A P frame's quantizer and the superblocks it codes, chosen once change detection has
-// classified them (D38, D41, D45, D48), as vp9e_core::rate::pick_frame chooses them on the CPU,
-// integer for integer:
+// classified them (D38, D41, D45, D48, D97), as vp9e_core::rate::pick_frame chooses them on the
+// CPU, integer for integer:
 //
 // - Changed superblocks are coded. So is an unchanged one last coded at a coarser quantizer than
 //   the frame's, which the frame refines, or at the frame's own if it has not settled; the others
@@ -9,14 +9,18 @@
 //   the size cap.
 // - Under a bitrate the changed macroblocks take the last step of libvpx's one-pass CBR
 //   (vp9_rc_regulate_q and adjust_q_cbr over them, then the size cap), and the target they leave
-//   refines. A frame with nothing changed refines at the quantizer with twice the bits per
+//   refines. While unchanged superblocks wait above the floor, the changed macroblocks' target
+//   is the frame's less refinement's demand at their quantizer, every superblock the frame may
+//   refine at its price, at most three quarters of it; found twice from the quantizer the whole
+//   target gives. A frame with nothing changed refines at the quantizer with twice the bits per
 //   macroblock of the coarsest superblock left, down to the session's minimum, or, when its
 //   target cannot pay for the superblock it would refine first, at the finest quantizer it can.
 // - Refinement goes coarsest last quantizer first, then the unsettled superblocks at the frame's
 //   quantizer, in raster order within each, while the total fits. Each superblock is priced from
 //   its own last fresh or refinement coding (its history): those bits less the re-coding, times
-//   the model's ratio of the step to that coding's step, or an eighth of them to settle at its own
-//   quantizer; at the refinement factor, then the re-coding of its macroblocks.
+//   the model's ratio of the step to that coding's step, at least half a fresh coding's for a
+//   refinement, or an eighth of them to settle at its own quantizer; at the refinement factor,
+//   then the re-coding of its macroblocks.
 //
 // The kernel then copies what depends on the quantizer from the session's table for the frame's
 // coding and filter kernels, marks the superblocks the frame leaves static, and sets the last
@@ -96,6 +100,9 @@ static const int64_t INT_MAX = 0x7fffffff;
 static const uint MAX_SB_BITS = (1u << 18) - 1;
 // No rank: a superblock the frame does not refine, or no rank the frame takes only part of.
 static const uint NONE = 256;
+// The most of a P frame's target, in quarters, that refinement's demand takes from its changed
+// macroblocks: vp9e_core::rate's RESERVE_QUARTERS (D97).
+static const int64_t RESERVE_QUARTERS = 3;
 
 // A thread's sums, then the scan of the partial rank's costs.
 static groupshared uint g_mbs[256];
@@ -155,7 +162,8 @@ uint refinement_bits(PickFrame* f, uint i, uint q)
     if (last > q)
     {
         int64_t step = max(per_mb(f, q) - per_mb(f, last), int64_t(0));
-        int64_t before = from == 0 ? per_mb(f, last) : per_mb(f, last) - per_mb(f, from);
+        int64_t before = from == 0 ? per_mb(f, last)
+            : max(per_mb(f, last) - per_mb(f, from), per_mb(f, last) / 2);
         priced = before > 0 ? net * step / before : net;
     }
     else
@@ -188,10 +196,11 @@ int64_t predicted(PickFrame* f, uint q, uint coded)
     return max((per_mb(f, q) * int64_t(coded)) >> MB_BITS, OVERHEAD_BITS);
 }
 
-// The quantizer of `coded` changed macroblocks under a bitrate: vp9e_core::rate::pick_q.
-uint regulate(PickFrame* f, uint coded)
+// The quantizer of `coded` changed macroblocks under a bitrate, for a target of `goal` bits:
+// vp9e_core::rate::pick_q.
+uint regulate(PickFrame* f, uint coded, int64_t goal)
 {
-    uint64_t target = f.target > 0 ? uint64_t(f.target) : uint64_t(0);
+    uint64_t target = goal > 0 ? uint64_t(goal) : uint64_t(0);
     int64_t per_target = int64_t(min((target << MB_BITS) / uint64_t(coded), uint64_t(INT_MAX)));
     uint q = f.worst;
     int64_t last_error = INT_MAX;
@@ -336,14 +345,47 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         if (t == 0)
             g_q = q;
     }
-    else if (t == 0)
+    else
+    {
+        // While unchanged superblocks wait above the floor, the changed macroblocks take their
+        // quantizer from the target less refinement's demand at it, at most three quarters of the
+        // target; twice, from the quantizer the whole target gives (D97).
+        int64_t whole = max(f.target, int64_t(0));
+        if (t == 0)
+            g_q = changed_mbs > 0 ? regulate(f, changed_mbs, whole) : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        if (changed_mbs > 0 && g_coarsest != 0)
+        {
+            for (uint pass = 0; pass < 2; pass++)
+            {
+                uint at = g_q;
+                uint mine = 0;
+                for (uint i = first; i < end; i++)
+                {
+                    uint kind = f.statics[i];
+                    if ((kind & 2) != 0 && rank_of(kind, f.last_q[i], at) != NONE)
+                        mine += refinement_cost(f, i, refinement_bits(f, i, at));
+                }
+                InterlockedAdd(g_sum, mine);
+                GroupMemoryBarrierWithGroupSync();
+                if (t == 0)
+                {
+                    int64_t demand = min(whole * RESERVE_QUARTERS / 4, int64_t(g_sum));
+                    g_q = regulate(f, changed_mbs, whole - demand);
+                    g_sum = 0;
+                }
+                GroupMemoryBarrierWithGroupSync();
+            }
+        }
+    }
+    if (f.fixed == 0 && t == 0)
     {
         int64_t room = min(f.target, f.limit) * int64_t(1 << MB_BITS);
         uint q;
         int64_t budget;
         if (changed_mbs > 0)
         {
-            q = regulate(f, changed_mbs);
+            q = g_q;
             budget = max(room - per_mb(f, q) * int64_t(changed_mbs), int64_t(0)) >> MB_BITS;
         }
         else
