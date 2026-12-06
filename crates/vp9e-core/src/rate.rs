@@ -1,7 +1,8 @@
 //! Rate control: libvpx's one-pass CBR, ported from libvpx v1.17.0 (`vp9/encoder/vp9_ratectrl.c`,
-//! and `adjust_frame_rate` in `vp9/encoder/vp9_encoder.c`; BSD licence, see `THIRD_PARTY_NOTICES`)
-//! as its realtime wrapper (`vp9/ratectrl_rtc.cc`) drives it for one layer: no cyclic refresh,
-//! golden frames, scene detection or frame dropping.
+//! `adjust_frame_rate` in `vp9/encoder/vp9_encoder.c` and `vp9_cyclic_refresh_limit_q` in
+//! `vp9/encoder/vp9_aq_cyclicrefresh.c`; BSD licence, see `THIRD_PARTY_NOTICES`) as its realtime
+//! wrapper (`vp9/ratectrl_rtc.cc`) drives it for one layer: no golden frames, scene detection or
+//! frame dropping, and of cyclic refresh only its limit on how far the quantizer drops.
 //!
 //! It departs from libvpx where an encoder that records a frame before coding it needs to:
 //!
@@ -29,6 +30,12 @@
 //! - The frame rate follows the timestamps by `adjust_frame_rate`, each timestamp read as the end
 //!   of its frame and the one before as its start.
 //! - The chosen quantizer keeps the frame's predicted size within half of a cap on frame size.
+//! - For screen content, a P frame's quantizer index is at most 8 below the last frame's when that
+//!   frame coded fresh content (D102): `vp9_cyclic_refresh_limit_q`, which libvpx's `adjust_q_cbr`
+//!   applies to screen content with cyclic refresh, there after every frame. On motion, a frame
+//!   much finer than the one before codes all the moved content's error again, many times its
+//!   prediction, and the frames after it starve. A frame that only refined holds nothing: its
+//!   quantizer is not the content's.
 //!
 //! Sizes are in bits, as libvpx keeps them. Floating point is libvpx's, on the CPU only: the GPU
 //! reads the integer table [`Pick::bits_per_mb`] and [`Pick::refinement_scale`].
@@ -60,6 +67,9 @@ const UNDERSHOOT_PCT: i64 = 50;
 const OVERSHOOT_PCT: i64 = 50;
 /// The frames from the first whose ambient quantizer also weighs the key frame's.
 const KEY_WEIGHT_FRAMES: u64 = 5;
+/// The most a P frame's quantizer index drops below the last frame's, for screen content
+/// (`vp9_cyclic_refresh_limit_q`).
+const MAX_Q_DROP: u8 = 8;
 
 /// How a session's frames get their quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +98,8 @@ pub struct Config {
     pub vbv_initial: u64,
     /// The quantizer indices the bitrate may choose from, best first.
     pub q_range: (u8, u8),
-    /// Screen content: a full buffer lowers the quantizer less (libvpx's `VP9E_CONTENT_SCREEN`).
+    /// Screen content: a full buffer lowers the quantizer less, and a P frame's quantizer drops
+    /// at most 8 indices a frame (libvpx's `VP9E_CONTENT_SCREEN`).
     pub screen: bool,
     /// The largest frame, in bytes.
     pub cap: u64,
@@ -340,6 +351,8 @@ pub struct RateControl {
     q_2: u8,
     rc_1: i8,
     rc_2: i8,
+    /// The last frame coded fresh content, and so set `q_1`.
+    last_fresh: bool,
     frames: u64,
     since_key: u64,
     first_time: Option<u64>,
@@ -411,6 +424,7 @@ impl RateControl {
             q_2: 0,
             rc_1: 0,
             rc_2: 0,
+            last_fresh: false,
             frames: 0,
             // libvpx's "sensible default for first frame".
             since_key: 8,
@@ -460,6 +474,14 @@ impl RateControl {
                 let level = self.bits_off_target;
                 let target = target.min(level.max(FRAME_OVERHEAD_BITS));
                 let (best, worst) = self.bounds(key, level);
+                // The limit on the quantizer's drop as the search's lower bound: libvpx clamps
+                // after the window, which never lowers a quantizer below its high end, at least
+                // the last frame's, so the two give the same quantizer.
+                let best = if !key && self.config.screen && self.last_fresh {
+                    best.max(self.q_1.saturating_sub(MAX_Q_DROP)).min(worst)
+                } else {
+                    best
+                };
                 let window = (i32::from(self.rc_1) * i32::from(self.rc_2) == -1
                     && self.q_1 != self.q_2)
                     .then(|| Window {
@@ -528,6 +550,7 @@ impl RateControl {
                 changed
             }
         };
+        self.last_fresh = coded.effective_mbs > 0;
         if coded.effective_mbs == 0 {
             return;
         }
@@ -1544,8 +1567,12 @@ mod tests {
                         }
                         let rate = bits as f64 / 20.0;
                         let error = (rate - bitrate as f64).abs() / bitrate as f64;
+                        // A one-frame VBV keeps nothing a frame leaves under its target: with
+                        // this encoder's wobble the stream runs up to 9% under, and up to 12%
+                        // when the quantizer drops at most 8 indices a frame after an overshoot.
+                        let tolerance = if vbv_frames == 1 { 0.12 } else { 0.1 };
                         assert!(
-                            error < 0.1,
+                            error < tolerance,
                             "{width}x{height}@{fps} {bitrate} bps, vbv {vbv_frames}, \
                              scale {scale}: {rate:.0} bps"
                         );
@@ -2491,6 +2518,82 @@ mod tests {
             target: first.target,
         });
         assert!((rc.buffer_level() - after).abs() < 8);
+    }
+
+    /// Plans and codes a frame of `mbs` changed macroblocks at `q`, or at the plan's choice, at
+    /// the model's bits; returns that quantizer and the plan's best.
+    fn code_frame(rc: &mut RateControl, key: bool, mbs: u32, q: Option<u8>) -> (u8, u8) {
+        let plan = rc.plan(key, 0);
+        let Choice::Regulate { best, worst, .. } = plan.pick.choice else {
+            panic!("a bitrate regulates");
+        };
+        assert!(best <= worst, "{best} {worst}");
+        let q = q.unwrap_or_else(|| pick_q(&plan.pick, mbs));
+        let bytes = if mbs == 0 {
+            131
+        } else {
+            u64::try_from(estimate_bits(key, q, mbs, 1.0) / 8).unwrap() + 20
+        };
+        rc.update(&Coded {
+            key,
+            q,
+            effective_mbs: mbs << 8,
+            parts: None,
+            coded_bytes: bytes,
+            sent_bytes: bytes,
+            target: plan.target,
+        });
+        (q, best)
+    }
+
+    /// A session at a bitrate under which whole frames at q 120 keep the buffer full, after a
+    /// key frame and ten P frames at it.
+    fn at_q_120(screen: bool) -> RateControl {
+        let mut config = cbr(1920, 1080, 50_000_000, 60);
+        config.screen = screen;
+        let mut rc = RateControl::new(config).unwrap();
+        let all = rc.mbs();
+        code_frame(&mut rc, true, all, Some(120));
+        for _ in 0..10 {
+            code_frame(&mut rc, false, all, Some(120));
+        }
+        rc
+    }
+
+    #[test]
+    fn a_quantizer_drops_at_most_eight_after_fresh_content() {
+        // After a frame that coded fresh content, a P frame's quantizer is at most 8 below that
+        // frame's, however far under its target a finer one would come, unless the active worst
+        // is finer still; a frame that only refined holds nothing, and neither does a key frame.
+        let mut rc = at_q_120(true);
+        let all = rc.mbs();
+        // A few changed macroblocks would fit their target at the best quantizer.
+        assert_eq!(code_frame(&mut rc, false, 10, None).0, 112);
+        assert_eq!(code_frame(&mut rc, false, 10, None).0, 104);
+        code_frame(&mut rc, false, 0, Some(80));
+        let (free, best) = code_frame(&mut rc, false, 10, None);
+        assert!(free == best && free < 96, "{free} {best}");
+        // After a frame far coarser than the content's quantizers and a key frame's best.
+        code_frame(&mut rc, false, all, Some(200));
+        let mut unheld = rc.clone();
+        unheld.last_fresh = false;
+        assert_eq!(
+            rc.clone().plan(true, 0).pick.choice,
+            unheld.plan(true, 0).pick.choice
+        );
+        let (q, _) = code_frame(&mut rc, false, 10, None);
+        assert!(q < 192, "{q}");
+    }
+
+    #[test]
+    fn a_quantizer_drops_freely_outside_screen_content() {
+        let mut rc = at_q_120(false);
+        let mut unheld = rc.clone();
+        unheld.last_fresh = false;
+        assert_eq!(
+            rc.plan(false, 0).pick.choice,
+            unheld.plan(false, 0).pick.choice
+        );
     }
 
     #[test]

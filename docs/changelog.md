@@ -2,6 +2,46 @@
 
 Working log, newest first.
 
+## 2026-12-06 - M6.3: a P frame's quantizer drops at most 8 a frame
+
+- Measured first: on scrolling, a P frame's quantizer swung 30 to 65 indices from one frame to
+  the next. A frame much finer than the one before codes all the moved content's error again, 4
+  to 14 times its prediction; the buffer then left the next frame 200 bits, which coded almost
+  nothing and pulled the correction factor down, and the frame after it went fine again. libvpx
+  as the comparisons run it (screen content, cyclic refresh) never lowers a P frame's quantizer
+  more than 8 indices below the last frame's (`vp9_cyclic_refresh_limit_q`, in `adjust_q_cbr`);
+  without cyclic refresh libvpx swings the same way.
+- For screen content, a P frame after one that coded fresh content now takes a quantizer index at
+  most 8 below that frame's. The plan raises the regulation's lower bound, which gives the
+  quantizer libvpx's clamp after the window gives, so the GPU's choice needs no change. A frame
+  after one that only refined is not held, nor is a key frame.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / VMAF (negative: fewer bits
+  for the same quality):
+
+  | Clip | Now |
+  |---|---|
+  | Scrolling | -12.2 / -29.1% |
+  | Pan | -2.9 / -12.0% |
+  | Video in a desktop | -0.2 / -10.5% |
+  | Wikipedia | -1.5 / -6.0% |
+  | StarCraft II | +1.2 / -4.8% |
+  | Desktop animation | -0.4 / -1.8% |
+  | IDE | +1.3 / +3.8% |
+
+  Minecraft and Euro Truck Simulator 2 within 0.7%; slides and the still desktop code as before.
+  On scrolling the gap to libvpx goes from +24 / +45% to +10 / +15%.
+- Frames over a one-frame VBV at 4 Mbps: scrolling 21 -> 15, pan 24 -> 16, desktop animation
+  87 -> 60, StarCraft II 43 -> 26, Euro Truck Simulator 2 63 -> 36, Wikipedia 25 -> 17, IDE
+  28 -> 18. The largest on scrolling falls from 11.0 to 7.2 times the VBV at 2 Mbps and from 5.8
+  to 3.6 at 4 Mbps; on desktop animation it rises from 6.4 to 8.6 at 4 Mbps.
+- Motion now runs under its bitrate: at 4 Mbps scrolling 2245 kbps (was 4414), pan 2707 (4034),
+  StarCraft II 2775 (3996), video in a desktop 2998 (3484). Frames coming back down 8 indices at
+  a time code little until the quantizer passes their reference's, and a one-frame VBV loses
+  what they leave. libvpx spends it re-coding a rotating share of blocks at a finer quantizer,
+  which vp9e does not do yet. The rate control's synthetic closed loop, at a one-frame VBV, now
+  runs up to 11.4% under its bitrate (was 8.6%); its tolerance there is 12%.
+- The streams decode alike in libvpx and FFmpeg.
+
 ## 2026-12-06 - M6.3: refinement takes its share of frames that change
 
 - Measured first: a still desktop around a playing video stayed coarse for the whole clip. Under
