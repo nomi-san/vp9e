@@ -2,6 +2,21 @@
 
 Working log, newest first.
 
+## 2026-12-07 - M6.7: one token job per transform block; the mode kernel reads its buffers once
+
+- Measured first: taking up to four 4x4 transform blocks in a row as one token job (the entry
+  below) cost the token kernel 0.03 ms and saved the mode kernel nothing. The mode kernel's added
+  time with Vulkan came from its thread, which walks a superblock's transform blocks in turn,
+  reading each block's buffer pointers from the frame's parameters before the block's own data:
+  a dependent load for every transform block, and 4x4 transforms tripled their number.
+- Each transform block is its own token job again, and the mode kernel reads the buffers'
+  pointers once per thread. The streams are unchanged.
+- P frames at 1080p on the RTX 5060, entropy coding's GPU time p50, two runs each, before ->
+  now: with Vulkan the desktop at q 100 1.12 -> 0.97 ms, Minecraft 2.25 -> 2.08, Wikipedia 0.96
+  -> 0.84; with CUDA 0.99 -> 0.82, 1.83 -> 1.63, 0.85 -> 0.74. Captured live (as below), from a
+  frame's acquisition to its bitstream, p50: CUDA 3.66-3.77 -> 3.53-3.69 ms, Vulkan 4.02-4.12
+  -> 4.02-4.08.
+
 ## 2026-12-07 - M6.7: P frames choose 4x4 or 8x8 transforms per block
 
 - Measured first: P frames coded wholly in 4x4 transforms took 10-20% fewer bits for the same
