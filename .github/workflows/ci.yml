@@ -13,7 +13,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # rust-toolchain.toml selects stable with rustfmt and clippy.
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --lib --bins --tests -- -D warnings
@@ -23,7 +23,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: python3 scripts/check-ascii.py
       - run: cargo clippy -p vp9e-core -p vp9e-ref --lib --tests -- -D warnings
       - run: cargo test -p vp9e-core -p vp9e-ref
@@ -34,12 +34,12 @@ jobs:
   msrv:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup toolchain install 1.95 --profile minimal
       - run: cargo +1.95 check --workspace --lib --bins --tests
 
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2

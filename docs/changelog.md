@@ -2,6 +2,15 @@
 
 Working log, newest first.
 
+## 2026-12-07 - M6.7: serde_json 1.0.157; actions/checkout v7
+
+- The dependency check failed on two advisories against serde_json 1.0.154 (RUSTSEC-2026-0649,
+  deserializing a RawValue from a map skips JSON validation; RUSTSEC-2026-0650, parsing a Value
+  from untrusted input can overflow the stack). Only cbindgen uses it, to generate the C header
+  in vp9e-sdk's tests. The lockfile takes 1.0.157, which fixes both.
+- CI checks out with actions/checkout v7, which runs on Node.js 24; v4's Node.js 20 is
+  deprecated on GitHub's runners.
+
 ## 2026-12-07 - M6.7: a merged block's cells take its relabelled mode together
 
 - Since P frames merge blocks that move together (2026-12-05), a frame could be undecodable:
