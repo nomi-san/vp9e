@@ -941,13 +941,18 @@ pub mod entropy_choose {
     const _: () = assert!(size_of::<UpdateTables>() == 766 * 4);
 }
 
-/// `kernels/entropy_header.slang`: the frame's compressed header from its probabilities, one
-/// workgroup describing each probability's symbols and one of its threads coding them, into host
-/// memory where it ends at the tiles.
+/// `kernels/entropy_header.slang`: the frame's compressed header staged from its probabilities,
+/// one workgroup describing each probability's symbols into device memory, which
+/// [`entropy_contribute`]'s last workgroup codes.
 pub mod entropy_header {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("entropy_header", group = [256, 1, 1]);
+
+    /// Room in words for the staged symbols: one per probability the header may update, one with a
+    /// bit per transform size whose coefficient probabilities change, and one saying whether the
+    /// frame's symbols were counted: `lib/header_coding`'s `HEADER_ENTRIES` + 2, 1789 words.
+    pub const UNIT_WORDS: usize = 2048;
 
     /// `HeaderParams`.
     #[repr(C)]
@@ -959,25 +964,13 @@ pub mod entropy_header {
         pub defaults: u64,
         /// Device address of a [`super::entropy_choose::UpdateTables`].
         pub tables: u64,
-        /// Device address of `scratch_bytes` for the header's bytes.
-        pub scratch: u64,
-        /// Device address, in host memory, of `room` bytes that end where the tiles start.
-        pub out: u64,
-        /// Device address, in host memory, of two words: the header's length, and whether the
-        /// frame's symbols were counted.
-        pub length: u64,
-        pub scratch_bytes: u32,
-        pub room: u32,
-        /// Nonzero for a lossless frame, and for an inter frame whose references' sign biases
-        /// differ.
-        pub lossless: u32,
-        pub compound_allowed: u32,
+        /// Device address of [`UNIT_WORDS`] words for the staged symbols.
+        pub units: u64,
     }
 
-    // SAFETY: repr(C), six 8-byte addresses then four 4-byte words, no padding, the Slang
-    // struct.
+    // SAFETY: repr(C), four 8-byte addresses, no padding, the Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 64);
+    const _: () = assert!(size_of::<Params>() == 32);
 }
 
 /// `kernels/entropy_modes.slang`: the entropy coder's parallel path, one thread per superblock,
@@ -1059,11 +1052,44 @@ pub mod entropy_walk {
 }
 
 /// `kernels/entropy_contribute.slang`: the parallel bool coder's contributions to the digits, a
-/// thread per chunk; [`entropy_spec::Params`].
+/// thread per chunk; and in one more workgroup, the last, the frame's compressed header coded
+/// from what [`entropy_header`] staged, into host memory where it ends at the tiles.
 pub mod entropy_contribute {
-    use super::{CStr, Kernel};
+    use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("entropy_contribute", group = [64, 1, 1]);
+
+    /// `ContributeParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        pub frame: u64,
+        /// The threads dispatched for the chunks, which take the frame's chunks in turn.
+        pub threads: u32,
+        /// The workgroup that codes the header: the one after the chunks'.
+        pub header_group: u32,
+        /// Device address of `scratch_bytes` for the header's bytes.
+        pub scratch: u64,
+        /// Device address, in host memory, of `room` bytes that end where the tiles start.
+        pub out: u64,
+        /// Device address, in host memory, of two words: the header's length, and whether the
+        /// frame's symbols were counted.
+        pub length: u64,
+        /// Device address of the symbols [`entropy_header`] staged.
+        pub units: u64,
+        pub scratch_bytes: u32,
+        pub room: u32,
+        /// Nonzero for a lossless frame, and for an inter frame whose references' sign biases
+        /// differ.
+        pub lossless: u32,
+        pub compound_allowed: u32,
+    }
+
+    // SAFETY: repr(C), an 8-byte address, two 4-byte words, four addresses and four words, no
+    // padding, the Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 64);
 }
 
 /// `kernels/entropy_output.slang`: the parallel bool coder's bytes, a thread per word, and each

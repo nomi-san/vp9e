@@ -252,10 +252,12 @@ pub struct EntropyOutput<B> {
     sb_starts: B,
     digits: B,
     /// The frame's counts, per slot the symbols coded 0 and those coded 1, zero between frames;
-    /// its probabilities, a word per slot; and [`HEADER_ROOM`] bytes for its compressed header.
+    /// its probabilities, a word per slot; [`HEADER_ROOM`] bytes for its compressed header; and
+    /// the header's symbols, as entropy_header stages them for entropy_contribute to code.
     slot_counts: B,
     probs: B,
     scratch: B,
+    header_units: B,
     /// The frame's 8x8 cells, rows and columns.
     mi_rows: usize,
     mi_cols: usize,
@@ -345,6 +347,7 @@ impl<B: GpuBuffer> EntropyOutput<B> {
             slot_counts: gpu.alloc(8 * slot::COUNT, Memory::Device)?,
             probs: gpu.alloc(4 * slot::COUNT, Memory::Device)?,
             scratch: gpu.alloc(HEADER_ROOM, Memory::Device)?,
+            header_units: gpu.alloc(4 * entropy_header::UNIT_WORDS, Memory::Device)?,
             mi_rows,
             mi_cols,
             slots: gpu.alloc(tiles * capacity, Memory::Device)?,
@@ -670,8 +673,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         gpu.dispatch(batch, &self.modes, [groups(superblocks), 1, 1], &modes(1))?;
         let jobs = word(6 * out.mi_rows * out.mi_cols)?;
         gpu.dispatch(batch, &self.tokens, [groups(jobs), 1, 1], &frame_at)?;
-        // Count the symbols per slot, choose the frame's probabilities from the counts, and write
-        // its compressed header.
+        // Count the symbols per slot, choose the frame's probabilities from the counts, and stage
+        // its compressed header's symbols, which CONTRIBUTE's last workgroup codes.
         let count_groups = word(
             (out.symbol_capacity as usize / 2)
                 .div_ceil(COUNT_WORDS)
@@ -704,13 +707,7 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             frame: out.frame.address(),
             defaults: self.defaults.address(),
             tables: self.updates.address(),
-            scratch: out.scratch.address(),
-            out: at(HEAD)?,
-            length: at(COMPRESSED_LENGTH)?,
-            scratch_bytes: word(HEADER_ROOM)?,
-            room: word(HEADER_ROOM)?,
-            lossless: u32::from(frame.header.quantization.lossless()),
-            compound_allowed: u32::from(compound_allowed),
+            units: out.header_units.address(),
         };
         gpu.dispatch(batch, &self.header, [1, 1, 1], &header)?;
         // Workgroups that take `work` items in turns, `per` items to a group at once.
@@ -726,13 +723,28 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         gpu.dispatch(batch, &self.group, [group, 1, 1], &stride(group))?;
         gpu.dispatch(batch, &self.walk, [1, 1, 1], &frame_at)?;
         gpu.dispatch(batch, &self.tile, [count, 1, 1], &frame_at)?;
+        // One more workgroup, the last, codes the compressed header beside the contributions: its
+        // coding is one thread's, and the tiles' need not wait on it.
         let threads = entropy_contribute::KERNEL.group[0];
         let contribute = turns(out.chunks, threads)?;
+        let contribute_params = entropy_contribute::Params {
+            frame: out.frame.address(),
+            threads: contribute * threads,
+            header_group: contribute,
+            scratch: out.scratch.address(),
+            out: at(HEAD)?,
+            length: at(COMPRESSED_LENGTH)?,
+            units: out.header_units.address(),
+            scratch_bytes: word(HEADER_ROOM)?,
+            room: word(HEADER_ROOM)?,
+            lossless: u32::from(frame.header.quantization.lossless()),
+            compound_allowed: u32::from(compound_allowed),
+        };
         gpu.dispatch(
             batch,
             &self.contribute,
-            [contribute, 1, 1],
-            &stride(contribute * threads),
+            [contribute + 1, 1, 1],
+            &contribute_params,
         )?;
         // A word of output per four digits, and one more per tile; and a thread per superblock.
         let threads = entropy_output::KERNEL.group[0];

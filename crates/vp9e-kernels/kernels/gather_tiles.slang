@@ -3,7 +3,7 @@
 // normally host memory, so the result needs no further copy. The host cannot know the length
 // when it dispatches, so each thread makes every `threads`th 32-bit word of the output. The
 // length goes into `length`; a frame whose tiles take more than `limit` bytes less its compressed
-// header's, whose length entropy_header put in the fifth word of `length`, or whose tile
+// header's, whose length entropy_contribute put in the fifth word of `length`, or whose tile
 // overflowed its slot, is not gathered, and its length goes in with the top bit set, the
 // overflowing tile counted at its slot's capacity. The two words after the length take the bits
 // of the frame's changed superblocks and of its refined ones, summed over the tiles' `parts`,

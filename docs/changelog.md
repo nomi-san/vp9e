@@ -2,6 +2,23 @@
 
 Working log, newest first.
 
+## 2026-12-07 - M6.7: the compressed header coded beside the tiles' contributions
+
+- Measured first: a P frame's compressed header (its probability updates) took 0.13 ms with
+  Vulkan and 0.15 with CUDA, captured live on the RTX 5060. Nearly all of it was one thread
+  coding the header's bool symbols after its workgroup had described them, and it ran alone,
+  between choosing the frame's probabilities and the tiles' bool coder, which needs nothing
+  from it.
+- The header kernel now only describes the symbols, into device memory. One more workgroup of
+  the parallel bool coder's contribution kernel, its last, codes them and copies the header out
+  while the others code the tiles' chunks. The streams are unchanged, byte for byte.
+- P frames at 1080p on the RTX 5060, the header and the contributions together, p50: live with
+  Vulkan 0.20 -> 0.13 ms, with CUDA 0.22 -> 0.15; offline 0.06 to 0.09 ms less on both
+  runtimes (the desktop at q 100 and 40, scrolling, Minecraft, Wikipedia). Captured live (900
+  frames at 10 Mbps, three runs each), from a frame's acquisition to its bitstream, p50: Vulkan
+  3.84-4.03 -> 3.77-3.90 ms, CUDA 3.59-3.66 -> 3.54-3.64; the GPU's time p50 Vulkan 3.40-3.61
+  -> 3.32-3.45, CUDA 3.27-3.35 -> 3.16-3.28. libvpx and FFmpeg decode every frame alike.
+
 ## 2026-12-07 - M6.7: serde_json 1.0.157; actions/checkout v7
 
 - The dependency check failed on two advisories against serde_json 1.0.154 (RUSTSEC-2026-0649,

@@ -1,6 +1,6 @@
 // A frame's forward probability updates (vp9e-core's updates.rs, whose choice entropy_choose must
-// equal exactly, and compressed.rs, whose bytes entropy_header must): libvpx's rules, in 32-bit
-// integers, ported from vp9/encoder/vp9_subexp.c, update_coef_probs_common's two-loop rule
+// equal exactly, and compressed.rs, whose bytes lib/header_coding must): libvpx's rules, in
+// 32-bit integers, ported from vp9/encoder/vp9_subexp.c, update_coef_probs_common's two-loop rule
 // (vp9/encoder/vp9_bitstream.c) and update_mv (vp9/encoder/vp9_encodemv.c). The counts one
 // decision reads are shifted right together until they total at most 2^18, which keeps costs, in
 // 1/512 bits, within 2^30.
