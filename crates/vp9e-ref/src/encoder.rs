@@ -7,7 +7,7 @@ use vp9e_core::block::{BlockSize, Partition, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::tile_offset;
 use vp9e_core::header::{InterParams, InterpFilter, Quantization};
-use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, tx_type};
+use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame, tx_type};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
 use vp9e_core::rate::Change;
 use vp9e_core::tokens::{scan, token_symbols};
@@ -429,7 +429,7 @@ pub fn tx_blocks(
     tile_start: usize,
     block: &BlockInfo,
 ) -> Vec<TxBlock> {
-    let luma_tx = layout.tx_mode.tx_size(block.size);
+    let luma_tx = block.tx_size;
     let (width, height) = block.size.dimensions();
     let mut out = Vec::new();
     for plane in 0..3 {
@@ -583,7 +583,9 @@ pub fn encode_key_frame(
 /// NEARMV take the candidates and ZEROMV zero, and NEWMV keeps the grid's vector, its
 /// eighth-sample bit dropped toward zero where the candidates rule high precision out. The whole
 /// block is predicted with it before its residual is coded. A block `grid` marks skipped keeps its
-/// prediction, without residual. The settled vectors and the skip flags are written into `grid`.
+/// prediction, without residual. The settled vectors and the skip flags are written into `grid`,
+/// and a skipped inter block's transform size: the one its frame's mode implies, the largest
+/// under `Select`.
 ///
 /// `prev_blocks` is the previous frame's grid where the specification's `UsePrevFrameMvs` holds.
 pub fn encode_inter_frame(
@@ -643,6 +645,9 @@ pub fn encode_inter_frame(
             );
         }
         block.skip = !coder.residual(&at, &block, !block.skip);
+        if block.skip && block.reference() != RefFrame::Intra {
+            block.tx_size = layout.tx_mode.tx_size(block.size);
+        }
         fill(grid, layout, &at, block);
     }
     coder.finish()
@@ -791,7 +796,8 @@ pub fn reconstruct_conforming(
 mod tests {
     use super::*;
     use crate::streams::{
-        Rng, StreamConfig, TX_MODES, key_header, random_intra_grid, random_tiles, test_stream,
+        Rng, STREAM_TX_MODES, StreamConfig, TX_MODES, key_header, random_intra_grid, random_tiles,
+        test_stream,
     };
     use vp9e_core::frame::Frame;
     use vp9e_core::header::{TileLayout, tile_cols_log2_range};
@@ -893,7 +899,7 @@ mod tests {
                     tx_mode: if base_q_idx == 0 {
                         TxMode::Only4x4
                     } else {
-                        rng.pick(&TX_MODES)
+                        rng.pick(&STREAM_TX_MODES)
                     },
                     tiles: TileLayout {
                         log2_cols: min + (i as u8) % (max - min + 1),

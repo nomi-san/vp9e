@@ -17,7 +17,7 @@ use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
 use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, static_block};
-use vp9e_core::block::BlockSize;
+use vp9e_core::block::{BlockSize, TxSize};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost::sad_per_bit;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
@@ -39,8 +39,8 @@ use vp9e_ref::encoder::{
 };
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{
-    Rng, TX_MODES, inter_header, key_header, last_only, random_gpu_inter_grid, random_inter_params,
-    random_tiles, synthetic_picture, textured_picture,
+    Rng, STREAM_TX_MODES, inter_header, key_header, key_tx_mode, last_only, random_gpu_inter_grid,
+    random_inter_params, random_tiles, synthetic_picture, textured_picture,
 };
 
 struct Coders<G: Gpu> {
@@ -238,7 +238,7 @@ fn code_on_gpu<G: Gpu>(
         nonzero: std::array::from_fn(|p| words(&bytes_of::<G>(&nonzero[p])).collect()),
         grid: words(&bytes_of::<G>(&grid))
             .zip(words(&bytes_of::<G>(&mvs)))
-            .map(|(cell, mv)| block_info(cell, mv).unwrap())
+            .map(|(cell, mv)| block_info(cell, mv, tx_mode).unwrap())
             .collect(),
         bytes,
         updates: entropy_out.counted().unwrap(),
@@ -336,7 +336,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
     let coders = Coders::new(gpu);
     let mut rng = Rng::new(0x0069_6e74_6572);
     for (width, height) in SIZES {
-        for tx_mode in TX_MODES {
+        for tx_mode in STREAM_TX_MODES {
             let (min, max) = tile_cols_log2_range(width as u32);
             let tiles = TileLayout {
                 log2_cols: min + rng.below(u64::from(max - min) + 1) as u8,
@@ -351,6 +351,10 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 delta_q_uv_ac: 0,
             };
             let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
+            let key_layout = Layout {
+                tx_mode: key_tx_mode(tx_mode),
+                ..layout
+            };
             let what = format!(
                 "{width}x{height} {tx_mode:?} q {base_q_idx} {tiles:?} on {}",
                 gpu.name()
@@ -369,7 +373,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
             ]);
             let params = IntraFrameParams {
                 partition: &Decisions::partition(gpu, width, height, block).unwrap(),
-                tx_mode,
+                tx_mode: key_layout.tx_mode,
                 tiles,
                 quantization,
             };
@@ -379,18 +383,18 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 &source,
                 None,
                 &header,
-                tx_mode,
+                key_layout.tx_mode,
                 &Kind::Key(params),
                 &outputs[0],
             );
             let mut grid = coded.grid.clone();
-            let cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
+            let cpu = encode_key_frame(&source, &mut grid, &key_layout, &quantization);
             assert!(
                 grid == coded.grid && cpu.levels == coded.levels && cpu.recon == coded.recon,
                 "{what}: the key frame differs"
             );
             assert!(
-                coded.bytes == cpu_bytes(header, tx_mode, &coded, None, None),
+                coded.bytes == cpu_bytes(header, key_layout.tx_mode, &coded, None, None),
                 "{what}: the key frame's bytes differ"
             );
             let mut frames = vec![coded.bytes.clone()];
@@ -616,7 +620,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
     for (i, (width, height)) in SIZES.into_iter().chain([(210, 84)]).enumerate() {
         let flat = i % 3 == 0;
         let tiles = random_tiles(width, &mut rng);
-        let tx_mode = rng.pick(&TX_MODES);
+        let tx_mode = rng.pick(&STREAM_TX_MODES);
         let base_q_idx = 1 + rng.below(255) as u8;
         let quantization = Quantization {
             base_q_idx,
@@ -640,7 +644,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
         let header = key_header(width, height, tiles, base_q_idx);
         let params = IntraFrameParams {
             partition: &Decisions::partition(gpu, width, height, BlockSize::B16x16).unwrap(),
-            tx_mode,
+            tx_mode: key_tx_mode(tx_mode),
             tiles,
             quantization,
         };
@@ -650,7 +654,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
             &source,
             None,
             &header,
-            tx_mode,
+            key_tx_mode(tx_mode),
             &Kind::Key(params),
             &outputs[0],
         );
@@ -667,6 +671,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
                     mode: InterMode::Zero,
                     mv: Mv::ZERO,
                 },
+                tx_size: tx_mode.tx_size(size),
             })
             .collect();
         let decisions = Decisions::new(gpu, width, height, &blocks).unwrap();
@@ -820,7 +825,7 @@ fn decided_frames<G: Gpu>(
         log2_cols: 0,
         log2_rows: 0,
     };
-    let tx_mode = TxMode::Allow32x32;
+    let (key_mode, tx_mode) = (vp9e::session::tx_mode(true), vp9e::session::tx_mode(false));
     let quantization = Quantization {
         base_q_idx: 100,
         delta_q_y_dc: 0,
@@ -833,7 +838,7 @@ fn decided_frames<G: Gpu>(
     let header = key_header(width, height, tiles, quantization.base_q_idx);
     let params = IntraFrameParams {
         partition: &Decisions::partition(gpu, width, height, BlockSize::B16x16).unwrap(),
-        tx_mode,
+        tx_mode: key_mode,
         tiles,
         quantization,
     };
@@ -843,7 +848,7 @@ fn decided_frames<G: Gpu>(
         key,
         None,
         &header,
-        tx_mode,
+        key_mode,
         &Kind::Key(params),
         &outputs[0],
     );
@@ -860,6 +865,7 @@ fn decided_frames<G: Gpu>(
                 mode: InterMode::Zero,
                 mv: Mv::ZERO,
             },
+            tx_size: tx_mode.tx_size(size),
         })
         .collect();
     let blocks = Decisions::new(gpu, width, height, &blocks).unwrap();
@@ -923,22 +929,95 @@ fn vulkan_decisions_follow_the_content() {
     }
 }
 
+/// Text-like luma: each 2x2 square dark or light at random, and flat chroma.
+fn two_level_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
+    let mut picture = Picture::new(width, height, 128);
+    let stride = picture.strides[0];
+    let (w, h) = picture.plane_size(0);
+    let squares: Vec<bool> = (0..w.div_ceil(2) * h.div_ceil(2))
+        .map(|_| rng.below(2) == 0)
+        .collect();
+    for y in 0..h {
+        for x in 0..w {
+            picture.planes[0][y * stride + x] = if squares[(y / 2) * w.div_ceil(2) + x / 2] {
+                30
+            } else {
+                220
+            };
+        }
+    }
+    picture
+}
+
+/// Luma whose 8x8 cells each hold 1 to 64 distinct values, many near the colour rule's bound of 8,
+/// and flat chroma. `width` and `height` are multiples of 8.
+fn counted_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
+    let mut picture = Picture::new(width, height, 128);
+    let stride = picture.strides[0];
+    for cy in 0..height / 8 {
+        for cx in 0..width / 8 {
+            let values = rng.pick(&[1usize, 4, 7, 8, 9, 10, 16, 64]);
+            let base = rng.below(67) as usize;
+            for i in 0..64 {
+                picture.planes[0][(cy * 8 + i / 8) * stride + cx * 8 + i % 8] =
+                    (base + 3 * (i % values)) as u8;
+            }
+        }
+    }
+    picture
+}
+
+/// The coding kernels' colour rule, for a block that codes its transform size: 4x4 where most of
+/// its 8x8 cells inside the frame hold at most 8 distinct luma values in `source`, else 8x8.
+fn colour_rule(
+    source: &Picture,
+    layout: &Layout,
+    mi_row: usize,
+    mi_col: usize,
+    size: BlockSize,
+) -> TxSize {
+    let (w, h) = size.mi_dimensions();
+    let (mut cells, mut screen) = (0, 0);
+    for r in mi_row..(mi_row + h as usize).min(layout.mi_rows) {
+        for c in mi_col..(mi_col + w as usize).min(layout.mi_cols) {
+            let mut seen = [false; 256];
+            for k in 0..64 {
+                seen[usize::from(
+                    source.planes[0][(r * 8 + k / 8) * source.strides[0] + c * 8 + k % 8],
+                )] = true;
+            }
+            cells += 1;
+            screen += usize::from(seen.iter().filter(|&&s| s).count() <= 8);
+        }
+    }
+    if screen * 2 > cells {
+        TxSize::Tx4x4
+    } else {
+        TxSize::Tx8x8
+    }
+}
+
 /// P frames after a textured key frame, the GPU deciding their modes:
 /// - the key frame's reconstruction moved by each of [`MOVES`]: every block clear of the edges
 ///   predicts with the vector, exactly, and is skipped;
 /// - a flat grey picture, which LAST's texture predicts badly and intra well: intra blocks;
-/// - another textured picture: coded as well as the key frame was.
+/// - another textured picture: coded as well as the key frame was;
+/// - and of the last two and a text-like picture, every block that codes its transform size
+///   takes 4x4 where its source holds few values (flat grey, text) and 8x8 elsewhere; of a
+///   picture of cells around the rule's bound, the size the colour rule gives.
 fn decisions_follow_the_content<G: Gpu>(gpu: &G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x006b_6e6f_776e);
     let key = textured_picture(width, height, &mut rng);
     let fresh = textured_picture(width, height, &mut rng);
     let flat = Picture::new(width, height, 128);
+    let text = two_level_picture(width, height, &mut rng);
+    let counted = counted_picture(width, height, &mut rng);
     let frames = decided_frames(gpu, &key, |recon| {
         let mut sources = MOVES
             .map(|mv| translate(recon, mv, InterpFilter::Regular))
             .to_vec();
-        sources.extend([flat.clone(), fresh.clone()]);
+        sources.extend([flat.clone(), fresh.clone(), text.clone(), counted.clone()]);
         sources
     });
     let what = gpu.name();
@@ -984,6 +1063,41 @@ fn decisions_follow_the_content<G: Gpu>(gpu: &G) {
     assert!(
         fresh_psnr > key_psnr - 1.0,
         "{what}: new texture at {fresh_psnr:.2} dB, the key frame at {key_psnr:.2} dB"
+    );
+    for (frame, expected) in [(4, TxSize::Tx4x4), (5, TxSize::Tx8x8), (6, TxSize::Tx4x4)] {
+        let coded = blocks()
+            .map(|(bx, by)| frames[frame].grid[by * 2 * mi_cols + bx * 2])
+            .filter(|b| !b.skip || matches!(b.prediction, Prediction::Intra { .. }))
+            .collect::<Vec<_>>();
+        assert!(
+            coded.len() * 2 > count,
+            "{what}: frame {frame} codes {} blocks",
+            coded.len()
+        );
+        let wrong = coded.iter().filter(|b| b.tx_size != expected).count();
+        assert!(
+            wrong == 0,
+            "{what}: frame {frame}: {wrong} blocks not in {expected:?}"
+        );
+    }
+    let layout = Layout::new(width, height, 0, TxMode::Select);
+    let mut sizes = [0; 2];
+    for at in blocks_in_order(&frames[7].grid, &layout) {
+        let block = frames[7].grid[at.mi_row * layout.mi_cols + at.mi_col];
+        if block.skip && matches!(block.prediction, Prediction::Inter { .. }) {
+            continue;
+        }
+        let expected = colour_rule(&counted, &layout, at.mi_row, at.mi_col, block.size);
+        assert_eq!(
+            block.tx_size, expected,
+            "{what}: block at ({}, {})",
+            at.mi_row, at.mi_col
+        );
+        sizes[usize::from(expected == TxSize::Tx8x8)] += 1;
+    }
+    assert!(
+        sizes[0] > 50 && sizes[1] > 50,
+        "{what}: {sizes:?} blocks in 4x4 and 8x8"
     );
 }
 
@@ -1061,7 +1175,7 @@ fn mixed(prev: &Picture, fresh: &Picture, rng: &mut Rng) -> Picture {
 fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
     let coders = Coders::new(gpu);
     let mut rng = Rng::new(0x0073_7461_7469_6373);
-    let tx_mode = TxMode::Allow32x32;
+    let (key_mode, tx_mode) = (vp9e::session::tx_mode(true), vp9e::session::tx_mode(false));
     let quantization = Quantization {
         base_q_idx: 100,
         delta_q_y_dc: 0,
@@ -1098,7 +1212,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
         let header = key_header(width, height, tiles, quantization.base_q_idx);
         let params = IntraFrameParams {
             partition: &Decisions::partition(gpu, width, height, BlockSize::B16x16).unwrap(),
-            tx_mode,
+            tx_mode: key_mode,
             tiles,
             quantization,
         };
@@ -1109,7 +1223,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
             &source,
             None,
             &header,
-            tx_mode,
+            key_mode,
             &Kind::Key(params),
             &outputs[0],
         );
@@ -1128,6 +1242,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                     mode: InterMode::Zero,
                     mv: Mv::ZERO,
                 },
+                tx_size: tx_mode.tx_size(size),
             })
             .collect();
         let decisions = Decisions::new(gpu, width, height, &blocks).unwrap();

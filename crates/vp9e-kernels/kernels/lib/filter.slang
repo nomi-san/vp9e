@@ -26,7 +26,7 @@ public struct FilterFrame
     public uint mi_rows;
     public uint mi_cols;
     public uint sb_cols;
-    // ONLY_4X4 0 to ALLOW_32X32 3.
+    // ONLY_4X4 0 to ALLOW_32X32 3, or TX_MODE_SELECT 4: each block's size in its cell.
     public uint tx_mode;
     public uint sharpness;
 };

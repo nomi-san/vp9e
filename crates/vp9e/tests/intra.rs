@@ -135,7 +135,9 @@ fn code_on_gpu<G: Gpu>(
         }),
         grid: words(&bytes_of::<G>(&grid))
             .zip(words(&bytes_of::<G>(&mvs)))
-            .map(|(c, v)| block_info(u32::from_le_bytes(c), u32::from_le_bytes(v)).unwrap())
+            .map(|(c, v)| {
+                block_info(u32::from_le_bytes(c), u32::from_le_bytes(v), params.tx_mode).unwrap()
+            })
             .collect(),
         frame,
         updates: entropy_out.counted().unwrap(),

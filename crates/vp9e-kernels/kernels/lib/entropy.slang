@@ -69,7 +69,17 @@ public static const uint MV_CLASS0_FP = 22;
 public static const uint MV_FP = 28;
 public static const uint MV_CLASS0_HP = 31;
 public static const uint MV_HP = 32;
-public static const uint SLOTS = SLOT_MV + 2 * MV_COMPONENT;
+// Transform sizes under TX_MODE_SELECT, the compressed header's order: blocks whose largest is
+// 8x8, then 16x16, then 32x32, each [context][node] (1, 2 and 3 nodes).
+public static const uint SLOT_TX = SLOT_MV + 2 * MV_COMPONENT;
+public static const uint SLOT_TX_16X16 = SLOT_TX + 2;
+public static const uint SLOT_TX_32X32 = SLOT_TX_16X16 + 4;
+public static const uint SLOTS = SLOT_TX_32X32 + 6;
+
+// The transform mode whose blocks each code their size, up to 32x32: a block's luma size is in
+// its cell's bits 5-6, 4x4 (0) to 32x32 (3), but a skipped inter block's, which is the largest
+// its size allows.
+public static const uint TX_MODE_SELECT = 4;
 
 // The code of a coefficient context's node 0.
 public uint coef_code(uint tx, uint plane, uint inter, uint band, uint ctx)
@@ -164,7 +174,7 @@ public struct EntropyFrame
     public uint mi_cols;
     public uint tile_cols_log2;
     public uint tile_rows_log2;
-    // ONLY_4X4 0 to ALLOW_32X32 3.
+    // ONLY_4X4 0 to ALLOW_32X32 3, or TX_MODE_SELECT 4.
     public uint tx_mode;
     public uint capacity;
     // Nonzero for an inter frame, and its motion vector precision.
@@ -212,11 +222,12 @@ public interface ISymbols
 }
 
 // What codes a superblock: its bool symbols, and the tokens of each transform block it reaches,
-// whose symbols come next, at 4x4 unit (x4, y4) of the plane.
+// whose symbols come next, at 4x4 unit (x4, y4) of the plane, in the tile whose 8x8 columns start
+// at `tile_start` (which bounds the block's token context: nonzero_context).
 public interface ICoder : ISymbols
 {
     [mutating] void tokens(EntropyFrame* f, uint plane, uint x4, uint y4, uint tx, uint tx_type,
-                           uint ctx0, uint inter);
+                           uint tile_start, uint inter);
 }
 
 // The leaf of a tree from its code table, with node probabilities from `probs`.
@@ -314,8 +325,9 @@ public struct BoolWriter : ICoder
     }
 
     [mutating] public void tokens(EntropyFrame* f, uint plane, uint x4, uint y4, uint tx,
-                                  uint tx_type, uint ctx0, uint inter)
+                                  uint tx_type, uint tile_start, uint inter)
     {
+        uint ctx0 = nonzero_context(f, plane, x4, y4, 1u << tx, tile_start);
         write_tokens(this, f, plane, x4, y4, tx, tx_type, ctx0, inter);
     }
 
@@ -470,6 +482,43 @@ uint max_tx(uint size)
     return min(firstbithigh(m) - 2, 3u);
 }
 
+// The luma transform size of the block in cell `c`, 4x4 (0) to 32x32 (3): under TX_MODE_SELECT
+// its cell's, or the largest its size allows where it is an inter block that skips (libvpx's
+// read_tx_size); otherwise the largest its size and the mode allow.
+uint luma_tx_of(EntropyFrame* f, uint c)
+{
+    uint size = block_size(c);
+    if (f.tx_mode == TX_MODE_SELECT)
+        return is_inter(c) && block_skip(c) ? max_tx(size) : (c >> 5) & 3;
+    return min(max_tx(size), f.tx_mode);
+}
+
+// A block's transform size under TX_MODE_SELECT (libvpx's write_selected_tx_size), with the
+// context of get_tx_size_context: a neighbour that skips counts as the block's largest, and a
+// missing one as the other.
+void write_tx_size<W : ISymbols>(inout W w, uint me, uint above, uint left, bool has_above,
+                                 bool has_left)
+{
+    uint largest = max_tx(block_size(me));
+    uint above_ctx = has_above && !block_skip(above) ? (above >> 5) & 3 : largest;
+    uint left_ctx = has_left && !block_skip(left) ? (left >> 5) & 3 : largest;
+    if (!has_left)
+        left_ctx = above_ctx;
+    if (!has_above)
+        above_ctx = left_ctx;
+    uint ctx = above_ctx + left_ctx > largest ? 1 : 0;
+    uint first = largest == 1 ? SLOT_TX + ctx
+                              : (largest == 2 ? SLOT_TX_16X16 + 2 * ctx : SLOT_TX_32X32 + 3 * ctx);
+    uint tx = (me >> 5) & 3;
+    w.put(tx != 0, SLOT_CODE + first);
+    if (tx != 0 && largest >= 2)
+    {
+        w.put(tx != 1, SLOT_CODE + first + 1);
+        if (tx != 1 && largest >= 3)
+            w.put(tx != 2, SLOT_CODE + first + 2);
+    }
+}
+
 uint tx_type_of(uint plane, uint tx, uint mode)
 {
     // By y_mode: DC 0, V 1, H 2, D45 3, D135 4, D117 5, D153 6, D207 7, D63 8, TM 9, then the
@@ -556,7 +605,7 @@ public bool write_tokens<W : ISymbols>(inout W w, EntropyFrame* f, uint plane, u
 // The token context of a transform block at 4x4 unit (x4, y4) of a plane, `step` units wide:
 // whether the transform blocks above and to the left keep a nonzero level. Units past the frame's
 // edge count as zero.
-uint nonzero_context(EntropyFrame* f, uint plane, uint x4, uint y4, uint step, uint tile_start)
+public uint nonzero_context(EntropyFrame* f, uint plane, uint x4, uint y4, uint step, uint tile_start)
 {
     uint ss = plane > 0 ? 1 : 0;
     uint max_x4 = (f.mi_cols * 2) >> ss;
@@ -585,7 +634,7 @@ void write_residual<C : ICoder>(inout C w, EntropyFrame* f, uint mi_row, uint mi
     uint y = y_mode(me);
     uint uv = uv_mode(me);
     uint inter = is_inter(me) ? 1 : 0;
-    uint luma_tx = min(max_tx(size), f.tx_mode);
+    uint luma_tx = luma_tx_of(f, me);
     for (uint plane = 0; plane < 3; plane++)
     {
         uint ss = plane > 0 ? 1 : 0;
@@ -612,8 +661,7 @@ void write_residual<C : ICoder>(inout C w, EntropyFrame* f, uint mi_row, uint mi
                 uint y4 = base_y4 + dy;
                 if (x4 >= max_x4 || y4 >= max_y4)
                     continue;
-                uint ctx0 = nonzero_context(f, plane, x4, y4, step, tile_start);
-                w.tokens(f, plane, x4, y4, tx, tx_type, ctx0, inter);
+                w.tokens(f, plane, x4, y4, tx, tx_type, tile_start, inter);
             }
         }
     }
@@ -730,6 +778,10 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
     bool implied_reference = segment_reference(f, me) != NO_REFERENCE;
     if (!implied_reference)
         w.put(inter, SLOT_CODE + SLOT_IS_INTER + inter_ctx);
+    // libvpx's read_tx_size: blocks of 8x8 and larger, which every block here is, but inter
+    // blocks that skip.
+    if (f.tx_mode == TX_MODE_SELECT && (!inter || !block_skip(me)))
+        write_tx_size(w, me, above, left, has_above, has_left);
 
     uint size = block_size(me);
     if (!inter)

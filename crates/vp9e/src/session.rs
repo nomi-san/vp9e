@@ -71,15 +71,17 @@ use crate::replace::{FrameReplace, GREY, Restore, copy, fill};
 use crate::source::{Converter, GpuPicture, Nv12Layout};
 use crate::statics::{ChangeDetector, StaticMap, segmentation};
 
-/// The largest transform a frame allows: 32x32 on key frames, 8x8 on P frames. A P frame's
-/// residual coded in 8x8 transforms took 6-37% fewer bits for the same quality than in its blocks'
-/// largest on every kind of content measured (text, desktops, video, games, scrolling), as
-/// libvpx's realtime mode codes textured residuals in 8x8 transforms.
+/// The transform mode of a frame: the largest its blocks allow, up to 32x32, on key frames; on P
+/// frames each block's own (TX_MODE_SELECT), which the inter coder chooses: 4x4 where the
+/// block's source is mostly screen-like (few distinct values, as text and interface are), 8x8
+/// elsewhere. A P frame's residual coded in 8x8 transforms took 6-37% fewer bits for the same
+/// quality than in its blocks' largest on every kind of content measured, and screen content
+/// takes 10-20% fewer again in 4x4, where games and video lose (D107).
 pub fn tx_mode(key: bool) -> TxMode {
     if key {
         TxMode::Allow32x32
     } else {
-        TxMode::Allow8x8
+        TxMode::Select
     }
 }
 
@@ -671,6 +673,7 @@ fn grey_key_frame(
                 y: IntraMode::Dc,
                 uv: IntraMode::Dc,
             },
+            tx_size: tx_mode(true).tx_size(size),
         })
         .collect();
     let frame = Frame {
@@ -816,6 +819,7 @@ impl<G: Gpu> Session<G> {
                     mode: InterMode::Zero,
                     mv: Mv::ZERO,
                 },
+                tx_size: tx_mode(false).tx_size(size),
             })
             .collect();
         let blocks = Decisions::new(&gpu, width, height, &blocks)?;

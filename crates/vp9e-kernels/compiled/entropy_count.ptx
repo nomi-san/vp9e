@@ -159,7 +159,7 @@
 	.reg .b32 	%r<303>;
 	.reg .b64 	%rd<159>;
 	// demoted variable
-	.shared .align 4 .b8 g_counts_0[26108];
+	.shared .align 4 .b8 g_counts_0[26156];
 
 	ld.param.v2.u32 	{%r117, %r118}, [entropy_count_param_0+16];
 	ld.param.u64 	%rd25, [entropy_count_param_0+8];
@@ -181,12 +181,12 @@
 	@%p2 bra 	$L__BB0_113;
 
 	mov.u32 	%r299, %tid.x;
-	setp.lt.u32 	%p3, %r299, 6527;
+	setp.lt.u32 	%p3, %r299, 6539;
 	@%p3 bra 	$L__BB0_3;
 	bra.uni 	$L__BB0_9;
 
 $L__BB0_3:
-	mov.u32 	%r122, 6526;
+	mov.u32 	%r122, 6538;
 	sub.s32 	%r5, %r122, %r299;
 	shr.u32 	%r123, %r5, 8;
 	add.s32 	%r124, %r123, 1;
@@ -233,11 +233,11 @@ $L__BB0_8:
 	add.s64 	%rd38, %rd31, %rd37;
 	st.shared.u32 	[%rd38], %r126;
 	add.s32 	%r285, %r285, 1024;
-	setp.lt.u32 	%p7, %r285, 6527;
+	setp.lt.u32 	%p7, %r285, 6539;
 	@%p7 bra 	$L__BB0_8;
 
 $L__BB0_9:
-	mov.u32 	%r132, 6526;
+	mov.u32 	%r132, 6538;
 	sub.s32 	%r15, %r132, %r299;
 	shr.u32 	%r133, %r15, 8;
 	add.s32 	%r134, %r133, 1;
@@ -541,7 +541,7 @@ $L__BB0_46:
 	setp.ne.s32 	%p42, %r289, 7;
 	@%p42 bra 	$L__BB0_84;
 
-	setp.gt.u32 	%p43, %r299, 6526;
+	setp.gt.u32 	%p43, %r299, 6538;
 	bar.sync 	0;
 	@%p43 bra 	$L__BB0_83;
 
@@ -723,7 +723,7 @@ $L__BB0_82:
 	mov.u32 	%r256, 0;
 	st.shared.u32 	[%rd18], %r256;
 	add.s32 	%r293, %r293, 1024;
-	setp.lt.u32 	%p62, %r293, 6527;
+	setp.lt.u32 	%p62, %r293, 6539;
 	@%p62 bra 	$L__BB0_66;
 
 $L__BB0_83:
@@ -737,7 +737,7 @@ $L__BB0_84:
 	add.s32 	%r287, %r287, 1;
 	@%p63 bra 	$L__BB0_10;
 
-	setp.gt.u32 	%p64, %r299, 6526;
+	setp.gt.u32 	%p64, %r299, 6538;
 	bar.sync 	0;
 	@%p64 bra 	$L__BB0_112;
 
@@ -888,7 +888,7 @@ $L__BB0_111:
 	add.s32 	%r301, %r301, 2048;
 	add.s32 	%r300, %r300, 2048;
 	add.s32 	%r299, %r299, 1024;
-	setp.lt.u32 	%p78, %r299, 6527;
+	setp.lt.u32 	%p78, %r299, 6539;
 	@%p78 bra 	$L__BB0_95;
 
 $L__BB0_112:

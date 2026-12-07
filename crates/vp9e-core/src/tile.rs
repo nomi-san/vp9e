@@ -16,9 +16,10 @@
 //!   have a nonzero level, read from the coefficient levels themselves. Skipped blocks and 4x4
 //!   units past the frame's edge count as zero, which is what the specification's nonzero arrays
 //!   and their masked reads give.
-//! - In inter frames, the skip, intra-or-inter and reference contexts come from the blocks above
-//!   and to the left, and the motion vector candidates and the inter mode's context from motion
-//!   vector prediction ([`crate::mvref`]) over the grid and the previous frame's grid.
+//! - In inter frames, the skip, intra-or-inter, transform size and reference contexts come from
+//!   the blocks above and to the left, and the motion vector candidates and the inter mode's
+//!   context from motion vector prediction ([`crate::mvref`]) over the grid and the previous
+//!   frame's grid.
 
 use core::ops::Range;
 
@@ -247,6 +248,15 @@ impl<S: Sink> Tile<'_, S> {
             size >= BlockSize::B8x8,
             WriteError::Unsupported("blocks smaller than 8x8"),
         )?;
+        let tx_mode = self.cx.tx_mode;
+        check(
+            if codes_tx_size(tx_mode, &block) {
+                block.tx_size <= size.max_tx_size()
+            } else {
+                block.tx_size == tx_mode.tx_size(size)
+            },
+            WriteError::Inconsistent("a transform size the frame's mode does not allow"),
+        )?;
         let features = match self.cx.segments {
             Some(segments) => *entry(segments, usize::from(block.segment_id))?,
             None => {
@@ -398,7 +408,7 @@ impl<S: Sink> Tile<'_, S> {
         let levels = self.cx.levels.ok_or(WriteError::Inconsistent(
             "residual without coefficient levels",
         ))?;
-        let luma_tx = self.cx.tx_mode.tx_size(block.size);
+        let luma_tx = block.tx_size;
         let (width, height) = block.size.dimensions();
         let inter = matches!(block.prediction, Prediction::Inter { .. });
         for (plane, plane_levels) in levels.iter().enumerate() {
@@ -487,7 +497,7 @@ impl<S: Sink> Tile<'_, S> {
         };
         let (bw, bh) = block.size.mi_dimensions();
         let (row0, col0) = (mi_row - mi_row % bh as usize, mi_col - mi_col % bw as usize);
-        let luma_tx = self.cx.tx_mode.tx_size(block.size);
+        let luma_tx = block.tx_size;
         let size = if plane == 0 {
             luma_tx
         } else {
@@ -509,6 +519,12 @@ impl<S: Sink> Tile<'_, S> {
         }
         Ok(false)
     }
+}
+
+/// Whether a block codes its transform size: under `Select`, unless it is a skipped inter block
+/// (libvpx's `read_tx_size`'s `allow_select`).
+fn codes_tx_size(tx_mode: TxMode, block: &BlockInfo) -> bool {
+    tx_mode == TxMode::Select && !(block.skip && block.reference() != RefFrame::Intra)
 }
 
 /// `is_inter`'s context: how many of the neighbors there are intra.
@@ -579,6 +595,9 @@ impl<S: Sink> Tile<'_, S> {
                 false
             }
         };
+        if codes_tx_size(self.cx.tx_mode, block) {
+            self.write_tx_size(block, above.as_ref(), left.as_ref());
+        }
         match block.prediction {
             Prediction::Intra { y, uv } => {
                 let y_first = slot::Y_MODE + 9 * block.size.size_group();
@@ -606,6 +625,40 @@ impl<S: Sink> Tile<'_, S> {
             self.write_residual(mi_row, mi_col, block)?;
         }
         Ok(())
+    }
+
+    /// The block's transform size (libvpx's `write_selected_tx_size`): a tree up to the largest
+    /// its size allows, whose probabilities that largest and a context select: whether the sizes
+    /// of the blocks above and to the left add up to more than it (`get_tx_size_context`), a
+    /// skipped one counting as the largest, a missing one as the other.
+    fn write_tx_size(
+        &mut self,
+        block: &BlockInfo,
+        above: Option<&BlockInfo>,
+        left: Option<&BlockInfo>,
+    ) {
+        let largest = block.size.max_tx_size() as usize;
+        let size = |b: &BlockInfo| if b.skip { largest } else { b.tx_size as usize };
+        let (above, left) = match (above.map(size), left.map(size)) {
+            (Some(a), Some(l)) => (a, l),
+            (Some(a), None) => (a, a),
+            (None, Some(l)) => (l, l),
+            (None, None) => (largest, largest),
+        };
+        let ctx = usize::from(above + left > largest);
+        let first = match largest {
+            1 => slot::TX + ctx,
+            2 => slot::TX_16X16 + 2 * ctx,
+            _ => slot::TX_32X32 + 3 * ctx,
+        };
+        let tx = block.tx_size as usize;
+        self.w.slot(tx > 0, first);
+        if tx > 0 && largest > 1 {
+            self.w.slot(tx > 1, first + 1);
+            if tx > 1 && largest > 2 {
+                self.w.slot(tx > 2, first + 2);
+            }
+        }
     }
 
     /// The inter mode and, for NEWMV, the motion vector. Other modes imply their vectors, which

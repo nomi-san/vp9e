@@ -26,7 +26,7 @@ use vp9e_core::header::{TileLayout, tile_cols_log2_range};
 use vp9e_core::ivf;
 use vp9e_ref::encoder::Picture;
 use vp9e_ref::md5::hex;
-use vp9e_ref::streams::{Rng, StreamConfig, TX_MODES, TestStream, test_stream};
+use vp9e_ref::streams::{Rng, STREAM_TX_MODES, StreamConfig, TestStream, test_stream};
 
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
@@ -37,8 +37,8 @@ usage: vp9e-cli oracle [options]
 
 Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
 every decoder's output against the reference reconstruction. Each stream is a key frame with
-residual, then P frames with random modes, motion vectors and residual, then a P frame that
-repeats its reference.
+residual, then P frames with random modes, motion vectors, residual and, in some streams,
+transform sizes, then a P frame that repeats its reference.
 
 options:
   --decoders LIST  any of rusty,vp9,libvpx (default: all; FFmpeg's are skipped when FFmpeg is
@@ -267,7 +267,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
                 let tx_mode = if base_q_idx == 0 {
                     TxMode::Only4x4
                 } else {
-                    rng.pick(&TX_MODES)
+                    rng.pick(&STREAM_TX_MODES)
                 };
                 let mut tiles = TileLayout {
                     log2_cols: min + u8::try_from(i).unwrap_or(0) % (max - min + 1),

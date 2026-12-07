@@ -15,7 +15,7 @@
 //! bits, within 2^30, and the counts' own probability is taken from the shifted counts.
 
 use crate::bool_coder::{BoolWriter, Prob};
-use crate::compressed::{CompressedHeader, ReferenceMode};
+use crate::compressed::{CompressedHeader, ReferenceMode, TxMode};
 use crate::cost::{self, COST_SHIFT};
 use crate::probs::{FrameContext, slot};
 use crate::tables::token::PARETO8_FULL;
@@ -277,10 +277,10 @@ fn update_mv(probs: &mut [Prob], counts: &Counts, first: usize) {
 /// starts from, with every update that pays for itself, under the rules above. `header` says
 /// which the frame's compressed header carries: on every frame the coefficients of its transform
 /// sizes, a transform size's updates taken only where together they save more than the flags of
-/// all its probabilities cost, and skip; on inter frames also the inter modes, intra or inter,
-/// the single references, the luma modes, the partitions and the motion vectors (their
-/// high-precision bits where allowed). Nothing else that the header can update is coded by the
-/// frames vp9e writes.
+/// all its probabilities cost, skip, and under `Select` the transform sizes; on inter frames also
+/// the inter modes, intra or inter, the single references, the luma modes, the partitions and the
+/// motion vectors (their high-precision bits where allowed). Nothing else that the header can
+/// update is coded by the frames vp9e writes.
 pub fn choose(start: &FrameContext, counts: &Counts, header: &CompressedHeader) -> FrameContext {
     let mut coded = *start;
     let sizes = header.tx_mode.largest() as usize + 1;
@@ -315,6 +315,17 @@ pub fn choose(start: &FrameContext, counts: &Counts, header: &CompressedHeader) 
         }
     }
     update(&mut coded.skip, counts, slot::SKIP);
+    if header.tx_mode == TxMode::Select {
+        for (ctx, probs) in coded.tx_8x8.iter_mut().enumerate() {
+            update(probs, counts, slot::TX + ctx);
+        }
+        for (ctx, probs) in coded.tx_16x16.iter_mut().enumerate() {
+            update(probs, counts, slot::TX_16X16 + 2 * ctx);
+        }
+        for (ctx, probs) in coded.tx_32x32.iter_mut().enumerate() {
+            update(probs, counts, slot::TX_32X32 + 3 * ctx);
+        }
+    }
     let Some(inter) = header.inter else {
         return coded;
     };
@@ -521,7 +532,7 @@ mod tests {
 
     /// The headers [`choose`] serves: key frames and P frames of vp9e's kind, with and without
     /// high precision.
-    fn headers() -> [CompressedHeader; 4] {
+    fn headers() -> [CompressedHeader; 5] {
         let inter = |allow_high_precision_mv| {
             Some(InterCompressed {
                 switchable_interp: false,
@@ -550,6 +561,11 @@ mod tests {
                 tx_mode: TxMode::Allow16x16,
                 lossless: false,
                 inter: inter(false),
+            },
+            CompressedHeader {
+                tx_mode: TxMode::Select,
+                lossless: false,
+                inter: inter(true),
             },
         ]
     }
@@ -620,6 +636,27 @@ mod tests {
                     }
                 };
                 mode(slot::SKIP, &start.skip, &coded.skip);
+                if header.tx_mode == TxMode::Select {
+                    for ctx in 0..2 {
+                        mode(slot::TX + ctx, &start.tx_8x8[ctx], &coded.tx_8x8[ctx]);
+                        mode(
+                            slot::TX_16X16 + 2 * ctx,
+                            &start.tx_16x16[ctx],
+                            &coded.tx_16x16[ctx],
+                        );
+                        mode(
+                            slot::TX_32X32 + 3 * ctx,
+                            &start.tx_32x32[ctx],
+                            &coded.tx_32x32[ctx],
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        (coded.tx_8x8, coded.tx_16x16, coded.tx_32x32),
+                        (start.tx_8x8, start.tx_16x16, start.tx_32x32),
+                        "{header:?}"
+                    );
+                }
                 let Some(inter) = header.inter else {
                     let mut rest = coded;
                     rest.coef = start.coef;

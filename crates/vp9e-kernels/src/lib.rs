@@ -422,7 +422,7 @@ pub mod inter_sb {
         pub mi_cols: u32,
         pub sb_cols: u32,
         pub tile_cols_log2: u32,
-        /// ONLY_4X4 0 to ALLOW_32X32 3.
+        /// ONLY_4X4 0 to ALLOW_32X32 3, or TX_MODE_SELECT 4: each block's luma size in its cell.
         pub tx_mode: u32,
         /// The visible size.
         pub width: u32,
@@ -537,7 +537,7 @@ pub mod loop_filter {
         pub mi_rows: u32,
         pub mi_cols: u32,
         pub sb_cols: u32,
-        /// ONLY_4X4 0 to ALLOW_32X32 3.
+        /// ONLY_4X4 0 to ALLOW_32X32 3, or TX_MODE_SELECT 4: each block's luma size in its cell.
         pub tx_mode: u32,
         pub sharpness: u32,
     }
@@ -792,7 +792,7 @@ pub mod tile_entropy {
         pub mi_cols: u32,
         pub tile_cols_log2: u32,
         pub tile_rows_log2: u32,
-        /// ONLY_4X4 0 to ALLOW_32X32 3.
+        /// ONLY_4X4 0 to ALLOW_32X32 3, or TX_MODE_SELECT 4: each block's luma size in its cell.
         pub tx_mode: u32,
         /// A multiple of 4.
         pub capacity: u32,
@@ -905,7 +905,7 @@ pub mod entropy_choose {
 
     /// The slots of lib/entropy: the probabilities a frame's compressed header can update and
     /// the coefficient tails, a word each in a frame's table.
-    pub const SLOTS: usize = 6527;
+    pub const SLOTS: usize = 6539;
 
     /// `ChooseParams`.
     #[repr(C)]

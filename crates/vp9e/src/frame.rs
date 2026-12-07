@@ -2,6 +2,7 @@
 //! coder reads, and what the next frame predicts from.
 
 use vp9e_core::block::{BlockSize, TxSize, TxType};
+use vp9e_core::compressed::TxMode;
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::tokens::scan;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
@@ -72,6 +73,7 @@ impl<B: GpuBuffer> Decisions<B> {
                     y: IntraMode::Dc,
                     uv: IntraMode::Dc,
                 },
+                tx_size: size.max_tx_size(),
             })
             .collect();
         Self::new(gpu, width, height, &blocks)
@@ -190,6 +192,13 @@ const INTRA_MODES: [IntraMode; 10] = [
     IntraMode::Tm,
 ];
 
+const TX_SIZES: [TxSize; 4] = [
+    TxSize::Tx4x4,
+    TxSize::Tx8x8,
+    TxSize::Tx16x16,
+    TxSize::Tx32x32,
+];
+
 const INTER_MODES: [InterMode; 4] = [
     InterMode::Nearest,
     InterMode::Near,
@@ -198,12 +207,14 @@ const INTER_MODES: [InterMode; 4] = [
 ];
 
 /// A block's decisions from its mode-info cell and its motion vector word, as the kernels read
-/// and write them. The cell holds the block size in bits 0-3, skip in bit 4, the luma mode in bits
-/// 8-11, numbered as the specification's `y_mode` (the intra modes, then NEARESTMV 10, NEARMV 11,
-/// ZEROMV 12 and NEWMV 13), an intra block's chroma mode in bits 12-15, and the segment id in bits
-/// 16-18. The word holds the vector's row in its low 16 bits and its column in the high 16. Inter
-/// blocks predict from LAST.
-pub fn block_info(cell: u32, mv: u32) -> Option<BlockInfo> {
+/// and write them, in a frame of transform mode `tx_mode`. The cell holds the block size in bits
+/// 0-3, skip in bit 4, the luma transform size in bits 5-6 (its log2 less 2, read under `Select`
+/// where the block codes one; the mode sets the others'), the luma mode in bits 8-11, numbered as
+/// the specification's `y_mode` (the intra modes, then NEARESTMV 10, NEARMV 11, ZEROMV 12 and
+/// NEWMV 13), an intra block's chroma mode in bits 12-15, and the segment id in bits 16-18. The
+/// word holds the vector's row in its low 16 bits and its column in the high 16. Inter blocks
+/// predict from LAST.
+pub fn block_info(cell: u32, mv: u32, tx_mode: TxMode) -> Option<BlockInfo> {
     let field = |shift: u32| usize::try_from((cell >> shift) & 0xf).ok();
     let y_mode = field(8)?;
     let prediction = match y_mode.checked_sub(10) {
@@ -223,11 +234,21 @@ pub fn block_info(cell: u32, mv: u32) -> Option<BlockInfo> {
             }
         }
     };
+    let size = *SIZES.get(field(0)?)?;
+    let skip = cell & 0x10 != 0;
+    let inter = matches!(prediction, Prediction::Inter { .. });
+    let tx_size = if tx_mode == TxMode::Select && !(skip && inter) {
+        let tx = *TX_SIZES.get(usize::try_from((cell >> 5) & 3).ok()?)?;
+        (tx <= size.max_tx_size()).then_some(tx)?
+    } else {
+        tx_mode.tx_size(size)
+    };
     Some(BlockInfo {
-        size: *SIZES.get(field(0)?)?,
-        skip: cell & 0x10 != 0,
+        size,
+        skip,
         segment_id: u8::try_from((cell >> 16) & 7).ok()?,
         prediction,
+        tx_size,
     })
 }
 
@@ -243,6 +264,7 @@ pub fn cell_words(block: &BlockInfo) -> [u32; 2] {
     [
         block.size as u32
             | u32::from(block.skip) << 4
+            | (block.tx_size as u32) << 5
             | y << 8
             | uv << 12
             | u32::from(block.segment_id) << 16,
@@ -349,10 +371,11 @@ mod tests {
 
     #[test]
     fn cells_round_trip() {
-        let cell = BlockSize::B32x32 as u32 | 0x10 | (2 << 8) | (9 << 12);
-        let info = block_info(cell, 0).unwrap();
+        let cell = BlockSize::B32x32 as u32 | 0x10 | (3 << 5) | (2 << 8) | (9 << 12);
+        let info = block_info(cell, 0, TxMode::Allow32x32).unwrap();
         assert_eq!(info.size, BlockSize::B32x32);
         assert!(info.skip);
+        assert_eq!(info.tx_size, TxSize::Tx32x32);
         assert_eq!(
             info.prediction,
             Prediction::Intra {
@@ -370,12 +393,27 @@ mod tests {
                 mode: InterMode::New,
                 mv: Mv { row: -3, col: 1000 },
             },
+            tx_size: TxSize::Tx4x4,
         };
         let [cell, mv] = cell_words(&inter);
         assert_eq!((cell >> 8) & 0xf, 13);
-        assert_eq!(block_info(cell, mv), Some(inter));
+        assert_eq!(block_info(cell, mv, TxMode::Select), Some(inter));
+        // Other modes set the size; under Select a skipped inter block takes the largest, and a
+        // coded size must fit.
+        assert_eq!(
+            block_info(cell, mv, TxMode::Allow8x8).map(|b| b.tx_size),
+            Some(TxSize::Tx8x8)
+        );
+        assert_eq!(
+            block_info(cell | 0x10, mv, TxMode::Select).map(|b| b.tx_size),
+            Some(TxSize::Tx16x16)
+        );
+        assert_eq!(block_info(cell | 3 << 5, mv, TxMode::Select), None);
         // The mode field takes 0 to 13 only.
-        assert_eq!(block_info(BlockSize::B8x8 as u32 | 14 << 8, 0), None);
-        assert_eq!(block_info(13, 0), None);
+        assert_eq!(
+            block_info(BlockSize::B8x8 as u32 | 14 << 8, 0, TxMode::Select),
+            None
+        );
+        assert_eq!(block_info(13, 0, TxMode::Select), None);
     }
 }

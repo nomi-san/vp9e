@@ -112,6 +112,11 @@ pub struct BlockInfo {
     pub skip: bool,
     pub segment_id: u8,
     pub prediction: Prediction,
+    /// The luma transform size: what the frame's mode sets ([`TxMode::tx_size`]), but under
+    /// `Select` the block's own where it is intra or has residual.
+    ///
+    /// [`TxMode::tx_size`]: crate::compressed::TxMode::tx_size
+    pub tx_size: TxSize,
 }
 
 impl BlockInfo {

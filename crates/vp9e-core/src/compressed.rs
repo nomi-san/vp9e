@@ -22,8 +22,8 @@ pub enum TxMode {
 }
 
 impl TxMode {
-    /// The luma transform size of a block of size `block`, for every mode but `Select`, where
-    /// each block codes its own.
+    /// The luma transform size of a block of size `block`. Under `Select` it is the size of a
+    /// skipped inter block, the largest that fits; the others code their own.
     pub const fn tx_size(self, block: BlockSize) -> TxSize {
         let (max, largest) = (block.max_tx_size(), self.largest());
         if (max as u8) < (largest as u8) {

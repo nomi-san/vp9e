@@ -114,7 +114,12 @@ pub mod slot {
     pub const MV_FP: usize = 28;
     pub const MV_CLASS0_HP: usize = 31;
     pub const MV_HP: usize = 32;
-    pub const COUNT: usize = MV + 2 * MV_COMPONENT;
+    /// Transform sizes under TX_MODE_SELECT, the compressed header's order: blocks whose largest
+    /// is 8x8, then 16x16, then 32x32, each `[context][node]` (1, 2 and 3 nodes).
+    pub const TX: usize = MV + 2 * MV_COMPONENT;
+    pub const TX_16X16: usize = TX + 2;
+    pub const TX_32X32: usize = TX_16X16 + 4;
+    pub const COUNT: usize = TX_32X32 + 6;
 
     /// The first slot (node 0) of a coefficient context.
     pub const fn coef(tx: usize, plane: usize, inter: usize, band: usize, ctx: usize) -> usize {
@@ -186,6 +191,15 @@ impl Table {
             put(at + slot::MV_FP, &p.fp);
             put(at + slot::MV_CLASS0_HP, &[p.class0_hp]);
             put(at + slot::MV_HP, &[p.hp]);
+        }
+        for (ctx, nodes) in context.tx_8x8.iter().enumerate() {
+            put(slot::TX + ctx, nodes);
+        }
+        for (ctx, nodes) in context.tx_16x16.iter().enumerate() {
+            put(slot::TX_16X16 + 2 * ctx, nodes);
+        }
+        for (ctx, nodes) in context.tx_32x32.iter().enumerate() {
+            put(slot::TX_32X32 + 3 * ctx, nodes);
         }
         Self(table)
     }

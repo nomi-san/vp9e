@@ -1400,6 +1400,93 @@ public bool inverse_2d(uint thread, int n_log2, uint tx_type)
     return inverse_2d_l<5>(thread, tx_type);
 }
 
+// Up to eight 4x4 blocks at once, for blocks coded in 4x4 transforms: block b's values in g_block
+// from 16 b on, raster order, each transformed as forward_2d and inverse_2d transform one block:
+// thread 4 b + i takes column i, then row i, of block b, `tx_type` being block b's type.
+
+// forward_2d for eight 4x4 blocks.
+public void forward_4x4_batch(uint thread, uint tx_type)
+{
+    bool adst_columns = tx_type == ADST_DCT || tx_type == ADST_ADST;
+    bool adst_rows = tx_type == DCT_ADST || tx_type == ADST_ADST;
+    uint at = (thread / 4) * 16;
+    uint i = thread % 4;
+    {
+        int tin[32];
+        int tout[32];
+        [ForceUnroll]
+        for (uint j = 0; j < 32; j++)
+            tin[j] = j < 4 ? g_block[at + j * 4 + i] * 16 : 0;
+        if (i == 0 && tin[0] != 0)
+            tin[0] += 1;
+        forward_1d<4>(adst_columns, tin, tout);
+        [ForceUnroll]
+        for (uint j = 0; j < 4; j++)
+            g_temp[at + j * 4 + i] = tout[j];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    {
+        int tin[32];
+        int tout[32];
+        [ForceUnroll]
+        for (uint j = 0; j < 32; j++)
+            tin[j] = j < 4 ? g_temp[at + i * 4 + j] : 0;
+        forward_1d<4>(adst_rows, tin, tout);
+        [ForceUnroll]
+        for (uint j = 0; j < 4; j++)
+            g_block[at + i * 4 + j] = (tout[j] + 1) >> 2;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+static groupshared uint g_conformant8[8];
+
+// inverse_2d for the 4x4 blocks whose bits are set in `blocks`: returns those of them that
+// conform.
+uint inverse_4x4_batch(uint thread, uint blocks, uint tx_type)
+{
+    bool adst_rows = tx_type == DCT_ADST || tx_type == ADST_ADST;
+    bool adst_columns = tx_type == ADST_DCT || tx_type == ADST_ADST;
+    if (thread < 8)
+        g_conformant8[thread] = 1;
+    GroupMemoryBarrierWithGroupSync();
+    uint at = (thread / 4) * 16;
+    uint i = thread % 4;
+    bool mine = ((blocks >> (thread / 4)) & 1) != 0;
+    bool ok = true;
+    if (mine)
+    {
+        int T[32];
+        [ForceUnroll]
+        for (uint j = 0; j < 32; j++)
+            T[j] = j < 4 ? checked(g_block[at + i * 4 + j], ok) : 0;
+        inverse_1d<2>(T, adst_rows, ok);
+        [ForceUnroll]
+        for (uint j = 0; j < 4; j++)
+            g_block[at + i * 4 + j] = T[j];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (mine)
+    {
+        int T[32];
+        [ForceUnroll]
+        for (uint j = 0; j < 32; j++)
+            T[j] = j < 4 ? g_block[at + j * 4 + i] : 0;
+        inverse_1d<2>(T, adst_columns, ok);
+        [ForceUnroll]
+        for (uint j = 0; j < 4; j++)
+            g_block[at + j * 4 + i] = round2(T[j], 4);
+        if (!ok)
+            g_conformant8[thread / 4] = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint conformant = 0;
+    for (uint b = 0; b < 8; b++)
+        conformant |= g_conformant8[b] != 0 ? 1u << b : 0u;
+    GroupMemoryBarrierWithGroupSync();
+    return conformant & blocks;
+}
+
 // Quantization: libvpx's realtime quantizer (vp9_quantize_fp_c and vp9_quantize_fp_32x32_c),
 // as vp9e-ref's quant module computes it. `k` selects DC (0) or AC (1).
 public struct Quantizer
@@ -1473,4 +1560,28 @@ public uint reconstruct_levels(uint thread, int tx_log2, uint tx_type, Quantizer
         GroupMemoryBarrierWithGroupSync();
     }
     return halvings;
+}
+
+// reconstruct_levels for the 4x4 blocks whose bits are set in `blocks`, laid out as
+// forward_4x4_batch's, `q` and `tx_type` being thread 4 b + r's block's: each block's levels
+// halved until it conforms, as reconstruct_levels halves one block's. Thread 4 b + r takes block
+// b's row r.
+public void reconstruct_levels_batch(uint thread, uint blocks, Quantizer q, uint tx_type)
+{
+    uint b = thread / 4;
+    uint at = b * 16 + (thread % 4) * 4;
+    uint pending = blocks;
+    for (uint halvings = 0; halvings < 16 && pending != 0; halvings++)
+    {
+        bool mine = ((pending >> b) & 1) != 0;
+        if (mine)
+            for (uint i = 0; i < 4; i++)
+                g_block[at + i] = dequantize(g_levels[at + i], false, q, at + i == b * 16 ? 0 : 1);
+        GroupMemoryBarrierWithGroupSync();
+        pending &= ~inverse_4x4_batch(thread, pending, tx_type);
+        if (((pending >> b) & 1) != 0)
+            for (uint i = 0; i < 4; i++)
+                g_levels[at + i] /= 2;
+        GroupMemoryBarrierWithGroupSync();
+    }
 }

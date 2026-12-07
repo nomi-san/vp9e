@@ -2,7 +2,57 @@
 
 Working log, newest first.
 
-## 2026-12-06 - M6.3: a P frame's quantizer drops at most 8 a frame
+## 2026-12-07 - M6.7: P frames choose 4x4 or 8x8 transforms per block
+
+- Measured first: P frames coded wholly in 4x4 transforms took 10-20% fewer bits for the same
+  quality on text and moving desktop content, and cost games and video in a desktop 10-26% in
+  SSIM. libvpx's realtime mode, tuned for screen content, codes most of a moving screen's
+  residual in 4x4 transforms. vp9e's estimate of a block's residual cost could not tell which
+  blocks gain; the source could: blocks whose 8x8 areas hold few distinct values (text,
+  interfaces, flat fills) gain, natural pictures lose.
+- P frames now code each block's transform size (TX_MODE_SELECT): a block takes 4x4 transforms
+  where most of its 8x8 areas hold at most 8 distinct luma values in the source, otherwise 8x8,
+  intra blocks as inter ones. A skipped inter block takes the largest size, as the syntax
+  implies; the transform sizes' probabilities are updated from each frame's counts. Key frames
+  keep 32x32. `BlockInfo` carries each block's transform size, which mode-info cells hold in
+  bits 5-6.
+- The coding kernels code an 8x8 area's four 4x4 transform blocks in one step, and an intra block
+  in 4x4 transforms along its anti-diagonals, up to eight transform blocks at a time across its
+  three planes; the entropy coder takes up to four 4x4 transform blocks in a row as one job.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / VMAF (negative: fewer bits
+  for the same quality):
+
+  | Clip | Now |
+  |---|---|
+  | Slides | -5.0 / -6.4% |
+  | Still desktop | -8.7 / -8.3% |
+  | Wikipedia | -3.4 / -1.0% |
+  | IDE | -7.0 / -6.5% |
+  | Video in a desktop | -4.7 / -2.9% |
+  | Desktop animation | -11.7 / -8.5% |
+  | Scrolling | +2.4 / -13.5% |
+  | Pan | -12.7 / -30.6% |
+  | Euro Truck Simulator 2 | +0.3 / +0.2% |
+  | Minecraft | +2.9 / +0.5% |
+  | StarCraft II | +0.6 / +1.0% |
+
+  At constant quantizers PSNR-Y gains on every clip (desktop animation -10.1%, slides -7.5%,
+  IDE -5.7%, Wikipedia -5.6%, Minecraft -1.3%). 4x4 transforms on every coded block would gain
+  more on text (slides -15.8% at constant quantizers) but cost games their SSIM.
+- P frames at 1080p on the RTX 5060, the GPU's time, p50 / p99, two runs each, before -> now:
+  with CUDA the desktop at q 100 3.78 / 6.62 -> 3.83 / 6.46 ms, at q 40 3.88 / 7.31 -> 3.85 /
+  7.28, scrolling 3.49 / 5.36 -> 3.21 / 4.46, the slides at 8 Mbps p99 6.40 -> 5.85, Minecraft
+  at q 100 6.82 / 8.88 -> 6.95 / 8.63; with Vulkan the desktop at q 100 3.65 / 6.38 -> 4.06 /
+  7.33, at q 40 3.75 / 6.93 -> 4.07 / 8.02, Minecraft 6.82 / 8.70 -> 7.40 / 9.42: entropy coding
+  takes 0.1-0.2 ms more and the loop filter 0.1 (4x4 blocks' edges, and skipped blocks' wider
+  filters), which CUDA's faster coding stage offsets. Captured live (a 1080p display on the 5060
+  while a picture pans across it, 10 Mbps, 900 frames), from a frame's acquisition to its
+  bitstream, p50 / p99: CUDA 3.62-3.76 / 5.11-5.33 -> 3.67-3.69 / 5.24-5.29 ms, Vulkan 3.70-3.77
+  / 5.22-5.67 -> 4.05-4.06 / 6.02-6.26.
+- Every P frame's bytes change; the streams decode alike in libvpx and FFmpeg. The oracle codes
+  some streams' P frames with a random transform size per block.
+
+## 2026-12-06 - M6.7: a P frame's quantizer drops at most 8 a frame
 
 - Measured first: on scrolling, a P frame's quantizer swung 30 to 65 indices from one frame to
   the next. A frame much finer than the one before codes all the moved content's error again, 4
@@ -42,7 +92,7 @@ Working log, newest first.
   runs up to 11.4% under its bitrate (was 8.6%); its tolerance there is 12%.
 - The streams decode alike in libvpx and FFmpeg.
 
-## 2026-12-06 - M6.3: refinement takes its share of frames that change
+## 2026-12-06 - M6.7: refinement takes its share of frames that change
 
 - Measured first: a still desktop around a playing video stayed coarse for the whole clip. Under
   a bitrate a P frame's changed content took the whole target and refinement only what it left,
@@ -90,7 +140,7 @@ Working log, newest first.
   3.70-3.74 / 5.05-5.18 ms, Vulkan 3.84-3.88 / 5.12-5.68 -> 3.69-3.80 / 5.16-5.77. The streams
   decode alike in libvpx and FFmpeg.
 
-## 2026-12-06 - M6.3: forward probability updates
+## 2026-12-06 - M6.7: forward probability updates
 
 - Measured first: every frame coded its symbols with VP9's default probabilities. With
   probabilities fitted to each frame's own symbols and sent as forward updates in its compressed
@@ -148,7 +198,7 @@ Working log, newest first.
   3.63-3.64 / 5.14-5.26 ms, Vulkan 3.55-3.60 / 5.60-5.84 -> 3.73-3.77 / 5.82.
 - Every frame's bytes change; the streams decode alike in libvpx and FFmpeg.
 
-## 2026-12-05 - M6.3: P frames merge blocks that move together
+## 2026-12-05 - M6.7: P frames merge blocks that move together
 
 - Measured first: P frames coded changed content in 16x16 blocks only. Coded in 32x32 blocks
   throughout, the games, scrolling and pans took 8-16% fewer bits for the same quality and text
@@ -194,7 +244,7 @@ Working log, newest first.
   3.55-3.66 / 4.99-5.57.
 - Every P frame's bytes change; the streams decode alike in libvpx and FFmpeg.
 
-## 2026-12-05 - M6.3: P frames code 8x8 transforms
+## 2026-12-05 - M6.7: P frames code 8x8 transforms
 
 - Measured first: vp9e coded every block of a P frame with the largest transform the block
   allowed, 16x16 for the 16x16 blocks changed content is coded in. Coded with 8x8 transforms, the

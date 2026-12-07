@@ -38,8 +38,8 @@ use vp9e_ref::encoder::{
 use vp9e_ref::loopfilter::loop_filter;
 use vp9e_ref::streams::{
     DecoderState, GPU_INTRA_MODES, Rng, StreamConfig, TestStream, assign_segments, copy_frame,
-    inter_header, key_header, random_gpu_inter_grid, random_gpu_segmentation, random_inter_params,
-    random_loop_filter, synthetic_picture,
+    inter_header, key_header, key_tx_mode, random_gpu_inter_grid, random_gpu_segmentation,
+    random_inter_params, random_loop_filter, synthetic_picture,
 };
 
 /// What the GPU made of a frame, read back.
@@ -322,10 +322,11 @@ fn coded_of(
     let levels = back
         .levels
         .map(|l| words(l).into_iter().map(u32::cast_signed).collect());
+    let tx_mode = tx_mode(matches!(back.header.frame_type, FrameType::Key));
     let grid = words(back.cells)
         .into_iter()
         .zip(words(back.mvs))
-        .map(|(cell, mv)| block_info(cell, mv).ok_or("a malformed mode-info cell"))
+        .map(|(cell, mv)| block_info(cell, mv, tx_mode).ok_or("a malformed mode-info cell"))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Coded {
         recon,
@@ -505,11 +506,15 @@ impl<G: Gpu> Coders<G> {
 impl<G: Gpu> GpuCoders for Coders<G> {
     /// The test stream of `config`: its key frame coded by the GPU in squares of `block`, its P
     /// frames on the GPU for decisions of [`random_gpu_inter_grid`], each checked against the CPU
-    /// reference, then the CPU's repeat P frame.
+    /// reference, then the CPU's repeat P frame. Under `Select` the key frame takes `Allow32x32`.
     fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<TestStream, String> {
         let (width, height, tx_mode) = (config.width, config.height, config.tx_mode);
         let mut rng = Rng::new(config.seed);
         let layout = Layout::new(width, height, config.tiles.log2_cols, tx_mode);
+        let key_layout = Layout {
+            tx_mode: key_tx_mode(tx_mode),
+            ..layout
+        };
         let outputs = [
             FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
             FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
@@ -521,24 +526,31 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         // A key frame resets what the decoder keeps: the loop filter's adjustments and the
         // segment map.
         let mut state = DecoderState::reset(layout.mi_rows * layout.mi_cols);
-        let filter = filter_params(&header, &mut state.deltas, tx_mode);
+        let filter = filter_params(&header, &mut state.deltas, key_layout.tx_mode);
         let quantization = header.quantization;
         let partition = Decisions::partition(&self.gpu, width, height, block).map_err(gpu_error)?;
         let params = IntraFrameParams {
             partition: &partition,
-            tx_mode,
+            tx_mode: key_layout.tx_mode,
             tiles: config.tiles,
             quantization,
         };
         let kind = Kind::Key(params);
-        let coded = self.code(&source, &header, tx_mode, &kind, &filter, &outputs[0])?;
+        let coded = self.code(
+            &source,
+            &header,
+            key_layout.tx_mode,
+            &kind,
+            &filter,
+            &outputs[0],
+        )?;
         let mut grid = coded.grid.clone();
-        let mut cpu = encode_key_frame(&source, &mut grid, &layout, &quantization);
-        cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
+        let mut cpu = encode_key_frame(&source, &mut grid, &key_layout, &quantization);
+        cpu_filter(&mut cpu.recon, &grid, &key_layout, &filter);
         if grid != coded.grid || cpu.levels != coded.levels || cpu.recon != coded.recon {
             return Err("the GPU's key frame differs from the CPU reference encoder's".into());
         }
-        if coded.frame != cpu_bytes(header, tx_mode, &coded, None, None)? {
+        if coded.frame != cpu_bytes(header, key_layout.tx_mode, &coded, None, None)? {
             return Err("the GPU's key frame bytes differ from the CPU writer's".into());
         }
         let mut prev = coded;
@@ -724,7 +736,7 @@ impl<G: Gpu> Coders<G> {
         let cells = words(&grid)?
             .into_iter()
             .zip(words(&mvs)?)
-            .map(|(cell, mv)| block_info(cell, mv).ok_or("a malformed mode-info cell"))
+            .map(|(cell, mv)| block_info(cell, mv, tx_mode).ok_or("a malformed mode-info cell"))
             .collect::<Result<Vec<_>, _>>()?;
 
         let compressed = tile_out.compressed_length().map_err(gpu_error)?;

@@ -85,7 +85,7 @@ impl<K> FrameFilter<K> {
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,
             sb_cols: word(sb_cols)?,
-            tx_mode: (params.tx_mode.largest() as u32).min(3),
+            tx_mode: params.tx_mode as u32,
             sharpness: u32::from(params.sharpness),
         };
         let levels = loop_filter::Levels {

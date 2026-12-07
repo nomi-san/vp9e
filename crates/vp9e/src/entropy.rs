@@ -635,7 +635,7 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             mi_cols: word(blocks.recon.width.div_ceil(8))?,
             tile_cols_log2: u32::from(tiles.log2_cols),
             tile_rows_log2: u32::from(tiles.log2_rows),
-            tx_mode: (frame.tx_mode.largest() as u32).min(3),
+            tx_mode: frame.tx_mode as u32,
             capacity,
             inter: u32::from(allow_hp.is_some()),
             allow_hp: u32::from(allow_hp == Some(true)),

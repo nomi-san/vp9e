@@ -4,9 +4,10 @@
 // vp9e-ref's loopfilter decides exactly the same. One 64-thread workgroup per superblock, in
 // raster order.
 //
-// Mode-info cells are intra_sb's and inter_sb's: block size in bits 0-3, skip in bit 4, the luma
-// mode in bits 8-11 (intra below 10, then NEARESTMV, NEARMV, ZEROMV, NEWMV), the segment id in
-// bits 16-18. Inter blocks predict from LAST.
+// Mode-info cells are intra_sb's and inter_sb's: block size in bits 0-3, skip in bit 4, under
+// TX_MODE_SELECT the luma transform size in bits 5-6, the luma mode in bits 8-11 (intra below 10,
+// then NEARESTMV, NEARMV, ZEROMV, NEWMV), the segment id in bits 16-18. Inter blocks predict from
+// LAST.
 
 import filter;
 
@@ -19,6 +20,7 @@ static const uint UV_MAX_TX[13] = { 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3 };
 static const uint BLOCK_16X16 = 6;
 static const uint NEARESTMV = 10;
 static const uint ZEROMV = 12;
+static const uint TX_MODE_SELECT = 4;
 
 static groupshared uint g_any;
 
@@ -43,7 +45,12 @@ Edge edge_at(FilterFrame* f, uint plane, bool vertical, uint x, uint y, uint edg
     uint loop_row = ((y >> 3) >> sub) << sub;
     uint cell = f.grid[loop_row * f.mi_cols + loop_col];
     uint size = cell & 0xf;
-    uint tx = min(MAX_TX[size], f.tx_mode);
+    bool skip = ((cell >> 4) & 1) != 0;
+    uint y_mode = (cell >> 8) & 0xf;
+    bool intra = y_mode < NEARESTMV;
+    // A skipped inter block's transform is the largest its size allows under TX_MODE_SELECT too.
+    uint tx = f.tx_mode == TX_MODE_SELECT && (intra || !skip) ? (cell >> 5) & 3
+                                                               : min(MAX_TX[size], f.tx_mode);
     uint tx_sz = plane == 0 ? tx : (size < 3 ? 0 : min(tx, UV_MAX_TX[size]));
     uint sb_size = sub == 0 ? size : max(size, BLOCK_16X16);
     bool block_edge = vertical ? x % (8 * W8[sb_size]) == 0 : y % (8 * H8[sb_size]) == 0;
@@ -52,9 +59,6 @@ Edge edge_at(FilterFrame* f, uint plane, bool vertical, uint x, uint y, uint edg
     // number of 8x8 columns.
     if (!vertical && sub == 1 && f.mi_cols % 2 == 1 && edge % 2 == 1 && x + 8 >= f.mi_cols * 8)
         tx_edge = false;
-    bool skip = ((cell >> 4) & 1) != 0;
-    uint y_mode = (cell >> 8) & 0xf;
-    bool intra = y_mode < NEARESTMV;
     if (!block_edge && !(tx_edge && (intra || !skip)))
         return e;
 

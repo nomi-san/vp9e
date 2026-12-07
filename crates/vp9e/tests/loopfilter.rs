@@ -16,7 +16,9 @@ use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, blocks_in_order};
 use vp9e_ref::loopfilter::loop_filter;
-use vp9e_ref::streams::{Rng, TX_MODES, random_inter_grid, random_loop_filter, synthetic_picture};
+use vp9e_ref::streams::{
+    Rng, STREAM_TX_MODES, random_inter_grid, random_loop_filter, synthetic_picture,
+};
 
 /// Small and odd sizes, with right and bottom edges inside superblocks and across chroma's last
 /// column and row, and wide frames of many superblocks.
@@ -102,16 +104,20 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
     // Frames whose static superblocks filter nothing while others filter.
     let mut beside = 0;
     for (width, height) in SIZES {
-        for tx_mode in TX_MODES {
+        for tx_mode in STREAM_TX_MODES {
             let layout = Layout::new(width, height, 0, tx_mode);
             let picture = synthetic_picture(width, height, &mut rng);
             let mut grid = random_inter_grid(&layout, &mut rng);
-            // A third of the blocks skipped, in random segments, every cell of a block alike.
+            // A third of the blocks skipped, in random segments, every cell of a block alike; a
+            // skipped inter block in the size its mode implies.
             for at in blocks_in_order(&grid, &layout) {
                 let first = at.mi_row * layout.mi_cols + at.mi_col;
                 let mut block = grid[first];
                 block.skip = rng.below(3) == 0;
                 block.segment_id = u8::try_from(rng.below(8)).unwrap();
+                if block.skip && block.reference() != RefFrame::Intra {
+                    block.tx_size = tx_mode.tx_size(block.size);
+                }
                 let (w, h) = block.size.mi_dimensions();
                 for r in at.mi_row..(at.mi_row + h as usize).min(layout.mi_rows) {
                     for c in at.mi_col..(at.mi_col + w as usize).min(layout.mi_cols) {
@@ -138,6 +144,7 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
                                 mode: InterMode::Zero,
                                 mv: Mv::ZERO,
                             };
+                            cell.tx_size = tx_mode.tx_size(cell.size);
                         }
                     }
                 }

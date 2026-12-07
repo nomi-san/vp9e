@@ -14,7 +14,7 @@ use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
 use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap};
-use vp9e_core::block::BlockSize;
+use vp9e_core::block::{BlockSize, TxSize};
 use vp9e_core::header::InterpFilter;
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::rate::Change;
@@ -91,6 +91,7 @@ fn prev_grid(width: usize, height: usize, rng: &mut Rng) -> Vec<BlockInfo> {
                 mode: InterMode::Zero,
                 mv: Mv::ZERO,
             },
+            tx_size: TxSize::Tx8x8,
         };
         mi_rows * mi_cols
     ];

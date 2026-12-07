@@ -245,7 +245,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             mi_cols: word(mi_cols)?,
             sb_cols: word(sb_cols)?,
             tile_cols_log2: u32::from(params.tiles.log2_cols),
-            tx_mode: (params.tx_mode.largest() as u32).min(3),
+            tx_mode: params.tx_mode as u32,
             width: word(width)?,
             height: word(height)?,
             filter: params.filter as u32,

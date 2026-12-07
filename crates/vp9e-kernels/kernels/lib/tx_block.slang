@@ -219,6 +219,258 @@ public Gain residual_gain(uint* source, uint stride, Quantizer q, uint x, uint y
     return gain;
 }
 
+// Up to eight 4x4 transform blocks at once, each coded as residual_gain and code_residual would
+// code it on its own: an inter block's 8x8 square (slots 0-3), or an intra block's transform
+// blocks on anti-diagonals of its three planes. Thread 4 b + r works on slot b's row r, and each
+// thread passes its slot's plane (its pointers, stride and quantizer), the position of its block,
+// whether the slot holds one (`active`) and the rest of its block's parameters. Slot b's
+// prediction is in g_pred from 16 b on, raster order, and its values in g_block and g_levels
+// likewise.
+
+static groupshared uint g_units8[8];
+static groupshared uint g_any8;
+static groupshared uint g_eob8[8];
+static groupshared uint g_symbols8[8];
+// Each slot's edges: above-left at 0, then the four above; the four to the left.
+static groupshared int g_above8[8 * 5];
+static groupshared int g_left8[8 * 4];
+
+// Row r of the 4x4 block at (x, y) of a plane: four samples, the first in the low byte.
+uint row_word(uint* plane, uint stride, uint x, uint y, uint r)
+{
+    return plane[(y + r) * (stride / 4) + x / 4];
+}
+
+// The prediction of the slot's block, an inter block's, into g_pred.
+public void load_prediction_batch(uint* plane, uint stride, uint x, uint y, bool active, uint t)
+{
+    uint at = t * 4;
+    if (active)
+    {
+        uint word = row_word(plane, stride, x, y, t % 4);
+        for (uint i = 0; i < 4; i++)
+            g_pred[at + i] = int((word >> (i * 8)) & 0xff);
+    }
+}
+
+// The slot's residual into g_block, 0 where the slot is empty (whose position may lie anywhere).
+void load_batch_residual(uint* source, uint stride, uint x, uint y, bool active, uint t)
+{
+    uint at = t * 4;
+    uint word = 0;
+    if (active)
+        word = row_word(source, stride, x, y, t % 4);
+    for (uint i = 0; i < 4; i++)
+        g_block[at + i] = active ? int((word >> (i * 8)) & 0xff) - g_pred[at + i] : 0;
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// residual_gain of the slots' blocks in DCT_DCT, added together; writes nothing.
+public Gain residual_gain_batch(uint* source, uint stride, Quantizer q, uint x, uint y,
+                                bool active, uint t)
+{
+    load_batch_residual(source, stride, x, y, active, t);
+    forward_4x4_batch(t, DCT_DCT);
+    uint b = t / 4;
+    uint at = t * 4;
+    if (t < 8)
+        g_units8[t] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    int64_t error = 0;
+    uint units = 0;
+    for (uint i = 0; i < 4; i++)
+    {
+        uint which = at + i == b * 16 ? 0 : 1;
+        int level = quantize(g_block[at + i], false, q, which);
+        if (level != 0)
+        {
+            int64_t c = g_block[at + i];
+            int64_t d = dequantize(level, false, q, which);
+            error += d * (2 * c - d);
+            units += uint(abs(level));
+        }
+    }
+    g_error[t] = error;
+    if (units != 0)
+        InterlockedAdd(g_units8[b], units);
+    GroupMemoryBarrierWithGroupSync();
+    Gain gain;
+    gain.error = 0;
+    gain.rate = 0;
+    [ForceUnroll]
+    for (uint s = 0; s < 8; s++)
+    {
+        gain.error += (g_error[4 * s] + g_error[4 * s + 1] + g_error[4 * s + 2] + g_error[4 * s + 3]) >> 2;
+        uint slot_units = g_units8[s];
+        gain.rate += slot_units == 0 ? 0 : int64_t(slot_units) * 2048 + 512;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return gain;
+}
+
+// code_residual of the slots' blocks, the slot's block of type `tx_type`: their levels, nonzero
+// words and reconstruction. Returns whether any keeps a nonzero level.
+public bool code_residual_batch(uint* source, uint* recon, int* levels, uint* nonzero,
+                                uint* scans, uint stride, Quantizer q, uint x, uint y,
+                                bool active, uint tx_type, uint t)
+{
+    load_batch_residual(source, stride, x, y, active, t);
+    forward_4x4_batch(t, tx_type);
+    uint b = t / 4;
+    uint r = t % 4;
+    uint at = t * 4;
+    if (t < 8)
+    {
+        g_eob8[t] = 0;
+        g_symbols8[t] = 0;
+    }
+    if (t == 0)
+        g_any8 = 0;
+    bool any_level = false;
+    for (uint i = 0; i < 4; i++)
+    {
+        int level = quantize(g_block[at + i], false, q, at + i == b * 16 ? 0 : 1);
+        g_levels[at + i] = level;
+        any_level = any_level || level != 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (active && any_level)
+        InterlockedOr(g_any8, 1u << b);
+    GroupMemoryBarrierWithGroupSync();
+    uint any = g_any8;
+    if (any != 0)
+    {
+        reconstruct_levels_batch(t, any, q, tx_type);
+        uint scan_at = inverse_scan_at(2, tx_type);
+        uint* iscan = scans + scan_at;
+        uint* scan = scans + FORWARD_SCANS + scan_at;
+        uint eob = 0;
+        if (((any >> b) & 1) != 0)
+            for (uint i = 0; i < 4; i++)
+                if (g_levels[at + i] != 0)
+                    eob = max(eob, iscan[r * 4 + i] + 1);
+        if (eob != 0)
+            InterlockedMax(g_eob8[b], eob);
+        GroupMemoryBarrierWithGroupSync();
+        // As token_symbols counts each block's: thread 4 b + r its places 4 r to 4 r + 3.
+        uint end = g_eob8[b];
+        uint symbols = 0;
+        for (uint i = 0; i < 4; i++)
+        {
+            uint c = r * 4 + i;
+            if (c < end)
+            {
+                int level = g_levels[b * 16 + scan[c]];
+                uint token = token_of(uint(abs(level)));
+                bool flag = c == 0 || g_levels[b * 16 + scan[c - 1]] != 0;
+                symbols += (flag ? 1 : 0) + TOKEN_LENGTH[token]
+                         + (token >= 5 ? CAT_BITS[token - 5] : 0) + (level != 0 ? 1 : 0);
+            }
+        }
+        if (symbols != 0)
+            InterlockedAdd(g_symbols8[b], symbols);
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    // Thread 4 b + r writes slot b's row r, levels and reconstruction, and with r = 0 its word.
+    if (active)
+    {
+        uint eob = g_eob8[b];
+        bool kept = eob != 0;
+        uint packed = 0;
+        for (uint i = 0; i < 4; i++)
+        {
+            levels[(y + r) * stride + x + i] = kept ? g_levels[at + i] : 0;
+            int value = g_pred[at + i] + (kept ? g_block[at + i] : 0);
+            packed |= uint(clamp(value, 0, 255)) << (i * 8);
+        }
+        recon[(y + r) * (stride / 4) + x / 4] = packed;
+        if (r == 0)
+            nonzero[(y / 4) * (stride / 4) + x / 4] =
+                kept ? eob | ((g_symbols8[b] + (eob < 16 ? 1 : 0)) << SYMBOLS_SHIFT) : 0;
+    }
+    bool kept_any = false;
+    for (uint s = 0; s < 8; s++)
+        kept_any = kept_any || g_eob8[s] != 0;
+    AllMemoryBarrierWithGroupSync();
+    return kept_any;
+}
+
+// load_shared_edges for the slot's block, its edges from the reconstruction (other workgroups'
+// too, read coherently): above with `have_above`, to the left with `have_left`.
+public void load_shared_edges_batch(uint* recon, uint stride, uint x, uint y, bool active,
+                                    bool have_above, bool have_left, uint max_x, uint max_y,
+                                    uint t)
+{
+    uint b = t / 4;
+    uint i = t % 4;
+    if (active)
+    {
+        g_above8[b * 5 + 1 + i] =
+            have_above ? edge_sample<true>(recon, stride, min(max_x, x + i), y - 1) : 127;
+        g_left8[b * 4 + i] =
+            have_left ? edge_sample<true>(recon, stride, x - 1, min(max_y, y + i)) : 129;
+        if (i == 0)
+        {
+            if (have_above && have_left)
+                g_above8[b * 5] = edge_sample<true>(recon, stride, min(max_x, x - 1), y - 1);
+            else
+                g_above8[b * 5] = have_above ? 129 : 127;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// predict_intra for the slot's block by `mode` from its loaded edges (dc_value and predict for a
+// 4x4 square), into g_pred.
+public void predict_intra_batch(uint mode, bool active, bool have_above, bool have_left, uint t)
+{
+    uint b = t / 4;
+    uint r = t % 4;
+    if (active)
+    {
+        int sum_above = 0;
+        int sum_left = 0;
+        for (uint j = 0; j < 4; j++)
+        {
+            sum_above += g_above8[b * 5 + 1 + j];
+            sum_left += g_left8[b * 4 + j];
+        }
+        int dc = 128;
+        if (have_above && have_left)
+            dc = (sum_above + sum_left + 4) >> 3;
+        else if (have_left)
+            dc = (sum_left + 2) >> 2;
+        else if (have_above)
+            dc = (sum_above + 2) >> 2;
+        for (uint j = 0; j < 4; j++)
+        {
+            int value = dc;
+            if (mode == V_PRED)
+                value = g_above8[b * 5 + 1 + j];
+            else if (mode == H_PRED)
+                value = g_left8[b * 4 + r];
+            else if (mode == TM_PRED)
+                value = clamp(g_above8[b * 5 + 1 + j] + g_left8[b * 4 + r] - g_above8[b * 5], 0, 255);
+            g_pred[t * 4 + j] = value;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+// store_prediction for the slot's block: a skipped block keeps its prediction.
+public void store_prediction_batch(uint* recon, uint stride, uint x, uint y, bool active, uint t)
+{
+    if (active)
+    {
+        uint packed = 0;
+        for (uint i = 0; i < 4; i++)
+            packed |= uint(g_pred[t * 4 + i]) << (i * 8);
+        recon[(y + t % 4) * (stride / 4) + x / 4] = packed;
+    }
+    AllMemoryBarrierWithGroupSync();
+}
+
 // Where a transform block's inverse scan starts in the frame's table of scans: 4x4, 8x8 and 16x16
 // in their default, column and row scans, then 32x32's default. A block takes the column scan for
 // DCT_ADST, the row scan for ADST_DCT and the default otherwise. Its forward scan is

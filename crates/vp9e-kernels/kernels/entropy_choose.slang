@@ -2,7 +2,8 @@
 // vp9e-core's updates.rs, whose choice this equals). Five workgroups: four for the coefficients,
 // a transform size each, which takes its updates only where together they save more than the
 // flags of all its probabilities cost; and one for skip and, on inter frames, the inter modes,
-// intra or inter, the references, the luma modes, the partitions and the motion vectors. Each
+// intra or inter, the references, the luma modes, the partitions and the motion vectors, and
+// under TX_MODE_SELECT the transform sizes. Each
 // writes its slots of the frame's table, the defaults where nothing pays and the coefficient tails
 // from their pivots, and clears the counts it read. A frame the parallel path does not code has no
 // counts, so its table is the defaults.
@@ -110,12 +111,15 @@ void choose(ChooseParams params, uint group, uint t)
         return;
     uint old_p = params.defaults[s];
     uint p = old_p;
-    bool hp = s >= SLOT_MV && (s - SLOT_MV) % MV_COMPONENT >= MV_CLASS0_HP;
-    bool carried = s < SLOT_IS_INTER || (f.inter != 0 && (!hp || f.allow_hp != 0));
+    bool tx = s >= SLOT_TX;
+    bool mv = s >= SLOT_MV_JOINTS && !tx;
+    bool hp = mv && s >= SLOT_MV && (s - SLOT_MV) % MV_COMPONENT >= MV_CLASS0_HP;
+    bool carried = tx ? f.tx_mode == TX_MODE_SELECT
+                      : s < SLOT_IS_INTER || (f.inter != 0 && (!hp || f.allow_hp != 0));
     if (carried)
     {
         uint2 n = uint2(params.counts[2 * s], params.counts[2 * s + 1]);
-        p = s >= SLOT_MV_JOINTS ? search_mv(c, n, old_p) : search(c, n, old_p).x;
+        p = mv ? search_mv(c, n, old_p) : search(c, n, old_p).x;
     }
     f.probs[s] = p;
     params.counts[2 * s] = 0;

@@ -117,8 +117,8 @@ fn compressed_header(
 ) -> Result<CompressedHeader, WriteError> {
     let h = header;
     check(
-        tx_mode != TxMode::Select,
-        WriteError::Unsupported("per-block transform sizes"),
+        tx_mode != TxMode::Select || h.frame_type != FrameType::Key,
+        WriteError::Unsupported("per-block transform sizes in key frames"),
     )?;
     check(
         !h.refresh_frame_context || h.frame_parallel_decoding,
@@ -287,7 +287,7 @@ impl Frame<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::{BlockSize, Partition};
+    use crate::block::{BlockSize, Partition, TxSize};
     use crate::header::{
         ColorConfig, ColorSpace, InterParams, LoopFilter, Profile, Quantization, RefSlot,
         SegmentData, SegmentFeatures, Segmentation, TileLayout, tile_cols_log2_range,
@@ -407,6 +407,7 @@ mod tests {
                     y: IntraMode::Dc,
                     uv: IntraMode::Dc,
                 },
+                tx_size: TxSize::Tx4x4,
             };
             let (mi_rows, mi_cols) = (mi_count(height), mi_count(width));
             let mut grid = Self {
@@ -508,6 +509,7 @@ mod tests {
                     y: pick(rng, allowed),
                     uv: pick(rng, allowed),
                 },
+                tx_size: TxMode::Allow32x32.tx_size(size),
             }
         });
         (h, grid)
@@ -650,6 +652,7 @@ mod tests {
                         mode: InterMode::Zero,
                         mv: Mv::ZERO,
                     },
+                    tx_size: TxMode::Allow32x32.tx_size(size),
                 });
                 let frame = decode(&mut decoder, &encode(h, &grid));
                 assert_eq!((frame.width, frame.height), (width, height));
@@ -699,6 +702,52 @@ mod tests {
         })
     }
 
+    /// An inter frame's block at random, of `size`: intra, ZEROMV or NEWMV, a third of them
+    /// skipped, its transform size what `tx_mode` sets, or under `Select` any that fits where
+    /// it codes one.
+    fn random_inter_block(rng: &mut Rng, size: BlockSize, tx_mode: TxMode) -> BlockInfo {
+        let modes = any_mode(true, true);
+        let prediction = match rng.below(4) {
+            0 => Prediction::Intra {
+                y: pick(rng, modes),
+                uv: pick(rng, modes),
+            },
+            1 => Prediction::Inter {
+                reference: RefFrame::Last,
+                mode: InterMode::Zero,
+                mv: Mv::ZERO,
+            },
+            _ => Prediction::Inter {
+                reference: RefFrame::Last,
+                mode: InterMode::New,
+                mv: Mv {
+                    row: 2 * (rng.below(33) as i16 - 16),
+                    col: 2 * (rng.below(33) as i16 - 16),
+                },
+            },
+        };
+        let skip = rng.below(3) == 0;
+        let inter = matches!(prediction, Prediction::Inter { .. });
+        let sizes = [
+            TxSize::Tx4x4,
+            TxSize::Tx8x8,
+            TxSize::Tx16x16,
+            TxSize::Tx32x32,
+        ];
+        let tx_size = if tx_mode == TxMode::Select && !(skip && inter) {
+            pick(rng, &sizes[..=size.max_tx_size() as usize])
+        } else {
+            tx_mode.tx_size(size)
+        };
+        BlockInfo {
+            size,
+            skip,
+            segment_id: 0,
+            prediction,
+            tx_size,
+        }
+    }
+
     #[test]
     fn updates_change_the_bytes_not_the_pictures() {
         let mut rng = Rng::new(0x7570_6461_7465);
@@ -714,49 +763,40 @@ mod tests {
                     y: pick(rng, modes),
                     uv: pick(rng, modes),
                 },
+                tx_size: TxMode::Allow32x32.tx_size(size),
             });
-            let inter = Grid::random(width, height, &mut rng, &mut |rng, size, _, _| {
-                let prediction = match rng.below(4) {
-                    0 => Prediction::Intra {
-                        y: pick(rng, modes),
-                        uv: pick(rng, modes),
-                    },
-                    1 => Prediction::Inter {
-                        reference: RefFrame::Last,
-                        mode: InterMode::Zero,
-                        mv: Mv::ZERO,
-                    },
-                    _ => Prediction::Inter {
-                        reference: RefFrame::Last,
-                        mode: InterMode::New,
-                        mv: Mv {
-                            row: 2 * (rng.below(33) as i16 - 16),
-                            col: 2 * (rng.below(33) as i16 - 16),
-                        },
-                    },
-                };
-                BlockInfo {
-                    size,
-                    skip: rng.below(3) == 0,
-                    segment_id: 0,
-                    prediction,
-                }
+            let [inter, select] = [TxMode::Allow32x32, TxMode::Select].map(|tx_mode| {
+                Grid::random(width, height, &mut rng, &mut |rng, size, _, _| {
+                    random_inter_block(rng, size, tx_mode)
+                })
             });
             let frames = [
-                (header(width, height, FrameType::Key, &mut rng), &key, None),
+                (
+                    header(width, height, FrameType::Key, &mut rng),
+                    &key,
+                    None,
+                    TxMode::Allow32x32,
+                ),
                 (
                     plain_inter_header(width, height, &mut rng),
                     &inter,
                     Some(&key.cells[..]),
+                    TxMode::Allow32x32,
+                ),
+                (
+                    plain_inter_header(width, height, &mut rng),
+                    &select,
+                    Some(&inter.cells[..]),
+                    TxMode::Select,
                 ),
             ];
-            for (h, grid, prev) in frames {
+            for (h, grid, prev, tx_mode) in frames {
                 let levels = random_levels(width, height, &mut rng);
                 let [y, u, v] = &levels;
                 let coded = [true, false].map(|updates| {
                     let frame = Frame {
                         header: h,
-                        tx_mode: TxMode::Allow32x32,
+                        tx_mode,
                         probs: &FrameContext::DEFAULT,
                         updates,
                         blocks: &grid.cells,
@@ -830,6 +870,28 @@ mod tests {
         assert!(matches!(
             write(&inter, &mut out),
             Err(WriteError::Inconsistent(_))
+        ));
+        // Allow32x32 sets each block's transform size; key frames do not choose their own.
+        let mut smaller = grid.cells.clone();
+        smaller[0].tx_size = TxSize::Tx4x4;
+        assert_ne!(grid.cells[0].tx_size, TxSize::Tx4x4);
+        assert!(matches!(
+            write(&smaller, &mut out),
+            Err(WriteError::Inconsistent(_))
+        ));
+        let select = Frame {
+            header: h,
+            tx_mode: TxMode::Select,
+            probs: &FrameContext::DEFAULT,
+            updates: true,
+            blocks: &grid.cells,
+            levels: None,
+            prev_blocks: None,
+            prev_segment_ids: None,
+        };
+        assert!(matches!(
+            select.write(&mut out),
+            Err(WriteError::Unsupported(_))
         ));
         assert!(matches!(
             write(&grid.cells, &mut out[..8]),

@@ -33,8 +33,9 @@ use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{entropy_output, entropy_spec, param_bytes, tile_entropy};
 use vp9e_ref::encoder::{CodedFrame, Layout, encode_inter_frame, encode_key_frame, nonzero_maps};
 use vp9e_ref::streams::{
-    INTRA_MODES, Rng, TX_MODES, assign_segments, inter_header, key_header, random_gpu_segmentation,
-    random_inter_grid, random_inter_params, random_intra_grid, random_tiles, synthetic_picture,
+    INTRA_MODES, Rng, STREAM_TX_MODES, assign_segments, inter_header, key_header, key_tx_mode,
+    random_gpu_segmentation, random_inter_grid, random_inter_params, random_intra_grid,
+    random_tiles, synthetic_picture,
 };
 
 /// A frame the CPU reference encoder coded, and the bytes the CPU writer made of it.
@@ -124,11 +125,15 @@ fn random_frame(
     tiles: Option<TileLayout>,
     rng: &mut Rng,
 ) -> RandomFrame {
-    let tx_mode = rng.pick(&TX_MODES);
+    let tx_mode = rng.pick(&STREAM_TX_MODES);
     let tiles = tiles.unwrap_or_else(|| random_tiles(width, rng));
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
+    let key_layout = Layout {
+        tx_mode: key_tx_mode(tx_mode),
+        ..layout
+    };
     let source = synthetic_picture(width, height, rng);
-    let mut grid = random_intra_grid(&layout, rng, false);
+    let mut grid = random_intra_grid(&key_layout, rng, false);
     let mut header = key_header(width, height, tiles, base_q_idx);
     // The decoder's segment map, which the key frame clears.
     let mut map = vec![0u8; grid.len()];
@@ -153,7 +158,7 @@ fn random_frame(
         assign_segments(grid, &layout, header, map, &INTRA_MODES, rng);
     };
     segment(&mut header, &mut grid, &map, true, !inter, rng);
-    let mut coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
+    let mut coded = encode_key_frame(&source, &mut grid, &key_layout, &header.quantization);
     if header.segmentation.enabled && header.segmentation.map.is_some() {
         map = grid.iter().map(|b| b.segment_id).collect();
     }
@@ -180,6 +185,8 @@ fn random_frame(
         }
         prev = Some(std::mem::replace(&mut grid, next));
     }
+    // The last frame's transform mode.
+    let tx_mode = if inter { tx_mode } else { key_layout.tx_mode };
     let [updated, defaults] = [true, false].map(|updates| {
         write(
             header,

@@ -65,7 +65,8 @@ pub fn segmentation() -> Segmentation {
     }
 }
 
-/// A static block: in the static segment, skipped, predicting from LAST with the zero vector.
+/// A static block: in the static segment, skipped, predicting from LAST with the zero vector,
+/// and so in the largest transform size that fits under P frames' TX_MODE_SELECT.
 pub fn static_block(size: BlockSize) -> BlockInfo {
     BlockInfo {
         size,
@@ -76,12 +77,14 @@ pub fn static_block(size: BlockSize) -> BlockInfo {
             mode: InterMode::Zero,
             mv: Mv::ZERO,
         },
+        tx_size: size.max_tx_size(),
     }
 }
 
-/// A static block's mode-info cell without its size, which the kernels add.
+/// A static block's mode-info cell without its size, which the kernels add, and its transform
+/// size, which its size implies.
 pub(crate) fn static_cell() -> u32 {
-    cell_words(&static_block(BlockSize::B8x8))[0] & !0xf
+    cell_words(&static_block(BlockSize::B8x8))[0] & !0x6f
 }
 
 /// Which superblocks of a frame are static, how long each has been unchanged, and the quantizer

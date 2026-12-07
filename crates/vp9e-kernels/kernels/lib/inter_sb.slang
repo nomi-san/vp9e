@@ -46,8 +46,9 @@
 // allow, as the host's partitions make them, each with the host's static cell: they skip,
 // predicting from LAST with the zero vector, and are never decided.
 //
-// Mode-info cells are intra_sb's, the luma mode numbered as lib/mvref describes. The kernel writes
-// back every cell a block covers, with its skip flag, and its vector, zero for intra blocks.
+// Mode-info cells are intra_sb's, the luma mode numbered as lib/mvref describes, and under
+// TX_MODE_SELECT the luma transform size in bits 5-6. The kernel writes back every cell a block
+// covers, with its skip flag and transform size, and its vector, zero for intra blocks.
 
 import transform;
 import tx_block;
@@ -131,7 +132,8 @@ struct InterFrame
     uint mi_cols;
     uint sb_cols;
     uint tile_cols_log2;
-    // ONLY_4X4 0 to ALLOW_32X32 3.
+    // ONLY_4X4 0 to ALLOW_32X32 3, or TX_MODE_SELECT 4: each block's luma transform size in its
+    // cell's bits 5-6, 4x4 (0) to 32x32 (3).
     uint tx_mode;
     // The visible size: LAST's samples past it repeat its edge samples.
     uint width;
@@ -1006,21 +1008,36 @@ bool worth_coding(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint lu
     {
         uint shift = plane == 0 ? 0 : 1;
         uint tx_log2 = plane == 0 ? luma_log2 : chroma_log2;
-        uint step = 1u << tx_log2;
         uint extent = (mi_size * 8) >> shift;
         uint stride = f.stride_y >> shift;
+        uint limit_x = (f.mi_cols * 8) >> shift;
+        uint limit_y = (f.mi_rows * 8) >> shift;
+        // 4x4 transforms four at a time, an 8x8 square, where the block's plane spans one.
+        bool quad = tx_log2 == 2 && extent >= 8;
+        uint step = quad ? 8 : 1u << tx_log2;
         for (uint ty = 0; ty < extent; ty += step)
         {
             for (uint tx = 0; tx < extent; tx += step)
             {
                 uint x = ((mi_col * 8) >> shift) + tx;
                 uint y = ((mi_row * 8) >> shift) + ty;
-                if (x >= (f.mi_cols * 8) >> shift || y >= (f.mi_rows * 8) >> shift)
+                if (x >= limit_x || y >= limit_y)
                     continue;
-                load_prediction(recon_plane(f, plane), stride, x, y, step, t);
-                Gain g = residual_gain(source_plane(f, plane), stride,
-                                       plane == 0 ? f.quant_y : f.quant_uv, x, y, tx_log2,
-                                       DCT_DCT, t);
+                Quantizer q = plane == 0 ? f.quant_y : f.quant_uv;
+                Gain g;
+                if (quad)
+                {
+                    uint3 slot = quad_slot(x, y, limit_x, limit_y, t);
+                    load_prediction_batch(recon_plane(f, plane), stride, slot.x, slot.y,
+                                          slot.z != 0, t);
+                    g = residual_gain_batch(source_plane(f, plane), stride, q, slot.x, slot.y,
+                                            slot.z != 0, t);
+                }
+                else
+                {
+                    load_prediction(recon_plane(f, plane), stride, x, y, step, t);
+                    g = residual_gain(source_plane(f, plane), stride, q, x, y, tx_log2, DCT_DCT, t);
+                }
                 error += g.error;
                 rate += g.rate;
             }
@@ -1051,12 +1068,75 @@ void write_cells(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint cel
 }
 
 // Transform sizes: the largest the block and the transform mode allow, luma in x and chroma in
-// y, chroma's fitting the chroma block.
+// y, chroma's fitting the chroma block. Under TX_MODE_SELECT, the size a block that skips takes.
 uint2 tx_sizes(InterFrame* f, uint mi_size)
 {
     uint size = mi_size * 8;
     uint luma_log2 = min(min(firstbithigh(size), 5u), f.tx_mode + 2);
     return uint2(luma_log2, min(luma_log2, min(firstbithigh(size / 2), 5u)));
+}
+
+// The transform mode whose blocks each code their size (lib/entropy).
+static const uint TX_MODE_SELECT = 4;
+
+// The most distinct luma values the source of an 8x8 cell holds where it is screen-like: text and
+// interface drawn on flat backgrounds, which code better in 4x4 transforms, where natural images
+// and video hold many more.
+static const uint SCREEN_VALUES = 8;
+
+static groupshared uint g_values[8 * 8];
+static groupshared uint g_screen;
+
+// Whether most of the block's 8x8 cells inside the frame are screen-like: their source's luma
+// holds at most SCREEN_VALUES distinct values. Eight cells at a time, each a 256-bit set of the
+// values it holds.
+bool screen_like(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint t)
+{
+    uint cols = min(mi_size, f.mi_cols - mi_col);
+    uint cells = min(mi_size, f.mi_rows - mi_row) * cols;
+    if (t == 0)
+        g_screen = 0;
+    for (uint first = 0; first < cells; first += 8)
+    {
+        for (uint k = t; k < 64; k += 32)
+            g_values[k] = 0;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint k = t; k < 8 * 64; k += 32)
+        {
+            uint i = first + k / 64;
+            if (i < cells)
+            {
+                uint x = (mi_col + i % cols) * 8 + k % 8;
+                uint y = (mi_row + i / cols) * 8 + (k / 8) % 8;
+                uint v = uint(sample(f.source_y, f.stride_y, x, y));
+                InterlockedOr(g_values[(k / 64) * 8 + v / 32], 1u << (v % 32));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 8 && first + t < cells)
+        {
+            uint distinct = 0;
+            for (uint w = 0; w < 8; w++)
+                distinct += countbits(g_values[t * 8 + w]);
+            if (distinct <= SCREEN_VALUES)
+                InterlockedAdd(g_screen, 1u);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    bool screen = g_screen * 2 > cells;
+    GroupMemoryBarrierWithGroupSync();
+    return screen;
+}
+
+// Thread t's slot of the 8x8 square at (x, y) of a plane that a block's 4x4 transforms code at
+// once (lib/tx_block's batches): slot b = t / 4 holds the block at (x + 4 (b % 2), y + 4 (b / 2))
+// for b < 4, where it lies inside the plane's coded extent. Its position, and 1 if it holds one.
+uint3 quad_slot(uint x, uint y, uint limit_x, uint limit_y, uint t)
+{
+    uint b = t / 4;
+    uint sx = x + (b % 2) * 4;
+    uint sy = y + (b / 2) * 4;
+    return uint3(sx, sy, b < 4 && sx < limit_x && sy < limit_y ? 1 : 0);
 }
 
 // Settles the vector of a block the host decided (SETTLE pass) as the decoder derives it, into
@@ -1125,7 +1205,17 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
     int2 mv = unpack_mv(f.mvs[at]);
     predict_inter(f, mi_row, mi_col, mi_size, mv, t);
 
-    uint2 tx = tx_sizes(f, mi_size);
+    // Under TX_MODE_SELECT the block's luma transform, where it codes a residual: with `decide`
+    // 4x4 where it is screen-like and 8x8 elsewhere, otherwise its cell's; where it skips, the
+    // largest (`largest`).
+    uint2 largest = tx_sizes(f, mi_size);
+    uint2 tx = largest;
+    if (f.tx_mode == TX_MODE_SELECT)
+    {
+        uint luma = decide ? (screen_like(f, mi_row, mi_col, mi_size, t) ? 2 : 3)
+                           : 2 + ((cell >> 5) & 3);
+        tx = uint2(luma, min(luma, largest.y));
+    }
     if (decide)
     {
         skip = !worth_coding(f, mi_row, mi_col, mi_size, tx.x, tx.y,
@@ -1145,39 +1235,131 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
     {
         uint shift = plane == 0 ? 0 : 1;
         uint tx_log2 = plane == 0 ? tx.x : tx.y;
-        uint step = 1u << tx_log2;
         uint extent = (mi_size * 8) >> shift;
         uint base_x = (mi_col * 8) >> shift;
         uint base_y = (mi_row * 8) >> shift;
         uint stride = plane == 0 ? f.stride_y : f.stride_y / 2;
+        uint limit_x = (f.mi_cols * 8) >> shift;
+        uint limit_y = (f.mi_rows * 8) >> shift;
         uint* recon = recon_plane(f, plane);
+        // 4x4 transforms four at a time, as worth_coding weighs them.
+        bool quad = tx_log2 == 2 && extent >= 8;
+        uint step = quad ? 8 : 1u << tx_log2;
         for (uint ty = 0; ty < extent; ty += step)
         {
             for (uint tx_x = 0; tx_x < extent; tx_x += step)
             {
                 uint x = base_x + tx_x;
                 uint y = base_y + ty;
-                if (x >= (f.mi_cols * 8) >> shift || y >= (f.mi_rows * 8) >> shift)
+                if (x >= limit_x || y >= limit_y)
                     continue;
-                load_prediction(recon, stride, x, y, step, t);
-                bool any = code_residual(source_plane(f, plane), recon, levels_plane(f, plane),
-                                         nonzero_plane(f, plane), f.scans, stride,
-                                         plane == 0 ? f.quant_y : f.quant_uv, x, y, tx_log2,
-                                         DCT_DCT, t);
+                Quantizer q = plane == 0 ? f.quant_y : f.quant_uv;
+                bool any;
+                if (quad)
+                {
+                    uint3 slot = quad_slot(x, y, limit_x, limit_y, t);
+                    load_prediction_batch(recon, stride, slot.x, slot.y, slot.z != 0, t);
+                    any = code_residual_batch(source_plane(f, plane), recon, levels_plane(f, plane),
+                                              nonzero_plane(f, plane), f.scans, stride, q, slot.x,
+                                              slot.y, slot.z != 0, DCT_DCT, t);
+                }
+                else
+                {
+                    load_prediction(recon, stride, x, y, step, t);
+                    any = code_residual(source_plane(f, plane), recon, levels_plane(f, plane),
+                                        nonzero_plane(f, plane), f.scans, stride, q, x, y, tx_log2,
+                                        DCT_DCT, t);
+                }
                 nonzero = nonzero || any;
             }
         }
     }
-    // A skipped inter block keeps its prediction.
-    write_cells(f, mi_row, mi_col, mi_size, (cell & 0x7000f) | (nonzero ? 0 : 0x10) | (y_mode << 8),
-                mv, t);
+    // A skipped inter block keeps its prediction; under TX_MODE_SELECT it takes the largest
+    // transform, which only the loop filter sees.
+    uint tx_bits = f.tx_mode == TX_MODE_SELECT ? ((nonzero ? tx.x : largest.x) - 2) << 5 : 0;
+    write_cells(f, mi_row, mi_col, mi_size,
+                (cell & 0x7000f) | (nonzero ? 0 : 0x10) | tx_bits | (y_mode << 8), mv, t);
+}
+
+// The length of anti-diagonal d (d < 2 n - 1) of an n x n grid, and its first row.
+uint diagonal_length(uint n, uint d)
+{
+    return d < n ? d + 1 : 2 * n - 1 - d;
+}
+
+uint diagonal_first_row(uint n, uint d)
+{
+    return d < n ? 0 : d - (n - 1);
+}
+
+// Codes an intra block whose transform blocks are all 4x4 along the anti-diagonals of its three
+// planes, up to eight blocks a batch: each block's prediction (DC, V, H or TM) reads only the
+// blocks to its left, above and above left in its plane, all on earlier diagonals, so step d codes
+// the blocks on diagonal d of Y, then U, then V side by side, eight at a time, each as
+// intra_block's loop codes it (lib/tx_block's batches, thread t in slot t / 4). Returns whether
+// any keeps a nonzero level.
+bool intra_diagonals(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint y_mode,
+                     uint uv_mode, bool have_above, bool have_left, bool skip, uint t)
+{
+    uint mi_rows = f.mi_rows;
+    uint mi_cols = f.mi_cols;
+    uint stride_y = f.stride_y;
+    uint* scans = f.scans;
+    Quantizer quant_y = f.quant_y;
+    Quantizer quant_uv = f.quant_uv;
+    // Blocks across: luma's, and each chroma plane's.
+    uint n = mi_size * 2;
+    uint nc = mi_size;
+    bool nonzero = false;
+    for (uint d = 0; d < 2 * n - 1; d++)
+    {
+        uint luma = diagonal_length(n, d);
+        uint chroma = d < 2 * nc - 1 ? diagonal_length(nc, d) : 0;
+        uint blocks = luma + 2 * chroma;
+        for (uint first = 0; first < blocks; first += 8)
+        {
+            // This thread's slot: the step's block i, luma's first, then U's, then V's. A slot
+            // past the step's blocks holds none, its position meaningless.
+            uint i = first + t / 4;
+            uint plane = i < luma ? 0 : (i < luma + chroma ? 1 : 2);
+            uint k = plane == 0 ? i : (plane == 1 ? i - luma : i - luma - chroma);
+            uint row = diagonal_first_row(plane == 0 ? n : nc, d) + k;
+            uint col = d - row;
+            uint shift = plane == 0 ? 0 : 1;
+            uint x = ((mi_col * 8) >> shift) + col * 4;
+            uint y = ((mi_row * 8) >> shift) + row * 4;
+            uint limit_x = (mi_cols * 8) >> shift;
+            uint limit_y = (mi_rows * 8) >> shift;
+            bool active = i < blocks && x < limit_x && y < limit_y;
+            uint stride = plane == 0 ? stride_y : stride_y / 2;
+            uint* recon = recon_plane(f, plane);
+            uint mode = plane == 0 ? y_mode : uv_mode;
+            bool above = have_above || row > 0;
+            bool left = have_left || col > 0;
+            load_shared_edges_batch(recon, stride, x, y, active, above, left, limit_x - 1,
+                                    limit_y - 1, t);
+            predict_intra_batch(mode, active, above, left, t);
+            if (skip)
+            {
+                store_prediction_batch(recon, stride, x, y, active, t);
+                continue;
+            }
+            bool any = code_residual_batch(source_plane(f, plane), recon, levels_plane(f, plane),
+                                           nonzero_plane(f, plane), scans, stride,
+                                           plane == 0 ? quant_y : quant_uv, x, y, active,
+                                           tx_type_of(plane, 2, mode), t);
+            nonzero = nonzero || any;
+        }
+    }
+    return nonzero;
 }
 
 // Codes the intra block (INTRA pass): with `decide` its modes first, by the luma and then the
 // chroma prediction's sum of absolute differences from the final reconstruction's edges plus the
 // mode's rate (CODE weighed intra against the source's edges only to choose it over inter); then
 // each transform block predicted from the final reconstruction's edges and coded, in the residual
-// syntax's order; then its cells. A block the host marks skipped keeps its prediction.
+// syntax's order, or for a block in 4x4 transforms along anti-diagonals (intra_diagonals); then
+// its cells. A block the host marks skipped keeps its prediction.
 void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
                  bool decide, uint t)
 {
@@ -1186,7 +1368,15 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
     bool skip = (cell & 0x10) != 0;
     uint y_mode = (cell >> 8) & 0xf;
     uint uv_mode = (cell >> 12) & 0xf;
+    // Under TX_MODE_SELECT, with `decide` 4x4 where the block is screen-like, as inter blocks
+    // take them, and the largest up to 8x8 elsewhere; otherwise its cell's.
     uint2 tx = tx_sizes(f, mi_size);
+    if (f.tx_mode == TX_MODE_SELECT)
+    {
+        uint luma = decide ? (screen_like(f, mi_row, mi_col, mi_size, t) ? 2u : min(tx.x, 3u))
+                           : 2 + ((cell >> 5) & 3);
+        tx = uint2(luma, min(luma, tx.y));
+    }
     bool have_above = mi_row > 0;
     bool have_left = mi_col > tile_start;
     if (decide)
@@ -1224,7 +1414,10 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
         }
     }
     bool nonzero = false;
-    for (uint plane = 0; plane < 3; plane++)
+    if (tx.x == 2)
+        nonzero = intra_diagonals(f, mi_row, mi_col, mi_size, y_mode, uv_mode, have_above,
+                                  have_left, skip, t);
+    for (uint plane = 0; plane < 3 && tx.x != 2; plane++)
     {
         uint shift = plane == 0 ? 0 : 1;
         uint tx_log2 = plane == 0 ? tx.x : tx.y;
@@ -1263,8 +1456,10 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
             }
         }
     }
+    // An intra block codes its transform size whether or not it skips.
+    uint tx_bits = f.tx_mode == TX_MODE_SELECT ? (tx.x - 2) << 5 : 0;
     write_cells(f, mi_row, mi_col, mi_size,
-                (cell & 0x7000f) | (nonzero ? 0 : 0x10) | (y_mode << 8) | (uv_mode << 12),
+                (cell & 0x7000f) | (nonzero ? 0 : 0x10) | tx_bits | (y_mode << 8) | (uv_mode << 12),
                 int2(0, 0), t);
 }
 

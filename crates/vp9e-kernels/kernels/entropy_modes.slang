@@ -1,7 +1,10 @@
 // The superblocks of the entropy coder's parallel path, one thread each (lib/entropy): first
-// counting the bool symbols each takes and the transform blocks whose tokens it codes; then, once
+// counting the bool symbols each takes and the jobs its transform blocks' tokens make; then, once
 // entropy_scan has placed them, writing its partition and mode info symbols where they go and
-// listing each transform block, with where its tokens go, as a job for entropy_tokens.
+// listing the jobs, with where their tokens go, for entropy_tokens: a job a transform block, but a
+// run of up to four 4x4 transform blocks along a row of a plane, whose tokens follow one another,
+// in one. The jobs' token contexts are entropy_tokens' to find, so a block costs this thread one
+// read: its nonzero word.
 
 import entropy;
 import tokens;
@@ -27,9 +30,17 @@ struct Sink : ICoder
     // The first half of the word being filled, while `at` is odd.
     uint half;
     bool write;
+    // The run of 4x4 transform blocks the last job lists: its blocks (0 when no block may join
+    // it), and the plane, the row and the column the next must have.
+    uint run;
+    uint run_plane;
+    uint run_y4;
+    uint run_x4;
 
     [mutating] void put(bool bit, uint prob)
     {
+        // A symbol between transform blocks ends the run: a run's tokens follow one another.
+        run = 0;
         uint symbol = (prob << 1) | (bit ? 1 : 0);
         if (write)
         {
@@ -53,22 +64,37 @@ struct Sink : ICoder
     }
 
     [mutating] void tokens(EntropyFrame* f, uint plane, uint x4, uint y4, uint tx, uint tx_type,
-                           uint ctx0, uint inter)
+                           uint tile_start, uint inter)
     {
         align();
         uint units = (plane == 0 ? f.stride_y : f.stride_y / 2) / 4;
         uint word = nonzero_of(f, plane)[y4 * units + x4];
-        if (write)
+        if (tx == 0 && run != 0 && run < 4 && plane == run_plane && y4 == run_y4 && x4 == run_x4)
         {
-            f.jobs[3 * job] = at;
-            f.jobs[3 * job + 1] = x4 | (y4 << 16);
-            f.jobs[3 * job + 2] = plane | (tx << 2) | (tx_type << 4) | (inter << 6) | (ctx0 << 7);
+            // The next block of the last job's run: one more block, in bits 7-8.
+            if (write)
+                f.jobs[3 * (job - 1) + 2] += 1u << 7;
+            run++;
+            run_x4++;
+        }
+        else
+        {
+            if (write)
+            {
+                f.jobs[3 * job] = at;
+                f.jobs[3 * job + 1] = x4 | (y4 << 16);
+                f.jobs[3 * job + 2] = plane | (tx << 2) | (tx_type << 4) | (inter << 6);
+            }
+            job++;
+            run = tx == 0 ? 1 : 0;
+            run_plane = plane;
+            run_y4 = y4;
+            run_x4 = x4 + 1;
         }
         // A transform block that keeps no nonzero level codes one symbol: its end. The token
-        // writer ends its run on a whole word.
+        // writer ends each block's tokens on a whole word.
         uint symbols = word == 0 ? 1 : word >> SYMBOLS_SHIFT;
         at += (symbols + 1) & ~1u;
-        job++;
     }
 };
 
@@ -96,6 +122,10 @@ void entropy_modes(uint3 id: SV_DispatchThreadID, uniform ModesParams params)
     s.write = write;
     s.at = write ? f.firsts[2 * order] : 0;
     s.job = write ? f.firsts[2 * order + 1] : 0;
+    s.run = 0;
+    s.run_plane = 0;
+    s.run_y4 = 0;
+    s.run_x4 = 0;
     write_superblock(s, f, mi_row, mi_col, b.z, b.w);
     s.align();
     if (!write)

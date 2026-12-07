@@ -3,7 +3,7 @@
 //! output. Deterministic for a given seed.
 
 use vp9e_core::WriteError;
-use vp9e_core::block::{BlockSize, Partition};
+use vp9e_core::block::{BlockSize, Partition, TxSize};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels};
 use vp9e_core::header::{
@@ -67,6 +67,43 @@ pub const TX_MODES: [TxMode; 4] = [
     TxMode::Allow32x32,
 ];
 
+/// The transform modes a test stream takes ([`StreamConfig::tx_mode`]): [`TX_MODES`], and
+/// `Select`, where P frames code each block's size.
+pub const STREAM_TX_MODES: [TxMode; 5] = [
+    TxMode::Only4x4,
+    TxMode::Allow8x8,
+    TxMode::Allow16x16,
+    TxMode::Allow32x32,
+    TxMode::Select,
+];
+
+const TX_SIZES: [TxSize; 4] = [
+    TxSize::Tx4x4,
+    TxSize::Tx8x8,
+    TxSize::Tx16x16,
+    TxSize::Tx32x32,
+];
+
+/// The transform mode of a key frame in a stream whose P frames take `tx_mode`: the same, but
+/// `Allow32x32` for `Select`, as key frames do not choose their sizes.
+pub fn key_tx_mode(tx_mode: TxMode) -> TxMode {
+    match tx_mode {
+        TxMode::Select => TxMode::Allow32x32,
+        fixed => fixed,
+    }
+}
+
+/// A transform size for a block of `size` under `tx_mode`: what the mode sets, or under `Select`
+/// any that fits, at random, where the block codes its own (`coded`: it is intra or has
+/// residual).
+pub fn random_tx_size(rng: &mut Rng, tx_mode: TxMode, size: BlockSize, coded: bool) -> TxSize {
+    if tx_mode == TxMode::Select && coded {
+        rng.pick(&TX_SIZES[..=size.max_tx_size() as usize])
+    } else {
+        tx_mode.tx_size(size)
+    }
+}
+
 /// The intra modes the GPU's coders predict with.
 pub const GPU_INTRA_MODES: [IntraMode; 4] =
     [IntraMode::Dc, IntraMode::V, IntraMode::H, IntraMode::Tm];
@@ -101,6 +138,7 @@ pub fn random_partition(
             y: IntraMode::Dc,
             uv: IntraMode::Dc,
         },
+        tx_size: TxSize::Tx4x4,
     };
     let mut grid = std::vec![unset; layout.mi_rows * layout.mi_cols];
     for row in (0..layout.mi_rows).step_by(8) {
@@ -169,7 +207,7 @@ fn split(
     }
 }
 
-/// Random partitions with random intra modes.
+/// Random partitions with random intra modes, and transform sizes as [`random_tx_size`] gives.
 pub fn random_intra_grid(layout: &Layout, rng: &mut Rng, skip: bool) -> Vec<BlockInfo> {
     random_partition(layout, rng, false, &mut |rng, size| BlockInfo {
         size,
@@ -179,16 +217,18 @@ pub fn random_intra_grid(layout: &Layout, rng: &mut Rng, skip: bool) -> Vec<Bloc
             y: rng.pick(&INTRA_MODES),
             uv: rng.pick(&INTRA_MODES),
         },
+        tx_size: random_tx_size(rng, layout.tx_mode, size, true),
     })
 }
 
 /// Random partitions, a fifth of the blocks intra with random modes, the rest predicting from
 /// LAST with a random inter mode and a random vector. The vector counts for NEWMV only: the
 /// encoder replaces it with what the other modes imply. Vectors are mostly a few samples long,
-/// some reach far past small frames.
+/// some reach far past small frames. Transform sizes as [`random_tx_size`] gives, for blocks with
+/// residual; the encoder gives a skipped inter block the size its mode implies.
 pub fn random_inter_grid(layout: &Layout, rng: &mut Rng) -> Vec<BlockInfo> {
     random_partition(layout, rng, false, &mut |rng, size| {
-        random_inter_block(rng, size, &INTRA_MODES)
+        random_inter_block(rng, size, &INTRA_MODES, layout.tx_mode)
     })
 }
 
@@ -196,15 +236,21 @@ pub fn random_inter_grid(layout: &Layout, rng: &mut Rng) -> Vec<BlockInfo> {
 /// the modes of [`GPU_INTRA_MODES`].
 pub fn random_gpu_inter_grid(layout: &Layout, rng: &mut Rng) -> Vec<BlockInfo> {
     random_partition(layout, rng, true, &mut |rng, size| {
-        random_inter_block(rng, size, &GPU_INTRA_MODES)
+        random_inter_block(rng, size, &GPU_INTRA_MODES, layout.tx_mode)
     })
 }
 
-fn random_inter_block(rng: &mut Rng, size: BlockSize, intra_modes: &[IntraMode]) -> BlockInfo {
+fn random_inter_block(
+    rng: &mut Rng,
+    size: BlockSize,
+    intra_modes: &[IntraMode],
+    tx_mode: TxMode,
+) -> BlockInfo {
     BlockInfo {
         size,
         skip: false,
         segment_id: 0,
+        tx_size: random_tx_size(rng, tx_mode, size, true),
         prediction: if rng.below(5) == 0 {
             Prediction::Intra {
                 y: rng.pick(intra_modes),
@@ -622,6 +668,8 @@ pub struct StreamConfig {
     pub height: usize,
     /// 0 makes the key frame lossless, which needs `TxMode::Only4x4`.
     pub base_q_idx: u8,
+    /// The frames' transform mode, one of [`STREAM_TX_MODES`]: under `Select` the P frames code
+    /// each block's size and the key frame takes `Allow32x32`.
     pub tx_mode: TxMode,
     pub tiles: TileLayout,
     /// P frames after the key frame, each predicting from the frame before it: all but the last
@@ -666,6 +714,7 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
         ..
     } = *config;
     let mut rng = Rng::new(seed);
+    let tx_mode = key_tx_mode(tx_mode);
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
     let source = synthetic_picture(width, height, &mut rng);
     let mut grid = random_intra_grid(&layout, &mut rng, false);
@@ -734,6 +783,7 @@ pub fn copy_frame(
             mode: InterMode::Zero,
             mv: Mv::ZERO,
         },
+        tx_size: tx_mode.tx_size(size),
     });
     let mut header = copy_header(width, height, tiles, base_q_idx);
     header.loop_filter = random_loop_filter(rng, base_q_idx);

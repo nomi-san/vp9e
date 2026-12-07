@@ -223,6 +223,7 @@ pub fn find_mv_refs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::block::TxSize;
     use crate::modes::{InterMode, IntraMode, Prediction};
     use std::vec;
 
@@ -236,6 +237,7 @@ mod tests {
                 mode,
                 mv: Mv { row, col },
             },
+            tx_size: TxSize::Tx16x16,
         }
     }
 
@@ -248,6 +250,7 @@ mod tests {
                 y: IntraMode::Dc,
                 uv: IntraMode::Dc,
             },
+            tx_size: TxSize::Tx16x16,
         }
     }
 

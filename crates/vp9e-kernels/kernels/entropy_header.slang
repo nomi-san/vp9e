@@ -1,5 +1,5 @@
 // The frame's compressed header (vp9e-core's CompressedHeader::write, whose bytes these equal, for
-// the frames vp9e codes: no per-block transform sizes or filters, single references), from the
+// the frames vp9e codes: no per-block filters, single references), from the
 // frame's table against the defaults (lib/updates). The workgroup describes every probability
 // the header may update, each its bool symbols in a word of groupshared memory, and finds the
 // transform sizes whose coefficient probabilities change; then one thread walks the syntax and
@@ -103,34 +103,39 @@ Segment segment(uint kind, uint first, uint length)
     return g;
 }
 
-static const uint SEGMENTS = 25;
+static const uint SEGMENTS = 26;
 
-// Segment `k` of the header: the marker bit, the transform mode (3 is ALLOW_32X32, not
-// TX_MODE_SELECT); per transform size of the mode, whether any of its coefficient probabilities
-// change (`any`, a bit per size), then each; skip; on inter frames the inter modes, intra or
-// inter, single references, the luma modes and partitions, and the motion vectors: joints, per
-// component sign, classes, class 0 and bits, per component class 0 fractions and fractions, per
-// component the high-precision bits; and the 32 zeros that end a bool-coded segment.
+// Segment `k` of the header: the marker bit, the transform mode (ALLOW_32X32 3, then a bit for
+// TX_MODE_SELECT) and under TX_MODE_SELECT the transform size probabilities; per transform size
+// of the mode, whether any of its coefficient probabilities change (`any`, a bit per size), then
+// each; skip; on inter frames the inter modes, intra or inter, single references, the luma modes
+// and partitions, and the motion vectors: joints, per component sign, classes, class 0 and bits,
+// per component class 0 fractions and fractions, per component the high-precision bits; and the
+// 32 zeros that end a bool-coded segment.
 Segment header_segment(uint k, HeaderParams p, uint any)
 {
     EntropyFrame* f = p.frame;
     uint coded = p.lossless == 0 ? 1 : 0;
     if (k == 0)
         return segment(LITERAL, unit(1, 0), 1);
+    uint mode = min(f.tx_mode, 3u);
+    bool select = f.tx_mode == TX_MODE_SELECT;
     if (k == 1)
-        return segment(LITERAL, unit(2, ((f.tx_mode >> 1) & 1) | ((f.tx_mode & 1) << 1)), coded);
+        return segment(LITERAL, unit(2, ((mode >> 1) & 1) | ((mode & 1) << 1)), coded);
     if (k == 2)
-        return segment(LITERAL, unit(1, 0), f.tx_mode == 3 ? coded : 0);
-    if (k < 11)
+        return segment(LITERAL, unit(1, select ? 1 : 0), mode == 3 ? coded : 0);
+    if (k == 3)
+        return segment(SLOTS_FROM, SLOT_TX, select ? SLOTS - SLOT_TX : 0);
+    if (k < 12)
     {
-        uint tx = (k - 3) / 2;
+        uint tx = (k - 4) / 2;
         uint carried = tx <= f.tx_mode ? 1 : 0;
         uint changes = (any >> tx) & 1;
-        if ((k - 3) % 2 == 0)
+        if ((k - 4) % 2 == 0)
             return segment(LITERAL, unit(1, changes), carried);
         return segment(COEF, tx, carried * changes * MODEL_NODES);
     }
-    if (k == 11)
+    if (k == 12)
         return segment(SLOTS_FROM, SLOT_SKIP, SLOT_IS_INTER - SLOT_SKIP);
     if (k == SEGMENTS - 1)
         return segment(LITERAL, unit(16, 0), 2);
@@ -141,29 +146,29 @@ Segment header_segment(uint k, HeaderParams p, uint any)
     uint hp = f.allow_hp != 0 ? MV_COMPONENT - MV_CLASS0_HP : 0;
     switch (k)
     {
-    case 12:
-        return segment(SLOTS_FROM, SLOT_INTER_MODE, SLOT_Y_MODE - SLOT_INTER_MODE);
     case 13:
-        return segment(SLOTS_FROM, SLOT_IS_INTER, SLOT_SINGLE_REF - SLOT_IS_INTER);
+        return segment(SLOTS_FROM, SLOT_INTER_MODE, SLOT_Y_MODE - SLOT_INTER_MODE);
     case 14:
-        return segment(LITERAL, unit(1, 0), p.compound_allowed != 0 ? 1 : 0);
+        return segment(SLOTS_FROM, SLOT_IS_INTER, SLOT_SINGLE_REF - SLOT_IS_INTER);
     case 15:
-        return segment(SLOTS_FROM, SLOT_SINGLE_REF, SLOT_INTER_MODE - SLOT_SINGLE_REF);
+        return segment(LITERAL, unit(1, 0), p.compound_allowed != 0 ? 1 : 0);
     case 16:
-        return segment(SLOTS_FROM, SLOT_Y_MODE, SLOT_MV_JOINTS - SLOT_Y_MODE);
+        return segment(SLOTS_FROM, SLOT_SINGLE_REF, SLOT_INTER_MODE - SLOT_SINGLE_REF);
     case 17:
-        return segment(SLOTS_FROM, SLOT_MV_JOINTS, SLOT_MV - SLOT_MV_JOINTS);
+        return segment(SLOTS_FROM, SLOT_Y_MODE, SLOT_MV_JOINTS - SLOT_Y_MODE);
     case 18:
-        return segment(SLOTS_FROM, mv0 + MV_SIGN, MV_CLASS0_FP - MV_SIGN);
+        return segment(SLOTS_FROM, SLOT_MV_JOINTS, SLOT_MV - SLOT_MV_JOINTS);
     case 19:
-        return segment(SLOTS_FROM, mv1 + MV_SIGN, MV_CLASS0_FP - MV_SIGN);
+        return segment(SLOTS_FROM, mv0 + MV_SIGN, MV_CLASS0_FP - MV_SIGN);
     case 20:
-        return segment(SLOTS_FROM, mv0 + MV_CLASS0_FP, MV_CLASS0_HP - MV_CLASS0_FP);
+        return segment(SLOTS_FROM, mv1 + MV_SIGN, MV_CLASS0_FP - MV_SIGN);
     case 21:
-        return segment(SLOTS_FROM, mv1 + MV_CLASS0_FP, MV_CLASS0_HP - MV_CLASS0_FP);
+        return segment(SLOTS_FROM, mv0 + MV_CLASS0_FP, MV_CLASS0_HP - MV_CLASS0_FP);
     case 22:
-        return segment(SLOTS_FROM, mv0 + MV_CLASS0_HP, hp);
+        return segment(SLOTS_FROM, mv1 + MV_CLASS0_FP, MV_CLASS0_HP - MV_CLASS0_FP);
     case 23:
+        return segment(SLOTS_FROM, mv0 + MV_CLASS0_HP, hp);
+    case 24:
         return segment(SLOTS_FROM, mv1 + MV_CLASS0_HP, hp);
     default:
         return segment(LITERAL, 0, 0);
@@ -194,7 +199,7 @@ void header(HeaderParams p, uint t)
         {
             if (coef)
                 InterlockedOr(g_any, 1u << tx);
-            u = update_unit(p.tables, coded, old_p, slot >= SLOT_MV_JOINTS);
+            u = update_unit(p.tables, coded, old_p, slot >= SLOT_MV_JOINTS && slot < SLOT_TX);
         }
         g_units[j] = u;
     }

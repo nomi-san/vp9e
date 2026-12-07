@@ -17,8 +17,8 @@ use vp9e_core::modes::{BlockInfo, InterMode, Prediction};
 
 use crate::encoder::{Layout, Picture};
 
-/// Filters `picture`, the reconstruction of a frame of `grid`'s blocks, in place (8.8). The
-/// blocks' transform sizes are the largest `layout`'s transform mode allows.
+/// Filters `picture`, the reconstruction of a frame of `grid`'s blocks, in place (8.8), each
+/// block's edges by its transform size.
 pub fn loop_filter(
     picture: &mut Picture,
     grid: &[BlockInfo],
@@ -86,7 +86,7 @@ fn filter_superblock(
             let loop_col = ((x >> 3) >> sub_x) << sub_x;
             let loop_row = ((y >> 3) >> sub_y) << sub_y;
             let block = &grid[loop_row * mi_cols + loop_col];
-            let tx = layout.tx_mode.tx_size(block.size);
+            let tx = block.tx_size;
             let tx_sz = if sb.plane > 0 {
                 block.size.uv_tx_size(tx)
             } else {
