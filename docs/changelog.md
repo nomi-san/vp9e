@@ -2,6 +2,26 @@
 
 Working log, newest first.
 
+## 2026-12-07 - M6.7: a merged block's cells take its relabelled mode together
+
+- Since P frames merge blocks that move together (2026-12-05), a frame could be undecodable:
+  libvpx stops at it ("Failed to decode tile data") and at every frame after it until a key
+  frame. The kernel that relabels a P frame's blocks with their cheapest inter mode read a
+  block's first mode-info cell, chose the mode and rewrote the block's cells without
+  synchronizing its threads. Threads that read the first cell after another had rewritten it
+  saw the new mode and left their cells unchanged, so one merged block's cells held two modes.
+  Both the entropy coder and the CPU writer take a later block's inter-mode context from those
+  cells; decoders give every cell the block's mode, so from such a context on they read other
+  symbols than were written.
+- It showed in live capture on the RTX 5060 with Vulkan: one stream in four over 900 frames,
+  and in most longer captures. Offline encodes never showed it; their check against the CPU
+  reference, which compares every cell, would have caught it.
+- The kernel's threads now wait for each other between reading a block's first cell and
+  rewriting its cells. Streams that were decodable are unchanged, byte for byte.
+- Captured live four times 2500 frames each, before and after: before, every stream stopped
+  decoding in libvpx (at frames 200 to 2320); now none did, and libvpx and FFmpeg decode every
+  frame alike. The GPU's time is unchanged.
+
 ## 2026-12-07 - M6.7: one token job per transform block; the mode kernel reads its buffers once
 
 - Measured first: taking up to four 4x4 transform blocks in a row as one token job (the entry

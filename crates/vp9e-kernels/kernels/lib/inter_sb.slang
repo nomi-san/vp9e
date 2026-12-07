@@ -1465,7 +1465,11 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
 
 // Relabels a decided inter block (RELABEL pass) with the cheapest mode that predicts with its
 // vector (cheapest_mode): the same prediction, for fewer bits. Candidates read the neighbours'
-// vectors and whether they are inter, never their modes, so blocks relabel side by side.
+// vectors and whether they are inter, never their modes, so blocks relabel side by side. Every
+// thread reads the block's first cell before any rewrites it: the threads drift apart over a
+// superblock's blocks (their loops' trip counts differ), and one that read the new mode would
+// return and leave its cells the old one, which later blocks' mode contexts would read where
+// decoders read the block's.
 void relabel_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
                    uint tile_end, uint t)
 {
@@ -1485,6 +1489,7 @@ void relabel_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint t
     s.allow_hp = f.allow_hp != 0;
     MvRefs refs = find_mv_refs(s, mi_row, mi_col, cell & 0xf, tile_start, tile_end);
     uint mode = cheapest_mode(unpack_mv(f.mvs[at]), refs);
+    GroupMemoryBarrierWithGroupSync();
     if (mode == ((cell >> 8) & 0xf))
         return;
     for (uint k = t; k < mi_size * mi_size; k += 32)
