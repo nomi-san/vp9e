@@ -22,7 +22,7 @@ use vp9e_core::compressed::TxMode;
 use vp9e_core::cost::sad_per_bit;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
 use vp9e_core::header::{
-    FrameHeader, FrameType, InterParams, InterpFilter, Quantization, TileLayout,
+    FrameHeader, FrameType, InterParams, InterpFilter, Quantization, Segmentation, TileLayout,
     tile_cols_log2_range,
 };
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
@@ -463,6 +463,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     &mut grid,
                     &layout,
                     &quantization,
+                    &Segmentation::default(),
                     &inter,
                     &coded.recon,
                     Some(&coded.grid),
@@ -763,6 +764,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
                 &mut grid,
                 &layout,
                 &quantization,
+                &Segmentation::default(),
                 &inter,
                 &coded.recon,
                 Some(&coded.grid),
@@ -1314,6 +1316,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 &mut grid,
                 &layout,
                 &quantization,
+                &segmentation(),
                 &inter,
                 &coded.recon,
                 Some(&coded.grid),

@@ -885,6 +885,7 @@ pub fn append_inter_frames(
                 &mut grid,
                 &layout,
                 &header.quantization,
+                &header.segmentation,
                 &params,
                 last,
                 Some(&prev),

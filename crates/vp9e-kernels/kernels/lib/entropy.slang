@@ -98,7 +98,10 @@ public struct Segments
     public uint update_map;
     // The map update predicts ids from the previous map.
     public uint temporal;
-    public uint pad;
+    // Nonzero: the tree's probability for ids 0 to 3 being 2 or 3 is the second of the static
+    // map's refresh words (EntropyFrame::refresh), which the frame's quantizer choice wrote
+    // (D137), rather than tree_probs[1].
+    public uint map_prob;
     public uint tree_probs[7];
     public uint pred_probs[3];
     // Per segment: whether its blocks skip, and their reference, 0 intra or 1 LAST, or 4 where
@@ -132,10 +135,12 @@ public struct EntropyFrame
     // Each tile's size in bytes, or 0xffffffff where its slot overflowed.
     public uint* sizes;
     // Each superblock's kind after the quantizer choice, raster order over the frame: 0 changed,
-    // 2 unchanged and coded (refined), 3 static. Read for an inter frame when has_map is set;
-    // otherwise every superblock counts as changed.
+    // 2 unchanged and coded (refined), 3 static, and bit 2 set where a changed one is refreshed
+    // (D137). Read for an inter frame when has_map is set; otherwise every superblock counts as
+    // changed.
     public uint* statics;
-    // Per tile, two words: the bits of its changed superblocks, and of its refined ones.
+    // Per tile, two words: the bits of its changed superblocks, refreshed ones among them, and of
+    // its refined ones.
     public uint* parts;
     // With has_map, per superblock: its history (D48): the bits of its last fresh or refinement
     // coding, 24 of them at most, above the quantizer index it refined from, 0 for fresh. Set for
@@ -190,6 +195,9 @@ public struct EntropyFrame
     public uint chunk_capacity;
     public uint group_capacity;
     public uint pad;
+    // With Segments::map_prob: the static map's refresh words, the second the segment tree's
+    // probability 1 the frame's quantizer choice made (D137).
+    public uint* refresh;
 };
 
 // INTRA_MODE and MV_CLASS trees: per leaf, the code length, bit i of the code, and the node of bit
@@ -399,11 +407,12 @@ bool segment_predicted(EntropyFrame* f, uint mi_row, uint mi_col)
     return segment_of(c) == predicted_segment(f, row, col, size);
 }
 
-// A segment id by the segment tree: three bits, high first.
-void write_segment_tree<W : ISymbols>(inout W w, Segments* s, uint id)
+// A segment id by the segment tree: three bits, high first; `second` is the probability of the
+// second bit of ids 0 to 3.
+void write_segment_tree<W : ISymbols>(inout W w, Segments* s, uint id, uint second)
 {
     w.put((id >> 2) != 0, s.tree_probs[0]);
-    w.put(((id >> 1) & 1) != 0, s.tree_probs[1 + (id >> 2)]);
+    w.put(((id >> 1) & 1) != 0, (id >> 2) == 0 ? second : s.tree_probs[2]);
     w.put((id & 1) != 0, s.tree_probs[3 + (id >> 1)]);
 }
 
@@ -426,7 +435,7 @@ void write_segment_id<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_row, uin
         if (id == predicted)
             return;
     }
-    write_segment_tree(w, s, id);
+    write_segment_tree(w, s, id, s.map_prob != 0 ? f.refresh[1] : s.tree_probs[1]);
 }
 
 // Whether the block's segment makes it skip.
@@ -1014,7 +1023,8 @@ public void account(EntropyFrame* f, uint sb, uint bits, inout uint changed, ino
 // its kind: 0 changed, 2 refined, whose bits the tile's parts take, or 3 static.
 public uint account_history(EntropyFrame* f, uint sb, uint bits)
 {
-    uint kind = f.has_map != 0 && f.inter != 0 ? f.statics[sb] : 0;
+    // Bit 2, a refreshed superblock (D137), counts as changed: fresh content.
+    uint kind = (f.has_map != 0 && f.inter != 0 ? f.statics[sb] : 0) & 3;
     if (f.has_map != 0)
     {
         // Fresh content, or a refinement from a coarser quantizer; settling keeps it.

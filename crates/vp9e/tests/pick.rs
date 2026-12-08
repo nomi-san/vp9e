@@ -6,12 +6,14 @@
 //! superblocks have all settled at the floor, and whose changed macroblocks would take a quantizer
 //! mid-table while unchanged superblocks wait at coarser ones, so that refinement's demand moves
 //! it, or where superblocks would only settle at that quantizer, the floor, which nothing moves.
+//! Frames that change at least three quarters of their macroblocks refresh moved content from
+//! random starts, past the end now and then, with quotas from none to past the frame (D137).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
 use vp9e::pick::{PickOutput, QuantizerPick, Table};
-use vp9e::statics::StaticMap;
+use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_TREE_PROB, StaticMap};
 use vp9e_core::rate::{
     Change, Choice, History, Pick, Superblock, Window, pick_frame, pick_q, refinement_cost,
     refinement_q,
@@ -61,7 +63,9 @@ fn random_table(rng: &mut Rng) -> Box<Table> {
             quant_uv: quantizer(rng),
             sad_per_bit: word(rng),
             rdmult: word(rng),
-            pad: [word(rng), word(rng)],
+            // Past the last index now and then: the kernel takes 255.
+            refresh_q: rng.below(300) as u32,
+            pad: word(rng),
             levels: Levels { lvl },
         }
     };
@@ -130,6 +134,14 @@ fn random_pick(rng: &mut Rng) -> Pick {
         target,
         choice,
         cap,
+        // None, a few superblocks' worth, or past any frame.
+        refresh_cells: match rng.below(4) {
+            0 => 0,
+            1 => u32::MAX,
+            _ => 1 + rng.below(640) as u32,
+        },
+        // The table's, which the kernel reads (picks_as_the_host_does).
+        refresh_q: [0; 256],
     }
 }
 
@@ -216,6 +228,7 @@ fn random_superblocks(width: usize, height: usize, rng: &mut Rng) -> Vec<Superbl
                 change,
                 last_q,
                 mbs: cols.div_ceil(2) * rows.div_ceil(2),
+                cells: cols * rows,
                 history: History { bits, from_q },
             }
         })
@@ -313,7 +326,7 @@ fn exact_top(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
     );
     let mut coded = vec![false; superblocks.len()];
     pick.target = 1 << 40;
-    let q = pick_frame(pick, superblocks, &mut coded).q;
+    let q = pick_frame(pick, superblocks, 0, &mut coded).q;
     // Some superblocks coded finer join the last rank; the coarsest, and so q, stay.
     for sb in superblocks.iter_mut() {
         if sb.last_q < q && rng.below(2) == 0 {
@@ -441,12 +454,44 @@ fn reserve(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng, settl
     }
 }
 
+/// Makes `pick` a frame under a bitrate at one quantizer that changes at least three quarters of
+/// its macroblocks, last coded at quantizers from 100 up: it refreshes moved content wherever the
+/// table's refresh quantizer is finer than its own, half the time with a quota past the frame.
+fn refreshing(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
+    let all: u32 = superblocks.iter().map(|sb| sb.mbs).sum();
+    let mut kept = 0;
+    for sb in superblocks.iter_mut() {
+        sb.change = if rng.below(8) == 0 && (kept + sb.mbs) * 4 <= all {
+            kept += sb.mbs;
+            Change::Settled
+        } else {
+            Change::Changed
+        };
+        sb.last_q = 100 + rng.below(156) as u8;
+    }
+    let q = 120 + rng.below(136) as u8;
+    pick.choice = Choice::Regulate {
+        best: q,
+        worst: q,
+        window: None,
+        range: (1, 255),
+        beyond_worst: false,
+    };
+    pick.cap = i64::MAX / 4;
+    pick.refresh_cells = if rng.below(2) == 0 {
+        u32::MAX
+    } else {
+        1 + rng.below(640) as u32
+    };
+}
+
 fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x7069_636b_5f71);
     let table = random_table(&mut rng);
     let kernel = QuantizerPick::new(gpu, &table).unwrap();
     let out = PickOutput::new(gpu).unwrap();
     let (mut partial, mut whole, mut none, mut done, mut reserved, mut held) = (0, 0, 0, 0, 0, 0);
+    let (mut refreshes, mut wraps) = (0, 0);
     for round in 0..200 {
         let (width, height) = match round % 3 {
             0 => (1920, 1080),
@@ -469,8 +514,17 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             _ if round % 13 == 11 => exact_step(&mut pick, &mut superblocks, &mut rng),
             _ if round % 4 == 1 => reserve(&mut pick, &mut superblocks, &mut rng, false),
             _ if round % 8 == 3 => reserve(&mut pick, &mut superblocks, &mut rng, true),
+            _ if round % 3 == 0 => refreshing(&mut pick, &mut superblocks, &mut rng),
             _ => {}
         }
+        // The refresh quantizers the kernel reads from the table, and where its scan starts: in
+        // the frame, or past its end now and then.
+        pick.refresh_q = core::array::from_fn(|q| table.picked[q].refresh_q.min(255) as u8);
+        let count = superblocks.len();
+        let start = match rng.below(5) {
+            0 => count as u32 + rng.below(1 << 20) as u32,
+            _ => rng.below(count as u64) as u32,
+        };
         let map = StaticMap::new(gpu, width, height).unwrap();
         let kinds: Vec<u32> = superblocks.iter().map(|sb| kind(sb.change)).collect();
         let last: Vec<u32> = superblocks.iter().map(|sb| u32::from(sb.last_q)).collect();
@@ -478,6 +532,7 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         write_words(gpu, &map.last_q, &last);
         let history: Vec<u32> = superblocks.iter().map(|sb| sb.history.word()).collect();
         write_words(gpu, &map.history, &history);
+        write_words(gpu, &map.refresh, &[start, 0xdead]);
 
         let mut batch = gpu.batch().unwrap();
         kernel
@@ -488,10 +543,45 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         let name = gpu.name();
         let what = format!("round {round} on {name}");
         let mut coded = vec![false; superblocks.len()];
-        let expected = pick_frame(&pick, &superblocks, &mut coded);
+        let expected = pick_frame(&pick, &superblocks, start, &mut coded);
         let got = out.result().unwrap();
         assert_eq!(got, expected, "{what}: {pick:?}");
         let q = got.q;
+        // The superblocks the refresh took: its candidates among those its scan passed, from
+        // where it started to where the next frame's starts, all of them if it came round.
+        let mut refreshed = vec![false; count];
+        if got.refreshed_mbs > 0 {
+            refreshes += 1;
+            let first = if (start as usize) < count {
+                start as usize
+            } else {
+                0
+            };
+            let next = got.refresh_next as usize;
+            let passed = if next == first {
+                count
+            } else {
+                (next + count - first) % count
+            };
+            if passed == count {
+                wraps += 1;
+            }
+            for k in 0..passed {
+                let i = (first + k) % count;
+                let sb = &superblocks[i];
+                refreshed[i] = sb.change == Change::Changed && sb.last_q > got.refresh_q;
+            }
+        }
+        let prob = if got.refreshed_mbs > 0 {
+            REFRESH_TREE_PROB
+        } else {
+            PLAIN_TREE_PROB
+        };
+        assert_eq!(
+            read_words(gpu, &map.refresh),
+            [got.refresh_next, u32::from(prob)],
+            "{what}: the refresh words"
+        );
         let statics = read_words(gpu, &map.statics);
         let last_q = read_words(gpu, &map.last_q);
         let saved_q = read_words(gpu, &map.saved_q);
@@ -504,10 +594,16 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             let code = coded[i];
             assert_eq!(
                 statics[i],
-                kinds[i] & 2 | u32::from(!code),
+                kinds[i] & 2 | u32::from(!code) | if refreshed[i] { 4 } else { 0 },
                 "{what}: superblock {i} {sb:?}"
             );
-            let after = if code { q } else { sb.last_q };
+            let after = if refreshed[i] {
+                got.refresh_q
+            } else if code {
+                q
+            } else {
+                sb.last_q
+            };
             assert_eq!(
                 last_q[i],
                 u32::from(after),
@@ -561,19 +657,32 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             _ => partial += 1,
         }
 
-        let picked = read_back(gpu, &out.picked, size_of::<Picked>());
+        let picked = read_back(gpu, &out.picked, 2 * size_of::<Picked>());
         assert_eq!(
-            picked,
-            param_bytes(&table.picked[usize::from(q)]),
+            picked[..size_of::<Picked>()],
+            *param_bytes(&table.picked[usize::from(q)]),
             "{what}: the table entry"
+        );
+        assert_eq!(
+            picked[size_of::<Picked>()..],
+            *param_bytes(&table.picked[usize::from(got.refresh_q)]),
+            "{what}: the refresh quantizer's table entry"
         );
     }
     // The rounds took refinement whole, in part and not at all, and some had nothing left; in
     // some, refinement's demand moved the quantizer, and in some superblocks would only settle.
+    // Some refreshed moved content, now and then every candidate.
     assert!(
-        partial > 10 && whole > 10 && none > 10 && done > 3 && reserved > 10 && held > 3,
+        partial > 10
+            && whole > 10
+            && none > 10
+            && done > 3
+            && reserved > 10
+            && held > 3
+            && refreshes > 8
+            && wraps > 2,
         "{}: {partial} partial, {whole} whole, {none} none, {done} done, {reserved} reserved, \
-         {held} held",
+         {held} held, {refreshes} refreshes, {wraps} wraps",
         gpu.name()
     );
 }

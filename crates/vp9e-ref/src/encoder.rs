@@ -6,7 +6,7 @@ use std::ops::Range;
 use vp9e_core::block::{BlockSize, Partition, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::tile_offset;
-use vp9e_core::header::{InterParams, InterpFilter, Quantization};
+use vp9e_core::header::{InterParams, InterpFilter, MAX_SEGMENTS, Quantization, Segmentation};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame, tx_type};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
 use vp9e_core::rate::Change;
@@ -565,7 +565,7 @@ pub fn encode_key_frame(
     layout: &Layout,
     quantization: &Quantization,
 ) -> CodedFrame {
-    let mut coder = Coder::new(source, layout, quantization);
+    let mut coder = Coder::new(source, layout, quantization, &Segmentation::default());
     for at in blocks_in_order(grid, layout) {
         let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
         block.skip = !coder.residual(&at, &block, true);
@@ -587,17 +587,24 @@ pub fn encode_key_frame(
 /// and a skipped inter block's transform size: the one its frame's mode implies, the largest
 /// under `Select`.
 ///
-/// `prev_blocks` is the previous frame's grid where the specification's `UsePrevFrameMvs` holds.
+/// Each block's residual is quantized at its segment's quantizer under `segmentation`
+/// ([`Quantization::of_segment`]). `prev_blocks` is the previous frame's grid where the
+/// specification's `UsePrevFrameMvs` holds.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the frame's pictures, blocks and header fields"
+)]
 pub fn encode_inter_frame(
     source: &Picture,
     grid: &mut [BlockInfo],
     layout: &Layout,
     quantization: &Quantization,
+    segmentation: &Segmentation,
     params: &InterParams,
     last: &Picture,
     prev_blocks: Option<&[BlockInfo]>,
 ) -> CodedFrame {
-    let mut coder = Coder::new(source, layout, quantization);
+    let mut coder = Coder::new(source, layout, quantization, segmentation);
     let [last_ref, golden, altref] = params.refs.map(|r| r.sign_bias);
     for at in blocks_in_order(grid, layout) {
         let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
@@ -668,18 +675,29 @@ struct Coder<'a> {
     source: &'a Picture,
     layout: &'a Layout,
     lossless: bool,
-    quantizers: [quant::Quantizer; 3],
+    /// Each segment's planes' quantizers.
+    quantizers: [[quant::Quantizer; 3]; MAX_SEGMENTS],
     recon: Picture,
     levels: [Vec<i32>; 3],
 }
 
 impl<'a> Coder<'a> {
-    fn new(source: &'a Picture, layout: &'a Layout, quantization: &Quantization) -> Self {
+    fn new(
+        source: &'a Picture,
+        layout: &'a Layout,
+        quantization: &Quantization,
+        segmentation: &Segmentation,
+    ) -> Self {
+        let mut id = 0;
         Self {
             source,
             layout,
             lossless: quantization.lossless(),
-            quantizers: [0, 1, 2].map(|plane| quant::quantizer(quantization, plane)),
+            quantizers: [(); MAX_SEGMENTS].map(|()| {
+                let at = quantization.of_segment(segmentation, id);
+                id += 1;
+                [0, 1, 2].map(|plane| quant::quantizer(&at, plane))
+            }),
             recon: Picture::new(source.width, source.height, 0),
             levels: [0, 1, 2].map(|p| std::vec![0i32; source.planes[p].len()]),
         }
@@ -730,7 +748,7 @@ impl<'a> Coder<'a> {
             );
             let mut block_levels = [0i32; 32 * 32];
             let block_levels = &mut block_levels[..n * n];
-            let quantizer = &self.quantizers[tx.plane];
+            let quantizer = &self.quantizers[usize::from(block.segment_id)][tx.plane];
             quant::quantize(&coefficients[..n * n], tx.size, quantizer, block_levels);
             if block_levels.iter().all(|&l| l == 0) {
                 continue;

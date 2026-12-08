@@ -20,7 +20,7 @@ use vp9e::session::{
     SessionParams, tx_mode,
 };
 use vp9e::source::GpuPicture;
-use vp9e::statics::{SETTLE_FRAMES, static_block};
+use vp9e::statics::{REFRESH_SEGMENT, SETTLE_FRAMES, static_block};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
@@ -377,7 +377,10 @@ impl Checker {
     /// and bytes, and that the superblocks the GPU left static are ones it could: unchanged, and
     /// neither refined nor settling by the rule of `vp9e_core::rate::pick_frame`. Which of those
     /// a frame under a bitrate refines depends on its target, which the check does not have; at
-    /// a constant quantizer it codes them all.
+    /// a constant quantizer it codes them all. Superblocks in the refresh segment must be ones
+    /// the frame could refresh (D137): changed, last coded coarser than the segment's quantizer,
+    /// in a frame that changes at least three quarters of its macroblocks; which of them the
+    /// rotating scan took the check does not follow.
     fn check(
         &mut self,
         source: &Picture,
@@ -419,32 +422,74 @@ impl Checker {
                     }
                 }
                 let q = quantization.base_q_idx;
+                // The superblocks refreshed at the refresh segment's quantizer, in a frame that
+                // changes at least three quarters of its macroblocks.
+                let rq = quantization
+                    .of_segment(&header.segmentation, REFRESH_SEGMENT)
+                    .base_q_idx;
+                let mut refreshed = vec![false; changes.len()];
+                for (i, block) in coded.grid.iter().enumerate() {
+                    if block.segment_id == REFRESH_SEGMENT {
+                        refreshed[i / layout.mi_cols / 8 * sb_cols + i % layout.mi_cols / 8] = true;
+                    }
+                }
+                if refreshed.contains(&true) {
+                    let mbs = |sb: usize| {
+                        let (row, col) = (sb / sb_cols * 8, sb % sb_cols * 8);
+                        let rows = (layout.mi_rows - row).min(8);
+                        let cols = (layout.mi_cols - col).min(8);
+                        rows.div_ceil(2) * cols.div_ceil(2)
+                    };
+                    let all: usize = (0..changes.len()).map(mbs).sum();
+                    let changed: usize = (0..changes.len())
+                        .filter(|&sb| changes[sb] == Change::Changed)
+                        .map(mbs)
+                        .sum();
+                    if changed * 4 < all * 3 || rq >= q {
+                        return Err(format!(
+                            "a frame changing {changed} of {all} macroblocks at q {q} refreshed \
+                             at q {rq}"
+                        ));
+                    }
+                }
                 for (sb, ((change, &fixed), last)) in
                     changes.iter().zip(&fixed).zip(&mut self.last_q).enumerate()
                 {
                     let candidate = *last > q || (*last == q && *change == Change::Unsettled);
                     let allowed = match change {
-                        Change::Changed => !fixed,
+                        Change::Changed => !fixed && (!refreshed[sb] || *last > rq),
                         Change::Unsettled | Change::Settled => {
-                            (candidate || fixed) && (!self.constant_q || !candidate || !fixed)
+                            !refreshed[sb]
+                                && (candidate || fixed)
+                                && (!self.constant_q || !candidate || !fixed)
                         }
                     };
                     if !allowed {
                         return Err(format!(
                             "superblock {sb} ({change:?}, last q {last}, q {q}) is {}",
-                            if fixed { "static" } else { "coded" }
+                            if refreshed[sb] {
+                                "refreshed"
+                            } else if fixed {
+                                "static"
+                            } else {
+                                "coded"
+                            }
                         ));
                     }
-                    if !fixed {
+                    if refreshed[sb] {
+                        *last = rq;
+                    } else if !fixed {
                         *last = q;
                     }
                 }
                 let cells = coded.grid.iter().enumerate().all(|(i, block)| {
                     let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
+                    let sb = r / 8 * sb_cols + c / 8;
                     let merged = self.blocks[i] == BlockSize::B16x16
                         && matches!(block.size, BlockSize::B32x32 | BlockSize::B64x64);
-                    fixed[r / 8 * sb_cols + c / 8]
-                        || (block.segment_id == 0 && (block.size == self.blocks[i] || merged))
+                    let segment = if refreshed[sb] { REFRESH_SEGMENT } else { 0 };
+                    fixed[sb]
+                        || (block.segment_id == segment && (block.size == self.blocks[i] || merged))
                 });
                 if !cells {
                     return Err("the coded superblocks hold other blocks".into());
@@ -454,6 +499,7 @@ impl Checker {
                     &mut grid,
                     &layout,
                     &quantization,
+                    &header.segmentation,
                     &inter,
                     &prev.recon,
                     Some(&prev.grid),
@@ -614,6 +660,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 &mut grid,
                 &layout,
                 &quantization,
+                &header.segmentation,
                 &inter,
                 &prev.recon,
                 Some(&prev.grid),

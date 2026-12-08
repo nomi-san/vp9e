@@ -175,6 +175,7 @@ fn random_frame(
             &mut next,
             &layout,
             &header.quantization,
+            &header.segmentation,
             &params,
             &coded.recon,
             Some(&grid),
@@ -234,12 +235,12 @@ struct MapWords {
 }
 
 impl MapWords {
-    /// Changed, refined and static superblocks at random, a third of the coded unchanged ones
-    /// settling at their own quantizer.
+    /// Changed (refreshed or not), refined and static superblocks at random, a third of the coded
+    /// unchanged ones settling at their own quantizer.
     fn random(superblocks: usize, rng: &mut Rng) -> Self {
-        let kinds = [0, 2, 3];
+        let kinds = [0, 2, 3, 4];
         let statics = (0..superblocks)
-            .map(|_| kinds[rng.below(3) as usize])
+            .map(|_| kinds[rng.below(4) as usize])
             .collect();
         let saved_q: Vec<u32> = (0..superblocks)
             .map(|_| 1 + rng.below(255) as u32)
@@ -405,6 +406,14 @@ fn code_on_gpu<G: Gpu>(
         upload(bytes(&words.saved_q), &statics.saved_q);
         upload(bytes(&words.last_q), &statics.last_q);
         upload(bytes(&words.history), &statics.history);
+        // The segment tree's probability 1 the quantizer choice would have written: the
+        // header's, which the CPU writer codes with.
+        let second = frame
+            .header
+            .segmentation
+            .map
+            .map_or(255, |m| u32::from(m.tree_probs[1]));
+        upload(bytes(&[0, second]), &statics.refresh);
     }
     let entropy = EntropyFrame {
         header: &frame.header,
@@ -555,7 +564,8 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
                 let mut expected = [0u32; 2];
                 let mut histories = map.history.clone();
                 for (i, &bits) in superblock_bits.iter().enumerate() {
-                    let kind = if inter { map.statics[i] } else { 0 };
+                    // A refreshed superblock (bit 2) counts as changed.
+                    let kind = if inter { map.statics[i] & 3 } else { 0 };
                     match kind {
                         0 => expected[0] += bits,
                         2 => expected[1] += bits,

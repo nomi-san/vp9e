@@ -54,7 +54,8 @@ pub struct InterFrameParams<'a, B> {
     pub quantization: Quantization,
     /// The quantizer-dependent parameters as the GPU chose them ([`crate::pick`]), a
     /// [`rate_pick::Picked`]: they replace those `quantization` gives, on the GPU, before the
-    /// frame is coded.
+    /// frame is coded. A second one follows for the superblocks the frame refreshes (D137), those
+    /// `statics` marks, which their blocks are coded with.
     pub picked: Option<&'a B>,
     /// The frame's interpolation filter, not `Switchable`.
     pub filter: InterpFilter,
@@ -260,6 +261,12 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             merge64: merge.bits64.min(1 << 16),
             quant_y: kernel_quantizer(quantizer(&params.quantization, 0)),
             quant_uv: kernel_quantizer(quantizer(&params.quantization, 1)),
+            refresh: match params.picked {
+                Some(picked) => {
+                    picked.address() + u64::try_from(size_of::<rate_pick::Picked>()).unwrap_or(0)
+                }
+                None => 0,
+            },
         };
         let frame_bytes = param_bytes(&frame);
         out.staging.write(0, frame_bytes)?;

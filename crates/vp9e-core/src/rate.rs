@@ -36,6 +36,15 @@
 //!   much finer than the one before codes all the moved content's error again, many times its
 //!   prediction, and the frames after it starve. A frame that only refined holds nothing: its
 //!   quantizer is not the content's.
+//! - For screen content, a P frame that changes at least three quarters of its macroblocks
+//!   refreshes moved content as libvpx's cyclic refresh does (D137): a rotating share of the
+//!   frame's 8x8 blocks, 10% for 30 frames after a key frame and then 5%, in changed superblocks
+//!   last coded coarser than the refresh quantizer ([`refresh_q`]), each superblock whole, its scan
+//!   starting where the last frame's stopped ([`pick_frame`]). Bits per macroblock are weighted by
+//!   the last frame's refreshed share at that quantizer, and a frame's projection by its own
+//!   (`vp9_cyclic_refresh_rc_bits_per_mb`, `vp9_cyclic_refresh_estimate_bits_at_q`). A frame that
+//!   changes less, a desktop around a video or a scrolled region, refreshes nothing: there the
+//!   refresh lost per bit (D135, D136).
 //!
 //! Sizes are in bits, as libvpx keeps them. Floating point is libvpx's, on the CPU only: the GPU
 //! reads the integer table [`Pick::bits_per_mb`] and [`Pick::refinement_scale`].
@@ -70,6 +79,15 @@ const KEY_WEIGHT_FRAMES: u64 = 5;
 /// The most a P frame's quantizer index drops below the last frame's, for screen content
 /// (`vp9_cyclic_refresh_limit_q`).
 const MAX_Q_DROP: u8 = 8;
+/// The refresh of moved content (D137): its share of a frame's 8x8 blocks in percent for the
+/// first P frames after a key frame and after them, how many frames take the first
+/// (`percent_refresh`); the ratio of bits per macroblock its quantizer takes to the frame's
+/// (`rate_ratio_qdelta`), and how much finer it may be, in percent (`max_qdelta_perc`).
+const REFRESH_PERCENT_START: u64 = 10;
+const REFRESH_PERCENT: u64 = 5;
+const REFRESH_START_FRAMES: u64 = 30;
+const REFRESH_RATE_RATIO: i64 = 2;
+const REFRESH_MAX_DELTA_PERCENT: i32 = 60;
 
 /// How a session's frames get their quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +178,11 @@ pub struct Pick {
     pub choice: Choice,
     /// The largest frame, in bits.
     pub cap: i64,
+    /// The 8x8 blocks of changed superblocks a P frame that changes at least three quarters of
+    /// its macroblocks refreshes (D137), 0 for none; and the refresh quantizer at each quantizer
+    /// index ([`refresh_q`]).
+    pub refresh_cells: u32,
+    pub refresh_q: [u8; 256],
 }
 
 /// A frame's plan: what it is charged, and how its quantizer is chosen.
@@ -270,6 +293,8 @@ pub struct Superblock {
     pub last_q: u8,
     /// Its macroblocks, libvpx's 16x16 blocks of the 8x8 grid rounded up: 1 to 16.
     pub mbs: u32,
+    /// Its 8x8 blocks inside the frame: 1 to 64.
+    pub cells: u32,
     pub history: History,
 }
 
@@ -291,6 +316,12 @@ pub struct FramePick {
     /// The superblocks left with something to gain: coded by the frame, so perhaps not settled,
     /// or last coded at a quantizer above the floor refinement stops at.
     pub pending: u32,
+    /// The macroblocks of the changed superblocks it refreshes (D137), and their quantizer: the
+    /// frame's when it refreshes none.
+    pub refreshed_mbs: u32,
+    pub refresh_q: u8,
+    /// The superblock the next frame's refresh scan starts from.
+    pub refresh_next: u32,
 }
 
 /// One value for key frames and one for P frames.
@@ -353,6 +384,12 @@ pub struct RateControl {
     rc_2: i8,
     /// The last frame coded fresh content, and so set `q_1`.
     last_fresh: bool,
+    /// The refresh quantizer at each quantizer index (D137); the last frame's refreshed share of
+    /// its changed macroblocks, which weighs the next frames' bits per macroblock; and the share
+    /// and refresh quantizer of the frame being updated, for its projection.
+    refresh_q: [u8; 256],
+    refresh_share: f64,
+    refresh_now: Option<(f64, u8)>,
     frames: u64,
     since_key: u64,
     first_time: Option<u64>,
@@ -425,6 +462,11 @@ impl RateControl {
             rc_1: 0,
             rc_2: 0,
             last_fresh: false,
+            refresh_q: core::array::from_fn(|q| {
+                refresh_q(u8::try_from(q).unwrap_or(u8::MAX), best, worst)
+            }),
+            refresh_share: 0.0,
+            refresh_now: None,
             frames: 0,
             // libvpx's "sensible default for first frame".
             since_key: 8,
@@ -457,7 +499,31 @@ impl RateControl {
     /// [`RateControl::update`] has its size.
     pub fn plan(&mut self, key: bool, timestamp: u64) -> Plan {
         self.follow(timestamp);
-        let bits_per_mb = table(key, self.factor(key));
+        let mut bits_per_mb = table(key, self.factor(key));
+        // vp9_cyclic_refresh_rc_bits_per_mb: the last frame's refreshed share at the refresh
+        // quantizer (D137).
+        if !key && self.refresh_share > 0.0 {
+            let w = self.refresh_share;
+            let plain = bits_per_mb;
+            for (bits, &rq) in bits_per_mb.iter_mut().zip(&self.refresh_q) {
+                let at = f64::from(lookup_i32(&plain, rq));
+                *bits = saturate_i32(round((1.0 - w) * f64::from(*bits) + w * at));
+            }
+        }
+        // The refresh's quota (D137): screen content under a bitrate, P frames.
+        let refresh_cells = match self.config.mode {
+            Mode::Cbr { .. } if !key && self.config.screen => {
+                let percent = if self.since_key <= REFRESH_START_FRAMES {
+                    REFRESH_PERCENT_START
+                } else {
+                    REFRESH_PERCENT
+                };
+                let cells = u64::from(self.config.width.div_ceil(8))
+                    * u64::from(self.config.height.div_ceil(8));
+                u32::try_from(percent * cells / 100).unwrap_or(u32::MAX)
+            }
+            _ => 0,
+        };
         let refinement_scale =
             u32::try_from(round(self.refinement_factor() * 65536.0)).unwrap_or(u32::MAX);
         let (target, choice) = match self.config.mode {
@@ -518,8 +584,23 @@ impl RateControl {
                 },
                 choice,
                 cap: i64::try_from(self.config.cap.saturating_mul(8)).unwrap_or(i64::MAX),
+                refresh_cells,
+                refresh_q: self.refresh_q,
             },
         }
+    }
+
+    /// Takes a P frame's refresh as its pick made it (D137), `mbs` macroblocks of its `changed`
+    /// ones at quantizer `q`, before [`RateControl::update`] takes the frame: its share weighs
+    /// the frame's projection, and the bits per macroblock of the frames planned after it.
+    pub fn refreshed(&mut self, mbs: u32, changed: u32, q: u8) {
+        let share = if changed > 0 {
+            f64::from(mbs.min(changed)) / f64::from(changed)
+        } else {
+            0.0
+        };
+        self.refresh_share = share;
+        self.refresh_now = (mbs > 0).then_some((share, q));
     }
 
     /// Takes a frame's size, coded at `coded.q`: the buffer's correction for the target it was
@@ -772,6 +853,19 @@ impl RateControl {
     fn update_factor(&mut self, key: bool, q: u8, mbs: u32, bits: i64) -> i64 {
         let factor = self.factor(key);
         let per_mb = i64::from(bits_per_mb(key, q, factor).max(0));
+        // vp9_cyclic_refresh_estimate_bits_at_q: the frame's refreshed share at its quantizer.
+        let per_mb = match self.refresh_now.take() {
+            Some((share, rq)) if !key => {
+                let at = i64::from(bits_per_mb(key, rq, factor).max(0));
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "libvpx weighs bits per macroblock as doubles; they are under 2^31"
+                )]
+                let weighted = (1.0 - share) * per_mb as f64 + share * at as f64;
+                round(weighted)
+            }
+            _ => per_mb,
+        };
         let projected = (per_mb.saturating_mul(i64::from(mbs)) >> (BPER_MB_NORMBITS + 8))
             .max(FRAME_OVERHEAD_BITS);
         let (factor, correction) = correct(factor, &mut self.damped, projected, bits);
@@ -882,6 +976,21 @@ pub fn pick_q(pick: &Pick, coded_mbs: u32) -> u8 {
     q
 }
 
+/// The refresh quantizer for a frame at quantizer index `q` under a bitrate searching
+/// `best..worst` (D137): libvpx's `compute_deltaq` at `rate_ratio_qdelta` 2 and
+/// `max_qdelta_perc` 60, the first index from `best` with at most twice q's bits per macroblock
+/// (`vp9_compute_qdelta_by_rate`, `worst` if none), at most 60% of q finer. Not finer than `q`
+/// where `q` has nothing finer to go to.
+pub fn refresh_q(q: u8, best: u8, worst: u8) -> u8 {
+    let goal = REFRESH_RATE_RATIO * i64::from(bits_per_mb(false, q, 1.0));
+    let found = (best..worst)
+        .find(|&i| i64::from(bits_per_mb(false, i, 1.0)) <= goal)
+        .unwrap_or(worst);
+    let most = REFRESH_MAX_DELTA_PERCENT * i32::from(q) / 100;
+    let delta = (i32::from(found) - i32::from(q)).max(-most);
+    clamp_q(i64::from(i32::from(q) + delta))
+}
+
 /// The quantizer a frame with nothing changed refines to from `last`, the coarsest last
 /// quantizer above `floor`: the first below it with twice its bits per macroblock, libvpx's
 /// `rate_ratio_qdelta` for screen content, or `floor` (D45).
@@ -963,7 +1072,18 @@ const RESERVE_QUARTERS: i64 = 3;
 /// - Refinement goes coarsest last quantizer first, then the unsettled superblocks at the frame's,
 ///   in raster order within each, while the total fits, each superblock at its own
 ///   [`refinement_cost`].
-pub fn pick_frame(pick: &Pick, superblocks: &[Superblock], coded: &mut [bool]) -> FramePick {
+/// - Under a bitrate, a frame whose changed macroblocks are at least three quarters of all of
+///   them refreshes moved content (D137) when [`Pick::refresh_cells`] is not 0 and its refresh
+///   quantizer is finer than its own: from superblock `refresh_start` (0 if past the end) on,
+///   wrapping around, it takes each changed superblock last coded coarser than the refresh
+///   quantizer, until it has taken that many 8x8 blocks or come back to the start. The
+///   superblocks it refreshes are those the scan passed before [`FramePick::refresh_next`].
+pub fn pick_frame(
+    pick: &Pick,
+    superblocks: &[Superblock],
+    refresh_start: u32,
+    coded: &mut [bool],
+) -> FramePick {
     let per_mb = |q: u8| i64::from(lookup_i32(&pick.bits_per_mb, q).max(0));
     // Refinement goes no finer than this.
     let floor = match pick.choice {
@@ -1124,6 +1244,47 @@ pub fn pick_frame(pick: &Pick, superblocks: &[Superblock], coded: &mut [bool]) -
         if code || last > floor {
             pick_out.pending += 1;
         }
+    }
+
+    // The refresh of moved content (D137): libvpx's cyclic refresh, in a frame that changes at
+    // least three quarters of its macroblocks.
+    pick_out.refresh_q = q;
+    pick_out.refresh_next = refresh_start;
+    let rq = pick.refresh_q.get(usize::from(q)).copied().unwrap_or(q);
+    let all = superblocks
+        .iter()
+        .fold(0u64, |sum, sb| sum.saturating_add(u64::from(sb.mbs)));
+    if matches!(pick.choice, Choice::Regulate { .. })
+        && changed > 0
+        && u64::from(changed) * 4 >= all * 3
+        && pick.refresh_cells != 0
+        && rq < q
+    {
+        let count = superblocks.len();
+        let mut i = usize::try_from(refresh_start)
+            .ok()
+            .filter(|&i| i < count)
+            .unwrap_or(0);
+        let start = i;
+        let (mut taken, mut mbs) = (0u32, 0u32);
+        loop {
+            if let Some(sb) = superblocks.get(i)
+                && sb.change == Change::Changed
+                && sb.last_q > rq
+            {
+                taken = taken.saturating_add(sb.cells);
+                mbs = mbs.saturating_add(sb.mbs);
+            }
+            i = if i + 1 == count { 0 } else { i + 1 };
+            if taken >= pick.refresh_cells || i == start {
+                break;
+            }
+        }
+        if mbs > 0 {
+            pick_out.refreshed_mbs = mbs;
+            pick_out.refresh_q = rq;
+        }
+        pick_out.refresh_next = u32::try_from(i).unwrap_or(0);
     }
     pick_out
 }
@@ -1736,6 +1897,8 @@ mod tests {
                 beyond_worst: false,
             },
             cap: i64::MAX,
+            refresh_cells: 0,
+            refresh_q: [0; 256],
         };
         // 1000 macroblocks. libvpx takes the first q whose bits per macroblock meet the target,
         // or the one before it when that one misses by less: 69_900 a macroblock is met first at
@@ -1798,6 +1961,7 @@ mod tests {
             change,
             last_q,
             mbs: 16,
+            cells: 64,
             history: History { bits, from_q },
         }
     }
@@ -1812,6 +1976,8 @@ mod tests {
             target: 0,
             choice: Choice::Fixed(100),
             cap: i64::MAX,
+            refresh_cells: 0,
+            refresh_q: [0; 256],
         };
         let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
         // After fresh content, the step's bits over the bits at the last quantizer; after a
@@ -1862,6 +2028,8 @@ mod tests {
             target: 0,
             choice: regulate(100),
             cap: i64::MAX,
+            refresh_cells: 0,
+            refresh_q: [0; 256],
         };
         let superblocks = [
             superblock(Change::Changed, 30, 0, 0),
@@ -1890,7 +2058,7 @@ mod tests {
         let c = cost(100);
         let room = at(100) * 16 + (c[0] + c[1] + c[2] / 2) * 512;
         pick.target = (room + 511) / 512;
-        let picked = pick_frame(&pick, &superblocks, &mut coded);
+        let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
         assert_eq!(picked.q, 100);
         assert_eq!(coded, [true, true, true, false, false, false, false]);
         assert_eq!(picked.changed_mbs, 16);
@@ -1906,18 +2074,18 @@ mod tests {
         // its bits and the re-coding; the settled one there and the one coded finer stay static.
         let room = at(100) * 16 + c.iter().sum::<i64>() * 512;
         pick.target = (room + 511) / 512;
-        let picked = pick_frame(&pick, &superblocks, &mut coded);
+        let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
         assert_eq!(coded, [true, true, true, true, true, false, false]);
         assert_eq!(picked.refined, 4);
         assert_eq!(picked.recoded_mbs, 64);
         assert_eq!(i64::from(picked.refinement_bits), s.iter().sum::<i64>());
         // A bit short of that, and the last one stays.
         pick.target = (room - 512) / 512;
-        pick_frame(&pick, &superblocks, &mut coded);
+        pick_frame(&pick, &superblocks, 0, &mut coded);
         assert_eq!(coded, [true, true, true, true, false, false, false]);
         // Nothing left over: nothing refined.
         pick.target = 1;
-        pick_frame(&pick, &superblocks, &mut coded);
+        pick_frame(&pick, &superblocks, 0, &mut coded);
         assert_eq!(coded, [true, false, false, false, false, false, false]);
         // Nothing changed: the frame refines at the quantizer with twice the bits per macroblock
         // of the coarsest superblock left, whatever the rate control's bounds.
@@ -1925,7 +2093,7 @@ mod tests {
         let mut coded = [false; 6];
         pick.target = 1 << 30;
         pick.choice = regulate(250);
-        let picked = pick_frame(&pick, unchanged, &mut coded);
+        let picked = pick_frame(&pick, unchanged, 0, &mut coded);
         let q = refinement_q(&pick, 200, 1);
         assert!(at(q) >= 2 * at(200) && at(q + 1) < 2 * at(200));
         assert_eq!(picked.q, q);
@@ -1936,20 +2104,20 @@ mod tests {
         // At twice the refinement factor, a budget for both at once pays for the first alone.
         let both = cost(q)[0] + cost(q)[1];
         pick.target = both;
-        pick_frame(&pick, unchanged, &mut coded);
+        pick_frame(&pick, unchanged, 0, &mut coded);
         assert_eq!(coded, [true, true, false, false, false, false]);
         let doubled = Pick {
             refinement_scale: 2 << 16,
             ..pick
         };
-        pick_frame(&doubled, unchanged, &mut coded);
+        pick_frame(&doubled, unchanged, 0, &mut coded);
         assert_eq!(coded, [true, false, false, false, false, false]);
         // A target too small for the first of them at that step: the finest step it pays for,
         // and that one superblock.
         let first = |q: u8| fresh(4000, q, 200) + 80;
         let half = q + (200 - q) / 2;
         pick.target = first(half);
-        let picked = pick_frame(&pick, unchanged, &mut coded);
+        let picked = pick_frame(&pick, unchanged, 0, &mut coded);
         assert!(picked.q > q && picked.q < 200, "{picked:?}");
         assert!(
             first(picked.q) <= pick.target && first(picked.q - 1) > pick.target,
@@ -1970,19 +2138,19 @@ mod tests {
             superblocks[4],
         ];
         let mut coded_4 = [false; 4];
-        assert_eq!(pick_frame(&pick, &finer_first, &mut coded_4).q, picked.q);
+        assert_eq!(pick_frame(&pick, &finer_first, 0, &mut coded_4).q, picked.q);
         assert_eq!(coded_4, [false, true, false, false]);
         // Down to the session's minimum, and no further.
         pick.target = 1 << 30;
         if let Choice::Regulate { range, .. } = &mut pick.choice {
             *range = (180, 255);
         }
-        assert_eq!(pick_frame(&pick, unchanged, &mut coded).q, 180);
+        assert_eq!(pick_frame(&pick, unchanged, 0, &mut coded).q, 180);
         assert_eq!(coded, [true, true, false, false, false, false]);
         // At a constant quantizer the frame codes all it may refine, settle or code afresh.
         pick.choice = Choice::Fixed(100);
         let mut coded = [false; 7];
-        let picked = pick_frame(&pick, &superblocks, &mut coded);
+        let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
         assert_eq!(picked.q, 100);
         assert_eq!(coded, [true, true, true, true, true, false, false]);
         // Nothing to code at all: the worst quantizer, nothing pending once it is all at the
@@ -1993,7 +2161,7 @@ mod tests {
         ];
         let mut coded = [true; 2];
         pick.choice = regulate(250);
-        let picked = pick_frame(&pick, &done, &mut coded);
+        let picked = pick_frame(&pick, &done, 0, &mut coded);
         assert_eq!((picked.q, picked.pending, coded), (250, 0, [false, false]));
     }
 
@@ -2017,6 +2185,8 @@ mod tests {
                 beyond_worst: false,
             },
             cap: i64::MAX,
+            refresh_cells: 0,
+            refresh_q: [0; 256],
         };
         let changed = superblock(Change::Changed, 30, 0, 0);
         let at_floor = superblock(Change::Settled, 1, 4080, 0);
@@ -2066,7 +2236,7 @@ mod tests {
             let waiting = superblock(Change::Settled, 230, history, 0);
             let sbs = frame(&waiting, n);
             let mut coded = vec![false; sbs.len()];
-            let picked = pick_frame(&pick, &sbs, &mut coded);
+            let picked = pick_frame(&pick, &sbs, 0, &mut coded);
             let (q, refined) = expected(&pick, &waiting, n as i64);
             assert_eq!(
                 (picked.q, i64::from(picked.refined)),
@@ -2082,7 +2252,7 @@ mod tests {
         // Nothing waiting above the floor: the whole target, as before; also where superblocks
         // would settle at the floor, the frame's quantizer.
         let none = [changed, at_floor, changed];
-        assert_eq!(pick_frame(&pick, &none, &mut [false; 3]).q, alone);
+        assert_eq!(pick_frame(&pick, &none, 0, &mut [false; 3]).q, alone);
         let settling = superblock(Change::Unsettled, alone, 40_080, 0);
         let floored = Pick {
             choice: Choice::Regulate {
@@ -2104,13 +2274,13 @@ mod tests {
             "the settling would move the quantizer"
         );
         let sbs = [changed, settling, changed];
-        assert_eq!(pick_frame(&floored, &sbs, &mut [false; 3]).q, alone);
+        assert_eq!(pick_frame(&floored, &sbs, 0, &mut [false; 3]).q, alone);
 
         // No target to take from: nothing changes either.
         pick.target = 0;
         let sbs = frame(&superblock(Change::Settled, 230, 1080, 0), 1);
         assert_eq!(
-            pick_frame(&pick, &sbs, &mut vec![false; sbs.len()]).q,
+            pick_frame(&pick, &sbs, 0, &mut vec![false; sbs.len()]).q,
             pick_q(&pick, 32)
         );
     }
@@ -2128,6 +2298,8 @@ mod tests {
             target: 0,
             choice: Choice::Fixed(100),
             cap: i64::MAX,
+            refresh_cells: 0,
+            refresh_q: [0; 256],
         };
         let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
         let small = superblock(Change::Settled, 253, 1080, 255);
@@ -2198,10 +2370,11 @@ mod tests {
                     },
                     last_q: last[i],
                     mbs: 16,
+                    cells: 64,
                     history: history[i],
                 })
                 .collect();
-            let picked = pick_frame(&plan.pick, &superblocks, &mut coded);
+            let picked = pick_frame(&plan.pick, &superblocks, 0, &mut coded);
             let mut bits = 0f64;
             for i in 0..count {
                 if coded[i] {
@@ -2400,10 +2573,11 @@ mod tests {
                     },
                     last_q: last[i],
                     mbs: 16,
+                    cells: 64,
                     history: history[i],
                 })
                 .collect();
-            let picked = pick_frame(&plan.pick, &superblocks, &mut coded);
+            let picked = pick_frame(&plan.pick, &superblocks, 0, &mut coded);
             let (mut fresh, mut refined) = (0f64, 0f64);
             for i in (0..count).filter(|&i| coded[i]) {
                 let to = i64::from(model[usize::from(picked.q)]);
@@ -2583,6 +2757,202 @@ mod tests {
         );
         let (q, _) = code_frame(&mut rc, false, 10, None);
         assert!(q < 192, "{q}");
+    }
+
+    #[test]
+    fn refresh_quantizers_match_libvpx() {
+        // compute_deltaq at rate_ratio_qdelta 2 and max_qdelta_perc 60: a replica of libvpx's
+        // vp9_compute_qdelta_by_rate over its own ac_qlookup gave these. Below 41 nothing is finer
+        // than the session's best, 40.
+        for (q, rq) in [
+            (30, 40),
+            (60, 40),
+            (100, 49),
+            (150, 108),
+            (180, 141),
+            (200, 162),
+            (230, 192),
+            (255, 217),
+        ] {
+            assert_eq!(refresh_q(q, 40, 255), rq, "{q}");
+        }
+        // At most 60% finer.
+        for (q, rq) in [(30, 12), (41, 17), (60, 27)] {
+            assert_eq!(refresh_q(q, 1, 255), rq, "{q}");
+        }
+        // Nothing in best..worst has twice the bits: worst.
+        assert_eq!(refresh_q(255, 40, 200), 200);
+    }
+
+    /// A P frame at quantizer `q` under a bitrate whose target pays for everything, of `count`
+    /// changed interior superblocks last coded at `last`, refreshing `quota` superblocks' 8x8 blocks
+    /// at 30 indices below any quantizer.
+    fn refreshing(q: u8, count: usize, last: u8, quota: u32) -> (Pick, Vec<Superblock>) {
+        let pick = Pick {
+            bits_per_mb: table(false, 1.0),
+            refinement_scale: 1 << 16,
+            target: i64::MAX / 8,
+            choice: Choice::Regulate {
+                best: q,
+                worst: q,
+                window: None,
+                range: (1, 255),
+                beyond_worst: false,
+            },
+            cap: i64::MAX / 4,
+            refresh_cells: quota * 64,
+            refresh_q: core::array::from_fn(|i| u8::try_from(i).unwrap().saturating_sub(30)),
+        };
+        (pick, vec![superblock(Change::Changed, last, 0, 0); count])
+    }
+
+    #[test]
+    fn the_refresh_takes_a_rotating_share_of_changed_superblocks() {
+        let (pick, superblocks) = refreshing(180, 10, 200, 3);
+        let mut coded = vec![false; 10];
+        let picked = pick_frame(&pick, &superblocks, 2, &mut coded);
+        assert_eq!(picked.q, 180);
+        assert_eq!(
+            (picked.refreshed_mbs, picked.refresh_q, picked.refresh_next),
+            (48, 150, 5)
+        );
+        // Around the end, and from past it.
+        let picked = pick_frame(&pick, &superblocks, 9, &mut coded);
+        assert_eq!((picked.refreshed_mbs, picked.refresh_next), (48, 2));
+        let picked = pick_frame(&pick, &superblocks, 20, &mut coded);
+        assert_eq!((picked.refreshed_mbs, picked.refresh_next), (48, 3));
+        // A quota past the frame takes every candidate once and stops where it started.
+        let (pick, superblocks) = refreshing(180, 10, 200, 40);
+        let picked = pick_frame(&pick, &superblocks, 4, &mut coded);
+        assert_eq!((picked.refreshed_mbs, picked.refresh_next), (160, 4));
+        // The scan passes over superblocks it cannot refresh: unchanged, or last coded no
+        // coarser than the refresh quantizer.
+        let (pick, mut superblocks) = refreshing(180, 10, 200, 3);
+        superblocks[3].change = Change::Settled;
+        superblocks[4].last_q = 150;
+        let picked = pick_frame(&pick, &superblocks, 2, &mut coded);
+        assert_eq!((picked.refreshed_mbs, picked.refresh_next), (48, 7));
+        // Nothing to refresh: no superblock coarser than its quantizer.
+        let (pick, superblocks) = refreshing(180, 10, 150, 3);
+        let picked = pick_frame(&pick, &superblocks, 2, &mut coded);
+        assert_eq!(
+            (picked.refreshed_mbs, picked.refresh_q, picked.refresh_next),
+            (0, 180, 2)
+        );
+    }
+
+    #[test]
+    fn only_frames_changing_three_quarters_refresh() {
+        let mut coded = vec![false; 8];
+        // Six of eight changed: exactly three quarters of the macroblocks.
+        let (pick, mut superblocks) = refreshing(180, 8, 200, 1);
+        superblocks[6].change = Change::Settled;
+        superblocks[7].change = Change::Settled;
+        let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
+        assert_eq!((picked.refreshed_mbs, picked.refresh_next), (16, 1));
+        // Five of eight.
+        superblocks[5].change = Change::Settled;
+        let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
+        assert_eq!(
+            (picked.refreshed_mbs, picked.refresh_q, picked.refresh_next),
+            (0, 180, 0)
+        );
+        // No quota, a constant quantizer, or a refresh quantizer no finer than the frame's.
+        let (mut pick, superblocks) = refreshing(180, 8, 200, 1);
+        for change in [
+            (|p: &mut Pick| p.refresh_cells = 0) as fn(&mut Pick),
+            |p| p.choice = Choice::Fixed(180),
+            |p| p.refresh_q = [200; 256],
+        ] {
+            let mut changed = pick;
+            change(&mut changed);
+            let picked = pick_frame(&changed, &superblocks, 0, &mut coded);
+            assert_eq!((picked.refreshed_mbs, picked.refresh_next), (0, 0));
+        }
+        pick.refresh_cells = 64;
+        assert_eq!(
+            pick_frame(&pick, &superblocks, 0, &mut coded).refreshed_mbs,
+            16
+        );
+    }
+
+    #[test]
+    fn the_refresh_quota_follows_libvpx() {
+        // 10% of the 8x8 blocks for 30 P frames after a key frame, then 5%; screen content under
+        // a bitrate only, never a key frame.
+        let mut rc = RateControl::new(cbr(1920, 1080, 4_000_000, 60)).unwrap();
+        let cells = 240 * 135;
+        assert_eq!(rc.plan(true, 0).pick.refresh_cells, 0);
+        for _ in 0..30 {
+            assert_eq!(rc.plan(false, 0).pick.refresh_cells, cells / 10);
+        }
+        assert_eq!(rc.plan(false, 0).pick.refresh_cells, cells / 20);
+        assert_eq!(rc.plan(true, 0).pick.refresh_cells, 0);
+        assert_eq!(rc.plan(false, 0).pick.refresh_cells, cells / 10);
+        let mut config = cbr(1920, 1080, 4_000_000, 60);
+        config.screen = false;
+        let mut camera = RateControl::new(config).unwrap();
+        camera.plan(true, 0);
+        assert_eq!(camera.plan(false, 0).pick.refresh_cells, 0);
+        config.screen = true;
+        config.mode = Mode::ConstantQ(100);
+        let mut fixed = RateControl::new(config).unwrap();
+        fixed.plan(true, 0);
+        assert_eq!(fixed.plan(false, 0).pick.refresh_cells, 0);
+        // Each quantizer's refresh quantizer, from the session's range.
+        assert_eq!(
+            rc.plan(false, 0).pick.refresh_q[180],
+            refresh_q(180, 1, 255)
+        );
+    }
+
+    #[test]
+    fn the_refreshed_share_weighs_the_rate_model() {
+        let mut rc = at_q_120(true);
+        let plain = rc.clone().plan(false, 0).pick.bits_per_mb;
+        // A quarter of the changed macroblocks refreshed at 90: the next plans' bits per
+        // macroblock (vp9_cyclic_refresh_rc_bits_per_mb).
+        rc.refreshed(40, 160, 90);
+        let mut planned = rc.clone();
+        let weighted = planned.plan(false, 0).pick.bits_per_mb;
+        for (q, (&got, &bits)) in weighted.iter().zip(&plain).enumerate() {
+            let at = plain[usize::from(rc.refresh_q[q])];
+            let expected = round(0.75 * f64::from(bits) + 0.25 * f64::from(at));
+            assert_eq!(i64::from(got), expected, "{q}");
+        }
+        // The frame's own projection weighs its share at its refresh quantizer
+        // (vp9_cyclic_refresh_estimate_bits_at_q): a frame of the weighted size leaves the
+        // factor; one plain projection would read it as an overshoot.
+        let factor = rc.factor(false);
+        let per_mb = |q: u8| f64::from(bits_per_mb(false, q, factor));
+        let all = rc.mbs();
+        let projected = (round(0.75 * per_mb(120) + 0.25 * per_mb(90)) * i64::from(all)) >> 9;
+        let bytes = u64::try_from(projected / 8).unwrap();
+        let mut unweighted = rc.clone();
+        unweighted.refresh_now = None;
+        for rc in [&mut rc, &mut unweighted] {
+            let plan = rc.plan(false, 0);
+            rc.update(&Coded {
+                key: false,
+                q: 120,
+                effective_mbs: all << 8,
+                parts: None,
+                coded_bytes: bytes,
+                sent_bytes: bytes,
+                target: plan.target,
+            });
+        }
+        assert!(
+            (rc.factor(false) - factor).abs() < 1e-12,
+            "{factor} {}",
+            rc.factor(false)
+        );
+        // About 10% over the plain projection: libvpx's damped step of 2%.
+        assert!(
+            unweighted.factor(false) > factor * 1.01,
+            "{}",
+            unweighted.factor(false)
+        );
     }
 
     #[test]

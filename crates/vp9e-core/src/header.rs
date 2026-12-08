@@ -139,6 +139,25 @@ impl Quantization {
             && self.delta_q_uv_dc == 0
             && self.delta_q_uv_ac == 0
     }
+
+    /// The quantization of the blocks in segment `segment_id` under `seg`: the frame's, at the
+    /// segment's quantizer index (libvpx's `vp9_get_qindex`).
+    #[must_use]
+    pub fn of_segment(&self, seg: &Segmentation, segment_id: u8) -> Self {
+        let alt_q = seg.data.filter(|_| seg.enabled).and_then(|data| {
+            let feature = data.features.get(usize::from(segment_id))?;
+            Some((data.absolute, feature.alt_q?))
+        });
+        let base_q_idx = match alt_q {
+            Some((true, q)) => q,
+            Some((false, delta)) => i16::from(self.base_q_idx) + delta,
+            None => return *self,
+        };
+        Self {
+            base_q_idx: u8::try_from(base_q_idx.clamp(0, 255)).unwrap_or(u8::MAX),
+            ..*self
+        }
+    }
 }
 
 /// Segmentation: up to eight groups of blocks, each with its own quantizer, loop filter,
@@ -732,6 +751,43 @@ mod tests {
         assert_eq!(p.interp_filter, 4);
         assert_eq!(p.ref_sign_bias, [false, true, false]);
         assert!(!p.refresh_frame_context && p.frame_parallel_decoding_mode);
+    }
+
+    #[test]
+    fn segments_take_their_quantizers_as_libvpx() {
+        // vp9_get_qindex: the frame's index plus the segment's delta, or its absolute value,
+        // clamped; the frame's where the segment has none or segmentation is off.
+        let frame = Quantization {
+            base_q_idx: 100,
+            delta_q_y_dc: -3,
+            delta_q_uv_dc: 2,
+            delta_q_uv_ac: 1,
+        };
+        let mut features = [SegmentFeatures::default(); MAX_SEGMENTS];
+        features[1].alt_q = Some(-40);
+        features[2].alt_q = Some(-200);
+        features[3].alt_q = Some(200);
+        features[4].alt_lf = Some(-63);
+        let mut seg = Segmentation {
+            enabled: true,
+            map: None,
+            data: Some(SegmentData {
+                absolute: false,
+                features,
+            }),
+        };
+        let index = |seg: &Segmentation, id: u8| frame.of_segment(seg, id).base_q_idx;
+        assert_eq!(
+            [0, 1, 2, 3, 4].map(|id| index(&seg, id)),
+            [100, 60, 0, 255, 100]
+        );
+        assert_eq!(frame.of_segment(&seg, 1).delta_q_y_dc, -3);
+        if let Some(data) = seg.data.as_mut() {
+            data.absolute = true;
+        }
+        assert_eq!([0, 1, 3].map(|id| index(&seg, id)), [100, 0, 200]);
+        seg.enabled = false;
+        assert_eq!(index(&seg, 1), 100);
     }
 
     #[test]

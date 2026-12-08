@@ -10,6 +10,10 @@
 //! an unchanged superblock last coded at a coarser quantizer is refined, one at the frame's own is
 //! coded again until it settles, and the rest stay static, keeping the quality they reached
 //! (D30, D31, D41, D45). [`StaticMap::last_q`] keeps each superblock's last quantizer.
+//!
+//! A frame that changes most of its macroblocks may also refresh some of its changed superblocks
+//! at a finer quantizer, in the refresh segment ([`REFRESH_SEGMENT`], D137): the quantizer choice
+//! picks them and [`StaticMap::refresh`] keeps where its scan goes on.
 
 use vp9e_core::block::BlockSize;
 use vp9e_core::header::{SegmentData, SegmentFeatures, SegmentMapUpdate, Segmentation};
@@ -31,10 +35,22 @@ pub const SETTLE_FRAMES: u32 = 8;
 /// off.
 pub const STATIC_SEGMENT: u8 = 1;
 
-/// The segment tree's probabilities. With ids 0 and 1 only, the first two bits are always 0; the
-/// last is 0 for about 9 in 10 of the blocks whose id the previous map does not predict, on
-/// desktop captures, a still screen and a scroll.
-const TREE_PROBS: [u8; 7] = [255, 255, 255, 233, 255, 255, 255];
+/// The refresh segment (D137): the blocks of the changed superblocks a frame refreshes, at the
+/// refresh quantizer, which the header gives as the segment's quantizer delta.
+pub const REFRESH_SEGMENT: u8 = 2;
+
+/// The segment tree's probability that a block's id is 0 or 1 rather than 2 or 3, out of 256, in
+/// a frame that refreshes moved content (D104's value) and in one that does not. The quantizer
+/// choice picks one for each frame, and the header carries it either way, coded as a literal
+/// (any value but 255 is), so its length does not depend on the choice.
+pub const REFRESH_TREE_PROB: u8 = 192;
+pub const PLAIN_TREE_PROB: u8 = 254;
+
+/// The segment tree's probabilities, the second [`PLAIN_TREE_PROB`] until the quantizer choice
+/// says otherwise. Ids 0 to 2 only: the first bit is always 0; the last is 0 for about 9 in 10 of
+/// the blocks whose id the previous map does not predict, on desktop captures, a still screen and
+/// a scroll.
+const TREE_PROBS: [u8; 7] = [255, PLAIN_TREE_PROB, 255, 233, 255, 255, 255];
 
 /// The probabilities, out of 256, that a block's id is not the one the previous map predicts, by
 /// how many of the blocks above and to the left took theirs, measured as above. Segments change in
@@ -42,8 +58,10 @@ const TREE_PROBS: [u8; 7] = [255, 255, 255, 233, 255, 255, 255];
 const PREDICTION_PROBS: [u8; 3] = [251, 21, 1];
 
 /// The segmentation of every inter frame: a map update predicted from the previous frame's map,
-/// so that a block that keeps its segment costs a fraction of a bit, and the static segment's
-/// features: skip, LAST, and a loop filter level 63 below the frame's, which makes it 0.
+/// so that a block that keeps its segment costs a fraction of a bit; the static segment's
+/// features: skip, LAST, and a loop filter level 63 below the frame's, which makes it 0; and the
+/// refresh segment's quantizer delta, 0 until the frame's quantizer choice sets it (D137), present
+/// in every frame so that the header's length does not depend on it.
 pub fn segmentation() -> Segmentation {
     let mut features = [SegmentFeatures::default(); 8];
     features[usize::from(STATIC_SEGMENT)] = SegmentFeatures {
@@ -51,6 +69,10 @@ pub fn segmentation() -> Segmentation {
         alt_lf: Some(-63),
         ref_frame: Some(1),
         skip: true,
+    };
+    features[usize::from(REFRESH_SEGMENT)] = SegmentFeatures {
+        alt_q: Some(0),
+        ..SegmentFeatures::default()
     };
     Segmentation {
         enabled: true,
@@ -109,6 +131,11 @@ pub struct StaticMap<B> {
     /// and the words before the last frame's quantizer choice, for a frame that is replaced.
     pub history: B,
     pub saved_history: B,
+    /// Two words for the refresh of moved content (D137): the superblock the next frame's scan
+    /// starts from, which the quantizer choice moves; and the segment tree's probability 1 it
+    /// chose for its frame, [`REFRESH_TREE_PROB`] if the frame refreshes and
+    /// [`PLAIN_TREE_PROB`] if not, which the entropy coder reads.
+    pub refresh: B,
     /// The frame's size.
     pub width: usize,
     pub height: usize,
@@ -125,13 +152,15 @@ impl<B: GpuBuffer> StaticMap<B> {
             saved_q: gpu.alloc(4 * superblocks, Memory::Device)?,
             history: gpu.alloc(4 * superblocks, Memory::Device)?,
             saved_history: gpu.alloc(4 * superblocks, Memory::Device)?,
+            refresh: gpu.alloc(8, Memory::Device)?,
             width,
             height,
         })
     }
 
     /// Records the restart of every superblock's count of unchanged frames, and its last
-    /// quantizer, for a key frame at quantizer index `q`.
+    /// quantizer, for a key frame at quantizer index `q`; and of the refresh's scan, at the first
+    /// superblock, as libvpx's at a key frame.
     pub fn restart<G: Gpu<Buffer = B>>(
         &self,
         gpu: &G,
@@ -139,7 +168,8 @@ impl<B: GpuBuffer> StaticMap<B> {
         q: u8,
     ) -> Result<(), Error> {
         gpu.fill(batch, &self.ages, 0, self.ages.size(), 0)?;
-        gpu.fill(batch, &self.last_q, 0, self.last_q.size(), u32::from(q))
+        gpu.fill(batch, &self.last_q, 0, self.last_q.size(), u32::from(q))?;
+        gpu.fill(batch, &self.refresh, 0, self.refresh.size(), 0)
     }
 }
 

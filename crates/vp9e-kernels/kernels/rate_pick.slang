@@ -22,9 +22,14 @@
 //   refinement, or an eighth of them to settle at its own quantizer; at the refinement factor,
 //   then the re-coding of its macroblocks.
 //
+// - Under a bitrate, a frame whose changed macroblocks are at least three quarters of the frame's
+//   refreshes moved content as libvpx's cyclic refresh does (D137): from where the last frame's
+//   scan stopped, wrapping around, each changed superblock last coded coarser than the refresh
+//   quantizer, until the quota of 8x8 blocks is taken or the scan is back at its start.
+//
 // The kernel then copies what depends on the quantizer from the session's table for the frame's
-// coding and filter kernels, marks the superblocks the frame leaves static, and sets the last
-// quantizer of those it codes.
+// coding and filter kernels, and that of the refresh quantizer after it, marks the superblocks the
+// frame leaves static and those it refreshes, and sets the last quantizer of those it codes.
 //
 // One 256-thread workgroup. Each thread takes a contiguous run of superblocks, so raster order is
 // the order of the threads, then of each run; every sum is of integers, the same in any order.
@@ -34,7 +39,7 @@ struct PickFrame
 {
     // Per superblock in raster order: bit 1 set where its source is unchanged, and bit 0 where it
     // has also settled, from change detection. The kernel rewrites bit 0: set where the frame
-    // leaves the superblock static.
+    // leaves the superblock static; and sets bit 2 where it refreshes it.
     uint* statics;
     // Per superblock: the quantizer index it was last coded at, which the kernel sets for those
     // the frame codes, keeping the values it found in `saved_q` for a frame that is replaced.
@@ -48,13 +53,16 @@ struct PickFrame
     // Bits per macroblock at each quantizer index, scaled by 2^9: 256 of them.
     int* bits_per_mb;
     // What depends on the quantizer, PICKED_WORDS words for each index: the inter kernel's
-    // quantizers, sad per bit and rdmult, the loop filter level, and the filter levels.
+    // quantizers, sad per bit and rdmult, the refresh quantizer, the loop filter level, and the
+    // filter levels.
     uint* table;
-    // Out: this frame's PICKED_WORDS words.
+    // Out: this frame's PICKED_WORDS words, then those of its refresh quantizer.
     uint* picked;
     // Out, in host memory: the quantizer index; the changed macroblocks; the refinement's bits
     // before the refinement factor; the unchanged superblocks the frame codes; the superblocks
-    // left with something to gain; the macroblocks of the unchanged superblocks it codes.
+    // left with something to gain; the macroblocks of the unchanged superblocks it codes; the
+    // macroblocks it refreshes, their quantizer (the frame's for none), and the superblock the
+    // next frame's refresh starts from.
     uint* result;
     // The frame's target, and the largest size its prediction may reach: half the cap. Bits.
     int64_t target;
@@ -83,6 +91,13 @@ struct PickFrame
     uint sb_count;
     // The refinement factor, 16.16.
     uint refinement_scale;
+    // The static map's refresh words (D137): the superblock the refresh's scan starts from, kept
+    // from frame to frame, and out, the frame's segment tree probability 1 (REFRESH_TREE_PROB
+    // where it refreshes, PLAIN_TREE_PROB where not). And the refresh's quota of 8x8 blocks, 0 for
+    // none.
+    uint* refresh;
+    uint refresh_cells;
+    uint pad;
 };
 
 struct PickParams
@@ -91,6 +106,12 @@ struct PickParams
 };
 
 static const uint PICKED_WORDS = 80;
+// The word of a table entry that holds its refresh quantizer (Picked::refresh_q).
+static const uint REFRESH_WORD = 14;
+// The segment tree's probability that a block's id is 0 or 1 rather than 2 or 3, in a frame that
+// refreshes and in one that does not: vp9e's statics::REFRESH_TREE_PROB and PLAIN_TREE_PROB.
+static const uint REFRESH_TREE_PROB = 192;
+static const uint PLAIN_TREE_PROB = 254;
 // libvpx's FRAME_OVERHEAD_BITS and BPER_MB_NORMBITS.
 static const int64_t OVERHEAD_BITS = 200;
 static const uint MB_BITS = 9;
@@ -126,6 +147,8 @@ static groupshared uint g_refined;
 static groupshared uint g_pending;
 static groupshared uint g_refinement;
 static groupshared uint g_recoded;
+// The refresh quantizer, the frame's for none.
+static groupshared uint g_rq;
 
 // libvpx's macroblocks of superblock i: 16x16 blocks of the 8x8 grid, rounded up.
 uint superblock_mbs(PickFrame* f, uint i)
@@ -135,6 +158,14 @@ uint superblock_mbs(PickFrame* f, uint i)
     uint cols = min(8u, f.mi_cols - col * 8);
     uint rows = min(8u, f.mi_rows - row * 8);
     return ((cols + 1) / 2) * ((rows + 1) / 2);
+}
+
+// The 8x8 blocks of superblock i inside the frame.
+uint superblock_cells(PickFrame* f, uint i)
+{
+    uint col = i % f.sb_cols;
+    uint row = i / f.sb_cols;
+    return min(8u, f.mi_cols - col * 8) * min(8u, f.mi_rows - row * 8);
 }
 
 int64_t per_mb(PickFrame* f, uint q)
@@ -523,18 +554,60 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
     InterlockedAdd(g_pending, pending);
     InterlockedAdd(g_refinement, refinement);
     InterlockedAdd(g_recoded, recoded);
-    GroupMemoryBarrierWithGroupSync();
+    // Thread 0's refresh reads every thread's statics and saved quantizers.
+    AllMemoryBarrierWithGroupSync();
 
     if (t == 0)
     {
+        // The refresh of moved content (D137), by libvpx's cyclic refresh: in a frame that changes
+        // at least three quarters of its macroblocks, from where the last frame's scan stopped,
+        // each changed superblock last coded coarser than the refresh quantizer, whole, until the
+        // quota of 8x8 blocks is taken or the scan is back at its start. Fields are read into
+        // locals before the loop (Radeon's Vulkan compiler).
+        uint* words = f.refresh;
+        uint quota = f.refresh_cells;
+        uint count = f.sb_count;
+        uint stored = words[0];
+        uint frame_mbs = ((f.mi_cols + 1) / 2) * ((f.mi_rows + 1) / 2);
+        uint rq = min(f.table[q * PICKED_WORDS + REFRESH_WORD], 255u);
+        uint mbs = 0;
+        uint next = stored;
+        if (f.fixed == 0 && changed_mbs > 0 && changed_mbs * 4 >= frame_mbs * 3 && quota != 0
+            && rq < q)
+        {
+            uint start = stored < count ? stored : 0;
+            uint i = start;
+            uint taken = 0;
+            do
+            {
+                if ((f.statics[i] & 2) == 0 && f.saved_q[i] > rq)
+                {
+                    f.statics[i] = f.statics[i] | 4u;
+                    f.last_q[i] = rq;
+                    taken += superblock_cells(f, i);
+                    mbs += superblock_mbs(f, i);
+                }
+                i = i + 1 == count ? 0 : i + 1;
+            } while (taken < quota && i != start);
+            next = i;
+            words[0] = next;
+        }
+        words[1] = mbs > 0 ? REFRESH_TREE_PROB : PLAIN_TREE_PROB;
+        g_rq = mbs > 0 ? rq : q;
         f.result[0] = q;
         f.result[1] = changed_mbs;
         f.result[2] = g_refinement;
         f.result[3] = g_refined;
         f.result[4] = g_pending;
         f.result[5] = g_recoded;
+        f.result[6] = mbs;
+        f.result[7] = g_rq;
+        f.result[8] = next;
     }
     GroupMemoryBarrierWithGroupSync();
     if (t < PICKED_WORDS)
+    {
         f.picked[t] = f.table[g_q * PICKED_WORDS + t];
+        f.picked[PICKED_WORDS + t] = f.table[g_rq * PICKED_WORDS + t];
+    }
 }

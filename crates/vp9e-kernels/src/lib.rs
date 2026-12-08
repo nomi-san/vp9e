@@ -446,12 +446,16 @@ pub mod inter_sb {
         pub merge64: u32,
         pub quant_y: Quantizer,
         pub quant_uv: Quantizer,
+        /// The quantizers, sad per bit and rdmult of the refreshed superblocks (D137): the
+        /// address of the pick's second [`rate_pick::Picked`](super::rate_pick::Picked), or 0
+        /// where no superblock is refreshed.
+        pub refresh: u64,
     }
 
-    // SAFETY: repr(C), thirty 8-byte addresses, eighteen 4-byte words and two structs of six
-    // 4-byte words, no padding, the order of the Slang struct.
+    // SAFETY: repr(C), thirty 8-byte addresses, eighteen 4-byte words, two structs of six 4-byte
+    // words and an 8-byte address, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 360);
+    const _: () = assert!(size_of::<Frame>() == 368);
 
     /// The intra blocks' counters, [`Frame::intra_counters`]: the queue's slots taken and filled,
     /// the status, and the blocks PREPARE counted (lib/inter_sb's `INTRA_` constants).
@@ -753,10 +757,12 @@ pub mod tile_entropy {
         /// Each tile's size in bytes, or `u32::MAX` where its slot overflowed.
         pub sizes: u64,
         /// Each superblock's kind after the quantizer choice, raster order over the frame: 0
-        /// changed, 2 unchanged and coded (refined), 3 static. Read for an inter frame when
-        /// `has_map` is set; otherwise every superblock counts as changed.
+        /// changed, 2 unchanged and coded (refined), 3 static, and bit 2 set where a changed one
+        /// is refreshed (D137). Read for an inter frame when `has_map` is set; otherwise every
+        /// superblock counts as changed.
         pub statics: u64,
-        /// Per tile, two words: the bits of its changed superblocks, and of its refined ones.
+        /// Per tile, two words: the bits of its changed superblocks, refreshed ones among them,
+        /// and of its refined ones.
         pub parts: u64,
         /// With `has_map`, per superblock: its history (D48), which the kernel sets for those it
         /// codes, from their last quantizer before the frame and after it.
@@ -811,12 +817,15 @@ pub mod tile_entropy {
         pub chunk_capacity: u32,
         pub group_capacity: u32,
         pub pad: u32,
+        /// With [`Segments::map_prob`]: the static map's refresh words, the second the segment
+        /// tree's probability 1 the frame's quantizer choice made (D137); otherwise 0.
+        pub refresh: u64,
     }
 
-    // SAFETY: repr(C), thirty-two 8-byte addresses then eighteen 4-byte words, no padding, the
-    // order of the Slang struct.
+    // SAFETY: repr(C), thirty-two 8-byte addresses, eighteen 4-byte words, then an 8-byte
+    // address, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 328);
+    const _: () = assert!(size_of::<Frame>() == 336);
 
     /// `Segments`: the frame's segmentation, read from a buffer.
     #[repr(C)]
@@ -826,7 +835,10 @@ pub mod tile_entropy {
         pub update_map: u32,
         /// The map update predicts ids from the previous map.
         pub temporal: u32,
-        pub pad: u32,
+        /// Nonzero: the tree's probability for ids 0 to 3 being 2 or 3 is the second of the
+        /// static map's refresh words ([`Frame::refresh`]), the frame's quantizer choice's
+        /// (D137), rather than `tree_probs[1]`.
+        pub map_prob: u32,
         pub tree_probs: [u32; 7],
         pub pred_probs: [u32; 3],
         /// Per segment: whether its blocks skip, and the reference it fixes, 0 intra or 1 LAST,
@@ -1167,7 +1179,7 @@ pub mod rate_pick {
     pub struct Frame {
         /// One word per superblock in raster order: bit 1 set where its source is unchanged, bit
         /// 0 where it has also settled; the kernel rewrites bit 0, set where the frame leaves the
-        /// superblock static.
+        /// superblock static, and sets bit 2 where it refreshes it.
         pub statics: u64,
         /// One word per superblock: the quantizer index it was last coded at, which the kernel
         /// sets for those the frame codes, keeping the values it found in `saved_q`.
@@ -1181,12 +1193,13 @@ pub mod rate_pick {
         pub bits_per_mb: u64,
         /// A [`Picked`] for each quantizer index.
         pub table: u64,
-        /// Out: the frame's [`Picked`].
+        /// Out: the frame's [`Picked`], then its refresh quantizer's.
         pub picked: u64,
         /// Out, in host memory, [`RESULT_WORDS`] words: the quantizer index, the changed
         /// macroblocks, the refinement's bits before the refinement factor, the unchanged
         /// superblocks coded, the superblocks left with something to gain, the macroblocks of the
-        /// unchanged superblocks coded.
+        /// unchanged superblocks coded, the macroblocks refreshed, the refresh quantizer (the
+        /// frame's for none), and the superblock the next frame's refresh starts from.
         pub result: u64,
         /// The frame's target, and half the cap on its size, in bits.
         pub target: i64,
@@ -1211,15 +1224,21 @@ pub mod rate_pick {
         pub sb_count: u32,
         /// The refinement factor, 16.16.
         pub refinement_scale: u32,
+        /// The static map's two refresh words (D137): the superblock the refresh's scan starts
+        /// from, which the kernel moves to where it stops; and out, the frame's segment tree
+        /// probability 1. And the refresh's quota of 8x8 blocks, 0 for none.
+        pub refresh: u64,
+        pub refresh_cells: u32,
+        pub pad: u32,
     }
 
-    // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, sixteen 4-byte words, no
-    // padding, the order of the Slang struct.
+    // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, sixteen 4-byte words, an
+    // 8-byte address and two 4-byte words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 152);
+    const _: () = assert!(size_of::<Frame>() == 168);
 
     /// The words of a frame's result.
-    pub const RESULT_WORDS: usize = 6;
+    pub const RESULT_WORDS: usize = 9;
 
     /// What depends on a P frame's quantizer: `PICKED_WORDS` words.
     #[repr(C)]
@@ -1229,7 +1248,9 @@ pub mod rate_pick {
         pub quant_uv: Quantizer,
         pub sad_per_bit: u32,
         pub rdmult: u32,
-        pub pad: [u32; 2],
+        /// The refresh quantizer at this one (D137, `vp9e_core::rate::refresh_q`).
+        pub refresh_q: u32,
+        pub pad: u32,
         pub levels: Levels,
     }
 

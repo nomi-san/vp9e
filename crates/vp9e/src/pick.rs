@@ -1,8 +1,10 @@
 //! A P frame's quantizer, and the superblocks it codes, chosen on the GPU once change detection
 //! has classified them (D38, D41, D45): [`vp9e_core::rate::pick_frame`], by
 //! `kernels/rate_pick.slang`. The kernel writes what depends on the quantizer where the coding and
-//! filter kernels read it, and the static superblocks and last quantizers into the [`StaticMap`];
-//! the host reads the choice back with the frame, and writes its header.
+//! filter kernels read it, then what depends on the refresh quantizer of the superblocks it
+//! refreshes (D137); the static, refreshed and last quantizers of the superblocks into the
+//! [`StaticMap`], with where the next frame's refresh starts and the segment tree's probability
+//! its frame codes with. The host reads the choice back with the frame, and writes its header.
 
 use vp9e_core::rate::{Choice, FramePick, Pick, RECODE_MB_BITS};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
@@ -33,7 +35,7 @@ pub struct PickOutput<B> {
     /// first.
     frame: B,
     staging: B,
-    /// The frame's [`rate_pick::Picked`], in device memory.
+    /// The frame's [`rate_pick::Picked`], then its refresh quantizer's (D137), in device memory.
     pub picked: B,
     /// The choice, [`rate_pick::RESULT_WORDS`] words in host memory.
     result: B,
@@ -44,7 +46,7 @@ impl<B: GpuBuffer> PickOutput<B> {
         Ok(Self {
             frame: gpu.alloc(FRAME_BYTES, Memory::Device)?,
             staging: gpu.alloc(FRAME_BYTES, Memory::Host)?,
-            picked: gpu.alloc(size_of::<rate_pick::Picked>(), Memory::Device)?,
+            picked: gpu.alloc(2 * size_of::<rate_pick::Picked>(), Memory::Device)?,
             result: gpu.alloc(4 * rate_pick::RESULT_WORDS, Memory::Host)?,
         })
     }
@@ -67,6 +69,9 @@ impl<B: GpuBuffer> PickOutput<B> {
             refined: next()?,
             pending: next()?,
             recoded_mbs: next()?,
+            refreshed_mbs: next()?,
+            refresh_q: u8::try_from(next()?).map_err(|_| Error::OutOfBounds)?,
+            refresh_next: next()?,
         })
     }
 }
@@ -148,6 +153,9 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             sb_cols: word(sb_cols)?,
             sb_count: word(sb_rows * sb_cols)?,
             refinement_scale: pick.refinement_scale,
+            refresh: statics.refresh.address(),
+            refresh_cells: pick.refresh_cells,
+            pad: 0,
         };
         let mut bits = [0u8; 256 * 4];
         for (to, from) in bits

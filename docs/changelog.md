@@ -2,6 +2,59 @@
 
 Working log, newest first.
 
+## 2026-12-08 - M6.7: motion refreshes moved content, as libvpx's cyclic refresh does
+
+- Measured first: scrolling at 4 Mbps ran at 2065 kbps, its P frames coding 2 to 28 kbit of 66.7
+  kbit targets between bursts. Moved content costs almost nothing while a frame's quantizer is no
+  finer than the one it was last coded at; the first frame below it codes all of it again, 1.2
+  to 2.3 times the one-frame VBV, and the quantizer then climbs back down 8 indices a frame. Over
+  the last third the quantizer averaged 191 against libvpx's 156, which spends the difference in
+  its cyclic refresh.
+- For screen content under a bitrate, a P frame whose changed macroblocks are at least three
+  quarters of the frame's now refreshes moved content as libvpx does: from where the last frame's
+  scan stopped, each changed superblock last coded coarser than the refresh quantizer, until 10%
+  of the frame's 8x8 blocks are taken (5% from the 31st P frame after a key frame). The refresh
+  quantizer is libvpx's: twice the frame's bits per macroblock, at most 60% finer. The GPU's
+  quantizer choice marks the superblocks, the inter kernels code their blocks in a third
+  segment at that quantizer, and the rate model weighs bits per macroblock by the refreshed
+  share, as libvpx's does. Every P frame's header carries the segment's quantizer delta and the
+  segment tree's probability for it, 192 in frames that refresh and 254 in the others, so its
+  length does not depend on the choice.
+- Frames that change less of the picture do not refresh: refreshing every frame lost on video in
+  a desktop (+15% BD-rate) and on the IDE (+4%), whose frames never change three quarters of the
+  picture.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / SSIM / VMAF (negative: fewer
+  bits for the same quality):
+
+  | Clip | Now |
+  |---|---|
+  | StarCraft II | -15.0 / -14.9 / -12.3% |
+  | Scrolling | -12.7 / -0.1 / -0.4% |
+  | Pan | -6.2 / -3.4 / -2.3% |
+  | Euro Truck Simulator 2 | -3.3 / -3.6 / -1.2% |
+  | Minecraft | +2.0 / -1.3 / +2.9% |
+
+  The desktop clips never refresh. At a constant quantizer their frames decode as before and the
+  header costs 0.04 to 0.10% more; under a bitrate the rate control turns that into noise (video
+  in a desktop -6.3 / -7.3 / -7.7%, the others within 1.4%).
+- Motion spends more of its bitrate: at 4 Mbps scrolling 2065 -> 2908 kbps, pan 2198 -> 3223,
+  StarCraft II 2712 -> 3139, Euro Truck Simulator 2 3483 -> 3773. Frames over a one-frame VBV at
+  4 Mbps: scrolling 12 -> 13, pan 14 -> 16, StarCraft II 27 -> 33, Euro Truck Simulator 2 41 ->
+  50, Minecraft 49 -> 58.
+- GPU time on the RTX 5060, P frames, p50: where frames refresh, the bits they now spend cost
+  coding and entropy time (scrolling at 4 Mbps 3.58 -> 3.92 ms with CUDA, 3.67 -> 4.09 with
+  Vulkan; StarCraft II 4.63 -> 4.74 and 4.49 -> 4.80); elsewhere Vulkan's coding stage takes
+  0.02 to 0.06 ms more for the superblocks' parameters, CUDA's moves within its noise. Captured
+  live (the desktop animation at 10 Mbps, 900 frames, three runs each), from a frame's
+  acquisition to its bitstream, p50: Vulkan 3.85-4.01 -> 3.82-4.08 ms, CUDA 3.42-3.60 ->
+  3.59-3.66.
+- The GPU's choice matches its CPU mirror on random frames, the refresh included, on CUDA and
+  every Vulkan device, and a scrolling session refreshes most of its P frames, each header saying
+  what its frame did. `encode --check` codes every frame as the CPU reference does, which now
+  quantizes each segment at its own quantizer index; every runtime and device, an Arc A380 and a
+  Radeon 780M included, produces the same bytes; libvpx, FFmpeg and the hardware decoders
+  (D3D11VA on NVIDIA and AMD, NVDEC, NVIDIA's Vulkan) decode every frame alike.
+
 ## 2026-12-07 - M6.7: the compressed header coded beside the tiles' contributions
 
 - Measured first: a P frame's compressed header (its probability updates) took 0.13 ms with

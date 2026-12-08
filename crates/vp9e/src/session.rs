@@ -19,7 +19,11 @@
 //! is chosen on the host; a P frame's on the GPU, over the macroblocks of the superblocks that
 //! changed, once the frame's change detection has found them ([`crate::pick`], D38). What the
 //! change leaves of the frame's target refines unchanged superblocks last coded at a coarser
-//! quantizer, coarsest first (D41, D45).
+//! quantizer, coarsest first (D41, D45). For screen content a P frame that changes most of its
+//! macroblocks also refreshes a rotating share of its changed superblocks at a finer quantizer,
+//! in the refresh segment, as libvpx's cyclic refresh does (D137); the host writes that
+//! segment's quantizer delta and the segment tree's probability into the header once the frame
+//! is done.
 //!
 //! No frame comes out larger than the session's cap on frame size (D39): one that would is
 //! replaced, a P frame by a frame that shows the previous one again, a key frame by a flat grey
@@ -52,7 +56,7 @@ use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
-use vp9e_core::rate::{Coded, History, Parts, RateControl, pick_q};
+use vp9e_core::rate::{Coded, History, Parts, RateControl, pick_q, refresh_q};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
@@ -69,7 +73,9 @@ use crate::pick::{PickOutput, QuantizerPick, Table};
 use crate::rate::Rate;
 use crate::replace::{FrameReplace, GREY, Restore, copy, fill};
 use crate::source::{Converter, GpuPicture, Nv12Layout};
-use crate::statics::{ChangeDetector, StaticMap, segmentation};
+use crate::statics::{
+    ChangeDetector, PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, StaticMap, segmentation,
+};
 
 /// The transform mode of a frame: the largest its blocks allow, up to 32x32, on key frames; on P
 /// frames each block's own (TX_MODE_SELECT), which the inter coder chooses: 4x4 where the
@@ -577,7 +583,7 @@ fn p_frame_deltas() -> Deltas {
 
 /// What depends on a P frame's quantizer, at each index, for the GPU's choice of it: the
 /// quantizers, rate costs and loop filter levels the host would give the kernels at that index.
-fn p_frame_table() -> Box<Table> {
+fn p_frame_table((best, worst): (u8, u8)) -> Box<Table> {
     let deltas = p_frame_deltas();
     let seg = segmentation();
     let entry = |q: u8| {
@@ -588,7 +594,8 @@ fn p_frame_table() -> Box<Table> {
             quant_uv: kernel_quantizer(quantizer(&quantization, 1)),
             sad_per_bit: cost::sad_per_bit(q),
             rdmult: cost::rdmult(q),
-            pad: [0; 2],
+            refresh_q: u32::from(refresh_q(q, best, worst)),
+            pad: 0,
             levels: Levels {
                 lvl: levels(&lf, &deltas, seg.data.as_ref().filter(|_| seg.enabled))
                     .map(|r| r.map(|m| m.map(u32::from))),
@@ -806,6 +813,7 @@ impl<G: Gpu> Session<G> {
             .cap
             .max(4 * u64::try_from(grey_bytes.len()).unwrap_or(u64::MAX));
         let cap = usize::try_from(config.cap).map_err(|_| Error::InvalidParams)?;
+        let q_range = config.q_range;
         let rate = RateControl::new(config).map_err(|_| Error::InvalidParams)?;
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
         let blocks: Vec<BlockInfo> = partition(mi_rows, mi_cols, BlockSize::B16x16)
@@ -832,7 +840,7 @@ impl<G: Gpu> Session<G> {
             changes: ChangeDetector::new(&gpu)?,
             filter: FrameFilter::new(&gpu)?,
             entropy: EntropyCoder::new(&gpu)?,
-            pick: QuantizerPick::new(&gpu, &p_frame_table())?,
+            pick: QuantizerPick::new(&gpu, &p_frame_table(q_range))?,
             replace: FrameReplace::new(&gpu)?,
         };
         let layout = nv12_layout(width, height);
@@ -1405,6 +1413,26 @@ impl<G: Gpu> Session<G> {
             info.base_q_idx = chosen.q;
             header.quantization.base_q_idx = chosen.q;
             header.loop_filter.level = loop_filter(chosen.q, false).level;
+            // The refresh of moved content (D137): its segment's quantizer delta and the tree's
+            // probability, both present whether or not the frame refreshes.
+            let refreshed = chosen.refreshed_mbs > 0;
+            if let Some(map) = header.segmentation.map.as_mut() {
+                map.tree_probs[1] = if refreshed {
+                    REFRESH_TREE_PROB
+                } else {
+                    PLAIN_TREE_PROB
+                };
+            }
+            if let Some(feature) = header
+                .segmentation
+                .data
+                .as_mut()
+                .and_then(|data| data.features.get_mut(usize::from(REFRESH_SEGMENT)))
+            {
+                feature.alt_q = Some(i16::from(chosen.refresh_q) - i16::from(chosen.q));
+            }
+            self.rate()
+                .refreshed(chosen.refreshed_mbs, chosen.changed_mbs, chosen.refresh_q);
             effective_mbs = chosen.changed_mbs.saturating_mul(256);
             let [changed_bits, refined_bits] = slot.entropy.parts()?;
             parts = Some(Parts {

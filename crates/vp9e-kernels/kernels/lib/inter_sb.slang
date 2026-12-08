@@ -79,6 +79,16 @@ struct ModeCosts
     uint mv_hp[2][2];
 };
 
+// The parameters of a refreshed superblock's quantizer (D137): the first words of the pick's
+// second Picked.
+struct RefreshRow
+{
+    Quantizer quant_y;
+    Quantizer quant_uv;
+    uint sad_per_bit;
+    uint rdmult;
+};
+
 struct InterFrame
 {
     // The source, the reconstruction and LAST's picture: one 8-bit plane each.
@@ -116,7 +126,8 @@ struct InterFrame
     // With `decide`: the costs, and the motion search's vector for each 16x16 block in raster order.
     ModeCosts* costs;
     uint* searched;
-    // With `use_statics`: one word per superblock in raster order, bit 0 set where it is static.
+    // With `use_statics`: one word per superblock in raster order, bit 0 set where it is static,
+    // bit 2 where the frame refreshes it at the refresh row's quantizer (D137).
     uint* statics;
     // The scans (lib/tx_block's inverse_scan_at).
     uint* scans;
@@ -156,6 +167,8 @@ struct InterFrame
     uint merge64;
     Quantizer quant_y;
     Quantizer quant_uv;
+    // The refreshed superblocks' quantizers, sad per bit and rdmult, or 0 where none is refreshed.
+    RefreshRow* refresh;
 };
 
 struct InterParams
@@ -187,6 +200,9 @@ static const uint INTRA_EMPTY = 0xffffffffu;
 // AMD or Intel GPUs came near it, while a wait that hangs still ends well before the operating
 // system's 2 s watchdog.
 static const uint INTRA_POLLS = 1u << 16;
+// The refresh segment (D137), vp9e's statics::REFRESH_SEGMENT: the blocks of a superblock the
+// frame refreshes, at the refresh row's quantizer.
+static const uint REFRESH_SEGMENT = 2;
 
 uint* source_plane(InterFrame* f, uint plane)
 {
@@ -616,10 +632,26 @@ void clear_costs(uint t)
     GroupMemoryBarrierWithGroupSync();
 }
 
-// `cost` plus `rate` weighed by sad_per_bit.
-uint weigh(InterFrame* f, uint cost, uint rate)
+// Whether the block at 8x8 cell (mi_row, mi_col) is in a superblock the frame refreshes (D137):
+// coded in the refresh segment, at the refresh row's quantizer, sad per bit and rdmult.
+bool refreshed(InterFrame* f, uint mi_row, uint mi_col)
 {
-    return cost + ((rate * f.sad_per_bit + 256) >> 9);
+    return f.use_statics != 0 && (f.statics[(mi_row / 8) * f.sb_cols + mi_col / 8] & 4) != 0;
+}
+
+// The quantizer of `plane` for the block at 8x8 cell (mi_row, mi_col).
+Quantizer quant_at(InterFrame* f, uint plane, uint mi_row, uint mi_col)
+{
+    if (refreshed(f, mi_row, mi_col))
+        return plane == 0 ? f.refresh.quant_y : f.refresh.quant_uv;
+    return plane == 0 ? f.quant_y : f.quant_uv;
+}
+
+// `cost` plus `rate` weighed by the sad_per_bit of the block at 8x8 cell (mi_row, mi_col).
+uint weigh(InterFrame* f, uint cost, uint rate, uint mi_row, uint mi_col)
+{
+    uint per_bit = refreshed(f, mi_row, mi_col) ? f.refresh.sad_per_bit : f.sad_per_bit;
+    return cost + ((rate * per_bit + 256) >> 9);
 }
 
 // The motion search's vector for the 16x16 block holding 8x8 cell (r, c), without its eighth-sample
@@ -822,7 +854,7 @@ uint choice_cost(InterFrame* f, int2 mv, MvRefs refs, uint sad, uint mi_row, uin
                 + c.inter_mode[context][mode - NEARESTMV];
     if (mode == NEWMV)
         rate += mv_cost(c, mv - refs.nearest, false);
-    return weigh(f, sad, rate);
+    return weigh(f, sad, rate, mi_row, mi_col);
 }
 
 // Starts a decided block's choice (CANDIDATES pass): its cells inter, its vector zero, where every
@@ -835,8 +867,11 @@ uint choice_cost(InterFrame* f, int2 mv, MvRefs refs, uint sad, uint mi_row, uin
 void start_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start, uint t)
 {
     uint at = mi_row * f.mi_cols + mi_col;
-    // The block's size and segment id stay.
+    // The block's size and segment id stay, but in a refreshed superblock, whose blocks take the
+    // refresh segment (D137).
     uint kept = f.grid[at] & 0x7000f;
+    if (refreshed(f, mi_row, mi_col))
+        kept = (kept & 0xfu) | (REFRESH_SEGMENT << 16);
     GroupMemoryBarrierWithGroupSync();
     write_cells(f, mi_row, mi_col, mi_size, kept | (ZEROMV << 8), int2(0, 0), t);
     uint weighed = source_unchanged(f, mi_row, mi_col) ? 1 : CANDIDATES;
@@ -961,7 +996,7 @@ bool decide_intra(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     for (uint m = 0; m < 4; m++)
     {
         uint rate = reference.x + c.y_mode[SIZE_GROUP[size_code]][INTRA_MODES[m]];
-        uint cost = weigh(f, g_cost[m], rate);
+        uint cost = weigh(f, g_cost[m], rate, mi_row, mi_col);
         if (cost < y_cost)
         {
             y_mode = INTRA_MODES[m];
@@ -979,7 +1014,7 @@ bool decide_intra(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     [ForceUnroll]
     for (uint m = 0; m < 4; m++)
     {
-        uint cost = weigh(f, g_cost[m], c.uv_mode[y_mode][INTRA_MODES[m]]);
+        uint cost = weigh(f, g_cost[m], c.uv_mode[y_mode][INTRA_MODES[m]], mi_row, mi_col);
         if (cost < uv_cost)
         {
             uv_mode = INTRA_MODES[m];
@@ -1023,7 +1058,7 @@ bool worth_coding(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint lu
                 uint y = ((mi_row * 8) >> shift) + ty;
                 if (x >= limit_x || y >= limit_y)
                     continue;
-                Quantizer q = plane == 0 ? f.quant_y : f.quant_uv;
+                Quantizer q = quant_at(f, plane, mi_row, mi_col);
                 Gain g;
                 if (quad)
                 {
@@ -1045,7 +1080,7 @@ bool worth_coding(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint lu
     }
     if (rate == 0)
         return false;
-    int64_t rdmult = f.rdmult;
+    int64_t rdmult = refreshed(f, mi_row, mi_col) ? f.refresh.rdmult : f.rdmult;
     int64_t coded = ((rate + f.costs.skip[skip_ctx][0]) * rdmult + 256) >> 9;
     int64_t skipped = (int64_t(f.costs.skip[skip_ctx][1]) * rdmult + 256) >> 9;
     return coded - skipped < (error << 7);
@@ -1253,7 +1288,7 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
                 uint y = base_y + ty;
                 if (x >= limit_x || y >= limit_y)
                     continue;
-                Quantizer q = plane == 0 ? f.quant_y : f.quant_uv;
+                Quantizer q = quant_at(f, plane, mi_row, mi_col);
                 bool any;
                 if (quad)
                 {
@@ -1305,8 +1340,8 @@ bool intra_diagonals(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint
     uint mi_cols = f.mi_cols;
     uint stride_y = f.stride_y;
     uint* scans = f.scans;
-    Quantizer quant_y = f.quant_y;
-    Quantizer quant_uv = f.quant_uv;
+    Quantizer quant_y = quant_at(f, 0, mi_row, mi_col);
+    Quantizer quant_uv = quant_at(f, 1, mi_row, mi_col);
     // Blocks across: luma's, and each chroma plane's.
     uint n = mi_size * 2;
     uint nc = mi_size;
@@ -1390,7 +1425,8 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
         [ForceUnroll]
         for (uint m = 0; m < 4; m++)
         {
-            uint cost = weigh(f, g_cost[m], c.y_mode[SIZE_GROUP[cell & 0xf]][INTRA_MODES[m]]);
+            uint cost = weigh(f, g_cost[m], c.y_mode[SIZE_GROUP[cell & 0xf]][INTRA_MODES[m]], mi_row,
+                              mi_col);
             if (cost < best)
             {
                 y_mode = INTRA_MODES[m];
@@ -1405,7 +1441,7 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
         [ForceUnroll]
         for (uint m = 0; m < 4; m++)
         {
-            uint cost = weigh(f, g_cost[m], c.uv_mode[y_mode][INTRA_MODES[m]]);
+            uint cost = weigh(f, g_cost[m], c.uv_mode[y_mode][INTRA_MODES[m]], mi_row, mi_col);
             if (cost < best)
             {
                 uv_mode = INTRA_MODES[m];
@@ -1450,7 +1486,7 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
                 }
                 bool any = code_residual(source_plane(f, plane), recon, levels_plane(f, plane),
                                          nonzero_plane(f, plane), f.scans, stride,
-                                         plane == 0 ? f.quant_y : f.quant_uv, x, y, tx_log2,
+                                         quant_at(f, plane, mi_row, mi_col), x, y, tx_log2,
                                          tx_type_of(plane, tx_log2, mode), t);
                 nonzero = nonzero || any;
             }
@@ -1539,8 +1575,10 @@ void partition_superblock(uint3 group, uint3 local, InterParams p)
     uint c0 = (group.x % sb_cols) * 8;
     if (f.use_statics != 0 && (f.statics[group.x] & 1) != 0)
         return;
-    uint penalty32 = f.merge32 * f.sad_per_bit;
-    uint penalty64 = f.merge64 * f.sad_per_bit;
+    uint per_bit = f.use_statics != 0 && (f.statics[group.x] & 4) != 0 ? f.refresh.sad_per_bit
+                                                                         : f.sad_per_bit;
+    uint penalty32 = f.merge32 * per_bit;
+    uint penalty64 = f.merge64 * per_bit;
     uint merged = 0;
     for (uint k = 0; k < 4; k++)
     {

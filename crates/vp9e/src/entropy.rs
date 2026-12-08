@@ -179,8 +179,9 @@ fn default_probs() -> Vec<u8> {
         .collect()
 }
 
-/// The frame's segmentation, as the tile kernel reads it.
-fn segments(seg: &Segmentation) -> tile_entropy::Segments {
+/// The frame's segmentation, as the tile kernel reads it; with `map_prob`, the tree's
+/// probability 1 from the static map's refresh word rather than `seg`'s.
+fn segments(seg: &Segmentation, map_prob: bool) -> tile_entropy::Segments {
     let features = seg
         .data
         .filter(|_| seg.enabled)
@@ -190,7 +191,7 @@ fn segments(seg: &Segmentation) -> tile_entropy::Segments {
         enabled: u32::from(seg.enabled),
         update_map: u32::from(seg.map.is_some()),
         temporal: u32::from(temporal.is_some()),
-        pad: 0,
+        map_prob: u32::from(map_prob),
         tree_probs: seg.map.map_or([255; 7], |m| m.tree_probs).map(u32::from),
         pred_probs: temporal.unwrap_or([255; 3]).map(u32::from),
         skip: features.map(|f| u32::from(f.skip)),
@@ -598,6 +599,12 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         if allow_hp.is_some() && seg.enabled && frame.prev.is_none() {
             return Err(Error::OutOfBounds);
         }
+        // An inter frame with a static map codes its segment ids with the tree probability its
+        // quantizer choice wrote into the map (D137), which the host writes into the header once
+        // the frame is done.
+        let map_prob = frame
+            .map
+            .filter(|_| allow_hp.is_some() && seg.enabled && seg.map.is_some());
         let frame_bytes = size_of::<tile_entropy::Frame>();
         let params = tile_entropy::Frame {
             grid: blocks.grid.address(),
@@ -651,10 +658,11 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             chunk_capacity: word(out.chunks)?,
             group_capacity: word(out.groups)?,
             pad: 0,
+            refresh: map_prob.map_or(0, |m| m.refresh.address()),
         };
         out.staging.write(0, param_bytes(&params))?;
         out.staging
-            .write(frame_bytes, param_bytes(&segments(seg)))?;
+            .write(frame_bytes, param_bytes(&segments(seg, map_prob.is_some())))?;
         gpu.copy(batch, &out.staging, 0, &out.frame, 0, PARAMS)?;
         // Count each superblock's symbols and lay them out, write them side by side, and bool-code
         // them side by side; or code the frame serially if they, or its coded bytes, do not fit.

@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use vp9e::rate::{Rate, Vbv};
 use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket};
-use vp9e::statics::STATIC_SEGMENT;
+use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, STATIC_SEGMENT};
 use vp9e_core::frame::write_uncompressed_header;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
@@ -414,6 +414,95 @@ fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
     qs.sort_unstable();
     qs.dedup();
     assert!(qs.len() > 3, "{what}: the quantizer changed little: {qs:?}");
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_scrolling_refreshes_moved_content() {
+    scrolling_refreshes_moved_content(CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_scrolling_refreshes_moved_content() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        scrolling_refreshes_moved_content(instance.open(device).unwrap());
+    }
+}
+
+/// A picture scrolling 4 rows a frame, every superblock changing, as screen content under a
+/// bitrate: P frames refresh moved content (D137), and each header carries what its frame did,
+/// the refresh segment's quantizer delta and the segment tree's probability, as written; every
+/// frame decodes to its reconstruction.
+fn scrolling_refreshes_moved_content<G: Gpu>(gpu: G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x0073_6372_6f6c_6c00);
+    let tall = source(width, height + 4 * 24, &mut rng);
+    let chroma = 2 * width.div_ceil(2);
+    let mut rate = Rate::cbr(400_000, (30, 1));
+    rate.vbv = Vbv::Frames {
+        size: 1,
+        initial: 1,
+    };
+    let session = Session::new(
+        gpu,
+        SessionParams {
+            content: Content::Screen,
+            readback: true,
+            ..SessionParams::new(width, height, rate)
+        },
+    )
+    .unwrap();
+    let what = format!("{width}x{height} on {}", session.gpu().name());
+    let (mut frames, mut recons, mut refreshed) = (Vec::new(), Vec::new(), 0);
+    for n in 0..24 {
+        let input = Input {
+            picture: Picture::Nv12 {
+                luma: &tall.luma[4 * n * width..(4 * n + height) * width],
+                luma_pitch: width,
+                uv: &tall.uv[2 * n * chroma..(2 * n + height / 2) * chroma],
+                uv_pitch: chroma,
+            },
+            timestamp: n as u64,
+            force_key: false,
+        };
+        let ticket = session.encode(&input).unwrap();
+        let output = session.lock(ticket, Duration::MAX).unwrap();
+        let back = output.readback().unwrap().unwrap();
+        let header = back.header;
+        if n > 0 {
+            let seg = header.segmentation;
+            let prob = seg.map.unwrap().tree_probs[1];
+            let delta = seg.data.unwrap().features[usize::from(REFRESH_SEGMENT)].alt_q;
+            assert!(
+                (prob == REFRESH_TREE_PROB && delta.is_some_and(|d| d < 0))
+                    || (prob == PLAIN_TREE_PROB && delta == Some(0)),
+                "{what}: frame {n}: probability {prob}, delta {delta:?}"
+            );
+            refreshed += usize::from(prob == REFRESH_TREE_PROB);
+        }
+        let dims = [(width as u32, height as u32); 8];
+        let mut reader = rusty_vp9::BitReader::new(output.bytes());
+        let parsed = rusty_vp9::parse_uncompressed_header(&mut reader, &dims).unwrap();
+        let compressed = u16::try_from(parsed.header_size).unwrap();
+        let mut written = [0u8; 1024];
+        let len = write_uncompressed_header(&header, compressed, &mut written).unwrap();
+        assert_eq!(
+            &output.bytes()[..len],
+            &written[..len],
+            "{what}: frame {n}'s uncompressed header"
+        );
+        recons.push(visible(back.recon, back.strides, width, height));
+        frames.push(output.bytes().to_vec());
+    }
+    for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+        assert!(decoded == recon, "{what}: frame {n} decodes differently");
+    }
+    assert!(
+        refreshed > 10,
+        "{what}: {refreshed} of 23 P frames refreshed"
+    );
 }
 
 #[test]
