@@ -20,18 +20,20 @@ or BGRA textures of an application's Direct3D 11 device without passing them thr
 through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight, and
 `vp9e-cli capture` codes a display live through Desktop Duplication. Sessions code at a constant
 quantizer or a constant bitrate, by libvpx's one-pass CBR, and no frame comes out larger than
-hardware decoders take. For screen content a P frame's quantizer comes down at most 8 indices
-from the frame before's, as libvpx's does, so motion does not swing between frames that code
-everything again and frames left with nothing; and a frame that changes most of the picture, as
-a game, a pan or a scroll does, codes a rotating share of its changed superblocks at a finer
-quantizer, in a segment of their own, as libvpx's cyclic refresh does, so that motion spends its
-bitrate on content that then stays sharp. Under a bitrate, each frame's budget refines the
-superblocks that stopped changing at a coarse quantizer, the coarsest first, down to the session's
-minimum quantizer (40 by default): a frame's changes leave refinement what it would cost, up to
-three quarters of the budget. So a slide shown after a change sharpens instead of staying as coarse
-as the frame that brought it, and a still desktop around a playing video sharpens while it plays;
-each frame says whether refinement is pending, so a capture that codes only changed frames, as
-`vp9e-cli capture` does, codes its last one again until it is done.
+hardware decoders take. With a VBV of one frame, as low-latency streaming wants, a P frame aims
+near three quarters of a frame's share, as libvpx's do, so that one larger than predicted still
+fits; such a stream runs up to a quarter under its bitrate. For screen content a P frame's
+quantizer comes down at most 8 indices from the frame before's, as libvpx's does, so motion does
+not swing between frames that code everything again and frames left with nothing; and a frame that
+changes most of the picture, as a game, a pan or a scroll does, codes a rotating share of its
+changed superblocks at a finer quantizer, in a segment of their own, as libvpx's cyclic refresh
+does, so that motion spends its bitrate on content that then stays sharp. Under a bitrate, each
+frame's budget refines the superblocks that stopped changing at a coarse quantizer, the coarsest
+first, down to the session's minimum quantizer (40 by default): a frame's changes leave refinement
+what it would cost, up to three quarters of the budget. So a slide shown after a change sharpens
+instead of staying as coarse as the frame that brought it, and a still desktop around a playing
+video sharpens while it plays; each frame says whether refinement is pending, so a capture that
+codes only changed frames, as `vp9e-cli capture` does, codes its last one again until it is done.
 
 ## Requirements
 

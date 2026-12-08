@@ -2,6 +2,58 @@
 
 Working log, newest first.
 
+## 2026-12-08 - M6.7: one-frame VBVs aim below a frame's share, as libvpx's do
+
+- Measured first: frames over a one-frame VBV came from the P-frame target as much as from the
+  size model. The buffer's optimal level at a one-frame VBV was 0, no higher than the size less a
+  frame's share (so that a slow encoder's fill does not overflow the buffer every frame), so one
+  percent of it was a bit, and a P frame's target flipped between three quarters of a frame's
+  share and the whole buffer on the sign of the last frame's miss. Frames aimed at the whole
+  buffer went over it on any error and on their headers' 2 kbit.
+- The size model errs with the quantizer's step too: on the games a P frame's bits fall 0.04 to
+  0.05 log2 per quantizer index faster than libvpx's bits per macroblock, so frames whose
+  quantizer drops 8 code 1.2 to 1.5 times their prediction. A curve that much steeper predicted
+  them within 6%, but lost 0.2 to 27% BD-rate (refinement prices its steps on the same curve)
+  and left the overshoots about as frequent: with the model right, Euro Truck Simulator 2 at
+  4 Mbps ran its quantizer 219 and 226 alternately and 48 of 129 P frames went over.
+- A one-frame VBV, at most a frame's share at the configured frame rate, now keeps libvpx's
+  optimal level, five sixths of the buffer: a P frame aims near three quarters of a frame's
+  share, the target moving with the buffer's level, and the stream runs under its bitrate for
+  the headroom, as libvpx's does. Larger VBVs keep the cap and code as before, byte for byte.
+- Frames over the VBV over the 11 clips: 2 Mbps 583 -> 357, 4 Mbps 403 -> 230, 8 Mbps 270 ->
+  118, 16 Mbps 158 -> 42. At 4 Mbps Euro Truck Simulator 2 50 -> 17, StarCraft II 33 -> 11,
+  Minecraft 58 -> 49, the desktop animation 67 -> 33, the still desktop 25 -> 7; the slides at
+  2 Mbps 133 -> 31; Euro Truck Simulator 2 at 8 Mbps 37 -> 1. The 11 clips' bitrates together
+  -3.9 to -8.7%; the games at 16 Mbps -12 to -20% (Euro Truck Simulator 2 13550 -> 11971 kbps).
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / SSIM / VMAF (negative:
+  fewer bits for the same quality):
+
+  | Clip | Now |
+  |---|---|
+  | StarCraft II | +0.5 / +5.0 / +3.4% |
+  | Scrolling | -1.5 / +4.8 / +7.7% |
+  | Pan | +0.2 / +5.5 / +6.9% |
+  | Euro Truck Simulator 2 | +0.5 / +0.6 / +0.3% |
+  | Minecraft | +0.1 / -0.7 / -0.5% |
+  | Desktop animation | +1.2 / +0.2 / +0.6% |
+  | Video in a desktop | +2.3 / +4.2 / +5.0% |
+  | Still desktop | +1.8 / +1.6 / +2.0% |
+  | Slides | -0.2 / -0.2 / -0.3% |
+  | Wikipedia | -1.4 / -4.3 / -2.7% |
+  | IDE | -1.7 / -3.0 / -3.7% |
+
+  The desktop clips move within the noise a bitrate's control makes of their BD-rate. Scrolling
+  and Pan lose mostly at 8 Mbps, where they spend 4 to 12% more bits for up to 1.4 dB more PSNR,
+  SSIM flat and VMAF lower; not yet explained. Minecraft's overshoots grow larger: with the
+  buffer full more often, the screen rule's active worst quantizer, 224 at a full buffer, takes
+  its quantizer down from about 250 in one frame, and those frames come out 1.5 to 1.9 times the
+  VBV, as libvpx's own frames at 224 do on the clip.
+- The streams are byte for byte the bench's that measured this, and two-frame and one-second VBVs
+  code as before. A rate test checks that after a P frame of at least 0.6 of the share a
+  one-frame VBV aims at no more than three quarters of it, which the previous rule fails; the
+  closed-loop test now expects a one-frame VBV to spend 77 to 91% of its bitrate and larger ones
+  to hold theirs within 10%.
+
 ## 2026-12-08 - M6.7: motion refreshes moved content, as libvpx's cyclic refresh does
 
 - Measured first: scrolling at 4 Mbps ran at 2065 kbps, its P frames coding 2 to 28 kbit of 66.7

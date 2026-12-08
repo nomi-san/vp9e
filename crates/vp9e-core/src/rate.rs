@@ -27,6 +27,11 @@
 //!   corrects the buffer when it is known ([`RateControl::update`]).
 //! - The buffer is a VBV: a frame's target never exceeds what the buffer holds after its fill,
 //!   and the buffer never falls below minus its size.
+//! - The buffer's optimal level is libvpx's 5/6 of its size, but a VBV larger than a frame's share
+//!   takes it no higher than its size less a frame's share at the frame rate the timestamps give,
+//!   so that a slow encoder's fill does not overflow it every frame. A one-frame VBV keeps
+//!   libvpx's (D143): its P frames aim near three quarters of the share, leaving room for a frame
+//!   larger than predicted.
 //! - The frame rate follows the timestamps by `adjust_frame_rate`, each timestamp read as the end
 //!   of its frame and the one before as its start.
 //! - The chosen quantizer keeps the frame's predicted size within half of a cap on frame size.
@@ -671,6 +676,7 @@ impl RateControl {
     /// leaves.
     fn set_frame_rate(&mut self, rate: f64) {
         self.frame_rate = if rate < 0.1 { 30.0 } else { rate };
+        let mut one_frame = false;
         if let Mode::Cbr { bitrate } = self.config.mode {
             #[expect(
                 clippy::cast_precision_loss,
@@ -678,16 +684,28 @@ impl RateControl {
             )]
             let share = bitrate as f64 / self.frame_rate;
             self.avg_frame_bandwidth = saturate_int(round(share));
+            // A VBV of at most a frame's share at the frame rate configured.
+            let (num, den) = self.config.frame_rate;
+            one_frame = u128::try_from(self.maximum).unwrap_or(0) * u128::from(num)
+                <= u128::from(bitrate) * u128::from(den);
         }
         // libvpx's model has an optimal level besides the size and the start: 5/6 of the size,
-        // vpxenc's ratio, but no higher than the size less a frame's share at the frame rate the
-        // timestamps give. A buffer on target holds that much before each frame's fill; aimed
-        // any higher, the fill overflows the size every frame and the stream runs under its
-        // bitrate: by a quarter at a one-frame VBV, by a fifth when a one-second VBV takes
-        // frames 1.5 times a second.
-        self.optimal = (self.maximum * 5 / 6)
-            .min(self.maximum - self.avg_frame_bandwidth)
-            .max(0);
+        // vpxenc's ratio, the level a buffer on target holds before each frame's fill. A larger
+        // VBV takes it no higher than the size less a frame's share at the frame rate the
+        // timestamps give: aimed higher, the fill would overflow the size every frame and the
+        // stream run under its bitrate, by a fifth when a one-second VBV takes frames 1.5 times
+        // a second. A one-frame VBV overflows at any level, and keeps libvpx's 5/6 (D143): its P
+        // frames aim near 3/4 of the share and the stream runs under its bitrate for the
+        // headroom. At the capped level, 0, one percent of it was a bit, and the target flipped
+        // between 3/4 and the whole buffer on the sign of the last frame's miss; the frames
+        // aimed at the whole buffer went over it on any error.
+        self.optimal = if one_frame {
+            self.maximum * 5 / 6
+        } else {
+            (self.maximum * 5 / 6)
+                .min(self.maximum - self.avg_frame_bandwidth)
+                .max(0)
+        };
     }
 
     /// libvpx's `adjust_frame_rate`: a step to the rate of this frame's duration when it differs
@@ -1727,16 +1745,19 @@ mod tests {
                             continue;
                         }
                         let rate = bits as f64 / 20.0;
-                        let error = (rate - bitrate as f64).abs() / bitrate as f64;
-                        // A one-frame VBV keeps nothing a frame leaves under its target: with
-                        // this encoder's wobble the stream runs up to 9% under, and up to 12%
-                        // when the quantizer drops at most 8 indices a frame after an overshoot.
-                        let tolerance = if vbv_frames == 1 { 0.12 } else { 0.1 };
-                        assert!(
-                            error < tolerance,
+                        let what = std::format!(
                             "{width}x{height}@{fps} {bitrate} bps, vbv {vbv_frames}, \
                              scale {scale}: {rate:.0} bps"
                         );
+                        if vbv_frames == 1 {
+                            // A one-frame VBV aims its P frames near 3/4 of the share, at
+                            // libvpx's optimal level, and spends 77-91% of its bitrate here.
+                            let spent = rate / bitrate as f64;
+                            assert!((0.72..0.95).contains(&spent), "{what}");
+                        } else {
+                            let error = (rate - bitrate as f64).abs() / bitrate as f64;
+                            assert!(error < 0.1, "{what}");
+                        }
                         held += 1;
                     }
                 }
@@ -1773,6 +1794,45 @@ mod tests {
             let rate = bits as f64 / (60 * step) as f64 * ticks as f64;
             let error = (rate - 10_000_000.0).abs() / 10_000_000.0;
             assert!(error < 0.1, "a frame every {step} us: {rate:.0} bps");
+        }
+    }
+
+    #[test]
+    fn a_one_frame_vbv_aims_its_p_frames_below_its_share() {
+        // libvpx's optimal level, 5/6 of the buffer: after a P frame of 0.6 of the share or more
+        // the next aims at no more than 3/4 of it, whichever side of the share the frame fell;
+        // after a small one, higher. At a level of 0 the target went to the whole buffer after
+        // any frame under the share.
+        let mut rc = RateControl::new(cbr(1920, 1080, 4_000_000, 60)).unwrap();
+        // The share libvpx rounds, and 3/4 of it as pframe_target takes it.
+        let share = (4_000_000 + 30) / 60;
+        let aim = share - share / 4;
+        let mut last: Option<f64> = None;
+        for part in [1.0, 1.0, 0.8, 1.2, 0.6, 0.9, 1.1, 0.7, 0.25, 1.0] {
+            let key = last.is_none();
+            let plan = rc.plan(key, 0);
+            match last {
+                Some(part) if part >= 0.6 => {
+                    assert!(plan.target <= aim, "after {part}: {}", plan.target);
+                }
+                Some(part) => assert!(
+                    plan.target > aim && plan.target <= share,
+                    "after {part}: {}",
+                    plan.target
+                ),
+                None => {}
+            }
+            let bytes = u64::try_from(trunc(part * share as f64 / 8.0)).unwrap();
+            rc.update(&Coded {
+                key,
+                q: pick_q(&plan.pick, rc.mbs()),
+                effective_mbs: rc.mbs() << 8,
+                parts: None,
+                coded_bytes: bytes,
+                sent_bytes: bytes,
+                target: plan.target,
+            });
+            last = (!key).then_some(part).or(Some(1.0));
         }
     }
 
