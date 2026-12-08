@@ -20,7 +20,8 @@
 //! - Refinement has a correction factor of its own (D47). A P frame's changed superblocks correct
 //!   libvpx's P-frame factor and its refined ones the refinement factor, each by its own bits as
 //!   the entropy coder counts them ([`Parts`]); the rest of its bits, headers and static
-//!   superblocks, comes off the budgets of the frames after it.
+//!   superblocks, comes off the budgets of the frames after it. The refinement factor learns
+//!   only from frames it priced, not from those priced by re-coding superblocks alone (D150).
 //! - Each superblock's refinement is priced from its own last coding (D48, [`History`],
 //!   [`refinement_cost`]), the refinement factor scaling those prices.
 //! - Frames may be in flight: a planned frame is charged its target at once, and its size
@@ -892,11 +893,19 @@ impl RateControl {
     }
 
     /// The same for the refinement factor: a P frame's refined superblocks' `bits` against their
-    /// prediction priced again at the factor it holds now.
+    /// prediction priced again at the factor it holds now. Only a frame whose refinement the
+    /// factor prices, at least half of the prediction, corrects it (D150): superblocks re-coded
+    /// at their own quantizer are priced by the re-coding term alone and cost a fraction of it,
+    /// and each such frame took the factor to a third of itself or less, down to its floor,
+    /// until the next refinement of a whole screen was priced at nothing and came out several
+    /// times the VBV.
     fn correct_refinement(&mut self, parts: &Parts, bits: i64) {
         let factor = self.refinement_factor();
         let scaled = trunc(f64::from(parts.refinement_bits) * factor);
         let recoded = i64::from(recode_bits(parts.recoded_mbs));
+        if scaled < recoded {
+            return;
+        }
         let projected = scaled.saturating_add(recoded).max(FRAME_OVERHEAD_BITS);
         let (factor, _) = correct(factor, &mut self.refinement_damped, projected, bits);
         self.refinement = factor;
@@ -2581,6 +2590,60 @@ mod tests {
             target: plan.target,
         });
         assert!((rc.refinement_factor() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_refinement_factor_learns_only_from_what_it_prices() {
+        // Superblocks re-coded at their own quantizer are priced by the re-coding term alone and
+        // cost a fraction of it: such frames leave the factor as it is. A frame whose price is
+        // mostly the factor's corrects it.
+        let mut rc = RateControl::new(cbr(1920, 1080, 4_000_000, 60)).unwrap();
+        let refine = |rc: &mut RateControl, refinement_bits: u32, recoded_mbs: u32, bits: u64| {
+            let plan = rc.plan(false, 0);
+            let bytes = bits.div_ceil(8);
+            rc.update(&Coded {
+                key: false,
+                q: 100,
+                effective_mbs: 0,
+                parts: Some(Parts {
+                    changed_bits: 0,
+                    refined_bits: bits,
+                    refinement_bits,
+                    recoded_mbs,
+                }),
+                coded_bytes: bytes,
+                sent_bytes: bytes,
+                target: plan.target,
+            });
+        };
+        let plan = rc.plan(true, 0);
+        rc.update(&Coded {
+            key: true,
+            q: 100,
+            effective_mbs: rc.mbs() << 8,
+            parts: None,
+            coded_bytes: 50_000,
+            sent_bytes: 50_000,
+            target: plan.target,
+        });
+        // Four superblocks re-coded at their quantizer, 320 bits predicted, 35 coded; and a price
+        // of the factor's under the re-coding term.
+        for _ in 0..8 {
+            refine(&mut rc, 0, 64, 35);
+        }
+        refine(&mut rc, 300, 64, 3200);
+        assert!(
+            (rc.refinement_factor() - 1.0).abs() < 1e-12,
+            "{}",
+            rc.refinement_factor()
+        );
+        // Twice a price mostly the factor's doubles it, its first correction undamped.
+        refine(&mut rc, 12_000, 50, 2 * (12_000 + 50 * 5));
+        assert!(
+            (rc.refinement_factor() - 2.0).abs() < 1e-9,
+            "{}",
+            rc.refinement_factor()
+        );
     }
 
     #[test]

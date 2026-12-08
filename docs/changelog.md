@@ -2,6 +2,43 @@
 
 Working log, newest first.
 
+## 2026-12-08 - M6.7: the refinement factor learns only from what it prices
+
+- Measured first: at a one-frame VBV most of the bits beyond it were left on the desktop clips
+  (69% at 4 Mbps), in a few frames of 3 to 8 times the VBV. Two of the desktop animation's are
+  repeated source frames in the middle of the animation: with nothing changed, refinement coded
+  the whole screen about 40 quantizer indices finer in one step, predicted at 41 and 46 kbit, and
+  the frames came out 4.5 and 8.2 times the VBV, the still background costing as much as the
+  animated part. Live capture codes such frames whenever an animation stalls.
+- The refinement factor had fallen to its floor, 0.005. Frames that code a few superblocks again
+  at their own quantizer are priced by the re-coding term alone, 5 bits a macroblock, and cost a
+  fraction of it; each corrected the factor by the whole prediction's error, to a third of itself
+  or less, though the factor had priced nothing. The factor now learns only from frames whose
+  refinement it prices, at least half of the prediction.
+- The desktop animation at 4 Mbps: those two frames 8.2 -> 1.7 and 4.5 -> 1.3 times the VBV, 32
+  -> 25 frames over it, the bits beyond it 1.62 -> 1.10 Mbit. Over the 11 clips the bits beyond
+  the VBV fall 12% at 2 Mbps, 9% at 4 and 8, and rise 1% at 16; frames over it 357 -> 345, 230 ->
+  220, 118 -> 116, 42 -> 41; the slides at 2 Mbps 31 -> 16 frames over. Bitrates move within
+  0.3%, and the games, the scrolling and the pan code as before, byte for byte.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / SSIM / VMAF:
+
+  | Clip | Now |
+  |---|---|
+  | Video in a desktop | +5.5 / +6.3 / +6.8% |
+  | IDE | +2.9 / +1.3 / +1.3% |
+  | Wikipedia | +1.1 / +2.7 / +2.8% |
+  | Still desktop | +0.6 / +1.6 / +1.3% |
+  | Slides | +0.3 / +0.3 / +0.5% |
+  | Desktop animation | +0.1 / -1.8 / -0.9% |
+  | The games, Scrolling, Pan | 0 |
+
+  Video in a desktop is the cost, beyond the noise a bitrate's control makes of the desktop
+  clips' BD-rate: at 4 Mbps it spends 9% more bits, on refinement and changed content alike, at a
+  finer quantizer, for 0.28 dB more PSNR; not yet explained.
+- The streams are byte for byte the bench's that measured this. A rate test checks that frames
+  priced by re-coding alone leave the factor as it is (the previous rule took it to 0.04) and
+  that a price mostly the factor's still corrects it.
+
 ## 2026-12-08 - M6.7: one-frame VBVs aim below a frame's share, as libvpx's do
 
 - Measured first: frames over a one-frame VBV came from the P-frame target as much as from the
