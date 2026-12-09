@@ -1,8 +1,9 @@
 //! Rate control: libvpx's one-pass CBR, ported from libvpx v1.17.0 (`vp9/encoder/vp9_ratectrl.c`,
 //! `adjust_frame_rate` in `vp9/encoder/vp9_encoder.c` and `vp9_cyclic_refresh_limit_q` in
 //! `vp9/encoder/vp9_aq_cyclicrefresh.c`; BSD licence, see `THIRD_PARTY_NOTICES`) as its realtime
-//! wrapper (`vp9/ratectrl_rtc.cc`) drives it for one layer: no golden frames, scene detection or
-//! frame dropping, and of cyclic refresh only its limit on how far the quantizer drops.
+//! wrapper (`vp9/ratectrl_rtc.cc`) drives it for one layer: no golden frames or frame dropping,
+//! and of cyclic refresh only its limit on how far the quantizer drops. From libvpx's encoder,
+//! which the wrapper leaves out, it takes scene detection for screen content (D156).
 //!
 //! It departs from libvpx where an encoder that records a frame before coding it needs to:
 //!
@@ -51,6 +52,17 @@
 //!   (`vp9_cyclic_refresh_rc_bits_per_mb`, `vp9_cyclic_refresh_estimate_bits_at_q`). A frame that
 //!   changes less, a desktop around a video or a scrolled region, refreshes nothing: there the
 //!   refresh lost per bit (D135, D136).
+//! - For screen content, a P frame from the third after a key frame whose luma changed throughout
+//!   is a scene change, a slide change most often (D156): libvpx's `vp9_scene_detection_onepass`
+//!   ([`detect_scene`]), which the GPU runs on change detection's sums. Such a frame is coded at
+//!   the configured worst quantizer ([`Pick::scene_change`]) and the rate control resets as
+//!   libvpx's `vp9_encodedframe_overshoot` resets it ([`RateControl::scene_changed`]); a scene
+//!   change otherwise comes out several times its target, held at the active worst. It takes
+//!   three quarters of the sampled superblocks changed, where libvpx takes a quarter: changes to
+//!   part of a screen, an editor's panels, lost up to 16% coded at the worst (D153 to D155). And it
+//!   takes the worst whatever quantizer the frame would have had, where libvpx takes it only for
+//!   one finer than 7/8 of it (217 of 255): the active worst holds a slide change at 224. Key
+//!   frames neither detect nor move the running average, which libvpx's do.
 //!
 //! Sizes are in bits, as libvpx keeps them. Floating point is libvpx's, on the CPU only: the GPU
 //! reads the integer table [`Pick::bits_per_mb`] and [`Pick::refinement_scale`].
@@ -94,6 +106,13 @@ const REFRESH_PERCENT: u64 = 5;
 const REFRESH_START_FRAMES: u64 = 30;
 const REFRESH_RATE_RATIO: i64 = 2;
 const REFRESH_MAX_DELTA_PERCENT: i32 = 60;
+/// Scene detection (D156, `vp9_scene_detection_onepass`): a P frame's mean sum of absolute luma
+/// differences over the sampled superblocks must exceed this floor, screen content's
+/// (`min_thresh`), and this multiple of their running average, a bitrate's (`thresh`); and the
+/// frames after a key frame before it detects (`frames_since_key > 1 + number_spatial_layers`).
+const SCENE_MIN_SAD: u64 = 20_000;
+const SCENE_RATIO: u64 = 8;
+const SCENE_START_FRAMES: u64 = 2;
 
 /// How a session's frames get their quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +188,17 @@ pub enum Choice {
     Fixed(u8),
 }
 
+/// What a P frame's pick does with scene detection (D156, [`detect_scene`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scene {
+    /// Nothing: not screen content under a bitrate.
+    Off,
+    /// Moves the running average only, as the first frames after a key frame do.
+    Track,
+    /// Moves the average and detects a scene change.
+    Detect,
+}
+
 /// What choosing a frame's quantizer takes besides the macroblocks the frame codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pick {
@@ -189,6 +219,33 @@ pub struct Pick {
     /// index ([`refresh_q`]).
     pub refresh_cells: u32,
     pub refresh_q: [u8; 256],
+    pub scene: Scene,
+}
+
+impl Pick {
+    /// The pick of a P frame in which scene detection found a scene change (D156): its quantizer
+    /// at the configured worst, as libvpx's `vp9_encodedframe_overshoot` sets it, without the
+    /// window; the size cap may still raise it. A constant quantizer stays.
+    #[must_use]
+    pub fn scene_change(self) -> Self {
+        match self.choice {
+            Choice::Regulate {
+                range,
+                beyond_worst,
+                ..
+            } => Self {
+                choice: Choice::Regulate {
+                    best: range.1,
+                    worst: range.1,
+                    window: None,
+                    range,
+                    beyond_worst,
+                },
+                ..self
+            },
+            Choice::Fixed(_) => self,
+        }
+    }
 }
 
 /// A frame's plan: what it is charged, and how its quantizer is chosen.
@@ -328,6 +385,10 @@ pub struct FramePick {
     pub refresh_q: u8,
     /// The superblock the next frame's refresh scan starts from.
     pub refresh_next: u32,
+    /// Scene detection found a scene change ([`detect_scene`]), and the frame was picked as
+    /// [`Pick::scene_change`] describes. The GPU's pick does both; [`pick_frame`] alone does
+    /// neither, and leaves it false.
+    pub scene: bool,
 }
 
 /// One value for key frames and one for P frames.
@@ -530,6 +591,18 @@ impl RateControl {
             }
             _ => 0,
         };
+        // Scene detection (D156): screen content under a bitrate, P frames; it detects from the
+        // third frame after a key frame, and moves the average on every one.
+        let scene = match self.config.mode {
+            Mode::Cbr { .. } if !key && self.config.screen => {
+                if self.since_key > SCENE_START_FRAMES {
+                    Scene::Detect
+                } else {
+                    Scene::Track
+                }
+            }
+            _ => Scene::Off,
+        };
         let refinement_scale =
             u32::try_from(round(self.refinement_factor() * 65536.0)).unwrap_or(u32::MAX);
         let (target, choice) = match self.config.mode {
@@ -592,7 +665,40 @@ impl RateControl {
                 cap: i64::try_from(self.config.cap.saturating_mul(8)).unwrap_or(i64::MAX),
                 refresh_cells,
                 refresh_q: self.refresh_q,
+                scene,
             },
+        }
+    }
+
+    /// Takes a P frame charged `target` that its pick coded as a scene change
+    /// ([`FramePick::scene`], D156), before [`RateControl::update`] takes the frame: libvpx's
+    /// `vp9_encodedframe_overshoot`, which resets the rate control when it sets such a frame's
+    /// quantizer. The average P-frame quantizer goes to the configured worst, the buffer to its
+    /// optimal level less the frame's charge, as libvpx's goes after the frame's fill, and the
+    /// record of the last frames' misses is cleared; the P-frame factor rises to the one that
+    /// predicts a frame's share at the worst quantizer, at most doubling. Frames planned since the
+    /// frame lose what their plans did to the buffer.
+    pub fn scene_changed(&mut self, target: i64) {
+        let Mode::Cbr { .. } = self.config.mode else {
+            return;
+        };
+        let worst = self.config.q_range.1;
+        self.avg_q.set(false, worst);
+        self.bits_off_target = (self.optimal - target).max(-self.maximum);
+        self.rc_1 = 0;
+        self.rc_2 = 0;
+        let per_mb = (self.avg_frame_bandwidth << BPER_MB_NORMBITS) / i64::from(self.mbs.max(1));
+        let q = q_value(worst);
+        let enumerator = 1_800_000 + (trunc(1_800_000.0 * q) >> 12);
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "libvpx divides as doubles; both are far under 2^53"
+        )]
+        let wanted = per_mb as f64 * q / enumerator as f64;
+        let factor = self.factor(false);
+        if wanted > factor {
+            self.factors
+                .set(false, (2.0 * factor).min(wanted).min(MAX_FACTOR));
         }
     }
 
@@ -1075,6 +1181,51 @@ pub fn refinement_cost(pick: &Pick, sb: &Superblock, q: u8) -> u32 {
 /// The most of a P frame's target, in quarters, that refinement's demand takes from its changed
 /// macroblocks (D97).
 const RESERVE_QUARTERS: i64 = 3;
+
+/// What scene detection finds in a P frame ([`detect_scene`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SceneDetection {
+    /// The frame is a scene change: it is picked as [`Pick::scene_change`] describes.
+    pub change: bool,
+    /// The running average after the frame.
+    pub average: u32,
+}
+
+/// Scene detection (D156): libvpx's `vp9_scene_detection_onepass` for one layer without lag, as
+/// the GPU's pick runs it. `sads` holds each superblock's sum of absolute differences between its
+/// luma and the previous frame's, `sb_cols` to a row; the superblocks off the frame's border on a
+/// checkerboard, those whose row and column are both even or both odd, are sampled. A frame that
+/// detects is a scene change where the mean of the samples, rounded down, exceeds both 20,000 and
+/// 8 times `average`, the running average before the frame, and fewer than a quarter of the
+/// samples are zero (libvpx: three quarters). The average then moves a quarter of the way to the
+/// mean, rounded down, unless the frame's [`Scene`] is off.
+#[must_use]
+pub fn detect_scene(scene: Scene, sads: &[u32], sb_cols: usize, average: u32) -> SceneDetection {
+    if scene == Scene::Off || sb_cols == 0 {
+        return SceneDetection {
+            change: false,
+            average,
+        };
+    }
+    let sb_rows = sads.len() / sb_cols;
+    let (mut sum, mut samples, mut zero) = (0u64, 0u64, 0u64);
+    for (i, &sad) in sads.iter().enumerate() {
+        let (row, col) = (i / sb_cols, i % sb_cols);
+        if row > 0 && col > 0 && row + 1 < sb_rows && col + 1 < sb_cols && row % 2 == col % 2 {
+            sum += u64::from(sad);
+            samples += 1;
+            zero += u64::from(sad == 0);
+        }
+    }
+    let mean = sum.checked_div(samples).unwrap_or(0);
+    let change = scene == Scene::Detect
+        && mean > SCENE_MIN_SAD.max(u64::from(average) * SCENE_RATIO)
+        && zero < samples >> 2;
+    SceneDetection {
+        change,
+        average: u32::try_from((3 * u64::from(average) + mean) >> 2).unwrap_or(u32::MAX),
+    }
+}
 
 /// A P frame's quantizer, and which of `superblocks`, in raster order, it codes: one for each in
 /// `coded` (D38, D41, D45, D48, D97). The GPU makes the same choice on the same integers.
@@ -1968,6 +2119,7 @@ mod tests {
             cap: i64::MAX,
             refresh_cells: 0,
             refresh_q: [0; 256],
+            scene: Scene::Off,
         };
         // 1000 macroblocks. libvpx takes the first q whose bits per macroblock meet the target,
         // or the one before it when that one misses by less: 69_900 a macroblock is met first at
@@ -2047,6 +2199,7 @@ mod tests {
             cap: i64::MAX,
             refresh_cells: 0,
             refresh_q: [0; 256],
+            scene: Scene::Off,
         };
         let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
         // After fresh content, the step's bits over the bits at the last quantizer; after a
@@ -2099,6 +2252,7 @@ mod tests {
             cap: i64::MAX,
             refresh_cells: 0,
             refresh_q: [0; 256],
+            scene: Scene::Off,
         };
         let superblocks = [
             superblock(Change::Changed, 30, 0, 0),
@@ -2256,6 +2410,7 @@ mod tests {
             cap: i64::MAX,
             refresh_cells: 0,
             refresh_q: [0; 256],
+            scene: Scene::Off,
         };
         let changed = superblock(Change::Changed, 30, 0, 0);
         let at_floor = superblock(Change::Settled, 1, 4080, 0);
@@ -2369,6 +2524,7 @@ mod tests {
             cap: i64::MAX,
             refresh_cells: 0,
             refresh_q: [0; 256],
+            scene: Scene::Off,
         };
         let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
         let small = superblock(Change::Settled, 253, 1080, 255);
@@ -2925,6 +3081,7 @@ mod tests {
             cap: i64::MAX / 4,
             refresh_cells: quota * 64,
             refresh_q: core::array::from_fn(|i| u8::try_from(i).unwrap().saturating_sub(30)),
+            scene: Scene::Off,
         };
         (pick, vec![superblock(Change::Changed, last, 0, 0); count])
     }
@@ -3087,6 +3244,204 @@ mod tests {
             rc.plan(false, 0).pick.choice,
             unheld.plan(false, 0).pick.choice
         );
+    }
+
+    /// Sums for a frame `sb_cols` superblocks wide and `sb_rows` high: `sampled` where scene
+    /// detection samples, the interior's checkerboard, and `other` elsewhere.
+    fn scene_sads(sb_cols: usize, sb_rows: usize, sampled: u32, other: u32) -> Vec<u32> {
+        (0..sb_cols * sb_rows)
+            .map(|i| {
+                let (row, col) = (i / sb_cols, i % sb_cols);
+                let inside = row > 0 && col > 0 && row + 1 < sb_rows && col + 1 < sb_cols;
+                if inside && row % 2 == col % 2 {
+                    sampled
+                } else {
+                    other
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scene_detection_follows_libvpx() {
+        // 6 by 5 superblocks: six samples, (1, 1), (1, 3), (2, 2), (2, 4), (3, 1) and (3, 3); the
+        // border and the other half of the interior count for nothing.
+        let sads = scene_sads(6, 5, 30_000, u32::MAX);
+        let detect = |average| detect_scene(Scene::Detect, &sads, 6, average);
+        assert_eq!(
+            detect(0),
+            SceneDetection {
+                change: true,
+                average: 7_500
+            }
+        );
+        // More than 8 times the running average.
+        assert!(detect(3_749).change);
+        assert_eq!(
+            detect(3_750),
+            SceneDetection {
+                change: false,
+                average: (3 * 3_750 + 30_000) / 4
+            }
+        );
+        // And more than 20,000, the mean rounded down.
+        let mut sads = scene_sads(6, 5, 20_000, 0);
+        assert!(!detect_scene(Scene::Detect, &sads, 6, 0).change);
+        sads[7] += 5;
+        assert!(!detect_scene(Scene::Detect, &sads, 6, 0).change);
+        sads[7] += 1;
+        assert!(detect_scene(Scene::Detect, &sads, 6, 0).change);
+        // Fewer than a quarter of the samples unchanged: 32 samples in 10 by 10, 7 of them zero
+        // and then 8.
+        let mut sads = scene_sads(10, 10, 100_000, 0);
+        let sampled: Vec<usize> = (0..sads.len()).filter(|&i| sads[i] != 0).collect();
+        assert_eq!(sampled.len(), 32);
+        for &i in &sampled[..7] {
+            sads[i] = 0;
+        }
+        assert!(detect_scene(Scene::Detect, &sads, 10, 0).change);
+        sads[sampled[7]] = 0;
+        assert!(!detect_scene(Scene::Detect, &sads, 10, 0).change);
+        // Tracking moves the average and never detects; off leaves it.
+        let sads = scene_sads(6, 5, 30_000, 0);
+        assert_eq!(
+            detect_scene(Scene::Track, &sads, 6, 100),
+            SceneDetection {
+                change: false,
+                average: (300 + 30_000) / 4
+            }
+        );
+        assert_eq!(
+            detect_scene(Scene::Off, &sads, 6, 100),
+            SceneDetection {
+                change: false,
+                average: 100
+            }
+        );
+        // A frame with no interior samples, two superblocks high, only lets the average decay.
+        assert_eq!(
+            detect_scene(Scene::Detect, &[u32::MAX; 8], 4, 1_000),
+            SceneDetection {
+                change: false,
+                average: 750
+            }
+        );
+    }
+
+    #[test]
+    fn scene_detection_starts_on_the_third_frame_after_a_key_frame() {
+        // Screen content under a bitrate: P frames move the average from the first after a key
+        // frame, and detect from the third (libvpx's frames_since_key > 2). Never a key frame,
+        // camera content or a constant quantizer.
+        let mut rc = RateControl::new(cbr(1920, 1080, 4_000_000, 60)).unwrap();
+        assert_eq!(rc.plan(true, 0).pick.scene, Scene::Off);
+        assert_eq!(rc.plan(false, 0).pick.scene, Scene::Track);
+        assert_eq!(rc.plan(false, 0).pick.scene, Scene::Track);
+        assert_eq!(rc.plan(false, 0).pick.scene, Scene::Detect);
+        assert_eq!(rc.plan(false, 0).pick.scene, Scene::Detect);
+        assert_eq!(rc.plan(true, 0).pick.scene, Scene::Off);
+        assert_eq!(rc.plan(false, 0).pick.scene, Scene::Track);
+        let mut config = cbr(1920, 1080, 4_000_000, 60);
+        config.screen = false;
+        let mut camera = RateControl::new(config).unwrap();
+        config.screen = true;
+        config.mode = Mode::ConstantQ(100);
+        let mut fixed = RateControl::new(config).unwrap();
+        for rc in [&mut camera, &mut fixed] {
+            rc.plan(true, 0);
+            for _ in 0..4 {
+                assert_eq!(rc.plan(false, 0).pick.scene, Scene::Off);
+            }
+        }
+    }
+
+    #[test]
+    fn a_scene_change_is_picked_at_the_configured_worst() {
+        // Whatever the target and the window would give, but for the size cap; a constant
+        // quantizer stays.
+        let pick = Pick {
+            bits_per_mb: table(false, 1.0),
+            refinement_scale: 1 << 16,
+            target: 10_000_000,
+            choice: Choice::Regulate {
+                best: 1,
+                worst: 120,
+                window: Some(Window {
+                    low: 60,
+                    high: 70,
+                    overshot: false,
+                }),
+                range: (1, 200),
+                beyond_worst: false,
+            },
+            cap: i64::MAX,
+            refresh_cells: 0,
+            refresh_q: [0; 256],
+            scene: Scene::Detect,
+        };
+        let superblocks = [superblock(Change::Changed, 100, 0, 0); 4];
+        let mut coded = [false; 4];
+        let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
+        assert_eq!(picked.q, 60);
+        assert!(!picked.scene);
+        let changed = pick.scene_change();
+        assert_eq!(pick_frame(&changed, &superblocks, 0, &mut coded).q, 200);
+        // Half a cap that 200 would pass.
+        let capped = Pick {
+            cap: 2 * estimate_bits(false, 210, 4 * 16, 1.0),
+            ..changed
+        };
+        let q = pick_frame(&capped, &superblocks, 0, &mut coded).q;
+        assert!(q > 200 && q <= 210, "{q}");
+        let fixed = Pick {
+            choice: Choice::Fixed(100),
+            ..pick
+        };
+        assert_eq!(fixed.scene_change(), fixed);
+    }
+
+    #[test]
+    fn a_scene_change_resets_the_rate_control_as_libvpx_does() {
+        // The average P-frame quantizer at the configured worst, the buffer at its optimal level
+        // less the frame's charge, no misses recorded, and the P-frame factor raised to predict a
+        // frame's share at the worst quantizer, at most doubling.
+        let mut rc = at_q_120(true);
+        let plan = rc.plan(false, 0);
+        let (key_q, key_factor) = (rc.avg_q.get(true), rc.factor(true));
+        rc.rc_1 = -1;
+        rc.rc_2 = 1;
+        rc.factors.set(false, 0.01);
+        rc.scene_changed(plan.target);
+        assert_eq!(rc.avg_q.get(false), 255);
+        assert_eq!((rc.avg_q.get(true), rc.factor(true)), (key_q, key_factor));
+        assert_eq!(rc.bits_off_target, rc.optimal - plan.target);
+        assert_eq!((rc.rc_1, rc.rc_2), (0, 0));
+        assert!(
+            (rc.factor(false) - 0.02).abs() < 1e-12,
+            "{}",
+            rc.factor(false)
+        );
+        // Raised no further than the factor that predicts a frame's share at 255.
+        rc.factors.set(false, 8.0);
+        rc.scene_changed(plan.target);
+        let share = estimate_bits(false, 255, rc.mbs(), rc.factor(false));
+        assert!(
+            (share - rc.avg_frame_bandwidth).abs() <= rc.avg_frame_bandwidth / 100,
+            "{share} {}",
+            rc.avg_frame_bandwidth
+        );
+        // And never lowered.
+        rc.factors.set(false, 40.0);
+        rc.scene_changed(plan.target);
+        assert!((rc.factor(false) - 40.0).abs() < 1e-12);
+        // At a constant quantizer, nothing.
+        let mut config = cbr(1920, 1080, 50_000_000, 60);
+        config.mode = Mode::ConstantQ(100);
+        let mut fixed = RateControl::new(config).unwrap();
+        fixed.plan(true, 0);
+        let before = fixed.clone();
+        fixed.scene_changed(0);
+        assert_eq!(std::format!("{fixed:?}"), std::format!("{before:?}"));
     }
 
     #[test]

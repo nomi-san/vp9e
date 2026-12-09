@@ -896,8 +896,9 @@ impl<G: Gpu> Session<G> {
                 let prev = slots
                     .get((index + slots.len() - 1) % slots.len())
                     .ok_or(Error::InvalidParams)?;
-                // As a P frame: what the frame before left, and the counts of unchanged frames
-                // and last quantizers before this frame's change detection and choice.
+                // As a P frame: what the frame before left, and the counts of unchanged frames,
+                // last quantizers and scene detection's average before this frame's change
+                // detection and choice.
                 let mut as_p = Vec::new();
                 for (from, to) in prev.source.planes.iter().zip(&slot.source.planes) {
                     as_p.push(copy(from, to)?);
@@ -910,6 +911,7 @@ impl<G: Gpu> Session<G> {
                 as_p.push(copy(&statics.saved, &statics.ages)?);
                 as_p.push(copy(&statics.saved_q, &statics.last_q)?);
                 as_p.push(copy(&statics.saved_history, &statics.history)?);
+                as_p.push(copy(&statics.saved_scene, &statics.scene)?);
                 // As a key frame: the grey frame, decoded and as its source. Its counts of
                 // unchanged frames are restarted already; a grey picture it shows exactly, so its
                 // superblocks are as fine as any frame codes, with nothing to refine, and coded
@@ -1159,9 +1161,13 @@ impl<G: Gpu> Session<G> {
         gpu.timestamp(&mut batch)?;
         let quantization = header.quantization;
         if key {
-            // A key frame codes every superblock afresh.
+            // A key frame codes every superblock afresh. The session's first starts scene
+            // detection's average, which the key frames after it keep (D156).
             self.statics
                 .restart(gpu, &mut batch, quantization.base_q_idx)?;
+            if state.next == 0 {
+                self.statics.start_scene(gpu, &mut batch)?;
+            }
             gpu.timestamp(&mut batch)?;
             gpu.timestamp(&mut batch)?;
             let params = IntraFrameParams {
@@ -1433,6 +1439,10 @@ impl<G: Gpu> Session<G> {
             }
             self.rate()
                 .refreshed(chosen.refreshed_mbs, chosen.changed_mbs, chosen.refresh_q);
+            // A scene change (D156): the rate control resets, as libvpx's does for one.
+            if chosen.scene {
+                self.rate().scene_changed(target);
+            }
             effective_mbs = chosen.changed_mbs.saturating_mul(256);
             let [changed_bits, refined_bits] = slot.entropy.parts()?;
             parts = Some(Parts {

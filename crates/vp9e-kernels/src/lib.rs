@@ -611,12 +611,15 @@ pub mod static_sb {
         /// The unchanged frames after which a superblock is static, settled or not.
         pub settle_frames: u32,
         pub pad: u32,
+        /// Out, one word per superblock: the sum of absolute differences between its visible luma
+        /// samples and the previous frame's.
+        pub sads: u64,
     }
 
-    // SAFETY: repr(C), ten 8-byte addresses then eight 4-byte words, no padding, the order of
-    // the Slang struct.
+    // SAFETY: repr(C), ten 8-byte addresses, eight 4-byte words, then an 8-byte address, no
+    // padding, the order of the Slang struct.
     unsafe impl KernelParams for Params {}
-    const _: () = assert!(size_of::<Params>() == 112);
+    const _: () = assert!(size_of::<Params>() == 120);
 }
 
 /// `kernels/downsample.slang`: a plane at half size, each sample the rounded mean of a 2x2 square.
@@ -1199,7 +1202,8 @@ pub mod rate_pick {
         /// macroblocks, the refinement's bits before the refinement factor, the unchanged
         /// superblocks coded, the superblocks left with something to gain, the macroblocks of the
         /// unchanged superblocks coded, the macroblocks refreshed, the refresh quantizer (the
-        /// frame's for none), and the superblock the next frame's refresh starts from.
+        /// frame's for none), the superblock the next frame's refresh starts from, and 1 for a
+        /// scene change, 0 for none.
         pub result: u64,
         /// The frame's target, and half the cap on its size, in bits.
         pub target: i64,
@@ -1229,16 +1233,26 @@ pub mod rate_pick {
         /// probability 1. And the refresh's quota of 8x8 blocks, 0 for none.
         pub refresh: u64,
         pub refresh_cells: u32,
-        pub pad: u32,
+        /// Scene detection (D156): 0 none, 1 the running average only, 2 the average and the
+        /// detection.
+        pub scene_mode: u32,
+        /// One word per superblock: the sum of absolute differences of its luma from the previous
+        /// frame's, from change detection.
+        pub sads: u64,
+        /// One word: the running average of the frame's sampled sums, which the kernel moves,
+        /// keeping the value it found in `saved_scene`.
+        pub scene: u64,
+        pub saved_scene: u64,
     }
 
     // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, sixteen 4-byte words, an
-    // 8-byte address and two 4-byte words, no padding, the order of the Slang struct.
+    // 8-byte address, two 4-byte words and three 8-byte addresses, no padding, the order of the
+    // Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 168);
+    const _: () = assert!(size_of::<Frame>() == 192);
 
     /// The words of a frame's result.
-    pub const RESULT_WORDS: usize = 9;
+    pub const RESULT_WORDS: usize = 10;
 
     /// What depends on a P frame's quantizer: `PICKED_WORDS` words.
     #[repr(C)]

@@ -5,8 +5,12 @@
 //! refreshes (D137); the static, refreshed and last quantizers of the superblocks into the
 //! [`StaticMap`], with where the next frame's refresh starts and the segment tree's probability
 //! its frame codes with. The host reads the choice back with the frame, and writes its header.
+//!
+//! Under a bitrate the kernel first runs scene detection on change detection's sums (D156,
+//! [`vp9e_core::rate::detect_scene`]), moving its running average in the [`StaticMap`], and picks
+//! a frame that finds a scene change at the configured worst quantizer.
 
-use vp9e_core::rate::{Choice, FramePick, Pick, RECODE_MB_BITS};
+use vp9e_core::rate::{Choice, FramePick, Pick, RECODE_MB_BITS, Scene};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{param_bytes, rate_pick};
 
@@ -72,6 +76,7 @@ impl<B: GpuBuffer> PickOutput<B> {
             refreshed_mbs: next()?,
             refresh_q: u8::try_from(next()?).map_err(|_| Error::OutOfBounds)?,
             refresh_next: next()?,
+            scene: next()? != 0,
         })
     }
 }
@@ -155,7 +160,14 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             refinement_scale: pick.refinement_scale,
             refresh: statics.refresh.address(),
             refresh_cells: pick.refresh_cells,
-            pad: 0,
+            scene_mode: match pick.scene {
+                Scene::Off => 0,
+                Scene::Track => 1,
+                Scene::Detect => 2,
+            },
+            sads: statics.sads.address(),
+            scene: statics.scene.address(),
+            saved_scene: statics.saved_scene.address(),
         };
         let mut bits = [0u8; 256 * 4];
         for (to, from) in bits

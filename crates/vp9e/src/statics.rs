@@ -14,6 +14,10 @@
 //! A frame that changes most of its macroblocks may also refresh some of its changed superblocks
 //! at a finer quantizer, in the refresh segment ([`REFRESH_SEGMENT`], D137): the quantizer choice
 //! picks them and [`StaticMap::refresh`] keeps where its scan goes on.
+//!
+//! Change detection also sums each superblock's absolute luma differences from the previous
+//! frame ([`StaticMap::sads`]), from which the quantizer choice detects a scene change and keeps
+//! its running average in [`StaticMap::scene`] (D156).
 
 use vp9e_core::block::BlockSize;
 use vp9e_core::header::{SegmentData, SegmentFeatures, SegmentMapUpdate, Segmentation};
@@ -136,6 +140,14 @@ pub struct StaticMap<B> {
     /// chose for its frame, [`REFRESH_TREE_PROB`] if the frame refreshes and
     /// [`PLAIN_TREE_PROB`] if not, which the entropy coder reads.
     pub refresh: B,
+    /// One word per superblock: the sum of absolute differences between its visible luma samples
+    /// and the previous frame's, from change detection (D156).
+    pub sads: B,
+    /// One word: scene detection's running average of the frame's sampled sums (libvpx's
+    /// `avg_source_sad`), which the quantizer choice updates and key frames keep; and the word
+    /// before the last frame's quantizer choice, for a frame that is replaced (D156).
+    pub scene: B,
+    pub saved_scene: B,
     /// The frame's size.
     pub width: usize,
     pub height: usize,
@@ -153,6 +165,9 @@ impl<B: GpuBuffer> StaticMap<B> {
             history: gpu.alloc(4 * superblocks, Memory::Device)?,
             saved_history: gpu.alloc(4 * superblocks, Memory::Device)?,
             refresh: gpu.alloc(8, Memory::Device)?,
+            sads: gpu.alloc(4 * superblocks, Memory::Device)?,
+            scene: gpu.alloc(4, Memory::Device)?,
+            saved_scene: gpu.alloc(4, Memory::Device)?,
             width,
             height,
         })
@@ -171,6 +186,16 @@ impl<B: GpuBuffer> StaticMap<B> {
         gpu.fill(batch, &self.last_q, 0, self.last_q.size(), u32::from(q))?;
         gpu.fill(batch, &self.refresh, 0, self.refresh.size(), 0)
     }
+
+    /// Records the start of scene detection's running average at zero, as libvpx's starts, for a
+    /// session's first frame: the key frames after it keep the average (D156).
+    pub fn start_scene<G: Gpu<Buffer = B>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+    ) -> Result<(), Error> {
+        gpu.fill(batch, &self.scene, 0, self.scene.size(), 0)
+    }
 }
 
 /// The change detection kernel, loaded.
@@ -188,7 +213,8 @@ impl<K> ChangeDetector<K> {
 
     /// Records the search for the unchanged and settled superblocks of `source` into `out`, with
     /// `prev` the previous frame's source and `prev_frame` its coded blocks, all of the same size,
-    /// and updates `out`'s counts of unchanged frames.
+    /// updates `out`'s counts of unchanged frames, and sums each superblock's absolute luma
+    /// differences into `out.sads`.
     pub fn record<G: Gpu<Kernel = K>>(
         &self,
         gpu: &G,
@@ -226,6 +252,7 @@ impl<K> ChangeDetector<K> {
             mi_cols: word(width.div_ceil(8))?,
             settle_frames: SETTLE_FRAMES,
             pad: 0,
+            sads: out.sads.address(),
         };
         gpu.dispatch(
             batch,

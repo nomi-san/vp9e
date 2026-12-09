@@ -27,13 +27,16 @@ quantizer comes down at most 8 indices from the frame before's, as libvpx's does
 not swing between frames that code everything again and frames left with nothing; and a frame that
 changes most of the picture, as a game, a pan or a scroll does, codes a rotating share of its
 changed superblocks at a finer quantizer, in a segment of their own, as libvpx's cyclic refresh
-does, so that motion spends its bitrate on content that then stays sharp. Under a bitrate, each
-frame's budget refines the superblocks that stopped changing at a coarse quantizer, the coarsest
-first, down to the session's minimum quantizer (40 by default): a frame's changes leave refinement
-what it would cost, up to three quarters of the budget. So a slide shown after a change sharpens
-instead of staying as coarse as the frame that brought it, and a still desktop around a playing
-video sharpens while it plays; each frame says whether refinement is pending, so a capture that
-codes only changed frames, as `vp9e-cli capture` does, codes its last one again until it is done.
+does, so that motion spends its bitrate on content that then stays sharp. A new picture after a
+still one, a slide change, is coded at the session's coarsest quantizer and the rate control
+resets, as libvpx's encoder does, where it would come out several times a frame's share; a change
+to part of the screen keeps the quantizer its bitrate gives. Under a bitrate, each frame's budget
+refines the superblocks that stopped changing at a coarse quantizer, the coarsest first, down to the
+session's minimum quantizer (40 by default): a frame's changes leave refinement what it would cost,
+up to three quarters of the budget. So a slide shown after a change sharpens instead of staying as
+coarse as the frame that brought it, and a still desktop around a playing video sharpens while it
+plays; each frame says whether refinement is pending, so a capture that codes only changed frames,
+as `vp9e-cli capture` does, codes its last one again until it is done.
 
 ## Requirements
 

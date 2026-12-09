@@ -2,6 +2,55 @@
 
 Working log, newest first.
 
+## 2026-12-09 - M6.7: scene changes take the configured worst quantizer, as libvpx's do
+
+- Measured first: on the desktop clips at a one-frame VBV the largest frames left were content
+  changes. Every slide change was held at the active worst quantizer, 224, where the model
+  already predicted 1.8 to 5 times the target, and came out 1.9 to 7.8 times the VBV at 4 Mbps,
+  up to 15.7 times at 2 Mbps. libvpx codes each at 255, 40 to 60% of vp9e's size: its encoder
+  detects such a frame (`vp9_scene_detection_onepass`, the mean 64x64 luma SAD over a
+  checkerboard of the frame's interior against 20,000 and 8 times its running average), codes it
+  at the configured worst quantizer and resets its rate control (`vp9_encodedframe_overshoot`).
+  Its realtime wrapper, which vp9e's rate control follows, does neither.
+- Change detection now also sums each superblock's absolute luma differences from the frame
+  before. For screen content under a bitrate, a P frame's quantizer choice runs the detection on
+  the GPU from the third frame after a key frame, and picks a frame that finds a scene change at
+  the configured worst quantizer. The host resets the rate control when it takes the frame: the
+  average P-frame quantizer at the worst, the buffer at its optimal level less the frame's
+  charge, the record of the last frames' misses cleared, and the P-frame factor raised at most
+  twofold to the one that predicts a frame's share at the worst. A replaced frame restores the
+  running average with the rest, so the frame after it finds the change again.
+- It takes three quarters of the sampled superblocks changed, where libvpx's takes a quarter.
+  libvpx's bound fired on an IDE's panel changes, a third to half of the screen, forced them from
+  144-192 to 255 and lost 12.8 / 11.7 / 16.4% BD-rate (PSNR-Y / SSIM / VMAF) on the IDE clip;
+  without the resets it still lost 9.8 / 10.2 / 14.3%, the limit on the quantizer's drop holding
+  the next 10 frames coarse. At three quarters it fires on the slides clip's six changes and
+  nowhere else: the other ten clips code as before, byte for byte. libvpx also takes the worst
+  only where its frame's own quantizer is finer than 7/8 of it (217 of 255); vp9e's active worst
+  holds a slide change at 224, so here the frame takes the worst whatever its own quantizer.
+- The slides at 4 Mbps: the six changes come out 1.2 / 0.9 / 4.0 / 1.4 / 0.7 / 2.3 times the VBV,
+  from 2.1 / 1.9 / 7.8 / 2.5 / 1.1 / 5.5 (libvpx's 1.0 to 4.6), and refinement sharpens each slide
+  from the next frame on. Over the 11 clips the bits beyond the VBV fall 7% at 2 and 4 Mbps, 6%
+  at 8 and 13% at 16; the largest frame 15.7 -> 8.0 times the VBV at 2 Mbps and 7.8 -> 6.0 at 4.
+  The slides' frames over the VBV 16 -> 20, 22 -> 17, 18 -> 9 and 5 -> 6 at 2 to 16 Mbps, their
+  bitrates within 2.5%.
+- BD-rate of the slides against the previous build, one-frame VBV: +2.1 / +4.0 / +3.6% (PSNR-Y /
+  SSIM / VMAF), within the noise a bitrate's control makes of the desktop clips' BD-rate but in
+  every variant measured.
+- Key frames neither detect nor move the running average, where libvpx's do, and libvpx's cyclic
+  refresh also restarts its larger share after a scene change, which vp9e's counts from the key
+  frame.
+- The streams are byte for byte the bench's that measured this, on the 11 clips at the four
+  rates. GPU tests check change detection's sums against the CPU's, and the quantizer choice with
+  detection against vp9e-core's on random sums, averages and modes, some exactly at the
+  thresholds; a session at a bitrate codes a new picture at the configured worst and a change to
+  half the picture at its own quantizer.
+- GPU time on the RTX 5060: change detection and the choice take 2 to 4 us more a P frame under
+  CUDA (p50), no more than the noise under Vulkan. The slide changes take as long as before, 7.4
+  to 9.1 ms, but the frame after one, which the reset leaves a budget, now codes 7.7 to 11.2 KB
+  in up to 5.8 ms, where the previous build's, starved, coded 0.3 to 0.5 KB: the slides' 99th
+  percentile of P-frame time 4.3 -> 5.7 ms under CUDA and 5.4 -> 6.6 ms under Vulkan.
+
 ## 2026-12-08 - M6.7: the refinement factor learns only from what it prices
 
 - Measured first: at a one-frame VBV most of the bits beyond it were left on the desktop clips

@@ -26,6 +26,11 @@
 //   refreshes moved content as libvpx's cyclic refresh does (D137): from where the last frame's
 //   scan stopped, wrapping around, each changed superblock last coded coarser than the refresh
 //   quantizer, until the quota of 8x8 blocks is taken or the scan is back at its start.
+// - Before all this, scene detection (D156), vp9e_core::rate::detect_scene: the mean of change
+//   detection's sums over the superblocks off the frame's border on a checkerboard against the
+//   running average, which it moves. A frame that finds a scene change is picked as
+//   vp9e_core::rate::Pick::scene_change describes: regulation searches the configured worst
+//   quantizer alone, without the window, and a frame with nothing changed takes it as its worst.
 //
 // The kernel then copies what depends on the quantizer from the session's table for the frame's
 // coding and filter kernels, and that of the refresh quantizer after it, marks the superblocks the
@@ -97,7 +102,15 @@ struct PickFrame
     // none.
     uint* refresh;
     uint refresh_cells;
-    uint pad;
+    // Scene detection (D156): 0 none, 1 the running average only, 2 the average and the detection
+    // (vp9e_core::rate::Scene).
+    uint scene_mode;
+    // Per superblock: the sum of absolute differences of its luma from the previous frame's, from
+    // change detection. And the running average of the frame's sampled sums, a word the kernel
+    // moves, keeping the value it found in `saved_scene` for a frame that is replaced.
+    uint* sads;
+    uint* scene;
+    uint* saved_scene;
 };
 
 struct PickParams
@@ -124,6 +137,10 @@ static const uint NONE = 256;
 // The most of a P frame's target, in quarters, that refinement's demand takes from its changed
 // macroblocks: vp9e_core::rate's RESERVE_QUARTERS (D97).
 static const int64_t RESERVE_QUARTERS = 3;
+// What a scene change's mean sum must exceed, and its multiple of the running average:
+// vp9e_core::rate's SCENE_MIN_SAD and SCENE_RATIO (D156).
+static const uint64_t SCENE_MIN_SAD = 20000;
+static const uint64_t SCENE_RATIO = 8;
 
 // A thread's sums, then the scan of the partial rank's costs.
 static groupshared uint g_mbs[256];
@@ -149,6 +166,12 @@ static groupshared uint g_refinement;
 static groupshared uint g_recoded;
 // The refresh quantizer, the frame's for none.
 static groupshared uint g_rq;
+// Scene detection: the sampled superblocks' sums, each thread's and then reduced; the samples, and
+// those unchanged; nonzero where the frame is a scene change.
+static groupshared uint64_t g_sads[256];
+static groupshared uint g_samples;
+static groupshared uint g_zero;
+static groupshared uint g_scene;
 
 // libvpx's macroblocks of superblock i: 16x16 blocks of the 8x8 grid, rounded up.
 uint superblock_mbs(PickFrame* f, uint i)
@@ -228,14 +251,17 @@ int64_t predicted(PickFrame* f, uint q, uint coded)
 }
 
 // The quantizer of `coded` changed macroblocks under a bitrate, for a target of `goal` bits:
-// vp9e_core::rate::pick_q.
-uint regulate(PickFrame* f, uint coded, int64_t goal)
+// vp9e_core::rate::pick_q. A scene change searches the configured worst alone, without the window.
+uint regulate(PickFrame* f, uint coded, int64_t goal, bool scene)
 {
+    uint best = scene ? f.range_high : f.best;
+    uint worst = scene ? f.range_high : f.worst;
+    uint window = scene ? 0u : f.window;
     uint64_t target = goal > 0 ? uint64_t(goal) : uint64_t(0);
     int64_t per_target = int64_t(min((target << MB_BITS) / uint64_t(coded), uint64_t(INT_MAX)));
-    uint q = f.worst;
+    uint q = worst;
     int64_t last_error = INT_MAX;
-    for (uint i = f.best; i <= f.worst; i++)
+    for (uint i = best; i <= worst; i++)
     {
         int64_t at = int64_t(f.bits_per_mb[i]);
         int64_t diff = clamp(per_target - at, -INT_MAX, INT_MAX);
@@ -246,14 +272,14 @@ uint regulate(PickFrame* f, uint coded, int64_t goal)
         }
         last_error = -diff;
     }
-    if (f.window != 0)
+    if (window != 0)
     {
         uint clamped = clamp(q, f.window_low, f.window_high);
-        q = f.window == 2 && q > clamped ? (q + clamped) >> 1 : clamped;
+        q = window == 2 && q > clamped ? (q + clamped) >> 1 : clamped;
     }
     q = clamp(q, f.range_low, f.range_high);
-    if (q > f.worst && f.beyond_worst == 0)
-        q = f.worst;
+    if (q > worst && f.beyond_worst == 0)
+        q = worst;
     while (q < 255 && predicted(f, q, coded) > f.limit)
         q++;
     return q;
@@ -306,6 +332,10 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         g_pending = 0;
         g_refinement = 0;
         g_recoded = 0;
+        g_samples = 0;
+        g_zero = 0;
+        g_scene = 0;
+        f.saved_scene[0] = f.scene[0];
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -347,6 +377,52 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
     }
     GroupMemoryBarrierWithGroupSync();
 
+    // Scene detection: the sampled superblocks' sums, then thread 0's decision. Fields are read
+    // into locals before the loop (Radeon's Vulkan compiler).
+    if (f.scene_mode != 0)
+    {
+        uint* sads = f.sads;
+        uint sb_cols = f.sb_cols;
+        uint sb_rows = f.sb_count / sb_cols;
+        uint64_t sum = 0;
+        uint samples = 0;
+        uint zero = 0;
+        for (uint i = first; i < end; i++)
+        {
+            uint row = i / sb_cols;
+            uint col = i % sb_cols;
+            if (row > 0 && col > 0 && row + 1 < sb_rows && col + 1 < sb_cols
+                && (row & 1) == (col & 1))
+            {
+                uint sad = sads[i];
+                sum += sad;
+                samples++;
+                if (sad == 0)
+                    zero++;
+            }
+        }
+        g_sads[t] = sum;
+        InterlockedAdd(g_samples, samples);
+        InterlockedAdd(g_zero, zero);
+        GroupMemoryBarrierWithGroupSync();
+        for (uint half = 128; half > 0; half /= 2)
+        {
+            if (t < half)
+                g_sads[t] += g_sads[t + half];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (t == 0)
+        {
+            uint64_t count = g_samples;
+            uint64_t mean = count > 0 ? g_sads[0] / count : 0;
+            uint64_t average = f.scene[0];
+            g_scene = f.scene_mode == 2 && mean > max(SCENE_MIN_SAD, average * SCENE_RATIO)
+                && g_zero < (g_samples >> 2) ? 1u : 0u;
+            f.scene[0] = uint((3 * average + mean) >> 2);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
     if (f.fixed != 0)
     {
         // A constant quantizer, raised while everything the frame may code passes half the cap.
@@ -383,7 +459,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         // target; twice, from the quantizer the whole target gives (D97).
         int64_t whole = max(f.target, int64_t(0));
         if (t == 0)
-            g_q = changed_mbs > 0 ? regulate(f, changed_mbs, whole) : 0u;
+            g_q = changed_mbs > 0 ? regulate(f, changed_mbs, whole, g_scene != 0) : 0u;
         GroupMemoryBarrierWithGroupSync();
         if (changed_mbs > 0 && g_coarsest != 0)
         {
@@ -402,7 +478,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
                 if (t == 0)
                 {
                     int64_t demand = min(whole * RESERVE_QUARTERS / 4, int64_t(g_sum));
-                    g_q = regulate(f, changed_mbs, whole - demand);
+                    g_q = regulate(f, changed_mbs, whole - demand, g_scene != 0);
                     g_sum = 0;
                 }
                 GroupMemoryBarrierWithGroupSync();
@@ -443,7 +519,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
             }
             else
             {
-                q = g_unsettled != 0 ? floor : f.worst;
+                q = g_unsettled != 0 ? floor : (g_scene != 0 ? f.range_high : f.worst);
             }
         }
         g_q = q;
@@ -603,6 +679,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         f.result[6] = mbs;
         f.result[7] = g_rq;
         f.result[8] = next;
+        f.result[9] = g_scene;
     }
     GroupMemoryBarrierWithGroupSync();
     if (t < PICKED_WORDS)

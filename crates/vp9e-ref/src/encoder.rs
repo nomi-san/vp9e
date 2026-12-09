@@ -155,6 +155,25 @@ pub fn superblock_changes(
         .collect()
 }
 
+/// Each 64x64 superblock's sum of absolute differences between its visible luma samples and
+/// `prev`'s, a picture of the same size, in raster order: what change detection gives scene
+/// detection (D156).
+pub fn superblock_sads(source: &Picture, prev: &Picture) -> Vec<u32> {
+    let sb_cols = source.width.div_ceil(64);
+    let mut sads = vec![0u32; sb_cols * source.height.div_ceil(64)];
+    let stride = source.strides[0];
+    for y in 0..source.height {
+        for x in 0..source.width {
+            let (a, b) = (
+                source.planes[0][y * stride + x],
+                prev.planes[0][y * stride + x],
+            );
+            sads[y / 64 * sb_cols + x / 64] += u32::from(a.abs_diff(b));
+        }
+    }
+    sads
+}
+
 /// Merges `grid`'s 16x16 blocks where one of their search vectors predicts them about as well as
 /// their own, as the GPU's decided P frames do. A quadrant of a superblock whose four blocks are
 /// 16x16 blocks, and whose lower and right halves start inside the frame (the bitstream codes it

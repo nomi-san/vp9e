@@ -1,11 +1,11 @@
 //! GPU change detection against vp9e-ref's: on random pictures whose superblocks each change in
 //! one visible sample of one plane, or not at all, and change everywhere past the visible edges,
-//! after previous frames whose superblocks each kept one block unskipped, or none, and had been
-//! unchanged for random counts of frames, the kernel must find the same unchanged and settled
-//! superblocks, and count the same unchanged frames, on every runtime. With them, the motion
-//! search in a picture moved from the previous one must give the blocks of settled superblocks,
-//! static unless a quantizer choice refines them, the zero vector and search the others as it
-//! does without.
+//! and on unrelated pictures, after previous frames whose superblocks each kept one block
+//! unskipped, or none, and had been unchanged for random counts of frames, the kernel must find
+//! the same unchanged and settled superblocks, count the same unchanged frames, and sum the same
+//! absolute luma differences, on every runtime. With them, the motion search in a picture moved
+//! from the previous one must give the blocks of settled superblocks, static unless a quantizer
+//! choice refines them, the zero vector and search the others as it does without.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -21,7 +21,7 @@ use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
-use vp9e_ref::encoder::{Picture, superblock_changes};
+use vp9e_ref::encoder::{Picture, superblock_changes, superblock_sads};
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{Rng, synthetic_picture};
 
@@ -127,11 +127,13 @@ fn read(host: &impl GpuBuffer) -> Vec<u32> {
 }
 
 /// The changes the GPU finds in `source` against `prev`, the previous frame's `grid` and the
-/// superblocks' counts of unchanged frames `ages`, the counts it updates, and the vectors its
-/// motion search finds in `last` with the static map and without.
+/// superblocks' counts of unchanged frames `ages`, the counts it updates, the sums of absolute
+/// luma differences, and the vectors its motion search finds in `last` with the static map and
+/// without.
 struct Found {
     changes: Vec<Change>,
     ages: Vec<u32>,
+    sads: Vec<u32>,
     with: Vec<u32>,
     without: Vec<u32>,
 }
@@ -191,6 +193,7 @@ fn find<G: Gpu>(
     }
     let flags = words(gpu, &mut batch, &statics.statics);
     let counted = words(gpu, &mut batch, &statics.ages);
+    let sads = words(gpu, &mut batch, &statics.sads);
     let with = words(gpu, &mut batch, &outputs[0].vectors);
     let without = words(gpu, &mut batch, &outputs[1].vectors);
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
@@ -205,6 +208,7 @@ fn find<G: Gpu>(
             })
             .collect(),
         ages: read(&counted),
+        sads: read(&sads),
         with: read(&with),
         without: read(&without),
     }
@@ -228,9 +232,13 @@ fn vulkan_changes_match_the_reference() {
 fn changes_match_the_reference<G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x7374_6174_6963);
     for (width, height) in SIZES {
-        for _ in 0..8 {
+        for round in 0..10 {
             let prev = synthetic_picture(width, height, &mut rng);
-            let source = changed(&prev, &mut rng);
+            let source = if round < 8 {
+                changed(&prev, &mut rng)
+            } else {
+                synthetic_picture(width, height, &mut rng)
+            };
             let grid = prev_grid(width, height, &mut rng);
             // Counts of unchanged frames, half of them one short of the limit or at it.
             let mut ages: Vec<u32> = (0..width.div_ceil(64) * height.div_ceil(64))
@@ -257,6 +265,12 @@ fn changes_match_the_reference<G: Gpu>(gpu: &G) {
                 found.ages,
                 ages,
                 "{width}x{height} on {}: the counts of unchanged frames differ",
+                gpu.name()
+            );
+            assert_eq!(
+                found.sads,
+                superblock_sads(&source, &prev),
+                "{width}x{height} on {}: the sums of absolute differences differ",
                 gpu.name()
             );
             // The search's blocks, 16x16, four to a superblock's side.

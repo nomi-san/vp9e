@@ -3,9 +3,11 @@
 // enough. Settled: every block of theirs was skipped in the previous frame, which coded no residual
 // for them. Long enough: their source has been unchanged for `settle_frames` frames in a row, which
 // `ages` counts per superblock, up to `settle_frames`. A settled superblock is static unless the
-// frame's quantizer choice, which rewrites bit 0, refines it (rate_pick). One 64-thread workgroup
-// per superblock: thread t compares the superblock's luma row t, and its chroma row t % 32, of U
-// for the first 32 threads and of V for the others, and reads its cell t of the previous frame.
+// frame's quantizer choice, which rewrites bit 0, refines it (rate_pick). And each superblock's sum
+// of absolute differences between its luma and the previous frame's, which the quantizer choice's
+// scene detection reads (D156). One 64-thread workgroup per superblock: thread t compares the
+// superblock's luma row t, and its chroma row t % 32, of U for the first 32 threads and of V for
+// the others, and reads its cell t of the previous frame.
 //
 // Planes are 8-bit, four samples to a word. Samples past the visible edges are not compared.
 // Mode-info cells hold skip in bit 4.
@@ -37,10 +39,14 @@ struct StaticParams
     uint mi_cols;
     uint settle_frames;
     uint pad;
+    // Out: per superblock, the sum of absolute differences between its visible luma samples and
+    // the previous frame's.
+    uint* sads;
 };
 
 static groupshared uint g_changed;
 static groupshared uint g_unsettled;
+static groupshared uint g_sad;
 
 // Whether any of the `count` samples from (x, y) differs between planes `a` and `b`, leaving out
 // samples at or past column `width`.
@@ -59,6 +65,30 @@ bool row_differs(uint* a, uint* b, uint stride, uint x, uint y, uint count, uint
     return differ != 0;
 }
 
+// The sum of absolute differences between the `count` samples from (x, y) of planes `a` and `b`,
+// leaving out samples at or past column `width`: zero exactly where row_differs finds none.
+uint row_sad(uint* a, uint* b, uint stride, uint x, uint y, uint count, uint width)
+{
+    uint sad = 0;
+    for (uint i = 0; i < count; i += 4)
+    {
+        uint x0 = x + i;
+        if (x0 >= width)
+            break;
+        uint at = (y * stride + x0) / 4;
+        uint visible = x0 + 4 <= width ? 0xffffffffu : (1u << ((width - x0) * 8)) - 1;
+        uint wa = a[at] & visible;
+        uint wb = b[at] & visible;
+        for (uint shift = 0; shift < 32; shift += 8)
+        {
+            uint sa = (wa >> shift) & 0xff;
+            uint sb = (wb >> shift) & 0xff;
+            sad += sa > sb ? sa - sb : sb - sa;
+        }
+    }
+    return sad;
+}
+
 [shader("compute")]
 [numthreads(64, 1, 1)]
 void static_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform StaticParams p)
@@ -70,13 +100,19 @@ void static_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform S
     {
         g_changed = 0;
         g_unsettled = 0;
+        g_sad = 0;
     }
     GroupMemoryBarrierWithGroupSync();
 
     bool changed = false;
     uint y = sb_row * 64 + t;
     if (y < p.height)
-        changed = row_differs(p.source_y, p.prev_y, p.stride_y, sb_col * 64, y, 64, p.width);
+    {
+        uint sad = row_sad(p.source_y, p.prev_y, p.stride_y, sb_col * 64, y, 64, p.width);
+        changed = sad != 0;
+        if (changed)
+            InterlockedAdd(g_sad, sad);
+    }
     uint chroma_y = sb_row * 32 + t % 32;
     if (chroma_y < (p.height + 1) / 2)
     {
@@ -101,5 +137,6 @@ void static_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform S
         p.ages[group.x] = age;
         bool settled = g_unsettled == 0 || age >= p.settle_frames;
         p.statics[group.x] = g_changed != 0 ? 0 : (settled ? 3 : 2);
+        p.sads[group.x] = g_sad;
     }
 }

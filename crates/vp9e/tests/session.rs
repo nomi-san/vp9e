@@ -8,7 +8,9 @@
 //! on different threads. At a bitrate, where the GPU chooses each P frame's quantizer, every
 //! frame's header carries the quantizer and loop filter level its blocks were coded with. A frame
 //! over the size cap is replaced, a key frame by a flat grey one, a P frame by one showing the
-//! frame before again, and the frames after it code as if it had never been coded.
+//! frame before again, and the frames after it code as if it had never been coded. Screen content
+//! under a bitrate codes a new picture after a still one, a scene change, at the configured worst
+//! quantizer, and a change to half the picture at a quantizer of its own (D156).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -325,14 +327,18 @@ fn a_replaced_frame_leaves_no_trace<G: Gpu>(open: impl Fn() -> G) {
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_bitrate_streams_carry_their_quantizers() {
     bitrate_streams_carry_their_quantizers(CudaDevice::open(0).unwrap());
+    a_scene_change_takes_the_worst_quantizer(CudaDevice::open(0).unwrap());
 }
 
+/// With the scene change, in the same test: one more test with a Vulkan device of its own, running
+/// alongside the others, makes a driver refuse a device (out of host memory).
 #[test]
 #[ignore = "needs a GPU"]
 fn vulkan_bitrate_streams_carry_their_quantizers() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
         bitrate_streams_carry_their_quantizers(instance.open(device).unwrap());
+        a_scene_change_takes_the_worst_quantizer(instance.open(device).unwrap());
     }
 }
 
@@ -503,6 +509,90 @@ fn scrolling_refreshes_moved_content<G: Gpu>(gpu: G) {
         refreshed > 10,
         "{what}: {refreshed} of 23 P frames refreshed"
     );
+}
+
+/// Screen content under a bitrate, a one-frame VBV (D156), run by the bitrate streams' tests: a
+/// still picture, then its right half changed, still again, then a new picture. Half the sampled
+/// superblocks unchanged is no scene change, so that frame takes a quantizer of its own, far finer
+/// than the configured worst; the new picture is one, coded at the worst, which its header
+/// carries. Every frame decodes to its reconstruction.
+fn a_scene_change_takes_the_worst_quantizer<G: Gpu>(gpu: G) {
+    let (width, height) = (640, 360);
+    let mut rng = Rng::new(0x0073_6365_6e65);
+    let first = source(width, height, &mut rng);
+    let other = source(width, height, &mut rng);
+    let third = source(width, height, &mut rng);
+    let mut half = Source {
+        luma: first.luma.clone(),
+        uv: first.uv.clone(),
+        bgra: first.bgra.clone(),
+    };
+    for row in half.luma.chunks_mut(width).zip(other.luma.chunks(width)) {
+        row.0[width / 2..].copy_from_slice(&row.1[width / 2..]);
+    }
+    let worst = 200;
+    let mut rate = Rate::cbr(8_000_000, (30, 1));
+    rate.vbv = Vbv::Frames {
+        size: 1,
+        initial: 1,
+    };
+    rate.q_range = (4, worst);
+    let session = Session::new(
+        gpu,
+        SessionParams {
+            content: Content::Screen,
+            readback: true,
+            ..SessionParams::new(width, height, rate)
+        },
+    )
+    .unwrap();
+    let what = format!("{width}x{height} on {}", session.gpu().name());
+    let order: Vec<&Source> = (0..6)
+        .map(|_| &first)
+        .chain((0..7).map(|_| &half))
+        .chain((0..3).map(|_| &third))
+        .collect();
+    let (mut frames, mut recons, mut qs) = (Vec::new(), Vec::new(), Vec::new());
+    for (n, source) in order.into_iter().enumerate() {
+        let input = Input {
+            picture: nv12(source, width),
+            timestamp: n as u64,
+            force_key: false,
+        };
+        let ticket = session.encode(&input).unwrap();
+        let output = session.lock(ticket, Duration::MAX).unwrap();
+        assert!(!output.info().replaced, "{what}: frame {n}");
+        let back = output.readback().unwrap().unwrap();
+        let header = back.header;
+        assert_eq!(
+            output.info().base_q_idx,
+            header.quantization.base_q_idx,
+            "{what}: frame {n}"
+        );
+        let dims = [(width as u32, height as u32); 8];
+        let mut reader = rusty_vp9::BitReader::new(output.bytes());
+        let parsed = rusty_vp9::parse_uncompressed_header(&mut reader, &dims).unwrap();
+        let compressed = u16::try_from(parsed.header_size).unwrap();
+        let mut written = [0u8; 1024];
+        let len = write_uncompressed_header(&header, compressed, &mut written).unwrap();
+        assert_eq!(
+            &output.bytes()[..len],
+            &written[..len],
+            "{what}: frame {n}'s uncompressed header"
+        );
+        recons.push(visible(back.recon, back.strides, width, height));
+        frames.push(output.bytes().to_vec());
+        qs.push(header.quantization.base_q_idx);
+    }
+    assert!(
+        qs[6] + 40 < worst,
+        "{what}: half the picture changed at {}: {qs:?}",
+        qs[6]
+    );
+    assert_eq!(qs[13], worst, "{what}: the new picture: {qs:?}");
+    for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+        assert!(decoded == recon, "{what}: frame {n} decodes differently");
+    }
 }
 
 #[test]

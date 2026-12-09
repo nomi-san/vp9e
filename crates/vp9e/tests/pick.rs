@@ -8,6 +8,9 @@
 //! it, or where superblocks would only settle at that quantizer, the floor, which nothing moves.
 //! Frames that change at least three quarters of their macroblocks refresh moved content from
 //! random starts, past the end now and then, with quotas from none to past the frame (D137).
+//! Scene detection (D156) runs on random sums, running averages and modes, with rounds of changes
+//! across the frame against small averages, some exactly at its thresholds, so that frames find
+//! scene changes and are picked at the configured worst quantizer.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -15,8 +18,8 @@
 use vp9e::pick::{PickOutput, QuantizerPick, Table};
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_TREE_PROB, StaticMap};
 use vp9e_core::rate::{
-    Change, Choice, History, Pick, Superblock, Window, pick_frame, pick_q, refinement_cost,
-    refinement_q,
+    Change, Choice, History, Pick, Scene, Superblock, Window, detect_scene, pick_frame, pick_q,
+    refinement_cost, refinement_q,
 };
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -142,7 +145,64 @@ fn random_pick(rng: &mut Rng) -> Pick {
         },
         // The table's, which the kernel reads (picks_as_the_host_does).
         refresh_q: [0; 256],
+        // The round's (picks_as_the_host_does).
+        scene: Scene::Off,
     }
+}
+
+/// Change detection's sums for a frame of `count` superblocks, `sb_cols` to a row, and scene
+/// detection's running average before it: random ones, of any size now and then; or, `across`,
+/// a change across the frame, some samples unchanged, against a small average, half the time with
+/// the average at the mean's eighth or the mean at the floor, where a sample more or less flips it.
+fn random_scene(count: usize, sb_cols: usize, across: bool, rng: &mut Rng) -> (Vec<u32>, u32) {
+    // The most a superblock's sum may be: 64 by 64 samples, each 255 apart.
+    let most = 64 * 64 * 255;
+    if !across {
+        let sads = (0..count)
+            .map(|_| match rng.below(4) {
+                0 => 0,
+                1 => word(rng),
+                _ => rng.below(most + 1) as u32,
+            })
+            .collect();
+        let average = match rng.below(3) {
+            0 => word(rng),
+            _ => rng.below(most + 1) as u32,
+        };
+        return (sads, average);
+    }
+    let mut sads: Vec<u32> = (0..count)
+        .map(|_| match rng.below(6) {
+            0 => 0,
+            _ => 20_000 + rng.below(most - 20_000) as u32,
+        })
+        .collect();
+    let mut average = rng.below(2_500) as u32;
+    // The superblocks scene detection samples: off the border, on a checkerboard.
+    let sb_rows = count / sb_cols;
+    let sampled: Vec<usize> = (0..count)
+        .filter(|&i| {
+            let (row, col) = (i / sb_cols, i % sb_cols);
+            row > 0 && col > 0 && row + 1 < sb_rows && col + 1 < sb_cols && row % 2 == col % 2
+        })
+        .collect();
+    let sum: u64 = sampled.iter().map(|&i| u64::from(sads[i])).sum();
+    let mean = sum.checked_div(sampled.len() as u64).unwrap_or(0) as u32;
+    match rng.below(4) {
+        0 => average = mean / 8 + rng.below(2) as u32,
+        1 => {
+            // The samples' mean at 20,000 and a little over.
+            for &i in &sampled {
+                sads[i] = 20_000;
+            }
+            if let Some(&i) = sampled.first() {
+                sads[i] += rng.below(2 * sampled.len() as u64) as u32;
+            }
+            average = 0;
+        }
+        _ => {}
+    }
+    (sads, average)
 }
 
 /// Reads `bytes` bytes of `buffer` back through host memory.
@@ -487,11 +547,14 @@ fn refreshing(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
 
 fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x7069_636b_5f71);
+    // Scene detection's inputs draw from their own sequence.
+    let mut scene_rng = Rng::new(0x0073_6365_6e65);
     let table = random_table(&mut rng);
     let kernel = QuantizerPick::new(gpu, &table).unwrap();
     let out = PickOutput::new(gpu).unwrap();
     let (mut partial, mut whole, mut none, mut done, mut reserved, mut held) = (0, 0, 0, 0, 0, 0);
     let (mut refreshes, mut wraps) = (0, 0);
+    let (mut scenes, mut quiet) = (0, 0);
     for round in 0..200 {
         let (width, height) = match round % 3 {
             0 => (1920, 1080),
@@ -525,7 +588,20 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             0 => count as u32 + rng.below(1 << 20) as u32,
             _ => rng.below(count as u64) as u32,
         };
+        // Scene detection's inputs: a change across the frame every seventh round.
+        let sb_cols = mi_cols.div_ceil(8);
+        let across = round % 7 == 6;
+        pick.scene = match scene_rng.below(3) {
+            _ if across => Scene::Detect,
+            0 => Scene::Off,
+            1 => Scene::Track,
+            _ => Scene::Detect,
+        };
+        let (sads, average) = random_scene(count, sb_cols, across, &mut scene_rng);
         let map = StaticMap::new(gpu, width, height).unwrap();
+        write_words(gpu, &map.sads, &sads);
+        write_words(gpu, &map.scene, &[average]);
+        write_words(gpu, &map.saved_scene, &[0xdead_beef]);
         let kinds: Vec<u32> = superblocks.iter().map(|sb| kind(sb.change)).collect();
         let last: Vec<u32> = superblocks.iter().map(|sb| u32::from(sb.last_q)).collect();
         write_words(gpu, &map.statics, &kinds);
@@ -543,9 +619,35 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         let name = gpu.name();
         let what = format!("round {round} on {name}");
         let mut coded = vec![false; superblocks.len()];
-        let expected = pick_frame(&pick, &superblocks, start, &mut coded);
+        let detected = detect_scene(pick.scene, &sads, sb_cols, average);
+        let pick = if detected.change {
+            pick.scene_change()
+        } else {
+            pick
+        };
+        let mut expected = pick_frame(&pick, &superblocks, start, &mut coded);
+        expected.scene = detected.change;
         let got = out.result().unwrap();
         assert_eq!(got, expected, "{what}: {pick:?}");
+        assert_eq!(
+            read_words(gpu, &map.scene),
+            [detected.average],
+            "{what}: the running average"
+        );
+        assert_eq!(
+            read_words(gpu, &map.saved_scene),
+            [average],
+            "{what}: the average kept for a replaced frame"
+        );
+        if let Choice::Regulate { range, .. } = pick.choice
+            && got.scene
+            && got.changed_mbs > 0
+        {
+            assert!(got.q >= range.1, "{what}: a scene change at {}", got.q);
+            scenes += 1;
+        } else if across && !got.scene {
+            quiet += 1;
+        }
         let q = got.q;
         // The superblocks the refresh took: its candidates among those its scan passed, from
         // where it started to where the next frame's starts, all of them if it came round.
@@ -671,7 +773,8 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     }
     // The rounds took refinement whole, in part and not at all, and some had nothing left; in
     // some, refinement's demand moved the quantizer, and in some superblocks would only settle.
-    // Some refreshed moved content, now and then every candidate.
+    // Some refreshed moved content, now and then every candidate. Some found a scene change, and
+    // some of those changed across the frame did not.
     assert!(
         partial > 10
             && whole > 10
@@ -680,9 +783,11 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             && reserved > 10
             && held > 3
             && refreshes > 8
-            && wraps > 2,
+            && wraps > 2
+            && scenes > 8
+            && quiet > 3,
         "{}: {partial} partial, {whole} whole, {none} none, {done} done, {reserved} reserved, \
-         {held} held, {refreshes} refreshes, {wraps} wraps",
+         {held} held, {refreshes} refreshes, {wraps} wraps, {scenes} scenes, {quiet} quiet",
         gpu.name()
     );
 }
