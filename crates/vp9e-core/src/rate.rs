@@ -19,6 +19,15 @@
 //!   resonance. While superblocks wait for refinement, the changed content's quantizer comes from
 //!   the target less what refinement could spend at it, at most three quarters of the target
 //!   (D97), as libvpx's cyclic refresh weighs its refreshed segment into the base quantizer.
+//! - A P frame whose changed macroblocks are under 1% of the frame's ([`few_changed`]), a
+//!   blinking cursor's or a few typed characters', is planned as one with nothing changed (D165
+//!   to D169): it refines at [`refinement_q`] and leaves the correction factor, the last
+//!   quantizers and the averages alone. Its changed macroblocks' prediction at that quantizer
+//!   comes off refinement's budget first, and the quantizer rises, at most to the configured
+//!   worst, until they fit the frame's room. Regulated over their few macroblocks, such frames
+//!   took the finest quantizer the limit on its drop allowed: through a still screen with a
+//!   blinking cursor the average fell to the floor, the active worst with it, and the next
+//!   change, held there, came out 4.4 times a one-frame VBV, where libvpx's came out 2.5 times.
 //! - Refinement has a correction factor of its own (D47). A P frame's changed superblocks correct
 //!   libvpx's P-frame factor and its refined ones the refinement factor, each by its own bits as
 //!   the entropy coder counts them ([`Parts`]); the rest of its bits, headers and static
@@ -273,7 +282,8 @@ pub struct Coded {
     /// The macroblocks of fresh content its predicted bits were worth at `q`, in 256ths: all of a
     /// key frame's, a P frame's changed ones ([`FramePick::changed_mbs`]). A P frame with none
     /// only refined: its quantizer is not the content's, so it moves neither the quantizer
-    /// averages nor libvpx's guard against resonance (D45).
+    /// averages nor libvpx's guard against resonance (D45). Nor does one with
+    /// [`few_changed`] macroblocks, which was planned as one with none (D169).
     pub effective_mbs: u32,
     /// A P frame's superblocks' bits and its refinement's prediction (D47); without them, as for
     /// a key frame, the frame's whole size corrects its kind's factor, as libvpx's does.
@@ -735,7 +745,8 @@ impl RateControl {
     /// quantizer averages. A P frame's parts correct the refinement factor by its refined
     /// superblocks' bits and the P-frame factor by its changed ones', and leave the rest as the
     /// next frames' overhead; a frame without them corrects its kind's factor by its whole size.
-    /// The averages move only for fresh content.
+    /// The factors and averages move only for fresh content, and a P frame with
+    /// [`few_changed`] macroblocks counts as none.
     pub fn update(&mut self, coded: &Coded) {
         let bits = |bytes: u64| i64::try_from(bytes.saturating_mul(8)).unwrap_or(i64::MAX);
         if let Mode::Cbr { .. } = self.config.mode {
@@ -758,8 +769,10 @@ impl RateControl {
                 changed
             }
         };
-        self.last_fresh = coded.effective_mbs > 0;
-        if coded.effective_mbs == 0 {
+        // A P frame with few changed macroblocks was planned as one with none (D169).
+        let fresh = coded.effective_mbs > 0 && !few_changed(coded.effective_mbs >> 8, self.mbs);
+        self.last_fresh = fresh;
+        if !fresh {
             return;
         }
         let correction = self.update_factor(coded.key, coded.q, coded.effective_mbs, fresh_bits);
@@ -1338,6 +1351,14 @@ pub fn detect_scene(scene: Scene, sads: &[u32], sb_cols: usize, average: u32) ->
     }
 }
 
+/// Whether a P frame's changed macroblocks, of the frame's `frame_mbs`, are too few to regulate:
+/// some, but under 1% (D169), a blinking cursor's or a few typed characters'. Such a frame is
+/// planned as one with nothing changed ([`pick_frame`]) and leaves the rate state as one does
+/// ([`RateControl::update`]).
+pub fn few_changed(changed_mbs: u32, frame_mbs: u32) -> bool {
+    changed_mbs > 0 && u64::from(changed_mbs) * 100 < u64::from(frame_mbs)
+}
+
 /// A P frame's quantizer, and which of `superblocks`, in raster order, it codes: one for each in
 /// `coded` (D38, D41, D45, D48, D97). The GPU makes the same choice on the same integers.
 ///
@@ -1357,7 +1378,9 @@ pub fn detect_scene(scene: Scene, sads: &[u32], sb_cols: usize, average: u32) ->
 ///   A frame with nothing changed refines at [`refinement_q`] from the coarsest superblock left,
 ///   down to the session's minimum, or, when its target cannot pay for the superblock it would
 ///   refine first, at the finest quantizer it can: a frame that refined nothing would teach the
-///   rate control nothing, and every frame after it would do the same.
+///   rate control nothing, and every frame after it would do the same. So does a frame with
+///   [`few_changed`] macroblocks (D169), their prediction at the quantizer off the target first,
+///   the quantizer raised, at most to the range's high end, until they fit it.
 /// - Refinement goes coarsest last quantizer first, then the unsettled superblocks at the frame's,
 ///   in raster order within each, while the total fits, each superblock at its own
 ///   [`refinement_cost`].
@@ -1429,7 +1452,10 @@ pub fn pick_frame(
         Choice::Regulate { worst, range, .. } => {
             let room = pick.target.min(limit).saturating_mul(1 << BPER_MB_NORMBITS);
             let bits = |scaled: i64| u64::try_from(scaled.max(0) >> BPER_MB_NORMBITS).unwrap_or(0);
-            if changed > 0 {
+            let frame_mbs = superblocks
+                .iter()
+                .fold(0u32, |sum, sb| sum.saturating_add(sb.mbs));
+            if changed > 0 && !few_changed(changed, frame_mbs) {
                 let mut q = pick_q(pick, changed);
                 if coarsest.is_some() {
                     let whole = pick.target.max(0);
@@ -1450,8 +1476,10 @@ pub fn pick_frame(
                 let left = room.saturating_sub(per_mb(q).saturating_mul(i64::from(changed)));
                 (q, Some(bits(left)))
             } else {
-                let budget = bits(room);
-                let q = match coarsest {
+                // A few changed macroblocks' prediction comes off the budget first (D169).
+                let changed_at = |q: u8| per_mb(q).saturating_mul(i64::from(changed));
+                let budget = |q: u8| bits(room.saturating_sub(changed_at(q)));
+                let mut q = match coarsest {
                     Some(last) => {
                         let q = refinement_q(pick, last, floor).min(range.1);
                         // The superblock refinement takes first: a step too large for the target
@@ -1459,7 +1487,7 @@ pub fn pick_frame(
                         let first = superblocks
                             .iter()
                             .find(|sb| unchanged(sb) && sb.last_q == last);
-                        let fits = |q: u8| first.is_none_or(|sb| cost(sb, q) <= budget);
+                        let fits = |q: u8| first.is_none_or(|sb| cost(sb, q) <= budget(q));
                         if fits(q) {
                             q
                         } else {
@@ -1471,7 +1499,11 @@ pub fn pick_frame(
                     None if superblocks.iter().any(|sb| sb.change == Change::Unsettled) => floor,
                     None => worst,
                 };
-                (q, Some(budget))
+                // And they fit the room themselves, so that small motion stays regulated.
+                while q < range.1 && changed_at(q) > room {
+                    q += 1;
+                }
+                (q, Some(budget(q)))
             }
         }
     };
@@ -2351,6 +2383,126 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_with_few_changes_refines_as_a_still_one() {
+        // A blinking cursor's superblock changed among settled ones last coded at 200: 16 of 1616
+        // macroblocks, too few to regulate (D169). The frame takes the quantizer a frame with
+        // nothing changed takes, not the bounds' 40 to 46, and the change's prediction at it
+        // comes off refinement's budget first.
+        let bits = table(false, 1.0);
+        let at = |q: u8| i64::from(bits[usize::from(q)]);
+        let mut pick = Pick {
+            bits_per_mb: bits,
+            refinement_scale: 1 << 16,
+            target: 1 << 30,
+            choice: Choice::Regulate {
+                best: 40,
+                worst: 46,
+                window: None,
+                range: (1, 255),
+                beyond_worst: false,
+            },
+            cap: i64::MAX,
+            refresh_cells: 0,
+            refresh_q: [0; 256],
+            scene: Scene::Off,
+        };
+        assert!(few_changed(16, 1616) && !few_changed(16, 1600) && !few_changed(0, 1616));
+        let mut superblocks = vec![superblock(Change::Settled, 200, 4080, 0); 101];
+        superblocks[50] = superblock(Change::Changed, 200, 0, 0);
+        let mut coded = vec![false; 101];
+        let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
+        let q = refinement_q(&pick, 200, 1);
+        assert_eq!(picked.q, q);
+        assert_eq!(picked.changed_mbs, 16);
+        assert!(coded.iter().all(|&c| c));
+        // A target for the change and all 100 refinements codes them all; a bit short, and the
+        // last refinement in raster order stays.
+        let cost = i64::from(refinement_cost(&pick, &superblocks[0], q));
+        let target = (100 * cost * 512 + at(q) * 16 + 511) / 512;
+        pick.target = target;
+        pick_frame(&pick, &superblocks, 0, &mut coded);
+        assert!(coded.iter().all(|&c| c));
+        pick.target = target - 1;
+        pick_frame(&pick, &superblocks, 0, &mut coded);
+        assert!(!coded[100] && coded[..100].iter().all(|&c| c));
+        // A room the change does not fit at that quantizer: it rises until it does, and nothing
+        // is refined. No room at all: the range's high end.
+        pick.target = (at(230) * 16 + 511) / 512;
+        let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
+        assert_eq!(picked.q, 230);
+        assert_eq!(picked.refined, 0);
+        assert!(coded.iter().enumerate().all(|(i, &c)| c == (i == 50)));
+        pick.target = 0;
+        assert_eq!(pick_frame(&pick, &superblocks, 0, &mut coded).q, 255);
+        // The same superblock in 1600 macroblocks is 1%: regulated within the bounds.
+        pick.target = 1 << 30;
+        let mut coded = vec![false; 100];
+        let picked = pick_frame(&pick, &superblocks[1..], 0, &mut coded);
+        assert!((40..=46).contains(&picked.q), "{picked:?}");
+    }
+
+    #[test]
+    fn a_frame_with_few_changes_leaves_the_rate_state() {
+        // Planned as a frame with nothing changed, a P frame with few changed macroblocks moves
+        // neither the P-frame factor nor the quantizers' record, as one with none would not
+        // (D169): a blinking cursor coded at the floor would drag the average, and the active
+        // worst with it, down to the floor.
+        let mut rc = RateControl::new(cbr(1920, 1080, 4_000_000, 60)).unwrap();
+        let plan = rc.plan(true, 0);
+        rc.update(&Coded {
+            key: true,
+            q: 100,
+            effective_mbs: rc.mbs() << 8,
+            parts: None,
+            coded_bytes: 50_000,
+            sent_bytes: 50_000,
+            target: plan.target,
+        });
+        let p_frame = |rc: &mut RateControl, q: u8, changed_mbs: u32, changed_bits: u64| {
+            let plan = rc.plan(false, 0);
+            let bytes = changed_bits.div_ceil(8);
+            rc.update(&Coded {
+                key: false,
+                q,
+                effective_mbs: changed_mbs << 8,
+                parts: Some(Parts {
+                    changed_bits,
+                    refined_bits: 0,
+                    refinement_bits: 0,
+                    recoded_mbs: 0,
+                    model_bits: 0,
+                }),
+                coded_bytes: bytes,
+                sent_bytes: bytes,
+                target: plan.target,
+            });
+        };
+        p_frame(&mut rc, 120, 4000, 200_000);
+        assert!(rc.last_fresh);
+        let state = |rc: &RateControl| {
+            (
+                rc.factor(false),
+                rc.q_1,
+                rc.q_2,
+                rc.rc_1,
+                rc.rc_2,
+                rc.avg_q.get(false),
+            )
+        };
+        let before = state(&rc);
+        // A cursor's superblock at the floor, far under its prediction: nothing moves.
+        p_frame(&mut rc, 40, 16, 300);
+        assert_eq!(state(&rc), before);
+        assert!(!rc.last_fresh);
+        // 82 of the frame's 8160 macroblocks are 1%: fresh content, and the record moves.
+        assert_eq!(rc.mbs(), 8160);
+        p_frame(&mut rc, 40, 82, 300);
+        assert!(rc.last_fresh);
+        assert_eq!(rc.q_1, 40);
+        assert!(rc.factor(false) < before.0);
+    }
+
+    #[test]
     fn refinement_goes_coarsest_first_within_the_budget() {
         let bits = table(false, 1.0);
         let at = |q: u8| i64::from(bits[usize::from(q)]);
@@ -3144,11 +3296,13 @@ mod tests {
         // is finer still; a frame that only refined holds nothing, and neither does a key frame.
         let mut rc = at_q_120(true);
         let all = rc.mbs();
-        // A few changed macroblocks would fit their target at the best quantizer.
-        assert_eq!(code_frame(&mut rc, false, 10, None).0, 112);
-        assert_eq!(code_frame(&mut rc, false, 10, None).0, 104);
+        // A small change would fit its target at the best quantizer: 1/64 of the frame, as fewer
+        // than 1% are planned as a frame with nothing changed.
+        let small = all / 64;
+        assert_eq!(code_frame(&mut rc, false, small, None).0, 112);
+        assert_eq!(code_frame(&mut rc, false, small, None).0, 104);
         code_frame(&mut rc, false, 0, Some(80));
-        let (free, best) = code_frame(&mut rc, false, 10, None);
+        let (free, best) = code_frame(&mut rc, false, small, None);
         assert!(free == best && free < 96, "{free} {best}");
         // After a frame far coarser than the content's quantizers and a key frame's best.
         code_frame(&mut rc, false, all, Some(200));
@@ -3158,7 +3312,7 @@ mod tests {
             rc.clone().plan(true, 0).pick.choice,
             unheld.plan(true, 0).pick.choice
         );
-        let (q, _) = code_frame(&mut rc, false, 10, None);
+        let (q, _) = code_frame(&mut rc, false, small, None);
         assert!(q < 192, "{q}");
     }
 

@@ -2,6 +2,65 @@
 
 Working log, newest first.
 
+## 2026-12-09 - M6.7: frames that change a few superblocks refine as still ones do
+
+- Measured first: on the IDE clip at a one-frame VBV, 62 of the 64 P frames that change under 1%
+  of the picture are its blinking cursor, one to four superblocks. Regulated over their few
+  macroblocks, they took the finest quantizer the limit on its drop allowed: through a still
+  stretch at 2 Mbps the quantizer fell 8 a frame to the floor, 40, and its average from 85 to 42.
+  libvpx's active worst follows the average, so the next change, a fifth of the screen, was held
+  at q 46 and came out 4.4 times the VBV; libvpx, which regulates over the whole frame, sat at q
+  117 to 151 through the same stretch and coded that change at q 117, 2.55 times. Changes held
+  there were half of the IDE's bits beyond the VBV at 2 Mbps, 40% at 4 and 10% at 8, and the
+  cursor frames swung the P-frame factor that priced the next change both ways.
+- Keeping the cursor frames out of the average alone stalled refinement: libvpx's active best
+  follows the active worst, so they then sat at q 119, and a frame with changes refines at its
+  own quantizer, so the still screen sharpened no further, at 61% of the bitrate and 2.3 dB lower
+  at 2 Mbps. Keeping them out of the last quantizers as well held them 8 below the last change,
+  the same stall.
+- A P frame whose changed macroblocks are under 1% of the frame's is now planned as one with
+  nothing changed: it refines at the quantizer such a frame takes, from the coarsest superblock
+  left, its changed macroblocks' prediction at that quantizer taken from refinement's budget
+  first, and leaves the correction factor, the last quantizers and the averages as such a frame
+  does. Its quantizer rises, at most to the configured worst, until the changed macroblocks fit
+  the frame's room, so that small motion that never stops, a spinner or a thumbnail video, stays
+  within its budget.
+- The IDE's bits beyond the VBV in P frames, kbit, and its largest frame against the VBV:
+
+  | Rate | Before | Now | libvpx |
+  |---|---|---|---|
+  | 2 Mbps | 1,228 (4.4x) | 573 (2.5x) | 749 (2.6x) |
+  | 4 Mbps | 1,759 (3.5x) | 1,528 (2.6x) | 1,638 (2.6x) |
+  | 8 Mbps | 1,932 (2.3x) | 1,496 (1.9x) | 2,922 (2.8x) |
+  | 16 Mbps | 274 (1.3x) | 35 (1.0x) | 3,231 (2.7x) |
+
+  Its still stretches refine to the floor as before, and its changes are coded at quantizers like
+  libvpx's (151 to 181 at 2 Mbps, libvpx's 117 to 178, before 46 to 108), then refined. Its P
+  frames over the VBV 20 -> 22, 15 -> 16, 12 -> 15 and 2 -> 2. Wikipedia's bits beyond the VBV
+  fall 9 to 28% at 2 to 8 Mbps; video-desktop's, from four such frames, rise 29% at 2 Mbps and
+  move under 3% at 4 to 16. The other eight clips code as before, byte for byte.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / SSIM / VMAF:
+
+  | Clip | Now |
+  |---|---|
+  | IDE | +5.7 / +4.7 / +6.1% |
+  | Video in a desktop | +3.7 / +4.9 / +5.2% |
+  | Wikipedia | +0.7 / +0.5 / +0.1% |
+  | The others | 0 |
+
+  The IDE's is the cost of coding its changes coarser and refining them after, the same content
+  coded twice. Video in a desktop's comes from four frames, within the noise a bitrate's control
+  makes of the desktop clips' BD-rate.
+- The streams are byte for byte the bench's that measured this, but for the IDE at 2 and 4 Mbps,
+  where the safeguard codes a cursor frame after an overshoot at the worst quantizer: 573 kbit
+  beyond the VBV at 2 Mbps against the bench's 572, the same at 4. Rate tests check the plan, the
+  safeguard, the 1% boundary and the rate state; GPU tests check the choice for frames with a few
+  changed superblocks, some whose change does not fit, against vp9e-core's. `encode --check`
+  passes on the RTX 5060 under CUDA and Vulkan, the RX 9060 XT, a Radeon iGPU, a Radeon 780M and
+  an Arc A380, the IDE's 130 frames among them, every stream byte for byte CUDA's; libvpx and
+  FFmpeg decode them alike. GPU time was not measured: the choice gains a few scalar steps, and
+  skips refinement's demand passes in such frames.
+
 ## 2026-12-09 - M6.7: a refinement costs at least libvpx's model of its residual
 
 - Measured first: on Wikipedia at 2 Mbps with a one-frame VBV, frames that only refine held 85%

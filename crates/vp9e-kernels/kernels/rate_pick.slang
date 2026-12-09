@@ -15,6 +15,9 @@
 //   target gives. A frame with nothing changed refines at the quantizer with twice the bits per
 //   macroblock of the coarsest superblock left, down to the session's minimum, or, when its
 //   target cannot pay for the superblock it would refine first, at the finest quantizer it can.
+//   So does a frame whose changed macroblocks are under 1% of the frame's
+//   (vp9e_core::rate::few_changed, D169): their prediction at the quantizer comes off the target
+//   first, and the quantizer rises, at most to the range's high end, until they fit it.
 // - Refinement goes coarsest last quantizer first, then the unsettled superblocks at the frame's
 //   quantizer, in raster order within each, while the total fits. Each superblock is priced from
 //   its own last fresh or refinement coding (its history): those bits less the re-coding, times
@@ -359,6 +362,20 @@ uint regulate(PickFrame* f, uint coded, int64_t goal, bool scene)
     return q;
 }
 
+// Whether the changed macroblocks, of the frame's (libvpx's count), are too few to regulate: some,
+// but under 1% (vp9e_core::rate::few_changed, D169).
+bool few_changed(PickFrame* f, uint changed)
+{
+    uint mbs = ((f.mi_rows + 1) >> 1) * ((f.mi_cols + 1) >> 1);
+    return changed > 0 && changed * 100 < mbs;
+}
+
+// What refinement may spend at `q`, in bits: the room less the changed macroblocks' prediction.
+int64_t budget_at(PickFrame* f, int64_t room, uint changed, uint q)
+{
+    return max(room - per_mb(f, q) * int64_t(changed), int64_t(0)) >> MB_BITS;
+}
+
 // The quantizer a frame with nothing changed refines to from `last`, the coarsest last quantizer
 // above `floor`: the first below it with twice its bits per macroblock, or `floor`.
 uint refinement_q(PickFrame* f, uint last, uint floor)
@@ -438,6 +455,8 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         GroupMemoryBarrierWithGroupSync();
     }
     uint changed_mbs = g_mbs[0];
+    // Too few changed macroblocks to regulate: the frame is planned as one with none (D169).
+    bool few = few_changed(f, changed_mbs);
     // The superblock refinement would take first.
     if (g_coarsest != 0)
     {
@@ -534,9 +553,9 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         // target; twice, from the quantizer the whole target gives (D97).
         int64_t whole = max(f.target, int64_t(0));
         if (t == 0)
-            g_q = changed_mbs > 0 ? regulate(f, changed_mbs, whole, g_scene != 0) : 0u;
+            g_q = changed_mbs > 0 && !few ? regulate(f, changed_mbs, whole, g_scene != 0) : 0u;
         GroupMemoryBarrierWithGroupSync();
-        if (changed_mbs > 0 && g_coarsest != 0)
+        if (changed_mbs > 0 && !few && g_coarsest != 0)
         {
             for (uint pass = 0; pass < 2; pass++)
             {
@@ -565,27 +584,28 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         int64_t room = min(f.target, f.limit) * int64_t(1 << MB_BITS);
         uint q;
         int64_t budget;
-        if (changed_mbs > 0)
+        if (changed_mbs > 0 && !few)
         {
             q = g_q;
             budget = max(room - per_mb(f, q) * int64_t(changed_mbs), int64_t(0)) >> MB_BITS;
         }
         else
         {
-            budget = max(room, int64_t(0)) >> MB_BITS;
+            // A few changed macroblocks' prediction comes off the budget first (D169).
             if (g_coarsest != 0)
             {
                 uint last = g_coarsest - 1;
                 q = min(refinement_q(f, last, floor), f.range_high);
                 // A step too large for the target refines nothing, then or ever after.
                 uint i = g_first;
-                if (int64_t(refinement_cost(f, i, refinement_bits(f, i, q), q)) > budget)
+                if (int64_t(refinement_cost(f, i, refinement_bits(f, i, q), q))
+                    > budget_at(f, room, changed_mbs, q))
                 {
                     uint end = min(last, f.range_high + 1);
                     for (uint step = q + 1; step < end; step++)
                     {
                         uint cost = refinement_cost(f, i, refinement_bits(f, i, step), step);
-                        if (int64_t(cost) <= budget)
+                        if (int64_t(cost) <= budget_at(f, room, changed_mbs, step))
                         {
                             q = step;
                             break;
@@ -597,6 +617,12 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
             {
                 q = g_unsettled != 0 ? floor : (g_scene != 0 ? f.range_high : f.worst);
             }
+            // And they fit the room themselves, so that small motion stays regulated.
+            uint high = f.range_high;
+            int* bits = f.bits_per_mb;
+            while (q < high && max(int64_t(bits[q]), int64_t(0)) * int64_t(changed_mbs) > room)
+                q++;
+            budget = budget_at(f, room, changed_mbs, q);
         }
         g_q = q;
         g_budget = budget;

@@ -12,7 +12,9 @@
 //! across the frame against small averages, some exactly at its thresholds, so that frames find
 //! scene changes and are picked at the configured worst quantizer. Superblocks carry random
 //! residual errors, none, small or up to a superblock's most, so that the residual model prices
-//! some refinements (D163).
+//! some refinements (D163). Frames that change a few superblocks, under 1% of their macroblocks,
+//! are planned as frames with nothing changed, their targets paying the change at the
+//! refinement's quantizer or not, so that the quantizer rises until it does (D169).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -20,8 +22,8 @@
 use vp9e::pick::{PickOutput, QuantizerPick, Table};
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_TREE_PROB, StaticMap};
 use vp9e_core::rate::{
-    Change, Choice, History, Pick, Scene, Superblock, Window, detect_scene, pick_frame, pick_q,
-    refinement_cost, refinement_q,
+    Change, Choice, History, Pick, Scene, Superblock, Window, detect_scene, few_changed,
+    pick_frame, pick_q, refinement_cost, refinement_q,
 };
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -556,6 +558,31 @@ fn refreshing(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
     };
 }
 
+/// Makes `pick` a frame under a bitrate that changes one to three superblocks, under 1% of its
+/// macroblocks, among unchanged ones waiting for refinement (D169). Its target pays the change at
+/// a quantizer mid-table and more, half of it, or everything.
+fn few_changes(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
+    let (low, high) = (rng.below(40) as u8, 200 + rng.below(56) as u8);
+    nothing_changed(pick, superblocks, low, high);
+    let all: u32 = superblocks.iter().map(|sb| sb.mbs).sum();
+    let mut changed = 0;
+    for _ in 0..1 + rng.below(3) {
+        let i = rng.below(superblocks.len() as u64) as usize;
+        let sb = &mut superblocks[i];
+        if sb.change != Change::Changed && (changed + sb.mbs) * 100 < all {
+            changed += sb.mbs;
+            sb.change = Change::Changed;
+        }
+    }
+    let mid = 60 + rng.below(150) as usize;
+    let at_mid = (i64::from(pick.bits_per_mb[mid]) * i64::from(changed)) >> 9;
+    pick.target = match rng.below(3) {
+        0 => at_mid / 2,
+        1 => at_mid + rng.below(1 << 16) as i64,
+        _ => 1 << 30,
+    };
+}
+
 fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x7069_636b_5f71);
     // Scene detection's inputs draw from their own sequence.
@@ -567,15 +594,24 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let (mut refreshes, mut wraps) = (0, 0);
     let (mut scenes, mut quiet) = (0, 0);
     let mut modelled = 0;
-    for round in 0..200 {
+    let (mut few, mut raised) = (0, 0);
+    for round in 0..215 {
         let (width, height) = match round % 3 {
             0 => (1920, 1080),
             _ => (1 + rng.below(2600) as usize, 1 + rng.below(1500) as usize),
+        };
+        // The last rounds change a few superblocks, in a frame where one is under 1% of it.
+        let few_round = round >= 200;
+        let (width, height) = if few_round {
+            (1920, 1080)
+        } else {
+            (width, height)
         };
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
         let mut superblocks = random_superblocks(width, height, &mut rng);
         let mut pick = random_pick(&mut rng);
         match round % 5 {
+            _ if few_round => few_changes(&mut pick, &mut superblocks, &mut rng),
             3 => {
                 // A prediction exactly at half the cap stays: only one over it moves on.
                 let q = 1 + rng.below(250) as u8;
@@ -610,6 +646,11 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             _ => Scene::Detect,
         };
         let (sads, average) = random_scene(count, sb_cols, across, &mut scene_rng);
+        // A few changed superblocks are no scene change: detection takes three quarters of those
+        // it samples changed.
+        if few_round {
+            pick.scene = Scene::Off;
+        }
         let map = StaticMap::new(gpu, width, height).unwrap();
         write_words(gpu, &map.sads, &sads);
         let sse: Vec<u32> = superblocks.iter().flat_map(|sb| sb.sse).collect();
@@ -645,6 +686,19 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         assert_eq!(got, expected, "{what}: {pick:?}");
         if got.model_bits > 0 {
             modelled += 1;
+        }
+        // Planned as a frame with nothing changed, and some with a quantizer raised until the
+        // change fits the room.
+        let all: u32 = superblocks.iter().map(|sb| sb.mbs).sum();
+        if let Choice::Regulate { .. } = pick.choice
+            && few_changed(got.changed_mbs, all)
+        {
+            few += 1;
+            let room = pick.target.min(pick.cap / 2).saturating_mul(512);
+            let below = i64::from(pick.bits_per_mb[usize::from(got.q.saturating_sub(1))]);
+            if got.q > 0 && below.max(0) * i64::from(got.changed_mbs) > room {
+                raised += 1;
+            }
         }
         assert_eq!(
             read_words(gpu, &map.scene),
@@ -791,7 +845,8 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     // The rounds took refinement whole, in part and not at all, and some had nothing left; in
     // some, refinement's demand moved the quantizer, and in some superblocks would only settle.
     // Some refreshed moved content, now and then every candidate. Some found a scene change, and
-    // some of those changed across the frame did not.
+    // some of those changed across the frame did not. Some changed a few superblocks, and in some
+    // of those the change's fit raised the quantizer.
     assert!(
         partial > 10
             && whole > 10
@@ -803,10 +858,12 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             && wraps > 2
             && scenes > 8
             && quiet > 3
-            && modelled > 20,
+            && modelled > 20
+            && few > 5
+            && raised > 1,
         "{}: {partial} partial, {whole} whole, {none} none, {done} done, {reserved} reserved, \
          {held} held, {refreshes} refreshes, {wraps} wraps, {scenes} scenes, {quiet} quiet, \
-         {modelled} modelled",
+         {modelled} modelled, {few} few, {raised} raised",
         gpu.name()
     );
 }

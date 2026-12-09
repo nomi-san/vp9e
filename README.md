@@ -33,12 +33,15 @@ resets, as libvpx's encoder does, where it would come out several times a frame'
 to part of the screen keeps the quantizer its bitrate gives. Under a bitrate, each frame's budget
 refines the superblocks that stopped changing at a coarse quantizer, the coarsest first, down to the
 session's minimum quantizer (40 by default): a frame's changes leave refinement what it would cost,
-up to three quarters of the budget. Each superblock is priced from its own last coding, and no lower
-than libvpx's model of the error refining it codes, so that detail a coarse coding dropped, as
-text's, is not priced as if it cost nothing. So a slide shown after a change sharpens instead of
-staying as coarse as the frame that brought it, and a still desktop around a playing video sharpens
-while it plays; each frame says whether refinement is pending, so a capture that codes only changed
-frames, as `vp9e-cli capture` does, codes its last one again until it is done.
+up to three quarters of the budget. A frame that changes under 1% of the picture, as a blinking
+cursor does, refines as a still frame does and leaves the rate control's averages as they are, so
+that the next change is not held at the fine quantizer refinement reached. Each superblock is priced
+from its own last coding, and no lower than libvpx's model of the error refining it codes, so that
+detail a coarse coding dropped, as text's, is not priced as if it cost nothing. So a slide shown
+after a change sharpens instead of staying as coarse as the frame that brought it, and a still
+desktop around a playing video sharpens while it plays; each frame says whether refinement is
+pending, so a capture that codes only changed frames, as `vp9e-cli capture` does, codes its last one
+again until it is done.
 
 ## Requirements
 
