@@ -1,6 +1,7 @@
 //! Rate control: libvpx's one-pass CBR, ported from libvpx v1.17.0 (`vp9/encoder/vp9_ratectrl.c`,
-//! `adjust_frame_rate` in `vp9/encoder/vp9_encoder.c` and `vp9_cyclic_refresh_limit_q` in
-//! `vp9/encoder/vp9_aq_cyclicrefresh.c`; BSD licence, see `THIRD_PARTY_NOTICES`) as its realtime
+//! `adjust_frame_rate` in `vp9/encoder/vp9_encoder.c`, `vp9_cyclic_refresh_limit_q` in
+//! `vp9/encoder/vp9_aq_cyclicrefresh.c` and `vp9_model_rd_from_var_lapndz` in
+//! `vp9/encoder/vp9_rd.c`; BSD licence, see `THIRD_PARTY_NOTICES`) as its realtime
 //! wrapper (`vp9/ratectrl_rtc.cc`) drives it for one layer: no golden frames or frame dropping,
 //! and of cyclic refresh only its limit on how far the quantizer drops. From libvpx's encoder,
 //! which the wrapper leaves out, it takes scene detection for screen content (D156).
@@ -24,7 +25,14 @@
 //!   superblocks, comes off the budgets of the frames after it. The refinement factor learns
 //!   only from frames it priced, not from those priced by re-coding superblocks alone (D150).
 //! - Each superblock's refinement is priced from its own last coding (D48, [`History`],
-//!   [`refinement_cost`]), the refinement factor scaling those prices.
+//!   [`refinement_cost`]), the refinement factor scaling those prices, and at no less than
+//!   libvpx's Laplacian model of the error it codes, its residual against the previous frame's
+//!   reconstruction, weighted and outside the factor ([`residual_price`], D159 to D163). A
+//!   history from a coding that quantized the content's detail away prices little more than the
+//!   re-coding: text refined from such histories came out 5 to 7 times its price, frames of 4 to
+//!   5 times a one-frame VBV. The model alone misprices content whose histories are right, the
+//!   slides'. The refinement factor learns only from frames whose history part is at least the
+//!   model's.
 //! - Frames may be in flight: a planned frame is charged its target at once, and its size
 //!   corrects the buffer when it is known ([`RateControl::update`]).
 //! - The buffer is a VBV: a frame's target never exceeds what the buffer holds after its fill,
@@ -285,9 +293,10 @@ pub struct Parts {
     /// The bits of its changed superblocks, and of its refined ones.
     pub changed_bits: u64,
     pub refined_bits: u64,
-    /// [`FramePick::refinement_bits`] and [`FramePick::recoded_mbs`].
+    /// [`FramePick::refinement_bits`], [`FramePick::recoded_mbs`] and [`FramePick::model_bits`].
     pub refinement_bits: u32,
     pub recoded_mbs: u32,
+    pub model_bits: u32,
 }
 
 /// What re-coding a macroblock of an unchanged superblock costs before any residual, scaled by
@@ -359,6 +368,10 @@ pub struct Superblock {
     /// Its 8x8 blocks inside the frame: 1 to 64.
     pub cells: u32,
     pub history: History,
+    /// The summed squared error of its residual against the previous frame's reconstruction, of
+    /// its luma and of each chroma plane over their visible samples: what refining it codes
+    /// (D163).
+    pub sse: [u32; 3],
 }
 
 /// What a P frame's choice comes to ([`pick_frame`]).
@@ -368,9 +381,11 @@ pub struct FramePick {
     /// The macroblocks of the superblocks that changed.
     pub changed_mbs: u32,
     /// The refinement's predicted bits before the refinement factor: the [`refinement_bits`] of
-    /// each unchanged superblock it codes, so that the rate control can price them again at the
-    /// factor it holds when the frame's size is known.
+    /// each unchanged superblock it codes whose history decides its price, so that the rate
+    /// control can price them again at the factor it holds when the frame's size is known.
     pub refinement_bits: u32,
+    /// The [`residual_price`] of each it codes whose residual model decides its price (D163).
+    pub model_bits: u32,
     /// The macroblocks of the unchanged superblocks it codes, each predicted [`RECODE_MB_BITS`]
     /// more.
     pub recoded_mbs: u32,
@@ -1009,10 +1024,16 @@ impl RateControl {
         let factor = self.refinement_factor();
         let scaled = trunc(f64::from(parts.refinement_bits) * factor);
         let recoded = i64::from(recode_bits(parts.recoded_mbs));
-        if scaled < recoded {
+        // The model's part stands outside the factor, which learns only from frames whose
+        // history part is at least the model's (D163).
+        let model = i64::from(parts.model_bits);
+        if scaled.saturating_add(model) < recoded || scaled < model {
             return;
         }
-        let projected = scaled.saturating_add(recoded).max(FRAME_OVERHEAD_BITS);
+        let projected = scaled
+            .saturating_add(model)
+            .saturating_add(recoded)
+            .max(FRAME_OVERHEAD_BITS);
         let (factor, _) = correct(factor, &mut self.refinement_damped, projected, bits);
         self.refinement = factor;
     }
@@ -1168,14 +1189,104 @@ pub fn refinement_bits(pick: &Pick, sb: &Superblock, q: u8) -> u32 {
     u32::try_from(bits.clamp(0, i64::from(MAX_SUPERBLOCK_BITS))).unwrap_or(MAX_SUPERBLOCK_BITS)
 }
 
+/// `bits` of [`refinement_bits`] at the refinement factor ([`Pick::refinement_scale`]), at most
+/// [`MAX_SUPERBLOCK_BITS`].
+fn scaled_refinement(pick: &Pick, bits: u32) -> u32 {
+    let scaled = (u64::from(bits) * u64::from(pick.refinement_scale)) >> 16;
+    u32::try_from(scaled.min(u64::from(MAX_SUPERBLOCK_BITS))).unwrap_or(MAX_SUPERBLOCK_BITS)
+}
+
 /// What a frame at quantizer `q` predicts an unchanged superblock's refinement costs, in bits:
-/// [`refinement_bits`] at the refinement factor ([`Pick::refinement_scale`]), at most
-/// [`MAX_SUPERBLOCK_BITS`], and the re-coding of its macroblocks.
+/// [`refinement_bits`] at the refinement factor, or the [`residual_price`] where that is more, and
+/// the re-coding of its macroblocks.
 pub fn refinement_cost(pick: &Pick, sb: &Superblock, q: u8) -> u32 {
-    let scaled = (u64::from(refinement_bits(pick, sb, q)) * u64::from(pick.refinement_scale)) >> 16;
-    let scaled =
-        u32::try_from(scaled.min(u64::from(MAX_SUPERBLOCK_BITS))).unwrap_or(MAX_SUPERBLOCK_BITS);
-    scaled + recode_bits(sb.mbs)
+    let scaled = scaled_refinement(pick, refinement_bits(pick, sb, q));
+    scaled.max(residual_price(sb, q)) + recode_bits(sb.mbs)
+}
+
+/// libvpx's Laplacian rate model (`vp9_model_rd_from_var_lapndz`, `vp9/encoder/vp9_rd.c`): the
+/// rate, in Q10 bits a sample, at each of its normalized squares of the quantizer step over the
+/// residual's variance, and those squares, Q10.
+pub const RESIDUAL_RATE_Q10: [u32; 104] = [
+    65536, 6086, 5574, 5275, 5063, 4899, 4764, 4651, 4553, 4389, 4255, 4142, 4044, 3958, 3881,
+    3811, 3748, 3635, 3538, 3453, 3376, 3307, 3244, 3186, 3133, 3037, 2952, 2877, 2809, 2747, 2690,
+    2638, 2589, 2501, 2423, 2353, 2290, 2232, 2179, 2130, 2084, 2001, 1928, 1862, 1802, 1748, 1698,
+    1651, 1608, 1530, 1460, 1398, 1342, 1290, 1243, 1199, 1159, 1086, 1021, 963, 911, 864, 821,
+    781, 745, 680, 623, 574, 530, 490, 455, 424, 395, 345, 304, 269, 239, 213, 190, 171, 154, 126,
+    104, 87, 73, 61, 52, 44, 38, 28, 21, 16, 12, 10, 8, 6, 5, 3, 2, 1, 1, 1, 0, 0,
+];
+pub const RESIDUAL_XSQ_Q10: [u32; 104] = [
+    0, 4, 8, 12, 16, 20, 24, 28, 32, 40, 48, 56, 64, 72, 80, 88, 96, 112, 128, 144, 160, 176, 192,
+    208, 224, 256, 288, 320, 352, 384, 416, 448, 480, 544, 608, 672, 736, 800, 864, 928, 992, 1120,
+    1248, 1376, 1504, 1632, 1760, 1888, 2016, 2272, 2528, 2784, 3040, 3296, 3552, 3808, 4064, 4576,
+    5088, 5600, 6112, 6624, 7136, 7648, 8160, 9184, 10208, 11232, 12256, 13280, 14304, 15328,
+    16352, 18400, 20448, 22496, 24544, 26592, 28640, 30688, 32736, 36832, 40928, 45024, 49120,
+    53216, 57312, 61408, 65504, 73696, 81888, 90080, 98272, 106464, 114656, 122848, 131040, 147424,
+    163808, 180192, 196576, 212960, 229344, 245728,
+];
+/// The model's largest normalized square.
+const RESIDUAL_MAX_XSQ_Q10: u64 = 245_727;
+
+/// The weight of the residual model's bits in a refinement's price, 16.16: 0.42, the bits the
+/// entropy coder counted over the model's on desktop traces (D160).
+pub const RESIDUAL_WEIGHT: u32 = 27_525;
+
+/// The quantizer step the residual model takes at index `q`: libvpx's AC quantizer over 8 for
+/// 8-bit samples, at least 1.
+#[must_use]
+pub fn residual_step(q: u8) -> u32 {
+    let ac = AC_QLOOKUP.get(usize::from(q)).copied().unwrap_or(0);
+    u32::try_from(ac >> 3).unwrap_or(0).max(1)
+}
+
+/// libvpx's `model_rd_norm`: the rate of normalized square `xsq`, Q10 bits a sample.
+fn residual_rate_norm(xsq: u32) -> u64 {
+    let tmp = (xsq >> 2) + 8;
+    let k = tmp.ilog2() - 3;
+    let xq = usize::try_from((k << 3) + ((tmp >> k) & 7)).unwrap_or(0);
+    let at = |table: &[u32; 104], i: usize| i64::from(table.get(i).copied().unwrap_or(0));
+    let a = ((i64::from(xsq) - at(&RESIDUAL_XSQ_Q10, xq)) << 10) >> (2 + k);
+    let b = (1 << 10) - a;
+    u64::try_from((at(&RESIDUAL_RATE_Q10, xq) * b + at(&RESIDUAL_RATE_Q10, xq + 1) * a) >> 10)
+        .unwrap_or(0)
+}
+
+/// libvpx's `vp9_model_rd_from_var_lapndz`: the rate of squared error `sse` over 2^`n_log2`
+/// samples at quantizer step `qstep`, in 1/512 bits.
+fn residual_rate(sse: u32, n_log2: u32, qstep: u32) -> u64 {
+    if sse == 0 {
+        return 0;
+    }
+    let num = (u64::from(qstep * qstep) << (n_log2 + 10)) + u64::from(sse >> 1);
+    let xsq = (num / u64::from(sse)).min(RESIDUAL_MAX_XSQ_Q10);
+    let rate = residual_rate_norm(u32::try_from(xsq).unwrap_or(0));
+    ((rate << n_log2) + 1) >> 1
+}
+
+/// The residual model's bits for refining `sb` at quantizer index `q` (D163): libvpx's Laplacian
+/// model of its luma's squared error and of each chroma plane's, over their visible samples.
+#[must_use]
+pub fn residual_bits(sb: &Superblock, q: u8) -> u32 {
+    let step = residual_step(q);
+    let luma = (sb.cells.max(1) * 64).ilog2();
+    let chroma = (sb.cells.max(1) * 16).ilog2();
+    let [y, u, v] = sb.sse;
+    let rate = residual_rate(y, luma, step)
+        + residual_rate(u, chroma, step)
+        + residual_rate(v, chroma, step);
+    u32::try_from(rate / 512).unwrap_or(u32::MAX)
+}
+
+/// The least a refinement of `sb` to quantizer index `q` is priced at, outside the refinement
+/// factor (D163): its [`residual_bits`] at [`RESIDUAL_WEIGHT`], at most [`MAX_SUPERBLOCK_BITS`];
+/// nothing for a re-coding at its own quantizer, which codes what is left.
+#[must_use]
+pub fn residual_price(sb: &Superblock, q: u8) -> u32 {
+    if sb.last_q <= q {
+        return 0;
+    }
+    let price = (u64::from(residual_bits(sb, q)) * u64::from(RESIDUAL_WEIGHT)) >> 16;
+    u32::try_from(price.min(u64::from(MAX_SUPERBLOCK_BITS))).unwrap_or(MAX_SUPERBLOCK_BITS)
 }
 
 /// The most of a P frame's target, in quarters, that refinement's demand takes from its changed
@@ -1413,9 +1524,14 @@ pub fn pick_frame(
         *out = code;
         if code && unchanged(sb) {
             pick_out.refined += 1;
-            pick_out.refinement_bits = pick_out
-                .refinement_bits
-                .saturating_add(refinement_bits(pick, sb, q));
+            // The history part and the model part apart (D163).
+            let bits = refinement_bits(pick, sb, q);
+            let model = residual_price(sb, q);
+            if scaled_refinement(pick, bits) >= model {
+                pick_out.refinement_bits = pick_out.refinement_bits.saturating_add(bits);
+            } else {
+                pick_out.model_bits = pick_out.model_bits.saturating_add(model);
+            }
             pick_out.recoded_mbs = pick_out.recoded_mbs.saturating_add(sb.mbs);
         }
         let last = if code { q } else { sb.last_q };
@@ -2184,6 +2300,7 @@ mod tests {
             mbs: 16,
             cells: 64,
             history: History { bits, from_q },
+            sse: [0; 3],
         }
     }
 
@@ -2597,6 +2714,7 @@ mod tests {
                     mbs: 16,
                     cells: 64,
                     history: history[i],
+                    sse: [0; 3],
                 })
                 .collect();
             let picked = pick_frame(&plan.pick, &superblocks, 0, &mut coded);
@@ -2629,6 +2747,7 @@ mod tests {
                     refined_bits: refined,
                     refinement_bits: picked.refinement_bits,
                     recoded_mbs: picked.recoded_mbs,
+                    model_bits: picked.model_bits,
                 }),
                 coded_bytes: bytes,
                 sent_bytes: bytes,
@@ -2691,6 +2810,7 @@ mod tests {
             refined_bits: 0,
             refinement_bits: 12_000,
             recoded_mbs: 50,
+            model_bits: 0,
         };
         // At the factor 1 it starts from, the bits before it, and 5 a macroblock re-coded.
         assert!((refinement - 1.0).abs() < 1e-12);
@@ -2734,6 +2854,7 @@ mod tests {
             refined_bits: 10 * 12_000 + 50 * 5,
             refinement_bits: 12_000,
             recoded_mbs: 50,
+            model_bits: 0,
         };
         let bytes = (parts.refined_bits).div_ceil(8);
         rc.update(&Coded {
@@ -2766,6 +2887,7 @@ mod tests {
                     refined_bits: bits,
                     refinement_bits,
                     recoded_mbs,
+                    model_bits: 0,
                 }),
                 coded_bytes: bytes,
                 sent_bytes: bytes,
@@ -2854,6 +2976,7 @@ mod tests {
                     mbs: 16,
                     cells: 64,
                     history: history[i],
+                    sse: [0; 3],
                 })
                 .collect();
             let picked = pick_frame(&plan.pick, &superblocks, 0, &mut coded);
@@ -2881,6 +3004,7 @@ mod tests {
                 refined_bits: u64::try_from(trunc(refined * wobble)).unwrap(),
                 refinement_bits: picked.refinement_bits,
                 recoded_mbs: picked.recoded_mbs,
+                model_bits: picked.model_bits,
             };
             let bytes = (parts.changed_bits + parts.refined_bits) / 8 + 130;
             if change {
@@ -3442,6 +3566,122 @@ mod tests {
         let before = fixed.clone();
         fixed.scene_changed(0);
         assert_eq!(std::format!("{fixed:?}"), std::format!("{before:?}"));
+    }
+
+    #[test]
+    fn the_residual_model_is_libvpxs() {
+        // vp9_model_rd_from_var_lapndz by hand: a squared error of 4096 over 2^12 samples at step
+        // 1 is a normalized square of (2^22 + 2048) / 4096 = 1024, between the table's 992 (index
+        // 40) and 1120, a quarter of the way: 2084 x 0.75 + 2001 x 0.25 = 2063 Q10 bits a sample,
+        // (2063 << 12 + 1) >> 1 = 4,225,024 in 1/512 bits.
+        assert_eq!(residual_rate(4096, 12, 1), 4_225_024);
+        assert_eq!(residual_rate(0, 12, 50), 0);
+        // Fewer bits at a coarser step, more for a larger error, none past the largest square.
+        assert!(residual_rate(1 << 20, 12, 20) > residual_rate(1 << 20, 12, 40));
+        assert!(residual_rate(1 << 22, 12, 20) > residual_rate(1 << 20, 12, 20));
+        assert_eq!(residual_rate(1, 12, 228), 0);
+        // libvpx's step: the AC quantizer over 8, at least 1.
+        assert_eq!(residual_step(255), 228);
+        assert_eq!(residual_step(0), 1);
+        // A superblock's bits: luma over its cells x 64 samples and each chroma plane over cells
+        // x 16, in bits.
+        let sb = Superblock {
+            sse: [4096 * 4, 0, 0],
+            ..superblock(Change::Settled, 200, 0, 0)
+        };
+        let expected = residual_rate(4096 * 4, 12, residual_step(100)) / 512;
+        assert_eq!(u64::from(residual_bits(&sb, 100)), expected);
+        let half = Superblock { cells: 32, ..sb };
+        let expected = residual_rate(4096 * 4, 11, residual_step(100)) / 512;
+        assert_eq!(u64::from(residual_bits(&half, 100)), expected);
+    }
+
+    #[test]
+    fn a_refinement_costs_at_least_its_residual_model() {
+        // A history that coded nothing prices a refinement at its re-coding alone; the residual's
+        // model, weighted and outside the factor, sets the least it costs. A re-coding at its own
+        // quantizer keeps its price, and so does a superblock whose history prices more.
+        let pick = Pick {
+            bits_per_mb: table(false, 1.0),
+            refinement_scale: 1 << 15,
+            target: 0,
+            choice: Choice::Regulate {
+                best: 120,
+                worst: 120,
+                window: None,
+                range: (1, 255),
+                beyond_worst: false,
+            },
+            cap: i64::MAX,
+            refresh_cells: 0,
+            refresh_q: [0; 256],
+            scene: Scene::Off,
+        };
+        let tiny = Superblock {
+            sse: [3_000_000, 200_000, 200_000],
+            ..superblock(Change::Settled, 200, 40, 0)
+        };
+        let model = residual_price(&tiny, 120);
+        assert!(model > 100, "{model}");
+        assert_eq!(
+            model,
+            u32::try_from((u64::from(residual_bits(&tiny, 120)) * 27_525) >> 16).unwrap()
+        );
+        assert_eq!(refinement_bits(&pick, &tiny, 120), 0);
+        assert_eq!(refinement_cost(&pick, &tiny, 120), model + 80);
+        assert_eq!(residual_price(&tiny, 200), 0);
+        let rich = Superblock {
+            history: History {
+                bits: 200_000,
+                from_q: 0,
+            },
+            ..tiny
+        };
+        let history = scaled_refinement(&pick, refinement_bits(&pick, &rich, 120));
+        assert!(history > model, "{history} {model}");
+        assert_eq!(refinement_cost(&pick, &rich, 120), history + 80);
+        // The pick counts each refined superblock's bits on the side that priced it.
+        let superblocks = [tiny, rich, superblock(Change::Changed, 200, 0, 0)];
+        let mut coded = [false; 3];
+        let unbounded = Pick {
+            target: 10_000_000,
+            ..pick
+        };
+        let picked = pick_frame(&unbounded, &superblocks, 0, &mut coded);
+        assert!(coded[0] && coded[1], "{coded:?}");
+        assert_eq!(picked.model_bits, residual_price(&tiny, picked.q));
+        assert_eq!(
+            picked.refinement_bits,
+            refinement_bits(&pick, &rich, picked.q)
+        );
+    }
+
+    #[test]
+    fn the_refinement_factor_learns_where_its_history_prices() {
+        // A frame whose refinement the model priced more than the history leaves the factor; one
+        // whose history part is the larger corrects it by the whole price, the model's part
+        // included.
+        let mut rc = at_q_120(true);
+        let factor = rc.refinement_factor();
+        let parts = Parts {
+            refinement_bits: 1_000,
+            recoded_mbs: 10,
+            model_bits: 5_000,
+            ..Parts::default()
+        };
+        rc.correct_refinement(&parts, 20_000);
+        assert!((rc.refinement_factor() - factor).abs() < 1e-12);
+        let parts = Parts {
+            refinement_bits: 10_000,
+            recoded_mbs: 10,
+            model_bits: 2_000,
+            ..Parts::default()
+        };
+        let projected = trunc(10_000.0 * factor) + 2_000 + 50;
+        let mut expected = (factor, rc.refinement_damped);
+        expected.0 = correct(expected.0, &mut expected.1, projected, 30_000).0;
+        rc.correct_refinement(&parts, 30_000);
+        assert!((rc.refinement_factor() - expected.0).abs() < 1e-12);
     }
 
     #[test]

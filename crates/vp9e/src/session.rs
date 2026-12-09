@@ -56,7 +56,7 @@ use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
-use vp9e_core::rate::{Coded, History, Parts, RateControl, pick_q, refresh_q};
+use vp9e_core::rate::{Choice, Coded, History, Parts, RateControl, pick_q, refresh_q};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
@@ -1180,6 +1180,12 @@ impl<G: Gpu> Session<G> {
                 .intra
                 .record(gpu, &mut batch, &slot.source, &slot.out, &params)?;
         } else {
+            // The finest quantizer a refinement reaches, above which a superblock's residual is
+            // priced (D163).
+            let floor = match plan.pick.choice {
+                Choice::Fixed(q) => q,
+                Choice::Regulate { range, .. } => range.0,
+            };
             coders.changes.record(
                 gpu,
                 &mut batch,
@@ -1187,6 +1193,7 @@ impl<G: Gpu> Session<G> {
                 &prev.source,
                 &prev.out,
                 &self.statics,
+                floor,
             )?;
             let mi = (
                 self.params.height.div_ceil(8),
@@ -1450,6 +1457,7 @@ impl<G: Gpu> Session<G> {
                 refined_bits: refined_bits.into(),
                 refinement_bits: chosen.refinement_bits,
                 recoded_mbs: chosen.recoded_mbs,
+                model_bits: chosen.model_bits,
             });
             info.refinement_pending = chosen.pending > 0;
         }

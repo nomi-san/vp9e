@@ -1157,6 +1157,46 @@ pub mod gather_tiles {
 /// `kernels/rate_pick.slang`: a P frame's quantizer, from the macroblocks of the superblocks that
 /// are not static, as `vp9e_core::rate::pick_q` chooses it, and what depends on it, into the
 /// frame's coding and filter parameters and its header. One 256-thread workgroup.
+pub mod residual_sse {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("residual_sse", group = [64, 1, 1]);
+
+    /// `ResidualParams`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub source_y: u64,
+        pub source_u: u64,
+        pub source_v: u64,
+        /// The previous frame's reconstruction.
+        pub recon_y: u64,
+        pub recon_u: u64,
+        pub recon_v: u64,
+        /// One word per superblock: bit 1 set where its source is unchanged.
+        pub statics: u64,
+        /// One word per superblock: the quantizer index it was last coded at.
+        pub last_q: u64,
+        /// Out, three words per superblock: its residual's squared error, luma, U and V; zeros
+        /// for a superblock no refinement prices.
+        pub sse: u64,
+        /// Samples per luma row, a multiple of 64.
+        pub stride_y: u32,
+        /// The visible size.
+        pub width: u32,
+        pub height: u32,
+        pub sb_cols: u32,
+        /// The finest quantizer index a refinement reaches.
+        pub floor: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), nine 8-byte addresses then six 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 96);
+}
+
 pub mod rate_pick {
     use super::intra_sb::Quantizer;
     use super::loop_filter::Levels;
@@ -1202,8 +1242,9 @@ pub mod rate_pick {
         /// macroblocks, the refinement's bits before the refinement factor, the unchanged
         /// superblocks coded, the superblocks left with something to gain, the macroblocks of the
         /// unchanged superblocks coded, the macroblocks refreshed, the refresh quantizer (the
-        /// frame's for none), the superblock the next frame's refresh starts from, and 1 for a
-        /// scene change, 0 for none.
+        /// frame's for none), the superblock the next frame's refresh starts from, 1 for a scene
+        /// change, 0 for none, and the residual model's price of the refined superblocks it
+        /// decides (D163), whose bits the third word leaves out.
         pub result: u64,
         /// The frame's target, and half the cap on its size, in bits.
         pub target: i64,
@@ -1243,16 +1284,31 @@ pub mod rate_pick {
         /// keeping the value it found in `saved_scene`.
         pub scene: u64,
         pub saved_scene: u64,
+        /// Three words per superblock: its residual's squared error, luma, U and V (D163). And a
+        /// [`ResidualTables`].
+        pub sse: u64,
+        pub residual: u64,
     }
 
     // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, sixteen 4-byte words, an
-    // 8-byte address, two 4-byte words and three 8-byte addresses, no padding, the order of the
+    // 8-byte address, two 4-byte words and five 8-byte addresses, no padding, the order of the
     // Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 192);
+    const _: () = assert!(size_of::<Frame>() == 208);
+
+    /// The residual model's tables (D163): `vp9e_core::rate`'s `RESIDUAL_RATE_Q10` and
+    /// `RESIDUAL_XSQ_Q10`, then `residual_step` at each quantizer index.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct ResidualTables {
+        pub words: [u32; 464],
+    }
+
+    // SAFETY: repr(C), 4-byte words.
+    unsafe impl KernelParams for ResidualTables {}
 
     /// The words of a frame's result.
-    pub const RESULT_WORDS: usize = 10;
+    pub const RESULT_WORDS: usize = 11;
 
     /// What depends on a P frame's quantizer: `PICKED_WORDS` words.
     #[repr(C)]

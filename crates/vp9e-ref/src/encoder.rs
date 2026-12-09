@@ -174,6 +174,27 @@ pub fn superblock_sads(source: &Picture, prev: &Picture) -> Vec<u32> {
     sads
 }
 
+/// Each 64x64 superblock's summed squared error between `source` and `recon`, pictures of the
+/// same size, over its visible samples, of luma and of each chroma plane, in raster order: what
+/// refining it codes, as the GPU prices it (D163).
+pub fn superblock_residual_sse(source: &Picture, recon: &Picture) -> Vec<[u32; 3]> {
+    let sb_cols = source.width.div_ceil(64);
+    let mut sse = vec![[0u32; 3]; sb_cols * source.height.div_ceil(64)];
+    for (p, span) in [(0, 64), (1, 32), (2, 32)] {
+        let (w, h) = source.plane_size(p);
+        let stride = source.strides[p];
+        for y in 0..h {
+            for x in 0..w {
+                let d = u32::from(
+                    source.planes[p][y * stride + x].abs_diff(recon.planes[p][y * stride + x]),
+                );
+                sse[y / span * sb_cols + x / span][p] += d * d;
+            }
+        }
+    }
+    sse
+}
+
 /// Merges `grid`'s 16x16 blocks where one of their search vectors predicts them about as well as
 /// their own, as the GPU's decided P frames do. A quadrant of a superblock whose four blocks are
 /// 16x16 blocks, and whose lower and right halves start inside the frame (the bitstream codes it

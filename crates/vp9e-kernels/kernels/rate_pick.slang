@@ -20,7 +20,9 @@
 //   its own last fresh or refinement coding (its history): those bits less the re-coding, times
 //   the model's ratio of the step to that coding's step, at least half a fresh coding's for a
 //   refinement, or an eighth of them to settle at its own quantizer; at the refinement factor,
-//   then the re-coding of its macroblocks.
+//   and for a refinement no less than vp9e_core::rate::residual_price, libvpx's Laplacian model
+//   of the residual it codes against the previous reconstruction, from residual_sse (D163); then
+//   the re-coding of its macroblocks.
 //
 // - Under a bitrate, a frame whose changed macroblocks are at least three quarters of the frame's
 //   refreshes moved content as libvpx's cyclic refresh does (D137): from where the last frame's
@@ -67,7 +69,8 @@ struct PickFrame
     // before the refinement factor; the unchanged superblocks the frame codes; the superblocks
     // left with something to gain; the macroblocks of the unchanged superblocks it codes; the
     // macroblocks it refreshes, their quantizer (the frame's for none), and the superblock the
-    // next frame's refresh starts from.
+    // next frame's refresh starts from; 1 for a scene change; and the residual model's price of
+    // the refined superblocks it decides, whose bits the third word leaves out.
     uint* result;
     // The frame's target, and the largest size its prediction may reach: half the cap. Bits.
     int64_t target;
@@ -111,6 +114,12 @@ struct PickFrame
     uint* sads;
     uint* scene;
     uint* saved_scene;
+    // Per superblock: three words, its residual's squared error, luma, U and V, from residual_sse
+    // (D163). And the residual model's tables: 104 rates, 104 normalized squares, then each
+    // quantizer index's step (vp9e_core::rate's RESIDUAL_RATE_Q10, RESIDUAL_XSQ_Q10 and
+    // residual_step).
+    uint* sse;
+    uint* residual;
 };
 
 struct PickParams
@@ -137,6 +146,10 @@ static const uint NONE = 256;
 // The most of a P frame's target, in quarters, that refinement's demand takes from its changed
 // macroblocks: vp9e_core::rate's RESERVE_QUARTERS (D97).
 static const int64_t RESERVE_QUARTERS = 3;
+// The residual model's weight in a refinement's price, 16.16, and its largest normalized square:
+// vp9e_core::rate's RESIDUAL_WEIGHT and the model's bound (D163).
+static const uint RESIDUAL_WEIGHT = 27525;
+static const uint64_t RESIDUAL_MAX_XSQ_Q10 = 245727;
 // What a scene change's mean sum must exceed, and its multiple of the running average:
 // vp9e_core::rate's SCENE_MIN_SAD and SCENE_RATIO (D156).
 static const uint64_t SCENE_MIN_SAD = 20000;
@@ -164,6 +177,8 @@ static groupshared uint g_refined;
 static groupshared uint g_pending;
 static groupshared uint g_refinement;
 static groupshared uint g_recoded;
+// The residual model's price of the refined superblocks it decides (D163).
+static groupshared uint g_model;
 // The refresh quantizer, the frame's for none.
 static groupshared uint g_rq;
 // Scene detection: the sampled superblocks' sums, each thread's and then reduced; the samples, and
@@ -194,6 +209,57 @@ uint superblock_cells(PickFrame* f, uint i)
 int64_t per_mb(PickFrame* f, uint q)
 {
     return max(int64_t(f.bits_per_mb[q]), int64_t(0));
+}
+
+// libvpx's model_rd_norm: the rate of normalized square `xsq`, Q10 bits a sample.
+uint residual_rate_norm(PickFrame* f, uint xsq)
+{
+    uint* tables = f.residual;
+    uint tmp = (xsq >> 2) + 8;
+    uint k = firstbithigh(tmp) - 3;
+    uint xq = (k << 3) + ((tmp >> k) & 7);
+    int a = int(((xsq - tables[104 + xq]) << 10) >> (2 + k));
+    int b = 1024 - a;
+    return uint((int(tables[xq]) * b + int(tables[xq + 1]) * a) >> 10);
+}
+
+// libvpx's vp9_model_rd_from_var_lapndz: the rate of squared error `sse` over 2^n_log2 samples at
+// quantizer step `qstep`, in 1/512 bits. Under 2^29: a rate is at most 2^16 Q10 bits a sample.
+uint residual_rate(PickFrame* f, uint sse, uint n_log2, uint qstep)
+{
+    if (sse == 0)
+        return 0;
+    uint64_t num = (uint64_t(qstep * qstep) << (n_log2 + 10)) + uint64_t(sse >> 1);
+    uint64_t xsq = min(num / uint64_t(sse), RESIDUAL_MAX_XSQ_Q10);
+    return ((residual_rate_norm(f, uint(xsq)) << n_log2) + 1) >> 1;
+}
+
+// Superblock i's residual model at quantizer index `q`, in bits: its luma over its cells x 64
+// samples and each chroma plane over cells x 16: vp9e_core::rate::residual_bits.
+uint residual_bits(PickFrame* f, uint i, uint q)
+{
+    uint qstep = f.residual[208 + q];
+    uint* sse = f.sse;
+    uint cells = superblock_cells(f, i);
+    uint luma = firstbithigh(cells * 64);
+    uint chroma = firstbithigh(cells * 16);
+    uint rate = residual_rate(f, sse[3 * i], luma, qstep)
+        + residual_rate(f, sse[3 * i + 1], chroma, qstep)
+        + residual_rate(f, sse[3 * i + 2], chroma, qstep);
+    return rate / 512;
+}
+
+// The least superblock i's refinement to `q` costs, outside the refinement factor: its residual
+// model at RESIDUAL_WEIGHT, at most MAX_SB_BITS; nothing to settle at its own quantizer:
+// vp9e_core::rate::residual_price. The product shifted right by 16 is put together from 16-bit
+// halves in 32 bits (see refinement_cost); the weight is under 2^16.
+uint residual_price(PickFrame* f, uint i, uint q)
+{
+    if (f.last_q[i] <= q)
+        return 0;
+    uint bits = residual_bits(f, i, q);
+    uint price = (bits >> 16) * RESIDUAL_WEIGHT + (((bits & 0xffff) * RESIDUAL_WEIGHT) >> 16);
+    return min(price, MAX_SB_BITS);
 }
 
 // What re-coding `mbs` macroblocks costs before any residual, in bits.
@@ -227,20 +293,28 @@ uint refinement_bits(PickFrame* f, uint i, uint q)
     return uint(clamp(priced, int64_t(0), int64_t(MAX_SB_BITS)));
 }
 
-// What the frame predicts superblock i's refinement of `bits` costs: at the refinement factor,
-// at most MAX_SB_BITS, and the re-coding: vp9e_core::rate::refinement_cost. The product shifted
-// right by 16 is put together from 16-bit halves in 32 bits: Intel's Arc Vulkan driver, in some
-// places in this kernel and not in others, computes it in 64 bits with bits 16 to 31 of the
-// result set once the product passes 2^32. `bits` is at most MAX_SB_BITS, so a scale's high half
-// times it either stays under MAX_SB_BITS or makes the result MAX_SB_BITS.
-uint refinement_cost(PickFrame* f, uint i, uint bits)
+// A refinement's `bits` at the refinement factor, at most MAX_SB_BITS. The product shifted right
+// by 16 is put together from 16-bit halves in 32 bits: Intel's Arc Vulkan driver, in some places
+// in this kernel and not in others, computes it in 64 bits with bits 16 to 31 of the result set
+// once the product passes 2^32. `bits` is at most MAX_SB_BITS, so a scale's high half times it
+// either stays under MAX_SB_BITS or makes the result MAX_SB_BITS.
+uint scaled_refinement(PickFrame* f, uint bits)
 {
     uint high = f.refinement_scale >> 16;
     uint low = f.refinement_scale & 0xffff;
     uint scaled = MAX_SB_BITS;
     if (high == 0 || bits <= MAX_SB_BITS / high)
         scaled = min(bits * high + (bits >> 16) * low + (((bits & 0xffff) * low) >> 16), MAX_SB_BITS);
-    return scaled + recode(f, superblock_mbs(f, i));
+    return scaled;
+}
+
+// What the frame predicts superblock i's refinement to `q` of `bits` (its refinement_bits)
+// costs: at the refinement factor, or its residual_price where that is more, and the re-coding:
+// vp9e_core::rate::refinement_cost.
+uint refinement_cost(PickFrame* f, uint i, uint bits, uint q)
+{
+    uint modelled = residual_price(f, i, q);
+    return max(scaled_refinement(f, bits), modelled) + recode(f, superblock_mbs(f, i));
 }
 
 // The predicted bits of `coded` changed macroblocks at quantizer index `q`
@@ -332,6 +406,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         g_pending = 0;
         g_refinement = 0;
         g_recoded = 0;
+        g_model = 0;
         g_samples = 0;
         g_zero = 0;
         g_scene = 0;
@@ -434,7 +509,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
             {
                 uint kind = f.statics[i];
                 if ((kind & 2) != 0 && rank_of(kind, f.last_q[i], q) != NONE)
-                    mine += refinement_cost(f, i, refinement_bits(f, i, q));
+                    mine += refinement_cost(f, i, refinement_bits(f, i, q), q);
             }
             InterlockedAdd(g_sum, mine);
             GroupMemoryBarrierWithGroupSync();
@@ -471,7 +546,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
                 {
                     uint kind = f.statics[i];
                     if ((kind & 2) != 0 && rank_of(kind, f.last_q[i], at) != NONE)
-                        mine += refinement_cost(f, i, refinement_bits(f, i, at));
+                        mine += refinement_cost(f, i, refinement_bits(f, i, at), at);
                 }
                 InterlockedAdd(g_sum, mine);
                 GroupMemoryBarrierWithGroupSync();
@@ -504,12 +579,13 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
                 q = min(refinement_q(f, last, floor), f.range_high);
                 // A step too large for the target refines nothing, then or ever after.
                 uint i = g_first;
-                if (int64_t(refinement_cost(f, i, refinement_bits(f, i, q))) > budget)
+                if (int64_t(refinement_cost(f, i, refinement_bits(f, i, q), q)) > budget)
                 {
                     uint end = min(last, f.range_high + 1);
                     for (uint step = q + 1; step < end; step++)
                     {
-                        if (int64_t(refinement_cost(f, i, refinement_bits(f, i, step))) <= budget)
+                        uint cost = refinement_cost(f, i, refinement_bits(f, i, step), step);
+                        if (int64_t(cost) <= budget)
                         {
                             q = step;
                             break;
@@ -536,7 +612,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
             continue;
         uint rank = rank_of(kind, f.last_q[i], q);
         if (rank != NONE)
-            InterlockedAdd(g_ranks[rank], refinement_cost(f, i, refinement_bits(f, i, q)));
+            InterlockedAdd(g_ranks[rank], refinement_cost(f, i, refinement_bits(f, i, q), q));
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -574,7 +650,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         {
             uint kind = f.statics[i];
             if ((kind & 2) != 0 && rank_of(kind, f.last_q[i], q) == partial)
-                mine += refinement_cost(f, i, refinement_bits(f, i, q));
+                mine += refinement_cost(f, i, refinement_bits(f, i, q), q);
         }
     }
     g_mbs[t] = mine;
@@ -592,6 +668,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
     uint pending = 0;
     uint refinement = 0;
     uint recoded = 0;
+    uint model = 0;
     for (uint i = first; i < end; i++)
     {
         uint kind = f.statics[i];
@@ -607,14 +684,19 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
             }
             else if (rank == partial)
             {
-                uint cost = refinement_cost(f, i, bits);
+                uint cost = refinement_cost(f, i, bits, q);
                 code = prefix + cost <= g_allowed;
                 prefix += cost;
             }
             if (code)
             {
                 refined++;
-                refinement += bits;
+                // The history's part and the residual model's apart (D163).
+                uint modelled = residual_price(f, i, q);
+                if (scaled_refinement(f, bits) >= modelled)
+                    refinement += bits;
+                else
+                    model += modelled;
                 recoded += superblock_mbs(f, i);
             }
         }
@@ -630,6 +712,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
     InterlockedAdd(g_pending, pending);
     InterlockedAdd(g_refinement, refinement);
     InterlockedAdd(g_recoded, recoded);
+    InterlockedAdd(g_model, model);
     // Thread 0's refresh reads every thread's statics and saved quantizers.
     AllMemoryBarrierWithGroupSync();
 
@@ -680,6 +763,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         f.result[7] = g_rq;
         f.result[8] = next;
         f.result[9] = g_scene;
+        f.result[10] = g_model;
     }
     GroupMemoryBarrierWithGroupSync();
     if (t < PICKED_WORDS)

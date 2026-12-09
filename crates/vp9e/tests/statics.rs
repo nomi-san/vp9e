@@ -3,9 +3,11 @@
 //! and on unrelated pictures, after previous frames whose superblocks each kept one block
 //! unskipped, or none, and had been unchanged for random counts of frames, the kernel must find
 //! the same unchanged and settled superblocks, count the same unchanged frames, and sum the same
-//! absolute luma differences, on every runtime. With them, the motion search in a picture moved
-//! from the previous one must give the blocks of settled superblocks, static unless a quantizer
-//! choice refines them, the zero vector and search the others as it does without.
+//! absolute luma differences, on every runtime; and, for the unchanged superblocks last coded
+//! above a random floor, the same squared errors against a reconstruction, zeros for the others.
+//! With them, the motion search in a picture moved from the previous one must give the blocks of
+//! settled superblocks, static unless a quantizer choice refines them, the zero vector and search
+//! the others as it does without.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -21,7 +23,7 @@ use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
-use vp9e_ref::encoder::{Picture, superblock_changes, superblock_sads};
+use vp9e_ref::encoder::{Picture, superblock_changes, superblock_residual_sse, superblock_sads};
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{Rng, synthetic_picture};
 
@@ -128,16 +130,22 @@ fn read(host: &impl GpuBuffer) -> Vec<u32> {
 
 /// The changes the GPU finds in `source` against `prev`, the previous frame's `grid` and the
 /// superblocks' counts of unchanged frames `ages`, the counts it updates, the sums of absolute
-/// luma differences, and the vectors its motion search finds in `last` with the static map and
-/// without.
+/// luma differences, the squared errors against `last` as the previous reconstruction of the
+/// superblocks last coded (`last_q`) above `floor`, and the vectors its motion search finds in
+/// `last` with the static map and without.
 struct Found {
     changes: Vec<Change>,
     ages: Vec<u32>,
     sads: Vec<u32>,
+    sse: Vec<[u32; 3]>,
     with: Vec<u32>,
     without: Vec<u32>,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pictures, the frame before's state and the floor"
+)]
 fn find<G: Gpu>(
     gpu: &G,
     source: &Picture,
@@ -145,6 +153,8 @@ fn find<G: Gpu>(
     grid: &[BlockInfo],
     ages: &[u32],
     last: &Picture,
+    last_q: &[u32],
+    floor: u8,
 ) -> Found {
     let (width, height) = (source.width, source.height);
     let detector = ChangeDetector::new(gpu).unwrap();
@@ -172,15 +182,30 @@ fn find<G: Gpu>(
     gpu.copy(&mut batch, &host, 0, &prev_frame.grid, 0, cells.len())
         .unwrap();
     keep.push(host);
-    let counts: Vec<u8> = ages.iter().flat_map(|a| a.to_le_bytes()).collect();
-    let host = gpu.alloc(counts.len(), Memory::Host).unwrap();
-    host.write(0, &counts).unwrap();
-    gpu.copy(&mut batch, &host, 0, &statics.ages, 0, counts.len())
-        .unwrap();
-    keep.push(host);
+    for (words, to) in [(ages, &statics.ages), (last_q, &statics.last_q)] {
+        let bytes: Vec<u8> = words.iter().flat_map(|a| a.to_le_bytes()).collect();
+        let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
+        host.write(0, &bytes).unwrap();
+        gpu.copy(&mut batch, &host, 0, to, 0, bytes.len()).unwrap();
+        keep.push(host);
+    }
+    for (plane, dst) in last.planes.iter().zip(&prev_frame.recon.planes) {
+        let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
+        host.write(0, plane).unwrap();
+        gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
+        keep.push(host);
+    }
     let [source_gpu, prev_gpu, last_gpu] = &pictures;
     detector
-        .record(gpu, &mut batch, source_gpu, prev_gpu, &prev_frame, &statics)
+        .record(
+            gpu,
+            &mut batch,
+            source_gpu,
+            prev_gpu,
+            &prev_frame,
+            &statics,
+            floor,
+        )
         .unwrap();
     let params = MotionParams {
         filter: InterpFilter::Regular,
@@ -194,6 +219,7 @@ fn find<G: Gpu>(
     let flags = words(gpu, &mut batch, &statics.statics);
     let counted = words(gpu, &mut batch, &statics.ages);
     let sads = words(gpu, &mut batch, &statics.sads);
+    let sse = words(gpu, &mut batch, &statics.sse);
     let with = words(gpu, &mut batch, &outputs[0].vectors);
     let without = words(gpu, &mut batch, &outputs[1].vectors);
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
@@ -209,6 +235,7 @@ fn find<G: Gpu>(
             .collect(),
         ages: read(&counted),
         sads: read(&sads),
+        sse: read(&sse).as_chunks::<3>().0.to_vec(),
         with: read(&with),
         without: read(&without),
     }
@@ -253,7 +280,15 @@ fn changes_match_the_reference<G: Gpu>(gpu: &G) {
                 .collect();
             // LAST, where most blocks find a vector other than zero.
             let last = translate(&prev, Mv { row: 24, col: -40 }, InterpFilter::Regular);
-            let found = find(gpu, &source, &prev, &grid, &ages, &last);
+            // Last quantizers about the floor, at it now and then.
+            let floor = 40 + rng.below(100) as u8;
+            let last_q: Vec<u32> = (0..ages.len())
+                .map(|_| match rng.below(4) {
+                    0 => u32::from(floor),
+                    _ => u32::from(floor) + rng.below(80) as u32 - 40,
+                })
+                .collect();
+            let found = find(gpu, &source, &prev, &grid, &ages, &last, &last_q, floor);
             let expected = superblock_changes(&source, &prev, &grid, &mut ages, SETTLE_FRAMES);
             assert_eq!(
                 found.changes,
@@ -271,6 +306,20 @@ fn changes_match_the_reference<G: Gpu>(gpu: &G) {
                 found.sads,
                 superblock_sads(&source, &prev),
                 "{width}x{height} on {}: the sums of absolute differences differ",
+                gpu.name()
+            );
+            let sse: Vec<[u32; 3]> = superblock_residual_sse(&source, &last)
+                .into_iter()
+                .enumerate()
+                .map(|(i, sse)| {
+                    let priced = expected[i] != Change::Changed && last_q[i] > u32::from(floor);
+                    if priced { sse } else { [0; 3] }
+                })
+                .collect();
+            assert_eq!(
+                found.sse,
+                sse,
+                "{width}x{height} on {}: the residual's squared errors differ",
                 gpu.name()
             );
             // The search's blocks, 16x16, four to a superblock's side.

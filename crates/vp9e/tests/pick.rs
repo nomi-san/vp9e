@@ -10,7 +10,9 @@
 //! random starts, past the end now and then, with quotas from none to past the frame (D137).
 //! Scene detection (D156) runs on random sums, running averages and modes, with rounds of changes
 //! across the frame against small averages, some exactly at its thresholds, so that frames find
-//! scene changes and are picked at the configured worst quantizer.
+//! scene changes and are picked at the configured worst quantizer. Superblocks carry random
+//! residual errors, none, small or up to a superblock's most, so that the residual model prices
+//! some refinements (D163).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -284,12 +286,21 @@ fn random_superblocks(width: usize, height: usize, rng: &mut Rng) -> Vec<Superbl
                 0 => rng.below(u64::from(History::MAX_BITS) + 1) as u32,
                 _ => rng.below(1 << 16) as u32,
             };
+            // The residual's squared errors: none, small, or up to a superblock's most.
+            let samples = u64::from(cols * rows) * 64;
+            let mut error = |samples: u64| match rng.below(3) {
+                0 => 0,
+                1 => rng.below(samples * 64) as u32,
+                _ => rng.below(samples * 255 * 255 + 1) as u32,
+            };
+            let sse = [error(samples), error(samples / 4), error(samples / 4)];
             Superblock {
                 change,
                 last_q,
                 mbs: cols.div_ceil(2) * rows.div_ceil(2),
                 cells: cols * rows,
                 history: History { bits, from_q },
+                sse,
             }
         })
         .collect()
@@ -555,6 +566,7 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let (mut partial, mut whole, mut none, mut done, mut reserved, mut held) = (0, 0, 0, 0, 0, 0);
     let (mut refreshes, mut wraps) = (0, 0);
     let (mut scenes, mut quiet) = (0, 0);
+    let mut modelled = 0;
     for round in 0..200 {
         let (width, height) = match round % 3 {
             0 => (1920, 1080),
@@ -600,6 +612,8 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         let (sads, average) = random_scene(count, sb_cols, across, &mut scene_rng);
         let map = StaticMap::new(gpu, width, height).unwrap();
         write_words(gpu, &map.sads, &sads);
+        let sse: Vec<u32> = superblocks.iter().flat_map(|sb| sb.sse).collect();
+        write_words(gpu, &map.sse, &sse);
         write_words(gpu, &map.scene, &[average]);
         write_words(gpu, &map.saved_scene, &[0xdead_beef]);
         let kinds: Vec<u32> = superblocks.iter().map(|sb| kind(sb.change)).collect();
@@ -629,6 +643,9 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         expected.scene = detected.change;
         let got = out.result().unwrap();
         assert_eq!(got, expected, "{what}: {pick:?}");
+        if got.model_bits > 0 {
+            modelled += 1;
+        }
         assert_eq!(
             read_words(gpu, &map.scene),
             [detected.average],
@@ -785,9 +802,11 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             && refreshes > 8
             && wraps > 2
             && scenes > 8
-            && quiet > 3,
+            && quiet > 3
+            && modelled > 20,
         "{}: {partial} partial, {whole} whole, {none} none, {done} done, {reserved} reserved, \
-         {held} held, {refreshes} refreshes, {wraps} wraps, {scenes} scenes, {quiet} quiet",
+         {held} held, {refreshes} refreshes, {wraps} wraps, {scenes} scenes, {quiet} quiet, \
+         {modelled} modelled",
         gpu.name()
     );
 }

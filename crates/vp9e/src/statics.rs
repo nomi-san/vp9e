@@ -17,13 +17,15 @@
 //!
 //! Change detection also sums each superblock's absolute luma differences from the previous
 //! frame ([`StaticMap::sads`]), from which the quantizer choice detects a scene change and keeps
-//! its running average in [`StaticMap::scene`] (D156).
+//! its running average in [`StaticMap::scene`] (D156); and, for the unchanged superblocks a
+//! refinement may price, their residual's squared error against the previous reconstruction
+//! ([`StaticMap::sse`], D163).
 
 use vp9e_core::block::BlockSize;
 use vp9e_core::header::{SegmentData, SegmentFeatures, SegmentMapUpdate, Segmentation};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::static_sb;
+use vp9e_kernels::{residual_sse, static_sb};
 
 use crate::frame::{FrameOutput, cell_words};
 use crate::intra::word;
@@ -148,6 +150,10 @@ pub struct StaticMap<B> {
     /// before the last frame's quantizer choice, for a frame that is replaced (D156).
     pub scene: B,
     pub saved_scene: B,
+    /// Three words per superblock: the summed squared error of its residual against the previous
+    /// frame's reconstruction, luma, U and V, for the unchanged superblocks last coded above the
+    /// refinement's floor, zeros for the others (D163).
+    pub sse: B,
     /// The frame's size.
     pub width: usize,
     pub height: usize,
@@ -168,6 +174,7 @@ impl<B: GpuBuffer> StaticMap<B> {
             sads: gpu.alloc(4 * superblocks, Memory::Device)?,
             scene: gpu.alloc(4, Memory::Device)?,
             saved_scene: gpu.alloc(4, Memory::Device)?,
+            sse: gpu.alloc(12 * superblocks, Memory::Device)?,
             width,
             height,
         })
@@ -198,23 +205,31 @@ impl<B: GpuBuffer> StaticMap<B> {
     }
 }
 
-/// The change detection kernel, loaded.
+/// The change detection kernel and the residual's, loaded.
 #[derive(Debug)]
 pub struct ChangeDetector<K> {
     kernel: K,
+    residual: K,
 }
 
 impl<K> ChangeDetector<K> {
     pub fn new<G: Gpu<Kernel = K>>(gpu: &G) -> Result<Self, Error> {
         Ok(Self {
             kernel: gpu.load(&static_sb::KERNEL)?,
+            residual: gpu.load(&residual_sse::KERNEL)?,
         })
     }
 
     /// Records the search for the unchanged and settled superblocks of `source` into `out`, with
     /// `prev` the previous frame's source and `prev_frame` its coded blocks, all of the same size,
     /// updates `out`'s counts of unchanged frames, and sums each superblock's absolute luma
-    /// differences into `out.sads`.
+    /// differences into `out.sads`; then, for the unchanged superblocks last coded above `floor`,
+    /// the finest quantizer index a refinement reaches, the squared error of their residual
+    /// against `prev_frame`'s reconstruction into `out.sse`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two pictures, the frame before's blocks, the output and the floor"
+    )]
     pub fn record<G: Gpu<Kernel = K>>(
         &self,
         gpu: &G,
@@ -223,6 +238,7 @@ impl<K> ChangeDetector<K> {
         prev: &GpuPicture<G::Buffer>,
         prev_frame: &FrameOutput<G::Buffer>,
         out: &StaticMap<G::Buffer>,
+        floor: u8,
     ) -> Result<(), Error> {
         let (width, height) = (source.width, source.height);
         let recon = &prev_frame.recon;
@@ -254,11 +270,25 @@ impl<K> ChangeDetector<K> {
             pad: 0,
             sads: out.sads.address(),
         };
-        gpu.dispatch(
-            batch,
-            &self.kernel,
-            [word(sb_cols * height.div_ceil(64))?, 1, 1],
-            &params,
-        )
+        let groups = [word(sb_cols * height.div_ceil(64))?, 1, 1];
+        gpu.dispatch(batch, &self.kernel, groups, &params)?;
+        let residual = residual_sse::Params {
+            source_y: source.planes[0].address(),
+            source_u: source.planes[1].address(),
+            source_v: source.planes[2].address(),
+            recon_y: recon.planes[0].address(),
+            recon_u: recon.planes[1].address(),
+            recon_v: recon.planes[2].address(),
+            statics: out.statics.address(),
+            last_q: out.last_q.address(),
+            sse: out.sse.address(),
+            stride_y: word(source.strides()[0])?,
+            width: word(width)?,
+            height: word(height)?,
+            sb_cols: word(sb_cols)?,
+            floor: floor.into(),
+            pad: 0,
+        };
+        gpu.dispatch(batch, &self.residual, groups, &residual)
     }
 }

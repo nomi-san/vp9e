@@ -2,6 +2,71 @@
 
 Working log, newest first.
 
+## 2026-12-09 - M6.7: a refinement costs at least libvpx's model of its residual
+
+- Measured first: on Wikipedia at 2 Mbps with a one-frame VBV, frames that only refine held 85%
+  of the bits beyond the VBV. The largest, 3.7 to 5.4 times it, refine 250 to 360 superblocks 40
+  to 52 quantizer indices finer and code 5 to 7 times their price: 800 to 1,400 bits a
+  superblock against 160 to 260. A refinement was priced from the superblock's own last coding,
+  scaled by the ratio of the quantizers' steps. Where that coding had quantized the text's detail
+  to almost nothing (a median of 3 to 77 bits), the price was little more than the re-coding's,
+  though that detail is what the refinement codes.
+- What a refinement codes is known before coding it: the source against the reconstruction it
+  predicts from. libvpx's Laplacian rate model of that error (`vp9_model_rd_from_var_lapndz`),
+  replayed over the six desktop clips at 2 and 4 Mbps, predicts Wikipedia's frames over the VBV
+  within 0.74 to 1.45 times, where the history price missed by 1.7 to 6.8 times. Alone it misses
+  about as many frames twofold as the history price, 56 against 58, mostly on the slides, whose
+  histories are accurate. The larger of the two per superblock missed 22 frames, and none when
+  kept out of the refinement factor.
+- Change detection now also sums, for each unchanged superblock last coded above the
+  refinement's floor, the squared error of its residual against the previous frame's
+  reconstruction, luma, U and V over its visible samples, in a kernel of its own. The quantizer
+  choice prices a refinement at the larger of the refinement factor times its history price and
+  0.42 times the model at the candidate quantizer (fitted on the traces: 0.40 to 0.43 across
+  folds), plus the re-coding, and reports the model's bits apart. The factor learns only from
+  frames where the history part is at least the model's. The model's tables are libvpx's, which
+  the kernel reads from device memory.
+- With the model inside the factor, closed loop, Video in a desktop's BD-rate fell 5.9 / 6.6 /
+  8.0% (PSNR-Y / SSIM / VMAF), but the slides' bits beyond the VBV at 4 Mbps nearly tripled
+  (largest frame 4.0 -> 7.1 times it): the shared factor learned the model's over-pricing of fine
+  text and then under-priced the frames the history decides.
+- Over the 11 clips at a one-frame VBV against the previous build: bits beyond the VBV -14 / -19
+  / -28 / -30% at 2 / 4 / 8 / 16 Mbps; frames over it 349 -> 347, 215 -> 191, 107 -> 84, 42 ->
+  32; bitrates +1.6 / +0.2 / -0.1 / +0.2%. Wikipedia 1,038 -> 185 kbit beyond the VBV at 2 Mbps
+  (largest frame 5.4 -> 1.9 times it), 810 -> 423 at 4 and 461 -> 144 at 8; the slides 596 ->
+  350 at 4 Mbps; Video in a desktop 575 -> 160 at 8; the still desktop 0 at every rate. The
+  largest frames left are the slide changes, as before.
+- BD-rate against the previous build with a one-frame VBV, PSNR-Y / SSIM / VMAF:
+
+  | Clip | Now |
+  |---|---|
+  | IDE | -3.7 / -1.2 / -1.7% |
+  | Video in a desktop | -2.2 / -3.0 / -3.8% |
+  | Desktop animation | -1.8 / -1.3 / -2.5% |
+  | Still desktop | -1.6 / -3.2 / -3.2% |
+  | Wikipedia | -0.1 / +0.2 / -2.2% |
+  | Slides | +0.9 / +1.1 / +0.5% |
+  | Pan | -0.6 / -0.5 / -0.5% |
+  | The games, Scrolling | within 0.2% |
+
+  Video in a desktop takes back about half of what the refinement factor's last change cost it.
+  The slides' loss is within the noise a bitrate's control makes of the desktop clips' BD-rate.
+- The streams are byte for byte the bench's that measured this, the 11 clips at the four rates.
+  Rate tests check the model's values against libvpx's, the price, and that the factor learns
+  only where the history part decides; GPU tests check the squared errors against the CPU
+  reference's and the quantizer choice with random errors against vp9e-core's. `encode --check`
+  passes on the RTX 5060 under CUDA and Vulkan, the RX 9060 XT, a Radeon iGPU, a Radeon 780M and
+  an Arc A380, every stream byte for byte CUDA's; libvpx and FFmpeg decode them alike.
+- GPU time of change detection and the quantizer choice in a P frame at 4 Mbps, against the
+  previous build (p50): on the RTX 5060 +32 to +46 us for the desktop animation and the IDE,
+  where unchanged superblocks wait to be refined, +11 to +12 us for the scrolling and at most 2 us
+  for Euro Truck Simulator 2; the slides' frames that refine +52 to +57 us (p95), the others
+  nothing. The RX 9060 XT +89 to +94 us and the Radeon iGPU +0.9 to 1.0 ms for the desktop
+  animation and the IDE. The bench that measured this paid 50 to 60 us on the 5060 in every P
+  frame, the games' included. The slides' 99th percentile of P-frame time falls 5.9 -> 4.2 ms
+  under CUDA and 6.7 -> 4.8 ms under Vulkan, their frames over the VBV smaller; the IDE's median
+  P frame takes 0.18 to 0.20 ms longer, coding more of its refinement in ordinary frames.
+
 ## 2026-12-09 - M6.7: serde 1.0.230
 
 - The dependency check failed on serde, serde_core and serde_derive 1.0.229, which were yanked

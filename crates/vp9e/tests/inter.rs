@@ -148,9 +148,18 @@ fn code_on_gpu<G: Gpu>(
                     gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
                     keep.push(host);
                 }
+                // No quantizer choice reads the residual's errors here: any floor.
                 coders
                     .changes
-                    .record(gpu, &mut batch, &gpu_source, &prev_gpu, prev_frame, statics)
+                    .record(
+                        gpu,
+                        &mut batch,
+                        &gpu_source,
+                        &prev_gpu,
+                        prev_frame,
+                        statics,
+                        0,
+                    )
                     .unwrap();
             }
             if let (Kind::Searched(_, vectors), Some(motion)) = (kind, params.motion) {
