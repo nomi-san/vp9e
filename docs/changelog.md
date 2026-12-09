@@ -2,6 +2,12 @@
 
 Working log, newest first.
 
+## 2026-12-09 - M6.7: serde 1.0.230
+
+- The dependency check failed on serde, serde_core and serde_derive 1.0.229, which were yanked
+  from crates.io. Only cbindgen uses them, to generate the C header in vp9e-sdk's tests. The
+  lockfile takes 1.0.230; nothing else moves.
+
 ## 2026-12-09 - M6.7: scene changes take the configured worst quantizer, as libvpx's do
 
 - Measured first: on the desktop clips at a one-frame VBV the largest frames left were content
