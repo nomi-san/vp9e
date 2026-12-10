@@ -13,6 +13,7 @@
 // as the decoder's prediction reads LAST.
 
 import tx_block;
+import sizes32;
 
 struct SearchFrame
 {

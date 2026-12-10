@@ -2,6 +2,7 @@
 // coded, by workgroups that take the blocks from PREPARE's queue as they become ready.
 
 import inter_sb;
+import sizes32;
 
 [shader("compute")]
 [numthreads(32, 1, 1)]

@@ -19,6 +19,7 @@
 
 import transform;
 import tx_block;
+import sizes32;
 
 struct IntraFrame
 {

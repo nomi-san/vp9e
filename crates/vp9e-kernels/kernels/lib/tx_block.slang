@@ -16,8 +16,11 @@ public static const uint V_PRED = 1;
 public static const uint H_PRED = 2;
 public static const uint TM_PRED = 9;
 
+// The values g_pred holds, a link-time constant as lib/transform's sizes are.
+public extern static const uint PRED_WORDS;
+
 // The prediction of the transform block being coded, in raster order.
-public static groupshared int g_pred[32 * 32];
+public static groupshared int g_pred[PRED_WORDS];
 // The end of block being found, and the bool symbols of the block's tokens being counted.
 static groupshared uint g_eob;
 static groupshared uint g_symbols;

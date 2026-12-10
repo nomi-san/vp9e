@@ -3,6 +3,7 @@
 // thread per four output samples, a 32-bit word.
 
 import tx_block;
+import sizes32;
 
 struct DownsampleParams
 {

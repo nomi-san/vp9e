@@ -7,6 +7,7 @@
 // only (see vp9e-kernels' KernelParams).
 
 import transform;
+import sizes32;
 
 struct TestTransformParams
 {

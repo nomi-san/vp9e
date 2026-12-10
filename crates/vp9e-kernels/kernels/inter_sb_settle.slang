@@ -2,6 +2,7 @@
 // diagonal of superblocks a dispatch.
 
 import inter_sb;
+import sizes32;
 
 [shader("compute")]
 [numthreads(32, 1, 1)]

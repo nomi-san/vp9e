@@ -33,15 +33,17 @@ for kernel in "$src"/*.slang; do
     name="$(basename "$kernel" .slang)"
     # SPIR-V 1.5 with physical storage buffer pointers: every kernel takes its buffers as device
     # addresses in one push-constant struct, the same struct CUDA receives as its parameter.
+    # Warning 31010 says arrays sized by link-time constants (lib/sizes32, lib/sizes8) are a
+    # work in progress for the reflection API, which nothing here uses.
     "$slangc" "$kernel" -I "$src/lib" -entry "$name" -stage compute -O2 \
-        -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name \
+        -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -warnings-disable 31010 \
         -o "$out/$name.spv"
     "$spirv_val" --target-env vulkan1.3 "$out/$name.spv"
     # Warning 41012 says a workgroup barrier "upgrades" the profile to cuda_sm_6_0. It is Slang's
     # capability bookkeeping only: NVRTC still compiles for compute_50, the barrier is
     # `bar.sync`, which sm_50 has, and a test checks that every PTX module targets sm_50.
     "$slangc" "$kernel" -I "$src/lib" -entry "$name" -stage compute -O2 \
-        -target ptx -capability cuda_sm_5_0 -nvrtc-path "$nvrtc" -warnings-disable 41012 \
+        -target ptx -capability cuda_sm_5_0 -nvrtc-path "$nvrtc" -warnings-disable 41012,31010 \
         -o "$out/$name.ptx"
     echo "built $name"
 done

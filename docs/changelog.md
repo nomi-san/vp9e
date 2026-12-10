@@ -2,6 +2,45 @@
 
 Working log, newest first.
 
+## 2026-12-10 - M6.7: P frames code their blocks with a quarter of the groupshared memory
+
+- Measured first: the inter coder's CODE pass codes each superblock's blocks one after another in
+  a 32-thread workgroup, and its time follows how many of those workgroups are resident. Given 16
+  KB more groupshared memory each, it ran 2.4 to 2.65 times as long on the RX 9060 XT and 1.8 to
+  2.1 times on the RTX 5060. Its 17.9 KB went mostly to four 32x32 arrays (a transform block's
+  values, its levels, a transform's intermediate values and the prediction), sized for 32x32
+  transforms, though P frames code 4x4 and 8x8 ones: about seven workgroups fitted a 9060 XT WGP
+  and five a 5060 SM. Turning the transforms' 32-bit multiplies by constants, which AMD's GPUs run
+  at a quarter rate, into 24-bit ones changed nothing (CODE 0.97 to 1.00 times as long).
+- The forward transforms now work in place, so the intermediate array is gone from every kernel
+  that transforms: CODE, INTRA and intra coding take 13.3 to 13.8 KB a workgroup. The groupshared
+  arrays' sizes are link-time constants each kernel takes from one of two modules, and P frames
+  that decide their blocks under TX_MODE_SELECT are coded by a CODE kernel of their own, with
+  arrays for 8x8 transforms and inter prediction in tiles 16 samples wide: 4 KB a workgroup, so
+  all of a 1080p frame's superblocks fit the RX 9060 XT at once. Other frames (the host's
+  decisions, the other transform modes) keep the 32x32 kernel. The kernel build silences Slang's
+  warning that such arrays are unfinished in its reflection API, which nothing here uses.
+- The streams are byte for byte the previous build's: six configurations on the RTX 5060 under
+  CUDA and Vulkan, the RX 9060 XT and a Radeon iGPU, two rounds each, and the slides and video in a
+  desktop at a one-frame VBV. The GPU tests pass there and on a Radeon 780M and an Arc A380, and
+  the Khronos validation layer reports nothing.
+- CODE takes 0.30 to 0.51 times as long on the RX 9060 XT, 0.54 to 0.74 on the RTX 5060 under
+  CUDA and 0.43 to 0.68 under Vulkan, and 0.25 to 0.28 on the Radeon iGPU. GPU time per P frame
+  against the previous build, p50 / p99 ms, timing builds with stamps between the passes:
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 6.19 / 10.13 -> 5.50 / 9.29 | 3.73 / 6.58 -> 3.40 / 6.30 | 3.89 / 7.21 -> 3.62 / 6.95 | 49.6 / 100.6 -> 34.5 / 75.9 |
+  | Desktop animation, q 40 | 6.46 / 11.48 -> 5.71 / 10.57 | 3.77 / 7.65 -> 3.44 / 7.21 | 3.96 / 8.11 -> 3.70 / 7.72 | 53.2 / 118.5 -> 37.0 / 92.9 |
+  | Scrolling, q 100 | 5.44 / 7.72 -> 4.90 / 6.51 | 3.32 / 4.44 -> 3.17 / 4.17 | 3.34 / 4.91 -> 3.06 / 4.19 | 54.4 / 85.3 -> 40.4 / 59.4 |
+  | Minecraft, q 100 | 11.93 / 13.69 -> 9.58 / 11.91 | 7.38 / 9.10 -> 6.47 / 8.71 | 7.72 / 10.24 -> 6.75 / 8.96 | 161.7 / 181.5 -> 114.9 / 131.0 |
+  | Wikipedia, q 100 | 6.06 / 7.10 -> 5.46 / 6.46 | 3.71 / 4.68 -> 3.42 / 4.49 | 3.82 / 4.99 -> 3.60 / 4.70 | 47.1 / 56.2 -> 34.1 / 40.9 |
+  | Pan, 10 Mbps | 7.72 / 9.08 -> 6.70 / 7.95 | 4.59 / 5.64 -> 4.16 / 5.47 | 4.98 / 6.22 -> 4.43 / 5.80 | 77.0 / 93.2 -> 54.8 / 66.5 |
+
+  INTRA, which lost the intermediate array too, ran 1.05 to 1.30 times as long on the RTX 5060
+  (0.07 ms at most; on Wikipedia it varies that much run to run) and 0.78 to 1.00 times elsewhere.
+  The RX 9060 XT still misses the 4 ms median.
+
 ## 2026-12-10 - M6.7: AMD GPUs run the kernels in 32-lane subgroups
 
 - Measured first: under Vulkan on both, the RX 9060 XT takes 1.7 to 2.1 times the RTX 5060's GPU

@@ -9,7 +9,9 @@
 // - CHOOSE, with `decide`, every superblock in one dispatch per round: half of the blocks choose
 //   their vector, each round reading the round before's vectors from a copy;
 // - CODE, every superblock in one dispatch: every inter block's prediction and residual, with
-//   `decide` its skip flag and whether intra beats it; intra blocks only labelled;
+//   `decide` its skip flag and whether intra beats it; intra blocks only labelled; on frames that
+//   decide their blocks under TX_MODE_SELECT, whose transforms are 4x4 and 8x8, a kernel of its
+//   own with lib/sizes8's smaller arrays (inter_sb_code8x8), several times as many at once;
 // - PREPARE, a workgroup per superblock: each intra block's intra neighbours above, to the left
 //   and above left, whose final reconstruction its prediction reads, counted, and the blocks
 //   with none queued;
@@ -292,8 +294,9 @@ int whole_sample(InterFrame* f, InterSource src, uint c, uint r)
 
 // Elsewhere a block's prediction (8.5.2.4) comes a tile of at most TILE_WIDTH x TILE_HEIGHT samples
 // at a time: the horizontal pass of each row the tile's samples read, once, then the vertical pass
-// from those rows. transform's g_block, free while a block is predicted, holds the rows.
-static const uint TILE_WIDTH = 32;
+// from those rows. transform's g_block, free while a block is predicted, holds the rows, which
+// lib/sizes32 and lib/sizes8 size for their TILE_WIDTH.
+extern static const uint TILE_WIDTH;
 static const uint TILE_HEIGHT = 16;
 
 // The horizontal pass for the tile of width x height samples at (tx, ty) of the block whose
@@ -1251,6 +1254,9 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
                            : 2 + ((cell >> 5) & 3);
         tx = uint2(luma, min(luma, largest.y));
     }
+    // No larger than the kernel's arrays hold: the host gives the 8x8 kernel only frames that
+    // decide their blocks under TX_MODE_SELECT, whose coded transforms are 4x4 and 8x8.
+    tx = min(tx, uint2(MAX_TX_LOG2, MAX_TX_LOG2));
     if (decide)
     {
         skip = !worth_coding(f, mi_row, mi_col, mi_size, tx.x, tx.y,

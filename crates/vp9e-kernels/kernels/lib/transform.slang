@@ -9,15 +9,24 @@
 //
 // The 2D functions work on `g_block`, `n * n` values in raster order. Every thread of the
 // workgroup calls them; thread `i` transforms row `i`, then column `i`.
+//
+// The groupshared arrays' sizes, and the largest transform, are link-time constants: each kernel
+// that imports this module imports lib/sizes32 or lib/sizes8, which give them. A kernel whose
+// transforms go up to 8x8 holds a quarter of the memory, so more of its workgroups fit at once.
 module transform;
 
 typealias tran_high_t = int;
 typealias tran_low_t = int;
 
-public static groupshared int g_block[32 * 32];
+// The values g_block and g_levels hold, and log2 of the largest transform's side: transforms
+// larger than that are not computed.
+public extern static const uint BLOCK_WORDS;
+public extern static const uint LEVEL_WORDS;
+public extern static const uint MAX_TX_LOG2;
+
+public static groupshared int g_block[BLOCK_WORDS];
 // Coefficient levels, for reconstruct_levels.
-public static groupshared int g_levels[32 * 32];
-static groupshared int g_temp[32 * 32];
+public static groupshared int g_levels[LEVEL_WORDS];
 static groupshared uint g_conformant;
 static groupshared uint g_nonzero;
 
@@ -962,7 +971,8 @@ void forward_1d<let N : int>(bool adst, int input[32], out int output[32])
     }
 }
 
-// forward_2d for one size, N x N.
+// forward_2d for one size, N x N. Each pass works in place: thread i reads all of its column (then
+// row) before it writes it, and no other thread touches it.
 void forward_2d_n<let N : int>(uint thread, uint tx_type)
 {
     uint n = uint(N);
@@ -987,7 +997,7 @@ void forward_2d_n<let N : int>(uint thread, uint tx_type)
                 t = (t + 1 + int(t < 0)) >> 2;
             else if (n == 32)
                 t = (t + 1 + int(t > 0)) >> 2;
-            g_temp[j * n + i] = t;
+            g_block[j * n + i] = t;
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -998,7 +1008,7 @@ void forward_2d_n<let N : int>(uint thread, uint tx_type)
         int tout[32];
         [ForceUnroll]
         for (uint j = 0; j < 32; j++)
-            tin[j] = j < n ? g_temp[i * n + j] : 0;
+            tin[j] = j < n ? g_block[i * n + j] : 0;
         forward_1d<N>(adst_rows && n != 32, tin, tout);
         [ForceUnroll]
         for (uint j = 0; j < N; j++)
@@ -1025,9 +1035,9 @@ public void forward_2d(uint thread, uint n, uint tx_type)
         forward_2d_n<4>(thread, tx_type);
     else if (n == 8)
         forward_2d_n<8>(thread, tx_type);
-    else if (n == 16)
+    else if (n == 16 && MAX_TX_LOG2 >= 4)
         forward_2d_n<16>(thread, tx_type);
-    else
+    else if (MAX_TX_LOG2 >= 5)
         forward_2d_n<32>(thread, tx_type);
 }
 
@@ -1395,16 +1405,18 @@ public bool inverse_2d(uint thread, int n_log2, uint tx_type)
         return inverse_2d_l<2>(thread, tx_type);
     if (n_log2 == 3)
         return inverse_2d_l<3>(thread, tx_type);
-    if (n_log2 == 4)
+    if (n_log2 == 4 && MAX_TX_LOG2 >= 4)
         return inverse_2d_l<4>(thread, tx_type);
-    return inverse_2d_l<5>(thread, tx_type);
+    if (MAX_TX_LOG2 >= 5)
+        return inverse_2d_l<5>(thread, tx_type);
+    return false;
 }
 
 // Up to eight 4x4 blocks at once, for blocks coded in 4x4 transforms: block b's values in g_block
 // from 16 b on, raster order, each transformed as forward_2d and inverse_2d transform one block:
 // thread 4 b + i takes column i, then row i, of block b, `tx_type` being block b's type.
 
-// forward_2d for eight 4x4 blocks.
+// forward_2d for eight 4x4 blocks, in place as forward_2d_n.
 public void forward_4x4_batch(uint thread, uint tx_type)
 {
     bool adst_columns = tx_type == ADST_DCT || tx_type == ADST_ADST;
@@ -1422,7 +1434,7 @@ public void forward_4x4_batch(uint thread, uint tx_type)
         forward_1d<4>(adst_columns, tin, tout);
         [ForceUnroll]
         for (uint j = 0; j < 4; j++)
-            g_temp[at + j * 4 + i] = tout[j];
+            g_block[at + j * 4 + i] = tout[j];
     }
     GroupMemoryBarrierWithGroupSync();
     {
@@ -1430,7 +1442,7 @@ public void forward_4x4_batch(uint thread, uint tx_type)
         int tout[32];
         [ForceUnroll]
         for (uint j = 0; j < 32; j++)
-            tin[j] = j < 4 ? g_temp[at + i * 4 + j] : 0;
+            tin[j] = j < 4 ? g_block[at + i * 4 + j] : 0;
         forward_1d<4>(adst_rows, tin, tout);
         [ForceUnroll]
         for (uint j = 0; j < 4; j++)

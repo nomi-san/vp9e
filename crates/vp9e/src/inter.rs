@@ -142,6 +142,7 @@ pub struct InterCoder<K, B> {
     choose: K,
     partition: K,
     code: K,
+    code_8x8: K,
     prepare: K,
     intra: K,
     relabel: K,
@@ -165,6 +166,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             choose: gpu.load(&inter_sb::CHOOSE)?,
             partition: gpu.load(&inter_sb::PARTITION)?,
             code: gpu.load(&inter_sb::CODE)?,
+            code_8x8: gpu.load(&inter_sb::CODE_8X8)?,
             prepare: gpu.load(&inter_sb::PREPARE)?,
             intra: gpu.load(&inter_sb::INTRA)?,
             relabel: gpu.load(&inter_sb::RELABEL)?,
@@ -345,7 +347,13 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         } else {
             wavefront(batch, &self.settle)?;
         }
-        gpu.dispatch(batch, &self.code, superblocks, &pass(0))?;
+        // Frames that decide their blocks under TX_MODE_SELECT code 4x4 and 8x8 transforms only.
+        let code = if decide && params.tx_mode == TxMode::Select {
+            &self.code_8x8
+        } else {
+            &self.code
+        };
+        gpu.dispatch(batch, code, superblocks, &pass(0))?;
         gpu.fill(batch, &out.intra_queue, 0, out.intra_queue.size(), u32::MAX)?;
         gpu.fill(batch, &out.intra_counters, 0, out.intra_counters.size(), 0)?;
         gpu.dispatch(batch, &self.prepare, superblocks, &pass(0))?;

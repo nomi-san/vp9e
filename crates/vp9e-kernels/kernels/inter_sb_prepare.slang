@@ -2,6 +2,7 @@
 // blocks with none queued for INTRA, a workgroup per superblock.
 
 import inter_sb;
+import sizes32;
 
 [shader("compute")]
 [numthreads(64, 1, 1)]

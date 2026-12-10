@@ -330,6 +330,10 @@ pub mod inter_sb {
     pub const PARTITION: Kernel = kernel!("inter_sb_partition", group = [32, 1, 1]);
     /// Codes the inter blocks, one dispatch.
     pub const CODE: Kernel = kernel!("inter_sb_code", group = [32, 1, 1]);
+    /// [`CODE`] for frames whose transforms are at most 8x8, those that decide their blocks
+    /// under TX_MODE_SELECT: a quarter of its groupshared memory, so about three times as many
+    /// superblocks are coded at once.
+    pub const CODE_8X8: Kernel = kernel!("inter_sb_code8x8", group = [32, 1, 1]);
     /// Counts each intra block's intra neighbours and queues the blocks with none, one dispatch,
     /// a 64-thread workgroup per superblock, after [`Frame::intra_queue`] is filled with
     /// `u32::MAX` and [`Frame::intra_counters`] with 0.
