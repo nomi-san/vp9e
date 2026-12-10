@@ -172,6 +172,8 @@ struct Device {
     free: Mutex<Vec<Commands>>,
     /// The Win32 interop commands, if the device has both extensions.
     win32: Option<Win32>,
+    /// The most threads a workgroup may have in 32-lane subgroups, if pipelines require them.
+    lanes_32: Option<u32>,
 }
 
 /// The commands that open Direct3D 11 textures and fences.
@@ -312,6 +314,27 @@ impl Device {
         let interop = has(ash::khr::external_memory_win32::NAME)
             && has(ash::khr::external_semaphore_win32::NAME);
 
+        // 32-lane subgroups, where the default is wider and compute may require 32: AMD runs
+        // workgroups of 64 threads and more as 64-lane waves otherwise, and 32-lane ones cut a
+        // P frame's time by up to 9% (D175).
+        let mut subgroups11 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut subgroups13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let mut chain = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut subgroups11)
+            .push_next(&mut subgroups13);
+        // SAFETY: as above; the chain is core in Vulkan 1.3, which the device has.
+        unsafe { vk.get_physical_device_properties2(physical, &mut chain) };
+        let lanes_32 = (subgroups11.subgroup_size > 32
+            && subgroups13.min_subgroup_size <= 32
+            && subgroups13
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE))
+        .then(|| {
+            subgroups13
+                .max_compute_workgroup_subgroups
+                .saturating_mul(32)
+        });
+
         let mut device = None;
         for priority in tries {
             let created = Self::create(
@@ -322,6 +345,7 @@ impl Device {
                 priority,
                 occupancy,
                 interop,
+                lanes_32.is_some(),
             );
             match created {
                 Ok(created) => {
@@ -388,6 +412,7 @@ impl Device {
             name,
             free: Mutex::new(Vec::new()),
             win32,
+            lanes_32,
         })
     }
 
@@ -427,7 +452,12 @@ impl Device {
     }
 
     /// Creates the device with the features the kernels and this runtime use, its compute queue
-    /// at `priority` if one is asked for, and the Win32 interop extensions if `interop`.
+    /// at `priority` if one is asked for, the Win32 interop extensions if `interop`, and
+    /// subgroup size control if `lanes_32`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the device, its queue and the optional features each take one"
+    )]
     fn create(
         vk: &ash::Instance,
         physical: vk::PhysicalDevice,
@@ -436,6 +466,7 @@ impl Device {
         priority: Option<vk::QueueGlobalPriorityKHR>,
         occupancy: bool,
         interop: bool,
+        lanes_32: bool,
     ) -> Result<ash::Device, vk::Result> {
         let priorities = [1.0_f32];
         let mut global = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
@@ -466,7 +497,9 @@ impl Device {
         let mut features12 = vk::PhysicalDeviceVulkan12Features::default()
             .buffer_device_address(true)
             .timeline_semaphore(true);
-        let mut features13 = vk::PhysicalDeviceVulkan13Features::default().synchronization2(true);
+        let mut features13 = vk::PhysicalDeviceVulkan13Features::default()
+            .synchronization2(true)
+            .subgroup_size_control(lanes_32);
         if occupancy {
             features13.p_next = (&raw mut occupancy_features).cast();
         }
@@ -971,6 +1004,13 @@ impl Gpu for VulkanDevice {
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(owned.module)
             .name(kernel.name);
+        let mut lanes = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(32);
+        let threads: u32 = kernel.group.iter().product();
+        let stage = match self.device.lanes_32 {
+            Some(most) if threads <= most => stage.push_next(&mut lanes),
+            _ => stage,
+        };
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(owned.layout);

@@ -2,6 +2,41 @@
 
 Working log, newest first.
 
+## 2026-12-10 - M6.7: AMD GPUs run the kernels in 32-lane subgroups
+
+- Measured first: under Vulkan on both, the RX 9060 XT takes 1.7 to 2.1 times the RTX 5060's GPU
+  time in every pass of a P frame, the frame's upload aside. AMD's GPUs report a default subgroup
+  size of 64 and allow 32 to 64, and their driver runs workgroups of 64 threads and more (the
+  motion search, change detection, the loop filter, entropy coding) as 64-lane waves unless the
+  pipeline requires a size; NVIDIA's and Intel's report 32.
+- Requiring 32 lanes on every pipeline, timed pass by pass: on the RX 9060 XT a P frame took 0.91
+  to 0.93 times the default's GPU time at the median, the search 0.80 times, the filter 0.90 and
+  entropy's passes 0.64 to 0.98; on a Radeon 780M 0.94 to 1.00 and on a Radeon iGPU 0.96 to 0.98,
+  where change detection takes half to two thirds of its time. Requiring 32 on the 32-thread
+  inter-coding passes alone, or 64 on every pipeline, changed nothing: a 32-thread workgroup runs
+  alike in either.
+- The Vulkan runtime now requires 32-lane subgroups on every compute pipeline of a device whose
+  default subgroup is wider and which can require 32 for compute (subgroup size control, core in
+  Vulkan 1.3). NVIDIA and Intel GPUs keep their default.
+- The streams are byte for byte the previous build's on the RTX 5060 under CUDA and Vulkan, the
+  RX 9060 XT and the Radeon iGPU, eight configurations each. The GPU tests pass there and on a
+  Radeon 780M and an Arc A380, and the Khronos validation layer reports nothing on the three
+  Vulkan devices.
+- GPU time per P frame against the previous build, p50 / p99 ms:
+
+  | Clip | RX 9060 XT | Radeon iGPU |
+  |---|---|---|
+  | Desktop animation, q 100 | 6.79 / 10.70 -> 6.28 / 10.12 | 51.3 / 102.7 -> 49.6 / 101.6 |
+  | Desktop animation, q 40 | 7.04 / 12.02 -> 6.56 / 11.49 | 54.9 / 120.7 -> 53.1 / 118.8 |
+  | Scrolling, q 100 | 5.95 / 8.48 -> 5.44 / 7.77 | 56.7 / 88.0 -> 54.4 / 85.2 |
+  | Slides, 8 Mbps | 1.24 / 8.37 -> 1.18 / 7.55 | 7.80 / 74.6 -> 7.33 / 71.2 |
+  | Video in a desktop, 4 Mbps | 5.02 / 6.72 -> 4.74 / 6.40 | 24.6 / 38.6 -> 23.2 / 36.5 |
+
+  On the RX 9060 XT the search takes 0.78 to 0.81 times as long, the filter 0.90 to 0.91, entropy
+  coding 0.85 to 0.92 and change detection 0.80 to 0.91; the upload and the coding of the blocks
+  are unchanged. The RTX 5060's times move within run-to-run noise. The RX 9060 XT still misses
+  the 4 ms median.
+
 ## 2026-12-09 - M6.7: frames that change a few superblocks refine as still ones do
 
 - Measured first: on the IDE clip at a one-frame VBV, 62 of the 64 P frames that change under 1%
