@@ -676,9 +676,9 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             pad: 0,
         };
         let groups = |threads: u32| threads.div_ceil(64);
-        gpu.dispatch(batch, &self.modes, [groups(superblocks), 1, 1], &modes(0))?;
+        gpu.dispatch(batch, &self.modes, [superblocks, 1, 1], &modes(0))?;
         gpu.dispatch(batch, &self.scan, [1, 1, 1], &frame_at)?;
-        gpu.dispatch(batch, &self.modes, [groups(superblocks), 1, 1], &modes(1))?;
+        gpu.dispatch(batch, &self.modes, [superblocks, 1, 1], &modes(1))?;
         let jobs = word(6 * out.mi_rows * out.mi_cols)?;
         gpu.dispatch(batch, &self.tokens, [groups(jobs), 1, 1], &frame_at)?;
         // Count the symbols per slot, choose the frame's probabilities from the counts, and stage

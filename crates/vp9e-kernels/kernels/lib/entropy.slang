@@ -367,87 +367,179 @@ public uint tile_offset(uint index, uint count, uint log2)
     return min(((index * ((count + 7) / 8)) >> log2) * 8, count);
 }
 
-public uint cell(EntropyFrame* f, uint mi_row, uint mi_col)
-{
-    return f.grid[mi_row * f.mi_cols + mi_col];
-}
-
 uint block_size(uint c) { return c & 0xf; }
 bool block_skip(uint c) { return ((c >> 4) & 1) != 0; }
 uint y_mode(uint c) { return (c >> 8) & 0xf; }
 uint uv_mode(uint c) { return (c >> 12) & 0xf; }
-uint segment_of(uint c) { return (c >> 16) & 7; }
+public uint segment_of(uint c) { return (c >> 16) & 7; }
 
 // Width and height in 8x8 units by block size, BLOCK_4X4 0 to BLOCK_64X64 12.
 static const uint W8[13] = { 1, 1, 1, 1, 1, 2, 2, 2, 4, 4, 4, 8, 8 };
 static const uint H8[13] = { 1, 1, 1, 1, 2, 1, 2, 4, 2, 4, 8, 4, 8 };
-static const uint NO_REFERENCE = 4;
+public static const uint NO_REFERENCE = 4;
+
+// What the walk reads but the probability tables (EntropyTables): the frame's cells and vectors
+// and the candidates' tables (IMvGrid), the previous frame's segment ids, the frame's scalars and
+// its segmentation; from the frame's buffers (FrameInfo), or from a copy of what a superblock reads
+// (entropy_modes).
+public interface IModeInfo : IMvGrid
+{
+    uint prev_segment(uint row, uint col);
+    uint rows();
+    uint cols();
+    bool inter_frame();
+    uint tx_mode();
+    bool use_prev();
+    bool allow_hp();
+    // Whether the block in cell `me` skips by its segment, and the reference its segment fixes,
+    // or NO_REFERENCE.
+    bool segment_skips(uint me);
+    uint segment_reference(uint me);
+    // Whether blocks code their segment ids, and whether against the previous map's.
+    bool codes_segments();
+    bool predicts_segments();
+    // The prediction's probabilities by context, the tree's by node, and the tree's second node's
+    // for ids 0 to 3, which a static map's refresh word can replace (D137).
+    uint pred_prob(uint ctx);
+    uint tree_prob(uint node);
+    uint second_prob();
+}
+
+// IModeInfo from the frame's buffers, their pointers and the frame's scalars read once, one at a
+// time through the frame's pointer. (AMD's Vulkan driver loses stores through pointers taken from
+// a copy of the whole frame struct; nothing is stored through these.)
+public struct FrameInfo : IModeInfo
+{
+    uint* grid;
+    uint* mvs;
+    uint* prev_grid;
+    uint* prev_mvs;
+    MvRefTables* mvref;
+    Segments* segments;
+    uint* refresh;
+    uint mi_rows;
+    uint mi_cols;
+    uint inter;
+    uint tx;
+    uint prev;
+    uint hp;
+    uint seg_enabled;
+    uint seg_update;
+    uint seg_temporal;
+    uint seg_map_prob;
+
+    public uint cell(uint row, uint col) { return grid[row * mi_cols + col]; }
+    public uint mv(uint row, uint col) { return mvs[row * mi_cols + col]; }
+    public uint prev_cell(uint row, uint col) { return prev_grid[row * mi_cols + col]; }
+    public uint prev_mv(uint row, uint col) { return prev_mvs[row * mi_cols + col]; }
+    public int2 search(uint size, uint i)
+    {
+        return int2(mvref.search[size][i][0], mvref.search[size][i][1]);
+    }
+    public uint mode_2_counter(uint mode) { return mvref.mode_2_counter[mode]; }
+    public uint counter_to_context(uint counter) { return mvref.counter_to_context[counter]; }
+    public uint prev_segment(uint row, uint col)
+    {
+        return segment_of(prev_grid[row * mi_cols + col]);
+    }
+    public uint rows() { return mi_rows; }
+    public uint cols() { return mi_cols; }
+    public bool inter_frame() { return inter != 0; }
+    public uint tx_mode() { return tx; }
+    public bool use_prev() { return prev != 0; }
+    public bool allow_hp() { return hp != 0; }
+    public bool segment_skips(uint me)
+    {
+        return seg_enabled != 0 && segments.skip[segment_of(me)] != 0;
+    }
+    public uint segment_reference(uint me)
+    {
+        return seg_enabled != 0 ? segments.ref_frame[segment_of(me)] : NO_REFERENCE;
+    }
+    public bool codes_segments() { return seg_enabled != 0 && seg_update != 0; }
+    public bool predicts_segments() { return inter != 0 && seg_temporal != 0; }
+    public uint pred_prob(uint ctx) { return segments.pred_probs[ctx]; }
+    public uint tree_prob(uint node) { return segments.tree_probs[node]; }
+    public uint second_prob() { return seg_map_prob != 0 ? refresh[1] : segments.tree_probs[1]; }
+};
+
+// The frame's FrameInfo.
+public FrameInfo frame_info(EntropyFrame* f)
+{
+    FrameInfo g;
+    g.grid = f.grid;
+    g.mvs = f.mvs;
+    g.prev_grid = f.prev_grid;
+    g.prev_mvs = f.prev_mvs;
+    g.mvref = f.mvref;
+    g.segments = f.segments;
+    g.refresh = f.refresh;
+    g.mi_rows = f.mi_rows;
+    g.mi_cols = f.mi_cols;
+    g.inter = f.inter;
+    g.tx = f.tx_mode;
+    g.prev = f.use_prev;
+    g.hp = f.allow_hp;
+    g.seg_enabled = f.segments.enabled;
+    g.seg_update = f.segments.update_map;
+    g.seg_temporal = f.segments.temporal;
+    g.seg_map_prob = f.segments.map_prob;
+    return g;
+}
 
 // The segment id the previous map predicts for the block of `size` at (mi_row, mi_col): the
 // smallest over the cells it covers inside the frame (vp9e-core's predicted_segment).
-uint predicted_segment(EntropyFrame* f, uint mi_row, uint mi_col, uint size)
+uint predicted_segment<G : IModeInfo>(G g, uint mi_row, uint mi_col, uint size)
 {
+    uint rows = g.rows();
+    uint cols = g.cols();
     uint seg = 7;
-    for (uint r = mi_row; r < min(mi_row + H8[size], f.mi_rows); r++)
+    for (uint r = mi_row; r < min(mi_row + H8[size], rows); r++)
     {
-        for (uint c = mi_col; c < min(mi_col + W8[size], f.mi_cols); c++)
-            seg = min(seg, segment_of(f.prev_grid[r * f.mi_cols + c]));
+        for (uint c = mi_col; c < min(mi_col + W8[size], cols); c++)
+            seg = min(seg, g.prev_segment(r, c));
     }
     return seg;
 }
 
 // Whether the block covering (mi_row, mi_col), coded before, took its predicted id. Blocks are
 // aligned to their own size.
-bool segment_predicted(EntropyFrame* f, uint mi_row, uint mi_col)
+bool segment_predicted<G : IModeInfo>(G g, uint mi_row, uint mi_col)
 {
-    uint c = cell(f, mi_row, mi_col);
+    uint c = g.cell(mi_row, mi_col);
     uint size = block_size(c);
     uint row = mi_row - mi_row % H8[size];
     uint col = mi_col - mi_col % W8[size];
-    return segment_of(c) == predicted_segment(f, row, col, size);
+    return segment_of(c) == predicted_segment(g, row, col, size);
 }
 
-// A segment id by the segment tree: three bits, high first; `second` is the probability of the
-// second bit of ids 0 to 3.
-void write_segment_tree<W : ISymbols>(inout W w, Segments* s, uint id, uint second)
+// A segment id by the segment tree: three bits, high first.
+void write_segment_tree<W : ISymbols, G : IModeInfo>(inout W w, G g, uint id)
 {
-    w.put((id >> 2) != 0, s.tree_probs[0]);
-    w.put(((id >> 1) & 1) != 0, (id >> 2) == 0 ? second : s.tree_probs[2]);
-    w.put((id & 1) != 0, s.tree_probs[3 + (id >> 1)]);
+    w.put((id >> 2) != 0, g.tree_prob(0));
+    w.put(((id >> 1) & 1) != 0, (id >> 2) == 0 ? g.second_prob() : g.tree_prob(2));
+    w.put((id & 1) != 0, g.tree_prob(3 + (id >> 1)));
 }
 
 // The block's segment id (vp9e-core's write_segment_id): on key frames by the tree under a map
 // update; on inter frames by the tree, or against the prediction with a temporal update, and not
 // at all without an update.
-void write_segment_id<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_row, uint mi_col,
-                      uint tile_start, uint me)
+void write_segment_id<W : ISymbols, G : IModeInfo>(inout W w, G g, uint mi_row, uint mi_col,
+                                                   uint tile_start, uint me)
 {
-    Segments* s = f.segments;
-    if (s.enabled == 0 || s.update_map == 0)
+    if (!g.codes_segments())
         return;
     uint id = segment_of(me);
-    if (f.inter != 0 && s.temporal != 0)
+    if (g.predicts_segments())
     {
-        uint predicted = predicted_segment(f, mi_row, mi_col, block_size(me));
-        bool above = mi_row > 0 && segment_predicted(f, mi_row - 1, mi_col);
-        bool left = mi_col > tile_start && segment_predicted(f, mi_row, mi_col - 1);
-        w.put(id == predicted, s.pred_probs[(above ? 1 : 0) + (left ? 1 : 0)]);
+        uint predicted = predicted_segment(g, mi_row, mi_col, block_size(me));
+        bool above = mi_row > 0 && segment_predicted(g, mi_row - 1, mi_col);
+        bool left = mi_col > tile_start && segment_predicted(g, mi_row, mi_col - 1);
+        w.put(id == predicted, g.pred_prob((above ? 1 : 0) + (left ? 1 : 0)));
         if (id == predicted)
             return;
     }
-    write_segment_tree(w, s, id, s.map_prob != 0 ? f.refresh[1] : s.tree_probs[1]);
-}
-
-// Whether the block's segment makes it skip.
-bool segment_skips(EntropyFrame* f, uint me)
-{
-    return f.segments.enabled != 0 && f.segments.skip[segment_of(me)] != 0;
-}
-
-// The reference the block's segment fixes, or NO_REFERENCE.
-uint segment_reference(EntropyFrame* f, uint me)
-{
-    return f.segments.enabled != 0 ? f.segments.ref_frame[segment_of(me)] : NO_REFERENCE;
+    write_segment_tree(w, g, id);
 }
 
 // The partition of the square at `level` that yields a block of `size` (partition_to).
@@ -494,12 +586,12 @@ uint max_tx(uint size)
 // The luma transform size of the block in cell `c`, 4x4 (0) to 32x32 (3): under TX_MODE_SELECT
 // its cell's, or the largest its size allows where it is an inter block that skips (libvpx's
 // read_tx_size); otherwise the largest its size and the mode allow.
-uint luma_tx_of(EntropyFrame* f, uint c)
+uint luma_tx_of(uint tx_mode, uint c)
 {
     uint size = block_size(c);
-    if (f.tx_mode == TX_MODE_SELECT)
+    if (tx_mode == TX_MODE_SELECT)
         return is_inter(c) && block_skip(c) ? max_tx(size) : (c >> 5) & 3;
-    return min(max_tx(size), f.tx_mode);
+    return min(max_tx(size), tx_mode);
 }
 
 // A block's transform size under TX_MODE_SELECT (libvpx's write_selected_tx_size), with the
@@ -636,14 +728,16 @@ public uint nonzero_context(EntropyFrame* f, uint plane, uint x4, uint y4, uint 
 
 // The tokens of every transform block of the block in cell `me` that starts inside the frame,
 // plane by plane, raster order within each (vp9e-core's write_residual).
-void write_residual<C : ICoder>(inout C w, EntropyFrame* f, uint mi_row, uint mi_col, uint tile_start,
-                    uint me)
+void write_residual<C : ICoder, G : IModeInfo>(inout C w, G g, EntropyFrame* f, uint mi_row,
+                                               uint mi_col, uint tile_start, uint me)
 {
     uint size = block_size(me);
     uint y = y_mode(me);
     uint uv = uv_mode(me);
     uint inter = is_inter(me) ? 1 : 0;
-    uint luma_tx = luma_tx_of(f, me);
+    uint luma_tx = luma_tx_of(g.tx_mode(), me);
+    uint mi_rows = g.rows();
+    uint mi_cols = g.cols();
     for (uint plane = 0; plane < 3; plane++)
     {
         uint ss = plane > 0 ? 1 : 0;
@@ -659,8 +753,8 @@ void write_residual<C : ICoder>(inout C w, EntropyFrame* f, uint mi_row, uint mi
         uint h4 = (BLOCK_HEIGHT[size] >> ss) / 4;
         uint base_x4 = (mi_col * 2) >> ss;
         uint base_y4 = (mi_row * 2) >> ss;
-        uint max_x4 = (f.mi_cols * 2) >> ss;
-        uint max_y4 = (f.mi_rows * 2) >> ss;
+        uint max_x4 = (mi_cols * 2) >> ss;
+        uint max_y4 = (mi_rows * 2) >> ss;
         uint tx_type = tx_type_of(plane, tx, plane == 0 ? y : uv);
         for (uint dy = 0; dy < h4; dy += step)
         {
@@ -683,19 +777,19 @@ void write_intra_mode<W : ISymbols>(inout W w, uint mode, uint probs[10])
 }
 
 // One block of a key frame (vp9e-core's write_intra_frame_block).
-void write_intra_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_row, uint mi_col,
-                             uint tile_start)
+void write_intra_frame_block<W : ISymbols, G : IModeInfo>(inout W w, G g, EntropyFrame* f,
+                                                          uint mi_row, uint mi_col, uint tile_start)
 {
     EntropyTables* t = f.tables;
-    uint me = cell(f, mi_row, mi_col);
+    uint me = g.cell(mi_row, mi_col);
     bool has_above = mi_row > 0;
     bool has_left = mi_col > tile_start;
-    uint above = has_above ? cell(f, mi_row - 1, mi_col) : 0;
-    uint left = has_left ? cell(f, mi_row, mi_col - 1) : 0;
+    uint above = has_above ? g.cell(mi_row - 1, mi_col) : 0;
+    uint left = has_left ? g.cell(mi_row, mi_col - 1) : 0;
 
-    write_segment_id(w, f, mi_row, mi_col, tile_start, me);
+    write_segment_id(w, g, mi_row, mi_col, tile_start, me);
     uint ctx = (has_above && block_skip(above) ? 1 : 0) + (has_left && block_skip(left) ? 1 : 0);
-    if (!segment_skips(f, me))
+    if (!g.segment_skips(me))
         w.put(block_skip(me), SLOT_CODE + SLOT_SKIP + ctx);
 
     uint above_mode = has_above ? y_mode(above) : 0;
@@ -760,18 +854,19 @@ void write_mv_component<W : ISymbols>(inout W w, EntropyFrame* f, uint comp, int
 
 // One block of an inter frame (vp9e-core's write_inter_frame_block and write_motion): skip,
 // intra or inter, then the intra modes, or the reference, the inter mode and NEWMV's difference.
-void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_row, uint mi_col,
-                             uint tile_start, uint tile_end)
+void write_inter_frame_block<W : ISymbols, G : IModeInfo>(inout W w, G g, EntropyFrame* f,
+                                                          uint mi_row, uint mi_col,
+                                                          uint tile_start, uint tile_end)
 {
-    uint me = cell(f, mi_row, mi_col);
+    uint me = g.cell(mi_row, mi_col);
     bool has_above = mi_row > 0;
     bool has_left = mi_col > tile_start;
-    uint above = has_above ? cell(f, mi_row - 1, mi_col) : 0;
-    uint left = has_left ? cell(f, mi_row, mi_col - 1) : 0;
+    uint above = has_above ? g.cell(mi_row - 1, mi_col) : 0;
+    uint left = has_left ? g.cell(mi_row, mi_col - 1) : 0;
 
-    write_segment_id(w, f, mi_row, mi_col, tile_start, me);
+    write_segment_id(w, g, mi_row, mi_col, tile_start, me);
     uint ctx = (has_above && block_skip(above) ? 1 : 0) + (has_left && block_skip(left) ? 1 : 0);
-    if (!segment_skips(f, me))
+    if (!g.segment_skips(me))
         w.put(block_skip(me), SLOT_CODE + SLOT_SKIP + ctx);
 
     // is_inter's context: how many of the neighbors there are intra.
@@ -784,12 +879,12 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
         inter_ctx = (has_above ? above_intra : left_intra) ? 2 : 0;
     bool inter = is_inter(me);
     // A segment that fixes the reference implies it.
-    bool implied_reference = segment_reference(f, me) != NO_REFERENCE;
+    bool implied_reference = g.segment_reference(me) != NO_REFERENCE;
     if (!implied_reference)
         w.put(inter, SLOT_CODE + SLOT_IS_INTER + inter_ctx);
     // libvpx's read_tx_size: blocks of 8x8 and larger, which every block here is, but inter
     // blocks that skip.
-    if (f.tx_mode == TX_MODE_SELECT && (!inter || !block_skip(me)))
+    if (g.tx_mode() == TX_MODE_SELECT && (!inter || !block_skip(me)))
         write_tx_size(w, me, above, left, has_above, has_left);
 
     uint size = block_size(me);
@@ -829,24 +924,15 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
         if (!implied_reference)
             w.put(false, SLOT_CODE + SLOT_SINGLE_REF + 2 * ref_ctx);
 
-        MvRefSource s;
-        s.grid = f.grid;
-        s.mvs = f.mvs;
-        s.prev_grid = f.prev_grid;
-        s.prev_mvs = f.prev_mvs;
-        s.tables = f.mvref;
-        s.mi_rows = f.mi_rows;
-        s.mi_cols = f.mi_cols;
-        s.use_prev = f.use_prev != 0;
-        s.allow_hp = f.allow_hp != 0;
-        MvRefs refs = find_mv_refs(s, mi_row, mi_col, size, tile_start, tile_end);
+        MvRefs refs = find_mv_refs_in(g, g.rows(), g.cols(), g.use_prev(), g.allow_hp(), mi_row,
+                                      mi_col, size, tile_start, tile_end);
         // The inter mode tree, ZEROMV first: ZEROMV 0, NEARESTMV 10, NEARMV 110, NEWMV 111.
         uint mode = y_mode(me);
         uint m0 = SLOT_CODE + SLOT_INTER_MODE + 3 * refs.mode_context;
         uint m1 = m0 + 1;
         uint m2 = m0 + 2;
         // A skip segment implies ZEROMV.
-        if (!segment_skips(f, me))
+        if (!g.segment_skips(me))
         {
             w.put(mode != ZEROMV, m0);
             if (mode != ZEROMV)
@@ -858,7 +944,7 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
         }
         if (mode == NEWMV)
         {
-            int2 diff = unpack_mv(f.mvs[mi_row * f.mi_cols + mi_col]) - refs.nearest;
+            int2 diff = unpack_mv(g.mv(mi_row, mi_col)) - refs.nearest;
             uint joints = SLOT_CODE + SLOT_MV_JOINTS;
             write_three(w, (diff.y != 0 ? 1 : 0) | (diff.x != 0 ? 2 : 0), joints, joints + 1,
                         joints + 2);
@@ -873,96 +959,125 @@ void write_inter_frame_block<W : ISymbols>(inout W w, EntropyFrame* f, uint mi_r
 
 
 // One block (vp9e-core's write_block): its mode info and, unless it skips, its residual.
-void write_block<C : ICoder>(inout C w, EntropyFrame* f, uint mi_row, uint mi_col, uint tile_start,
-                             uint tile_end)
+void write_block<C : ICoder, G : IModeInfo>(inout C w, G g, EntropyFrame* f, uint mi_row,
+                                            uint mi_col, uint tile_start, uint tile_end)
 {
-    uint me = cell(f, mi_row, mi_col);
-    if (f.inter != 0)
-        write_inter_frame_block(w, f, mi_row, mi_col, tile_start, tile_end);
+    uint me = g.cell(mi_row, mi_col);
+    if (g.inter_frame())
+        write_inter_frame_block(w, g, f, mi_row, mi_col, tile_start, tile_end);
     else
-        write_intra_frame_block(w, f, mi_row, mi_col, tile_start);
+        write_intra_frame_block(w, g, f, mi_row, mi_col, tile_start);
     if (!block_skip(me))
-        write_residual(w, f, mi_row, mi_col, tile_start, me);
+        write_residual(w, g, f, mi_row, mi_col, tile_start, me);
 }
 
 // The superblock at 8x8 cell (sb_row, sb_col) of a tile that spans columns [col_start, col_end):
 // its partition tree, depth first, and each block's mode info and residual (vp9e-core's
-// write_partition).
-public void write_superblock<C : ICoder>(inout C w, EntropyFrame* f, uint sb_row, uint sb_col,
-                                         uint col_start, uint col_end)
+// write_partition), its cells read through `g`.
+public void write_superblock<C : ICoder, G : IModeInfo>(inout C w, G g, EntropyFrame* f,
+                                                        uint sb_row, uint sb_col, uint col_start,
+                                                        uint col_end)
 {
-    // The partition tree, depth first: children pushed last to first.
-    uint stack[16];
-    uint top = 0;
-    stack[top++] = (3u << 28) | (sb_row << 14) | sb_col;
-    while (top > 0)
+    uint mi_rows = g.rows();
+    uint mi_cols = g.cols();
+    bool inter = g.inter_frame();
+    // The partition tree, depth first in Z order, walked from node to node without a stack: a
+    // split node's first child comes next; after any other node, its next sibling, or its
+    // parent's, and so on up. A node at `level` spans 1 << level cells.
+    uint level = 3;
+    uint r = sb_row;
+    uint c = sb_col;
+    while (true)
     {
-        uint node = stack[--top];
-        uint level = node >> 28;
-        uint r = (node >> 14) & 0x3fff;
-        uint c = node & 0x3fff;
-        if (r >= f.mi_rows || c >= f.mi_cols)
-            continue;
-        uint half = (1u << level) >> 1;
-        uint partition = partition_of(level, block_size(cell(f, r, c)));
-        bool has_rows = r + half < f.mi_rows;
-        bool has_cols = c + half < f.mi_cols;
-        uint above = r > 0 ? (above_context_of(block_size(cell(f, r - 1, c))) >> level) & 1 : 0;
-        uint left = c > col_start ? (left_context_of(block_size(cell(f, r, c - 1))) >> level) & 1 : 0;
-        uint ctx = left * 2 + above + level * 4;
-        // Inter frames take the frame's partition probabilities, key frames their own.
-        uint first = SLOT_CODE + SLOT_PARTITION + 3 * ctx;
-        uint p0 = f.inter != 0 ? first : f.tables.kf_partition[ctx][0];
-        uint p1 = f.inter != 0 ? first + 1 : f.tables.kf_partition[ctx][1];
-        uint p2 = f.inter != 0 ? first + 2 : f.tables.kf_partition[ctx][2];
-        if (has_rows && has_cols)
+        bool split = false;
+        // Nodes past the frame's edges code nothing.
+        if (r < mi_rows && c < mi_cols)
         {
-            w.put(partition != NONE, p0);
-            if (partition != NONE)
+            uint half = (1u << level) >> 1;
+            uint partition = partition_of(level, block_size(g.cell(r, c)));
+            bool has_rows = r + half < mi_rows;
+            bool has_cols = c + half < mi_cols;
+            uint above = r > 0 ? (above_context_of(block_size(g.cell(r - 1, c))) >> level) & 1
+                               : 0;
+            uint left = c > col_start
+                            ? (left_context_of(block_size(g.cell(r, c - 1))) >> level) & 1
+                            : 0;
+            uint ctx = left * 2 + above + level * 4;
+            // Inter frames take the frame's partition probabilities, key frames their own.
+            uint first = SLOT_CODE + SLOT_PARTITION + 3 * ctx;
+            uint p0 = inter ? first : f.tables.kf_partition[ctx][0];
+            uint p1 = inter ? first + 1 : f.tables.kf_partition[ctx][1];
+            uint p2 = inter ? first + 2 : f.tables.kf_partition[ctx][2];
+            if (has_rows && has_cols)
             {
-                w.put(partition != HORZ, p1);
-                if (partition != HORZ)
-                    w.put(partition == SPLIT, p2);
+                w.put(partition != NONE, p0);
+                if (partition != NONE)
+                {
+                    w.put(partition != HORZ, p1);
+                    if (partition != HORZ)
+                        w.put(partition == SPLIT, p2);
+                }
+            }
+            else if (has_cols)
+            {
+                w.put(partition == SPLIT, p1);
+            }
+            else if (has_rows)
+            {
+                w.put(partition == SPLIT, p2);
+            }
+            uint blocks = 0;
+            uint second = 0;
+            if (level == 0 || partition == NONE)
+            {
+                blocks = 1;
+            }
+            else if (partition == HORZ)
+            {
+                blocks = has_rows ? 2 : 1;
+                second = ((r + half) << 14) | c;
+            }
+            else if (partition == VERT)
+            {
+                blocks = has_cols ? 2 : 1;
+                second = (r << 14) | (c + half);
+            }
+            else
+            {
+                split = true;
+            }
+            for (uint b = 0; b < blocks; b++)
+            {
+                uint br = b == 0 ? r : (second >> 14);
+                uint bc = b == 0 ? c : (second & 0x3fff);
+                write_block(w, g, f, br, bc, col_start, col_end);
             }
         }
-        else if (has_cols)
+        if (split)
         {
-            w.put(partition == SPLIT, p1);
+            level--;
+            continue;
         }
-        else if (has_rows)
+        // The next sibling, right and then down and back left; after the fourth, the parent's.
+        while (level < 3)
         {
-            w.put(partition == SPLIT, p2);
+            uint size = 1u << level;
+            if ((c & size) == 0)
+            {
+                c += size;
+                break;
+            }
+            c -= size;
+            if ((r & size) == 0)
+            {
+                r += size;
+                break;
+            }
+            r -= size;
+            level++;
         }
-        uint blocks = 0;
-        uint second = 0;
-        if (level == 0 || partition == NONE)
-        {
-            blocks = 1;
-        }
-        else if (partition == HORZ)
-        {
-            blocks = has_rows ? 2 : 1;
-            second = ((r + half) << 14) | c;
-        }
-        else if (partition == VERT)
-        {
-            blocks = has_cols ? 2 : 1;
-            second = (r << 14) | (c + half);
-        }
-        else
-        {
-            uint child = (level - 1) << 28;
-            stack[top++] = child | ((r + half) << 14) | (c + half);
-            stack[top++] = child | ((r + half) << 14) | c;
-            stack[top++] = child | (r << 14) | (c + half);
-            stack[top++] = child | (r << 14) | c;
-        }
-        for (uint b = 0; b < blocks; b++)
-        {
-            uint br = b == 0 ? r : (second >> 14);
-            uint bc = b == 0 ? c : (second & 0x3fff);
-            write_block(w, f, br, bc, col_start, col_end);
-        }
+        if (level == 3)
+            break;
     }
 }
 

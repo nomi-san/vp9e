@@ -2,6 +2,50 @@
 
 Working log, newest first.
 
+## 2026-12-11 - M6.7: entropy coding walks each superblock from groupshared memory
+
+- Measured first: entropy coding's MODES passes, which count and then write each superblock's
+  partition and mode info symbols, gave each superblock one thread. For every block that thread
+  waited on a chain of reads from global memory, each on the one before: its cells and its
+  neighbours', its candidate vectors, the previous frame's segment ids, each transform block's
+  nonzero word. At 1080p the two passes took 0.76 ms of a desktop P frame on the RX 9060 XT and
+  0.38 ms on the RTX 5060, the largest gap between the two. Reading the frame's pointers and
+  scalars once rather than after every store changed nothing.
+- Each superblock now has a 32-thread workgroup, whose threads first copy what the walk reads into
+  3.7 KB of groupshared memory: the cells and vectors from three cells above and to the left of
+  the superblock, as far as motion vector candidates reach, to its far sides; the previous frame's
+  segment ids over it and the superblocks above and to its left; its previous cells and vectors;
+  its transform blocks' nonzero words; and the candidate tables. One thread then walks the
+  partition tree from there, from node to node without a stack. The walk reads through an
+  interface, so the serial path, a thread a tile, reads the same from the frame's buffers.
+- The two passes take 0.32 to 0.50 times as long on the RX 9060 XT and 0.35 to 0.64 times on the
+  RTX 5060. A Radeon iGPU with two compute units holds about 34 of the 510 workgroups at once:
+  its passes take 1.55 to 2.1 times as long, its P frames 1 to 2% longer.
+- On an Arc A380, one loop copying both candidate weight tables, each thread choosing between
+  them, left wrong weights in groupshared memory and every inter frame coded wrong; a loop per
+  table codes them right.
+- The streams are byte for byte the previous build's on the RTX 5060 under CUDA and Vulkan, the
+  RX 9060 XT and the Radeon iGPU, and the Khronos validation layer reports nothing. The GPU tests
+  pass there and on a Radeon 780M; on the Arc A380 all but the inter coder's comparison with the
+  reference encoder, which the previous build fails there too, at a different case each run. GPU
+  time per P frame against the previous build, p50 / p99 ms, timing builds with stamps between
+  the passes:
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 5.40 / 9.06 -> 4.92 / 8.49 | 3.38 / 6.25 -> 3.11 / 5.92 | 3.53 / 6.94 -> 3.29 / 6.57 | 32.6 / 72.1 -> 33.2 / 72.7 |
+  | Desktop animation, q 40 | 5.60 / 10.26 -> 5.07 / 9.65 | 3.46 / 6.85 -> 3.27 / 6.57 | 3.69 / 7.54 -> 3.40 / 7.32 | 35.1 / 89.0 -> 35.4 / 89.2 |
+  | Scrolling, q 100 | 4.77 / 6.28 -> 4.51 / 5.78 | 3.01 / 3.98 -> 2.93 / 3.79 | 2.99 / 4.12 -> 2.88 / 3.87 | 38.0 / 55.4 -> 38.8 / 56.4 |
+  | Minecraft, q 100 | 9.12 / 11.33 -> 8.42 / 10.65 | 5.81 / 7.65 -> 5.48 / 7.32 | 6.19 / 8.55 -> 5.83 / 8.13 | 107.9 / 122.2 -> 109.0 / 123.8 |
+  | Wikipedia, q 100 | 5.40 / 6.38 -> 4.91 / 5.73 | 3.29 / 3.96 -> 3.11 / 3.78 | 3.48 / 4.30 -> 3.19 / 3.99 | 31.8 / 38.0 -> 32.3 / 38.3 |
+  | Pan, 10 Mbps | 6.53 / 7.73 -> 6.03 / 7.20 | 4.18 / 5.22 -> 3.99 / 4.92 | 4.30 / 5.58 -> 4.07 / 5.33 | 51.4 / 61.3 -> 52.6 / 62.7 |
+
+- Live, coding a virtual display's animated desktop at 10 Mbps (900 frames, three runs each),
+  acquisition to bitstream p50 / p99 ms: RX 9060 XT 4.44-4.68 / 5.81-6.02, from 4.78-4.95 /
+  6.62-10.30; RTX 5060 CUDA 3.14-3.20 / 4.01-4.50 and Vulkan 3.34-3.43 / 4.18-4.44, from
+  3.34-3.44 / 4.31-4.59 and 3.61-3.71 / 4.72-4.85. Every stream decodes alike in libvpx and
+  FFmpeg.
+
 ## 2026-12-10 - M6.7: the inter decisions weigh vectors with a third of the groupshared memory
 
 - Measured first: with 16 KB more groupshared memory, the passes that decide P frames' blocks

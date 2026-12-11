@@ -24,8 +24,24 @@ public struct MvRefTables
     public uint counter_to_context[19];
 };
 
+// Where prediction reads the frame's cells and vectors, the previous frame's, and the tables: the
+// buffers (MvRefSource, lib/entropy's FrameInfo), or a copy of what a superblock reads
+// (entropy_modes).
+public interface IMvGrid
+{
+    // At 8x8 cell (row, col) of the frame.
+    uint cell(uint row, uint col);
+    uint mv(uint row, uint col);
+    uint prev_cell(uint row, uint col);
+    uint prev_mv(uint row, uint col);
+    // MvRefTables': candidate `i`'s (row, column) offset for a block size, and the weights.
+    int2 search(uint size, uint i);
+    uint mode_2_counter(uint mode);
+    uint counter_to_context(uint counter);
+}
+
 // What prediction reads.
-public struct MvRefSource
+public struct MvRefSource : IMvGrid
 {
     public uint* grid;
     public uint* mvs;
@@ -38,6 +54,17 @@ public struct MvRefSource
     public uint mi_cols;
     public bool use_prev;
     public bool allow_hp;
+
+    public uint cell(uint row, uint col) { return grid[row * mi_cols + col]; }
+    public uint mv(uint row, uint col) { return mvs[row * mi_cols + col]; }
+    public uint prev_cell(uint row, uint col) { return prev_grid[row * mi_cols + col]; }
+    public uint prev_mv(uint row, uint col) { return prev_mvs[row * mi_cols + col]; }
+    public int2 search(uint size, uint i)
+    {
+        return int2(tables.search[size][i][0], tables.search[size][i][1]);
+    }
+    public uint mode_2_counter(uint mode) { return tables.mode_2_counter[mode]; }
+    public uint counter_to_context(uint counter) { return tables.counter_to_context[counter]; }
 };
 
 // What an inter block can predict with.
@@ -110,10 +137,10 @@ int clamp_component(int v, uint mi, uint count, uint extent, int border)
     return v < low ? low : (v > high ? high : v);
 }
 
-int2 clamp_mv(int2 mv, uint mi_row, uint mi_col, uint size, MvRefSource s, int border)
+int2 clamp_mv(int2 mv, uint mi_row, uint mi_col, uint size, uint mi_rows, uint mi_cols, int border)
 {
-    return int2(clamp_component(mv.x, mi_row, s.mi_rows, mi_extent(MI_HEIGHT_LOG2, size), border),
-                clamp_component(mv.y, mi_col, s.mi_cols, mi_extent(MI_WIDTH_LOG2, size), border));
+    return int2(clamp_component(mv.x, mi_row, mi_rows, mi_extent(MI_HEIGHT_LOG2, size), border),
+                clamp_component(mv.y, mi_col, mi_cols, mi_extent(MI_WIDTH_LOG2, size), border));
 }
 
 // use_mv_hp: both components shorter than COMPANDED_MVREF_THRESH, 8 samples.
@@ -127,48 +154,56 @@ bool short_mv(int2 mv)
 public MvRefs find_mv_refs(MvRefSource s, uint mi_row, uint mi_col, uint size, uint tile_start,
                            uint tile_end)
 {
+    return find_mv_refs_in(s, s.mi_rows, s.mi_cols, s.use_prev, s.allow_hp, mi_row, mi_col, size,
+                           tile_start, tile_end);
+}
+
+// find_mv_refs, reading through `g` in a frame of mi_rows by mi_cols cells.
+public MvRefs find_mv_refs_in<G : IMvGrid>(G g, uint mi_rows, uint mi_cols, bool use_prev,
+                                           bool allow_hp, uint mi_row, uint mi_col, uint size,
+                                           uint tile_start, uint tile_end)
+{
     int2 list[2] = { int2(0, 0), int2(0, 0) };
     uint count = 0;
     uint counter = 0;
     for (uint i = 0; i < 8; i++)
     {
-        int row = int(mi_row) + s.tables.search[size][i][0];
-        int col = int(mi_col) + s.tables.search[size][i][1];
-        if (row < 0 || row >= int(s.mi_rows) || col < int(tile_start) || col >= int(tile_end))
+        int2 offset = g.search(size, i);
+        int row = int(mi_row) + offset.x;
+        int col = int(mi_col) + offset.y;
+        if (row < 0 || row >= int(mi_rows) || col < int(tile_start) || col >= int(tile_end))
             continue;
-        uint at = uint(row) * s.mi_cols + uint(col);
-        uint cell = s.grid[at];
+        uint cell = g.cell(uint(row), uint(col));
         // The nearest two positions also weigh the inter mode's context.
         if (i < 2)
-            counter += s.tables.mode_2_counter[(cell >> 8) & 0xf];
+            counter += g.mode_2_counter((cell >> 8) & 0xf);
         if (is_inter(cell))
-            add(list, count, unpack_mv(s.mvs[at]));
+            add(list, count, unpack_mv(g.mv(uint(row), uint(col))));
     }
-    if (s.use_prev)
+    if (use_prev)
     {
-        uint at = mi_row * s.mi_cols + mi_col;
-        if (is_inter(s.prev_grid[at]))
-            add(list, count, unpack_mv(s.prev_mvs[at]));
+        if (is_inter(g.prev_cell(mi_row, mi_col)))
+            add(list, count, unpack_mv(g.prev_mv(mi_row, mi_col)));
     }
 
     // find_best_ref_mvs: clamped near the frame, without the eighth-sample bit where the frame
     // or the vector's length rules it out, then clamped again.
     for (uint j = 0; j < 2; j++)
     {
-        int2 mv = clamp_mv(list[j], mi_row, mi_col, size, s, MV_BORDER);
-        if (!s.allow_hp || !short_mv(mv))
+        int2 mv = clamp_mv(list[j], mi_row, mi_col, size, mi_rows, mi_cols, MV_BORDER);
+        if (!allow_hp || !short_mv(mv))
         {
             if ((mv.x & 1) != 0)
                 mv.x += mv.x > 0 ? -1 : 1;
             if ((mv.y & 1) != 0)
                 mv.y += mv.y > 0 ? -1 : 1;
         }
-        list[j] = clamp_mv(mv, mi_row, mi_col, size, s, MODE_BORDER);
+        list[j] = clamp_mv(mv, mi_row, mi_col, size, mi_rows, mi_cols, MODE_BORDER);
     }
     MvRefs refs;
     refs.nearest = list[0];
     refs.near = list[1];
-    refs.mode_context = s.tables.counter_to_context[counter];
-    refs.use_hp = s.allow_hp && short_mv(list[0]);
+    refs.mode_context = g.counter_to_context(counter);
+    refs.use_hp = allow_hp && short_mv(list[0]);
     return refs;
 }

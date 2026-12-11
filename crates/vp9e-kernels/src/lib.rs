@@ -992,12 +992,13 @@ pub mod entropy_header {
     const _: () = assert!(size_of::<Params>() == 32);
 }
 
-/// `kernels/entropy_modes.slang`: the entropy coder's parallel path, one thread per superblock,
-/// counting its symbols and transform blocks, or writing its mode info and listing them.
+/// `kernels/entropy_modes.slang`: the entropy coder's parallel path, one workgroup per
+/// superblock, counting its symbols and transform blocks, or writing its mode info and listing
+/// them.
 pub mod entropy_modes {
     use super::{CStr, Kernel, KernelParams};
 
-    pub const KERNEL: Kernel = kernel!("entropy_modes", group = [64, 1, 1]);
+    pub const KERNEL: Kernel = kernel!("entropy_modes", group = [32, 1, 1]);
 
     /// `ModesParams`.
     #[repr(C)]

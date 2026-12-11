@@ -39,12 +39,13 @@ void tile_entropy(uint3 group: SV_GroupID, uniform EntropyParams params)
     uint sb_cols = (f.mi_cols + 7) / 8;
     uint changed = 0;
     uint refined = 0;
+    FrameInfo info = frame_info(f);
     for (uint sb_row = b.x; sb_row < b.y; sb_row += 8)
     {
         for (uint sb_col = b.z; sb_col < b.w; sb_col += 8)
         {
             uint start = w.position();
-            write_superblock(w, f, sb_row, sb_col, b.z, b.w);
+            write_superblock(w, info, f, sb_row, sb_col, b.z, b.w);
             account(f, (sb_row / 8) * sb_cols + sb_col / 8, w.position() - start, changed, refined);
         }
     }
