@@ -2,6 +2,34 @@
 
 Working log, newest first.
 
+## 2026-12-11 - M6.7: each block chooses its vector on a thread of its own
+
+- Measured first: the four rounds in which P frames' blocks weigh their neighbours' vectors took
+  0.43 ms of a desktop P frame on the RX 9060 XT and 0.20 ms on the RTX 5060, 2.2 times as long.
+  Each round, all 32 threads of a superblock's workgroup made the same block's choice, a chain of
+  about 130 reads from global memory, each waiting on the one before, then met at a barrier and
+  went on to the superblock's next block.
+- The blocks of a round read only the vectors of the round before and their own choices, and
+  write only their own cells, so each block now chooses on a thread of its own, without barriers:
+  each thread takes two neighbouring cells in Z order, so that every 16x16 block has its own
+  thread.
+- The rounds take 0.27 to 0.46 times as long on the RX 9060 XT (desktop animation 0.432 -> 0.123
+  ms, Minecraft 0.578 -> 0.154), 0.28 to 0.43 times on the RTX 5060 and 0.23 to 0.49 times on the
+  Radeon iGPU. The streams are byte for byte the previous build's on the RTX 5060 under CUDA and
+  Vulkan, the RX 9060 XT and the Radeon iGPU; the GPU tests pass there, on a Radeon 780M and on an
+  Arc A380; the Khronos validation layer reports nothing. GPU time per P frame against the
+  previous build, p50 / p99 ms, timing builds with stamps between the passes (two rounds, the
+  iGPU one):
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 4.86 / 8.40 -> 4.54 / 8.02 | 3.07 / 5.89 -> 3.00 / 5.79 | 3.32 / 6.56 -> 3.23 / 6.57 | 33.2 / 72.9 -> 32.3 / 70.8 |
+  | Desktop animation, q 40 | 5.03 / 9.55 -> 4.72 / 9.29 | 3.20 / 6.76 -> 3.01 / 6.41 | 3.44 / 7.22 -> 3.32 / 7.05 | 35.6 / 90.2 -> 34.6 / 87.7 |
+  | Scrolling, q 100 | 4.41 / 5.67 -> 4.27 / 5.37 | 2.95 / 4.14 -> 2.98 / 3.75 | 2.93 / 3.87 -> 2.83 / 3.96 | 38.6 / 56.4 -> 37.9 / 54.6 |
+  | Minecraft, q 100 | 8.30 / 10.52 -> 7.87 / 10.09 | 5.59 / 7.55 -> 5.30 / 7.10 | 5.83 / 8.13 -> 5.64 / 7.97 | 109.1 / 124.1 -> 105.8 / 120.1 |
+  | Wikipedia, q 100 | 4.83 / 5.67 -> 4.62 / 5.64 | 3.20 / 4.25 -> 3.08 / 4.12 | 3.19 / 4.28 -> 3.11 / 4.13 | 32.2 / 38.6 -> 31.7 / 37.5 |
+  | Pan, 10 Mbps | 5.93 / 7.10 -> 5.58 / 6.80 | 3.97 / 5.40 -> 3.83 / 4.86 | 4.13 / 5.32 -> 3.97 / 5.15 | 52.2 / 62.7 -> 51.6 / 61.0 |
+
 ## 2026-12-11 - M6.7: the motion search no longer spills on the RX 9060 XT
 
 - Measured first: on the RX 9060 XT the motion search compiled to 256 VGPRs a thread and spilled

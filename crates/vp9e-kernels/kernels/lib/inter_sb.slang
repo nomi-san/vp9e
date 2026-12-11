@@ -926,11 +926,12 @@ void start_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
 // candidates the round before's vectors give the block (`round_mvs`), and keep its cost in
 // `choices`. The neighbours above and to the left, which give a block its nearest
 // candidates, are of the other colour and keep their vectors this round. Blocks read only the
-// round before's vectors, so they choose side by side. A block takes a neighbour's vector where
-// its prediction is as good: its own neighbours are offered it the next round. Ties go to the
-// earlier candidate.
+// round before's vectors and their own choices, and write only their own cells, so they choose
+// side by side, each on a thread of its own. A block takes a neighbour's vector where its
+// prediction is as good: its own neighbours are offered it the next round. Ties go to the earlier
+// candidate.
 void choose_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
-                  uint tile_end, uint round, uint t)
+                  uint tile_end, uint round)
 {
     if (source_unchanged(f, mi_row, mi_col)
         || (((mi_row / mi_size) + (mi_col / mi_size)) & 1) != (round & 1))
@@ -962,16 +963,14 @@ void choose_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
             best_cost = cost;
         }
     }
-    for (uint k = t; k < mi_size * mi_size; k += 32)
+    for (uint k = 0; k < mi_size * mi_size; k++)
     {
         uint r = mi_row + k / mi_size;
         uint col = mi_col + k % mi_size;
         if (r < f.mi_rows && col < f.mi_cols)
             f.mvs[r * f.mi_cols + col] = pack_mv(best_mv);
     }
-    if (t == 0)
-        f.choices[at * CHOICE_WORDS + CHOICE_COST] = best_cost;
-    AllMemoryBarrierWithGroupSync();
+    f.choices[at * CHOICE_WORDS + CHOICE_COST] = best_cost;
 }
 
 // Whether intra beats the block's inter choice, of cost `inter_cost` (start_block, choose_block),
@@ -1990,6 +1989,25 @@ void run<let PASS : uint>(uint3 group, uint3 local, InterParams p)
     if (PASS == PASS_CANDIDATES && decide)
         area_vectors(f, sb_row, sb_col, t);
 
+    // CHOOSE: a thread a block (choose_block), each thread two neighbouring cells in Z order, so
+    // that every 16x16 block has a thread of its own.
+    if (PASS == PASS_CHOOSE)
+    {
+        for (uint z = 2 * t; z < 2 * t + 2 && decide; z++)
+        {
+            uint dc = (z & 1) | ((z >> 1) & 2) | ((z >> 2) & 4);
+            uint dr = ((z >> 1) & 1) | ((z >> 2) & 2) | ((z >> 3) & 4);
+            uint mi_row = sb_row * 8 + dr;
+            uint mi_col = sb_col * 8 + dc;
+            if (mi_row >= f.mi_rows || mi_col >= f.mi_cols)
+                continue;
+            uint mi_size = square_mi(f.grid[mi_row * f.mi_cols + mi_col] & 0xf);
+            if (mi_row % mi_size == 0 && mi_col % mi_size == 0)
+                choose_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, p.diagonal);
+        }
+        return;
+    }
+
     // The superblock's cells in Z order: a block's first cell comes before every cell of the
     // blocks after it in decoding order.
     for (uint z = 0; z < 64; z++)
@@ -2012,8 +2030,6 @@ void run<let PASS : uint>(uint3 group, uint3 local, InterParams p)
             continue;
         else if (PASS == PASS_CANDIDATES)
             start_block(f, mi_row, mi_col, mi_size, tile_start, t);
-        else if (PASS == PASS_CHOOSE)
-            choose_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, p.diagonal, t);
         else
             relabel_block(f, mi_row, mi_col, mi_size, tile_start, tile_end, t);
     }
