@@ -2,6 +2,37 @@
 
 Working log, newest first.
 
+## 2026-12-10 - M6.7: the inter decisions weigh vectors with a third of the groupshared memory
+
+- Measured first: with 16 KB more groupshared memory, the passes that decide P frames' blocks
+  before CODE ran 1.5 to 2.3 times as long on the RX 9060 XT, most of it in CANDIDATES (1.85 to
+  2.42 times), which weighs each block's candidate vectors by predicting it; the search ran 1.7
+  times as long, and the loop filter, entropy coding's MODES and INTRA as long as before.
+  CANDIDATES held 8.7 KB a workgroup, of which it used the rows of prediction tiles 32 samples
+  wide and 288 values, so about 14 workgroups fitted a 9060 XT WGP.
+- CANDIDATES and PARTITION now take a size module of their own: prediction tiles 16 samples wide
+  and arrays sized for what they use, 3 KB and 1.5 KB a workgroup, from 8.7 and 4.6 KB.
+- The gain is smaller than the test's slowdown suggested, as enough superblocks now fit at once
+  for the slowest of them to set the pass's time: CANDIDATES takes 0.66 to 0.86 times as long on
+  the RX 9060 XT and 0.57 to 0.61 on a Radeon iGPU; on the RTX 5060 0.72 to 1.08 times, Minecraft
+  0.72 and the desktop clips 5 to 8% longer (about 0.02 ms). With tiles 32 samples wide (4.6 KB)
+  it took 0.78 to 0.87 times as long on the RX 9060 XT and no less on the RTX 5060.
+- The streams are byte for byte the previous build's on the RTX 5060 under CUDA and Vulkan, the RX
+  9060 XT and the Radeon iGPU. The GPU tests pass there and on a Radeon 780M and an Arc A380, and
+  the Khronos validation layer reports nothing. GPU time per P frame against the previous build,
+  p50 / p99 ms, timing builds with stamps between the passes:
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 5.47 / 9.24 -> 5.41 / 9.09 | 3.29 / 6.46 -> 3.32 / 6.20 | 3.63 / 6.87 -> 3.60 / 7.05 | 34.4 / 75.7 -> 32.4 / 71.8 |
+  | Desktop animation, q 40 | 5.68 / 10.50 -> 5.61 / 10.29 | 3.38 / 6.83 -> 3.36 / 6.89 | 3.67 / 7.56 -> 3.68 / 7.80 | 36.7 / 92.7 -> 35.0 / 89.1 |
+  | Scrolling, q 100 | 4.86 / 6.47 -> 4.79 / 6.29 | 3.10 / 4.01 -> 3.05 / 4.41 | 3.05 / 4.15 -> 3.03 / 4.13 | 40.2 / 59.2 -> 37.9 / 55.4 |
+  | Minecraft, q 100 | 9.55 / 11.98 -> 9.12 / 11.35 | 6.11 / 8.31 -> 5.91 / 8.03 | 6.42 / 8.71 -> 6.25 / 8.52 | 114.6 / 130.4 -> 107.7 / 121.7 |
+  | Wikipedia, q 100 | 5.46 / 6.47 -> 5.41 / 6.40 | 3.35 / 4.45 -> 3.34 / 4.40 | 3.58 / 4.46 -> 3.49 / 4.30 | 34.0 / 40.7 -> 31.9 / 38.1 |
+  | Pan, 10 Mbps | 6.71 / 7.90 -> 6.53 / 7.69 | 4.17 / 5.30 -> 4.13 / 5.36 | 4.48 / 5.69 -> 4.33 / 5.76 | 54.7 / 66.3 -> 51.6 / 61.6 |
+
+  The RTX 5060's frames move within their run-to-run spread.
+
 ## 2026-12-10 - M6.7: P frames code their blocks with a quarter of the groupshared memory
 
 - Measured first: the inter coder's CODE pass codes each superblock's blocks one after another in

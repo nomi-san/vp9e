@@ -3,7 +3,7 @@
 // superblock.
 
 import inter_sb;
-import sizes32;
+import sizes_decide;
 
 [shader("compute")]
 [numthreads(32, 1, 1)]

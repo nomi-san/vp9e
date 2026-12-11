@@ -11,8 +11,9 @@
 // workgroup calls them; thread `i` transforms row `i`, then column `i`.
 //
 // The groupshared arrays' sizes, and the largest transform, are link-time constants: each kernel
-// that imports this module imports lib/sizes32 or lib/sizes8, which give them. A kernel whose
-// transforms go up to 8x8 holds a quarter of the memory, so more of its workgroups fit at once.
+// that imports this module imports lib/sizes32, lib/sizes8 or lib/sizes_decide, which give them.
+// A kernel whose transforms go up to 8x8 holds a quarter of the memory, so more of its workgroups
+// fit at once.
 module transform;
 
 typealias tran_high_t = int;
