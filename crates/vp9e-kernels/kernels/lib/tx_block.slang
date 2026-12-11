@@ -152,6 +152,10 @@ public void load_prediction(uint* plane, uint stride, uint x, uint y, uint size,
 // skipped block has no residual.
 public void store_prediction(uint* recon, uint stride, uint x, uint y, uint size, uint t)
 {
+    // Each thread packs four samples that other threads predicted (predict_intra): wait for them.
+    // Where the workgroup runs as more than one hardware thread (an Arc A380), the threads drift
+    // apart, and one packed what the previous block left in g_pred.
+    GroupMemoryBarrierWithGroupSync();
     uint words = size / 4;
     for (uint k = t; k < size * words; k += 32)
     {

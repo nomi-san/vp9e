@@ -2,6 +2,33 @@
 
 Working log, newest first.
 
+## 2026-12-11 - M6.7: INTRA's skipped blocks wait for their whole prediction
+
+- On an Arc A380 the inter coder's comparison with the reference encoder failed now and then, at a
+  different case each run though its inputs are seeded: a few rows of a skipped intra block held
+  samples of the block predicted before it. INTRA predicts each transform block into groupshared
+  memory a sample a thread, then stores a skipped block's prediction four samples a word, each
+  thread packing samples that other threads predicted, with no barrier between the two. NVIDIA
+  and AMD GPUs run INTRA's 32-thread workgroups as one wave in lockstep; the A380 evidently runs
+  them as more than one hardware thread, which drift apart.
+- Storing a prediction now starts with a workgroup barrier. The A380 passed the comparison in 5
+  runs of 5. The GPU tests pass on it, on a Radeon 780M, and on the RTX 5060 under CUDA and
+  Vulkan, the RX 9060 XT and a Radeon iGPU, whose streams are byte for byte the previous build's;
+  the Khronos validation layer reports nothing. INTRA takes 0.98 to 1.01 times as long on the RX
+  9060 XT, 0.97 to 1.01 on the RTX 5060 under Vulkan and 1.02 to 1.16 under CUDA (0.04 ms at
+  most), and P frames 0.98 to 1.01 times. GPU time per P frame against the previous build, p50 /
+  p99 ms, timing builds with stamps between the passes (two rounds on the RTX 5060, one on the RX
+  9060 XT):
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan |
+  |---|---|---|---|
+  | Desktop animation, q 100 | 4.93 / 8.44 -> 4.90 / 8.46 | 3.24 / 6.05 -> 3.25 / 6.03 | 3.35 / 6.68 -> 3.38 / 6.62 |
+  | Desktop animation, q 40 | 5.10 / 9.84 -> 5.09 / 9.59 | 3.28 / 6.78 -> 3.28 / 6.80 | 3.45 / 7.35 -> 3.44 / 7.30 |
+  | Scrolling, q 100 | 4.50 / 5.78 -> 4.49 / 5.76 | 3.06 / 3.87 -> 3.05 / 4.00 | 2.95 / 3.98 -> 2.93 / 4.04 |
+  | Minecraft, q 100 | 8.39 / 10.76 -> 8.41 / 10.64 | 5.65 / 7.62 -> 5.65 / 7.55 | 5.91 / 8.28 -> 5.90 / 8.28 |
+  | Wikipedia, q 100 | 4.93 / 5.73 -> 4.93 / 5.77 | 3.17 / 3.92 -> 3.21 / 4.01 | 3.24 / 4.09 -> 3.19 / 4.09 |
+  | Pan, 10 Mbps | 6.04 / 7.21 -> 6.03 / 7.26 | 4.02 / 5.15 -> 4.03 / 5.05 | 4.09 / 5.40 -> 4.11 / 5.30 |
+
 ## 2026-12-11 - M6.7: entropy coding walks each superblock from groupshared memory
 
 - Measured first: entropy coding's MODES passes, which count and then write each superblock's
