@@ -2,6 +2,33 @@
 
 Working log, newest first.
 
+## 2026-12-11 - M6.7: the motion search no longer spills on the RX 9060 XT
+
+- Measured first: on the RX 9060 XT the motion search compiled to 256 VGPRs a thread and spilled
+  64 bytes; a Radeon iGPU's compiler gave the same kernel 108 and the RTX 5060's 139 registers.
+  Rolling its loops one at a time showed where: the fractions' vertical pass, unrolled over each
+  thread's four samples, kept all their loads live.
+- That loop is now rolled: 153 VGPRs and no spills on the RX 9060 XT, where the search takes 0.92
+  to 0.93 times as long (desktop animation 0.775 -> 0.716 ms, Minecraft 1.575 -> 1.464), and the
+  same as before on the RTX 5060 and the Radeon iGPU. Fewer registers cost more than they gained:
+  rolling the quarter-size search's 64-sample loop as well (106 VGPRs) made the search 1.9 to 2.15
+  times as long on the RX 9060 XT, and keeping each thread's vectors' sums while reading the
+  window a row at a time (110) gained less than this alone and ran 1.13 times as long on the
+  iGPU.
+- The streams are byte for byte the previous build's on the RTX 5060 under CUDA and Vulkan, the RX
+  9060 XT and the Radeon iGPU; the GPU tests pass there, on a Radeon 780M and on an Arc A380; the
+  Khronos validation layer reports nothing. GPU time per P frame against the previous build, p50 /
+  p99 ms, timing builds with stamps between the passes (two rounds, the iGPU one):
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 4.93 / 9.51 -> 4.85 / 8.41 | 3.30 / 6.34 -> 3.28 / 6.32 | 3.46 / 6.88 -> 3.48 / 6.85 | 33.1 / 72.6 -> 33.5 / 73.0 |
+  | Desktop animation, q 40 | 5.07 / 9.62 -> 5.02 / 9.55 | 3.21 / 6.56 -> 3.24 / 6.63 | 3.40 / 7.28 -> 3.40 / 7.21 | 35.7 / 90.0 -> 35.5 / 89.7 |
+  | Scrolling, q 100 | 4.52 / 5.75 -> 4.39 / 5.65 | 2.94 / 3.78 -> 2.93 / 3.88 | 2.87 / 3.87 -> 2.90 / 3.93 | 38.6 / 56.8 -> 38.7 / 56.5 |
+  | Minecraft, q 100 | 8.42 / 10.82 -> 8.30 / 10.54 | 5.57 / 7.36 -> 5.57 / 7.49 | 5.80 / 8.14 -> 5.82 / 8.23 | 109.3 / 123.5 -> 109.0 / 123.9 |
+  | Wikipedia, q 100 | 4.91 / 6.04 -> 4.86 / 5.67 | 3.10 / 4.00 -> 3.23 / 4.01 | 3.20 / 3.99 -> 3.24 / 3.99 | 32.3 / 38.6 -> 32.2 / 38.5 |
+  | Pan, 10 Mbps | 6.03 / 7.21 -> 5.92 / 7.13 | 4.04 / 5.13 -> 4.03 / 5.22 | 4.10 / 5.39 -> 4.10 / 5.43 | 52.3 / 62.3 -> 52.4 / 62.7 |
+
 ## 2026-12-11 - M6.7: INTRA's skipped blocks wait for their whole prediction
 
 - On an Arc A380 the inter coder's comparison with the reference encoder failed now and then, at a

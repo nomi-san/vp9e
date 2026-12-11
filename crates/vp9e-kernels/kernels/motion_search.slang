@@ -286,7 +286,10 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
                 if (row == 1 && column == 1)
                     continue;
                 uint c = row * 3 + column < 4 ? row * 3 + column : row * 3 + column - 1;
-                [ForceUnroll]
+                // Rolled: unrolled too, the RX 9060 XT's compiler kept the four samples' loads
+                // live and gave the kernel 256 VGPRs and spills; rolled, 153 and none, and the
+                // search runs 7-8% faster there (D195).
+                [loop]
                 for (uint j = 0; j < 4; j++)
                 {
                     uint k = t + 64 * j;
