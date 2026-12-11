@@ -2,6 +2,32 @@
 
 Working log, newest first.
 
+## 2026-12-11 - M6.7: the search's full-size refinement reads LAST from groupshared memory
+
+- Measured first: the motion search's full-size refinement, 26 candidates around the half-size
+  vector and zero, took 0.14 ms of a P frame on the RX 9060 XT against 0.05 to 0.06 on the RTX
+  5060. Each thread read every candidate's samples of LAST from global memory, 104 a thread; the
+  quarter-size search, which brings its samples into groupshared memory first, runs as fast as on
+  the RTX 5060.
+- The 20x20 of LAST that the candidates around the half-size vector reach, and the block's own
+  16x16 for the zero vector, now come into groupshared memory first, each sample read once.
+- The search takes 0.96 times as long on the RX 9060 XT, 0.98 on the Radeon iGPU, 1.00 to 1.01 on
+  the RTX 5060 under CUDA and 1.01 under Vulkan: about half the gap, as each thread's 26 sums still
+  meet through groupshared atomics. The streams are byte for byte the previous build's on the RTX
+  5060 under CUDA and Vulkan, the RX 9060 XT and the Radeon iGPU; the GPU tests pass there, on a
+  Radeon 780M and on an Arc A380; the Khronos validation layer reports nothing. GPU time per P
+  frame against the previous build, p50 / p99 ms, timing builds with stamps between the passes
+  (two rounds, the iGPU one):
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 4.26 / 7.73 -> 4.23 / 7.70 | 2.95 / 5.89 -> 3.03 / 5.66 | 3.14 / 6.44 -> 3.17 / 6.43 | 33.5 / 72.3 -> 33.1 / 71.9 |
+  | Desktop animation, q 40 | 4.43 / 8.90 -> 4.40 / 8.87 | 3.04 / 6.43 -> 3.05 / 6.44 | 3.31 / 7.23 -> 3.27 / 7.16 | 35.7 / 89.5 -> 35.4 / 88.3 |
+  | Scrolling, q 100 | 3.88 / 4.90 -> 3.82 / 4.89 | 2.91 / 3.85 -> 2.91 / 3.87 | 2.83 / 3.74 -> 2.84 / 3.75 | 39.6 / 57.2 -> 39.2 / 56.7 |
+  | Minecraft, q 100 | 7.41 / 9.60 -> 7.36 / 9.48 | 5.34 / 7.31 -> 5.37 / 7.83 | 5.65 / 7.96 -> 5.70 / 7.94 | 108.3 / 122.3 -> 107.7 / 122.0 |
+  | Wikipedia, q 100 | 4.32 / 5.07 -> 4.31 / 5.07 | 3.03 / 3.91 -> 3.02 / 3.77 | 3.11 / 3.95 -> 3.09 / 4.00 | 32.8 / 38.9 -> 32.6 / 38.5 |
+  | Pan, 10 Mbps | 5.13 / 6.31 -> 5.11 / 6.25 | 3.84 / 4.85 -> 3.81 / 4.79 | 3.93 / 5.30 -> 4.00 / 5.32 | 53.8 / 63.1 -> 53.2 / 62.5 |
+
 ## 2026-12-11 - M6.7: the loop filter moves each region in and out in batches
 
 - Measured first: the loop filter took 0.69 ms of a P frame on the RX 9060 XT against 0.47 to

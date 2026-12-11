@@ -97,6 +97,9 @@ int filtered(int sum)
 // Samples the workgroup reads many times, one phase at a time:
 // - the quarter-size search's: the 40x40 of LAST that its vectors reach (REACH), then the 8x8
 //   window of the source (WINDOW), as `at` reads them;
+// - the full-size refinement's: the 20x20 of LAST that its 25 candidates around the half-size
+//   vector reach (FULL_REACH), then the block's own 16x16 of LAST for the zero vector, as `at`
+//   reads them;
 // - a ring's predictions of the block from LAST, by the specification's two passes of the 8-tap
 //   filter: its candidates take three columns offsets and three row offsets, so the horizontal
 //   pass runs once for each column offset, over every row a candidate's vertical pass reads (24 at
@@ -107,7 +110,9 @@ static const uint REACH = 40;
 static const uint WINDOW = REACH * REACH;
 static const uint RINGS = 3 * 24 * 16;
 static const uint SPAN = 24;
-// More than WINDOW + 64.
+static const uint FULL_REACH = 20;
+static const uint FULL_WINDOW = FULL_REACH * FULL_REACH;
+// More than WINDOW + 64 and FULL_WINDOW + 256.
 static groupshared int g_samples[RINGS + 24 * SPAN];
 
 // The first of the rows the vertical pass of the 16x16 block whose top row is `y` reads for a
@@ -187,9 +192,30 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
     v = center + int2(int(found % 5) - 2, int(found / 5) - 2);
     GroupMemoryBarrierWithGroupSync();
 
-    // Full size: +-2 around it, and zero; the block's 16x16, four samples a thread.
+    // Full size: +-2 around it, and zero; the block's 16x16, four samples a thread. The samples of
+    // LAST that the candidates reach come into groupshared memory first, each read once from global
+    // memory rather than once for each candidate: the RX 9060 XT's search then takes 0.96 times as
+    // long (D212).
     center = v * 2;
     clear_sads(t);
+    int fx = int(bx) * 16 + center.x - 2;
+    int fy = int(by) * 16 + center.y - 2;
+    [ForceUnroll]
+    for (uint j = 0; j < (FULL_WINDOW + 63) / 64; j++)
+    {
+        uint k = t + 64 * j;
+        if (k < FULL_WINDOW)
+            g_samples[k] = at(f.last0, f.stride0, fx + int(k % FULL_REACH),
+                              fy + int(k / FULL_REACH), f.width0, f.height0);
+    }
+    [ForceUnroll]
+    for (uint j = 0; j < 4; j++)
+    {
+        uint k = t + 64 * j;
+        g_samples[FULL_WINDOW + k] = at(f.last0, f.stride0, int(bx) * 16 + int(k % 16),
+                                        int(by) * 16 + int(k / 16), f.width0, f.height0);
+    }
+    GroupMemoryBarrierWithGroupSync();
     {
         uint sums[26];
         for (uint c = 0; c < 26; c++)
@@ -199,11 +225,11 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
             int x = int(bx) * 16 + int(k % 16);
             int y = int(by) * 16 + int(k / 16);
             int s = at(f.source0, f.stride0, x, y, f.width0, f.height0);
-            for (uint c = 0; c < 26; c++)
-            {
-                int2 d = c < 25 ? center + int2(int(c % 5) - 2, int(c / 5) - 2) : int2(0, 0);
-                sums[c] += uint(abs(s - at(f.last0, f.stride0, x + d.x, y + d.y, f.width0, f.height0)));
-            }
+            // The window's sample for candidate 0, (-2, -2) from the block's.
+            uint first = (k / 16) * FULL_REACH + k % 16;
+            for (uint c = 0; c < 25; c++)
+                sums[c] += uint(abs(s - g_samples[first + (c / 5) * FULL_REACH + c % 5]));
+            sums[25] += uint(abs(s - g_samples[FULL_WINDOW + k]));
         }
         for (uint c = 0; c < 26; c++)
             InterlockedAdd(g_sad[c], sums[c]);
