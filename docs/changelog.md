@@ -2,6 +2,34 @@
 
 Working log, newest first.
 
+## 2026-12-11 - M6.7: the loop filter moves each region in and out in batches
+
+- Measured first: the loop filter took 0.69 ms of a P frame on the RX 9060 XT against 0.47 to
+  0.54 on the RTX 5060, averaged over six clips. With every workgroup returning at once its 62
+  dependent dispatches at 1080p cost 0.025 to 0.043 ms. Builds that stop the filter after each
+  phase put the whole difference in copying each superblock's region into groupshared memory
+  (3.8 us a diagonal against 1.5) and back (2.3 against 1.0 to 1.2); the filtering itself ran as
+  fast as on the RTX 5060. Each thread loaded a word, unpacked it, then loaded the next, about 20
+  words in turn.
+- Each thread now loads all its words first and then unpacks them, and packs all its words before
+  it stores them. Their rows and columns step by 64 words from one division a thread: a division
+  a word made the filter 1.17 to 1.29 times as slow on the RTX 5060, which has no integer divide.
+- The filter takes 0.65 to 0.71 times as long on the RX 9060 XT (P frames 0.94 to 0.97), 0.77 to
+  0.93 on the Radeon iGPU, 0.98 to 1.03 on the RTX 5060 under CUDA and 1.04 to 1.06 under Vulkan.
+  The streams are byte for byte the previous build's on the RTX 5060 under CUDA and Vulkan, the RX
+  9060 XT and the Radeon iGPU; the GPU tests pass there, on a Radeon 780M and on an Arc A380; the
+  Khronos validation layer reports nothing. GPU time per P frame against the previous build, p50 /
+  p99 ms, timing builds with stamps between the passes (two rounds, the iGPU one):
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 4.45 / 7.93 -> 4.26 / 7.72 | 3.01 / 5.63 -> 3.01 / 5.83 | 3.12 / 6.35 -> 3.15 / 6.54 | 33.4 / 72.1 -> 33.5 / 72.1 |
+  | Desktop animation, q 40 | 4.60 / 9.11 -> 4.42 / 8.90 | 3.07 / 6.39 -> 3.04 / 6.38 | 3.23 / 7.01 -> 3.25 / 7.04 | 35.7 / 89.7 -> 35.6 / 89.3 |
+  | Scrolling, q 100 | 4.11 / 5.15 -> 3.88 / 4.90 | 2.92 / 3.70 -> 2.91 / 3.90 | 2.84 / 3.78 -> 2.87 / 3.88 | 40.1 / 57.4 -> 39.5 / 57.2 |
+  | Minecraft, q 100 | 7.65 / 9.78 -> 7.41 / 9.54 | 5.35 / 7.24 -> 5.34 / 7.31 | 5.61 / 8.21 -> 5.69 / 7.93 | 108.5 / 122.7 -> 108.0 / 122.2 |
+  | Wikipedia, q 100 | 4.52 / 5.26 -> 4.33 / 5.09 | 2.98 / 3.76 -> 3.00 / 3.74 | 3.08 / 3.91 -> 3.15 / 4.15 | 33.0 / 39.2 -> 32.7 / 38.7 |
+  | Pan, 10 Mbps | 5.39 / 6.54 -> 5.13 / 6.33 | 3.83 / 4.87 -> 3.88 / 5.00 | 3.94 / 5.14 -> 3.98 / 5.18 | 54.0 / 63.2 -> 53.6 / 63.1 |
+
 ## 2026-12-11 - M6.7: the search's subpel filters multiply 24 bits at a time on RDNA3 and RDNA4
 
 - Measured first: the motion search took 1.06 ms of a P frame on the RX 9060 XT against 0.76 on

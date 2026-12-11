@@ -22,6 +22,8 @@ import filter;
 
 // The region: up to 8 + 64 rows of 8 + 64 samples.
 static const uint REGION = 72;
+// The most words of a region a thread moves, (72 / 4) x 72 over 64 threads.
+static const uint THREAD_WORDS = (REGION / 4 * REGION + 63) / 64;
 static groupshared int g_s[72 * 72];
 // The superblock's decisions, lib/filter's bytes.
 static groupshared uint g_edges[EDGE_WORDS - 1];
@@ -176,15 +178,44 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
     uint stride = f.stride_y >> sub;
     uint* samples = plane_of(f, plane);
 
-    // The region, a word at a time.
+    // The region, a word at a time: a thread's loads all first, then their samples, so that the
+    // loads wait together rather than each for the one before, which took the RX 9060 XT 2.5 times
+    // the RTX 5060's time (D208). Thread t moves words t, t + 64, ...: their rows and word columns,
+    // `rows` and `columns`, step by 64 words from one division, as a division a word cost NVIDIA
+    // GPUs more than the batching saved (D209). Past the region's last word a thread loads that
+    // word again and keeps nothing of it.
     uint words = (left + size) / 4;
-    for (uint k = t; k < words * (top + size); k += 64)
+    uint count = words * (top + size);
+    uint rows[THREAD_WORDS];
+    uint columns[THREAD_WORDS];
+    rows[0] = t / words;
+    columns[0] = t % words;
+    [ForceUnroll]
+    for (uint j = 1; j < THREAD_WORDS; j++)
     {
-        uint r = k / words;
-        uint c = (k % words) * 4;
-        uint word = samples[(y0 - top + r) * (stride / 4) + (x0 - left + c) / 4];
-        for (uint b = 0; b < 4; b++)
-            g_s[r * REGION + c + b] = int((word >> (b * 8)) & 0xff);
+        uint c = columns[j - 1] + 64 % words;
+        uint carry = c >= words ? 1 : 0;
+        columns[j] = c - carry * words;
+        rows[j] = rows[j - 1] + 64 / words + carry;
+    }
+    uint base = (y0 - top) * (stride / 4) + (x0 - left) / 4;
+    uint loaded[THREAD_WORDS];
+    [ForceUnroll]
+    for (uint j = 0; j < THREAD_WORDS; j++)
+    {
+        bool inside = t + 64 * j < count;
+        uint r = inside ? rows[j] : top + size - 1;
+        uint c = inside ? columns[j] : words - 1;
+        loaded[j] = samples[base + r * (stride / 4) + c];
+    }
+    [ForceUnroll]
+    for (uint j = 0; j < THREAD_WORDS; j++)
+    {
+        if (t + 64 * j < count)
+        {
+            for (uint b = 0; b < 4; b++)
+                g_s[rows[j] * REGION + columns[j] * 4 + b] = int((loaded[j] >> (b * 8)) & 0xff);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -215,13 +246,22 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
     }
     GroupMemoryBarrierWithGroupSync();
 
-    for (uint k = t; k < words * (top + size); k += 64)
+    // Back likewise: the samples all first, then the stores.
+    uint packed[THREAD_WORDS];
+    [ForceUnroll]
+    for (uint j = 0; j < THREAD_WORDS; j++)
     {
-        uint r = k / words;
-        uint c = (k % words) * 4;
-        uint word = 0;
+        bool inside = t + 64 * j < count;
+        uint r = inside ? rows[j] : top + size - 1;
+        uint c = inside ? columns[j] : words - 1;
+        packed[j] = 0;
         for (uint b = 0; b < 4; b++)
-            word |= uint(g_s[r * REGION + c + b]) << (b * 8);
-        samples[(y0 - top + r) * (stride / 4) + (x0 - left + c) / 4] = word;
+            packed[j] |= uint(g_s[r * REGION + c * 4 + b]) << (b * 8);
+    }
+    [ForceUnroll]
+    for (uint j = 0; j < THREAD_WORDS; j++)
+    {
+        if (t + 64 * j < count)
+            samples[base + rows[j] * (stride / 4) + columns[j]] = packed[j];
     }
 }
