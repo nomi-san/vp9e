@@ -250,10 +250,13 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         {
             int start_x = ((int(bx) * 16) << 4) + 2 * (mv.x + (int(column) - 1) * step);
             uint kernel_x = (f.filter * 16 + uint(start_x & 15)) * 8;
+            // The taps sign-extended from 16 bits and the samples from 24: no value changes (taps
+            // are -128 to 128, samples 0 to 255), but RDNA's compiler then multiplies them with
+            // full-rate 24-bit multiply-adds, not quarter-rate 32-bit multiplies (D203).
             int taps[8];
             [ForceUnroll]
             for (uint j = 0; j < 8; j++)
-                taps[j] = f.filters[kernel_x + j];
+                taps[j] = (f.filters[kernel_x + j] << 16) >> 16;
             uint shift = uint((start_x >> 4) - 3 - left);
             for (uint k = t; k < rows * 16; k += 64)
             {
@@ -261,7 +264,7 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
                 int across = 0;
                 [ForceUnroll]
                 for (uint j = 0; j < 8; j++)
-                    across += taps[j] * g_samples[from + j];
+                    across += taps[j] * ((g_samples[from + j] << 8) >> 8);
                 g_samples[column * rows * 16 + k] = filtered(across);
             }
         }
@@ -275,10 +278,11 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         {
             int v = mv.y + (int(row) - 1) * step;
             uint kernel_y = (f.filter * 16 + uint(((int(by) * 16 << 4) + 2 * v) & 15)) * 8;
+            // Sign-extended as in the horizontal pass, for full-rate multiplies on RDNA.
             int taps[8];
             [ForceUnroll]
             for (uint tap = 0; tap < 8; tap++)
-                taps[tap] = f.filters[kernel_y + tap];
+                taps[tap] = (f.filters[kernel_y + tap] << 16) >> 16;
             uint first = uint(first_row(int(by) * 16, v) - top);
             [ForceUnroll]
             for (uint column = 0; column < 3; column++)
@@ -297,7 +301,7 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
                     int sum = 0;
                     [ForceUnroll]
                     for (uint tap = 0; tap < 8; tap++)
-                        sum += taps[tap] * g_samples[at_row + tap * 16];
+                        sum += taps[tap] * ((g_samples[at_row + tap * 16] << 8) >> 8);
                     sums[c] += uint(abs(source[j] - filtered(sum)));
                 }
             }

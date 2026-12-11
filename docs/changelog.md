@@ -2,6 +2,36 @@
 
 Working log, newest first.
 
+## 2026-12-11 - M6.7: the search's subpel filters multiply 24 bits at a time on RDNA3 and RDNA4
+
+- Measured first: the motion search took 1.06 ms of a P frame on the RX 9060 XT against 0.76 on
+  the RTX 5060, averaged over six clips. Builds that stop the search after each of its phases put
+  the difference in the last three: the full-size refinement (+0.08 to 0.09 ms) and the half- and
+  quarter-sample rings (+0.11 to 0.18 together); the quarter-size search, the largest phase, was
+  within 0.04 ms. In the rings each tap of the 8-tap filters compiled to a quarter-rate 32-bit
+  multiply on the RX 9060 XT, about 400 a thread a ring.
+- The rings now sign-extend the taps from 16 bits and the samples from 24. No value changes (taps
+  are -128 to 128, samples 0 to 255), but the RX 9060 XT's compiler then uses full-rate 24-bit
+  multiply-adds: 88 of the kernel's 99 32-bit multiplies go, and as those instructions read only
+  24 bits, the samples' extension costs nothing. A Radeon 780M's compiler does the same. A Radeon
+  iGPU's (RDNA2) forms no 24-bit multiplies and keeps the extensions.
+- The search takes 0.84 to 0.85 times as long on the RX 9060 XT (P frames 0.96 to 0.98), 0.98
+  times on the RTX 5060 under Vulkan and 1.01 under CUDA, whose code keeps the shifts, and 1.10 to
+  1.11 times on the Radeon iGPU (P frames 1.02 to 1.06). The streams are byte for byte the
+  previous build's on the RTX 5060 under CUDA and Vulkan, the RX 9060 XT and the Radeon iGPU; the
+  GPU tests pass there, on a Radeon 780M and on an Arc A380; the Khronos validation layer reports
+  nothing. GPU time per P frame against the previous build, p50 / p99 ms, timing builds with
+  stamps between the passes (two rounds, the iGPU one):
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 4.54 / 8.02 -> 4.45 / 7.90 | 3.00 / 5.63 -> 3.00 / 5.82 | 3.16 / 6.35 -> 3.14 / 6.56 | 32.3 / 71.0 -> 33.5 / 72.3 |
+  | Desktop animation, q 40 | 4.70 / 9.21 -> 4.60 / 9.16 | 3.02 / 6.54 -> 3.03 / 6.54 | 3.27 / 7.23 -> 3.23 / 7.00 | 34.5 / 88.1 -> 35.8 / 89.5 |
+  | Scrolling, q 100 | 4.29 / 5.36 -> 4.09 / 5.10 | 2.93 / 3.95 -> 2.91 / 3.84 | 2.83 / 3.74 -> 2.82 / 3.70 | 37.8 / 54.9 -> 40.1 / 57.9 |
+  | Minecraft, q 100 | 7.86 / 10.07 -> 7.63 / 9.79 | 5.32 / 7.11 -> 5.35 / 7.44 | 5.62 / 8.02 -> 5.66 / 7.91 | 106.1 / 120.0 -> 108.7 / 123.5 |
+  | Wikipedia, q 100 | 4.62 / 5.37 -> 4.51 / 5.28 | 3.08 / 3.93 -> 3.04 / 3.71 | 3.08 / 4.12 -> 3.15 / 4.12 | 31.6 / 37.3 -> 32.9 / 38.9 |
+  | Pan, 10 Mbps | 5.60 / 6.76 -> 5.39 / 6.53 | 3.82 / 5.04 -> 3.83 / 4.77 | 3.93 / 5.15 -> 3.96 / 5.23 | 51.0 / 60.6 -> 54.1 / 63.6 |
+
 ## 2026-12-11 - M6.7: each block chooses its vector on a thread of its own
 
 - Measured first: the four rounds in which P frames' blocks weigh their neighbours' vectors took
