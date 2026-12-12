@@ -1,5 +1,6 @@
-//! The Vulkan runtime: one compute queue on one physical device, at the highest global priority
-//! the driver permits (D10), and on NVIDIA at a raised occupancy priority within our own work.
+//! The Vulkan runtime: one compute queue on one physical device, at global priority HIGH where
+//! the driver permits it (D10, D231), and on NVIDIA at a raised occupancy priority within our own
+//! work.
 //!
 //! Every object holds the device. A batch records into a command buffer of its own, with a
 //! memory barrier between consecutive operations, so each sees the complete results of the ones
@@ -206,14 +207,6 @@ impl Drop for Device {
     }
 }
 
-/// Global priorities from highest to lowest, as `VK_KHR_global_priority` numbers them.
-const PRIORITIES: [vk::QueueGlobalPriorityKHR; 4] = [
-    vk::QueueGlobalPriorityKHR::REALTIME,
-    vk::QueueGlobalPriorityKHR::HIGH,
-    vk::QueueGlobalPriorityKHR::MEDIUM,
-    vk::QueueGlobalPriorityKHR::LOW,
-];
-
 impl Device {
     fn open(instance: &Arc<Instance>, physical: vk::PhysicalDevice) -> Result<Self, Error> {
         let vk = &instance.instance;
@@ -278,22 +271,26 @@ impl Device {
             .ok_or(Error::NoDevice)?;
         let family = u32::try_from(index).map_err(|_| Error::NoDevice)?;
         let timestamp_bits = flags[index].1;
-        // The highest priority the family lists first, down to the default; MEDIUM is the
-        // default, which needs no request. A level the family lists may still be refused to an
-        // unprivileged process (NVIDIA refuses HIGH and REALTIME), so each is tried in turn.
-        let mut tries: Vec<Option<vk::QueueGlobalPriorityKHR>> = match global_priority {
-            Some(_) => {
-                let listed = &listed[index];
-                let count = usize::try_from(listed.priority_count).unwrap_or(0);
-                let listed = listed.priorities.get(..count).unwrap_or(&[]);
-                PRIORITIES
-                    .into_iter()
-                    .filter(|p| listed.contains(p) && *p > vk::QueueGlobalPriorityKHR::MEDIUM)
-                    .map(Some)
-                    .collect()
-            }
-            None => Vec::new(),
+        // HIGH where the family lists it, then the default, MEDIUM, which needs no request: a
+        // level the family lists may still be refused (NVIDIA grants HIGH only to a process whose
+        // GPU scheduling class is HIGH or REALTIME). Never REALTIME: beside a game-like graphics
+        // load, AMD's realtime compute queue ran the encoder at 2 to 2.5 times its idle time where
+        // a HIGH one kept it at idle's (D231), and on NVIDIA under the REALTIME class a HIGH queue
+        // did as well as a realtime one (D232).
+        let high = vk::QueueGlobalPriorityKHR::HIGH;
+        let lists_high = global_priority.is_some() && {
+            let listed = &listed[index];
+            let count = usize::try_from(listed.priority_count).unwrap_or(0);
+            listed
+                .priorities
+                .get(..count)
+                .unwrap_or(&[])
+                .contains(&high)
         };
+        let mut tries = Vec::new();
+        if lists_high {
+            tries.push(Some(high));
+        }
         tries.push(None);
 
         // NVIDIA's occupancy priority, if the driver offers it.
@@ -577,7 +574,7 @@ impl fmt::Debug for VulkanDevice {
 }
 
 impl VulkanDevice {
-    /// The global priority its queue got: the highest the driver permits.
+    /// The global priority its queue got: HIGH where the driver permits it, else the default.
     pub fn priority(&self) -> &'static str {
         match self.device.priority {
             vk::QueueGlobalPriorityKHR::REALTIME => "realtime",

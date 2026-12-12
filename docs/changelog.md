@@ -2,6 +2,36 @@
 
 Working log, newest first.
 
+## 2026-12-12 - M6.8: the Vulkan queue asks for HIGH priority, never REALTIME
+
+- Measured first, beside a game: a contention bench captures and encodes one virtual 1080p
+  display, as the live latency runs do, while a game stand-in renders on a second display of the
+  same GPU (a full-screen pass in 200 draws, a flush every 20, uncapped; about 4.8 or 7.7 ms of GPU
+  time a frame alone). Beside it the encoder missed its latency target on both GPUs: acquired to
+  bitstream p50 10 to 15 ms against 3 to 4 idle.
+- The RX 9060 XT's driver lists REALTIME for the compute queue and grants it to an ordinary
+  process, and the encoder took the highest level listed. Beside the stand-in a REALTIME queue ran
+  the encoder's work at 2 to 2.5 times its idle GPU time, a MEDIUM one slower still, and a HIGH one
+  at or below its idle time. The queue now asks for HIGH where the family lists it, then the
+  default, and never for REALTIME. On the RTX 5060 the queue is granted HIGH or REALTIME only when
+  the process's GPU scheduling class is raised to match, and under the REALTIME class a HIGH queue
+  did as well as a realtime one.
+- Beside the stand-in on the RX 9060 XT, before -> after, p50 / p99 ms (two rounds):
+
+  | Stand-in pass | Acquired to bitstream | Presented to bitstream | Encoder GPU time p50 | Stand-in |
+  |---|---|---|---|---|
+  | ~4.8 ms | 9.19 / 12.05 -> 5.41 / 7.77 | 11.05 / 17.73 -> 5.75 / 8.05 | 7.05 -> 2.96 | 189 -> 154 fps |
+  | ~7.7 ms | 10.65 / 15.11 -> 6.79 / 8.71 | 14.09 / 22.44 -> 6.87 / 8.80 | 8.64 -> 2.99 | 120 -> 96 fps |
+
+  The stand-in gives up about a fifth of its frames; idle, nothing changes. The median beside the
+  stand-in still misses 4 ms: 2.5 to 3.8 ms a frame wait beyond the encoder's own GPU work.
+- On the RTX 5060 the process's GPU scheduling class decides it: at REALTIME, which the encoder
+  does not set (the host application's choice), the target held beside the stand-in (CUDA p50 3.4
+  to 3.6 ms, p99 4.6 to 4.8; Vulkan 3.7 to 3.9 / 5.8 to 6.3); at HIGH nothing changed.
+- The streams are byte for byte the previous build's on the RTX 5060 under CUDA and Vulkan, the RX
+  9060 XT and the Radeon iGPU; the GPU tests pass there, on a Radeon 780M and on an Arc A380, which
+  now also get a HIGH queue (untimed beside a load); the Khronos validation layer reports nothing.
+
 ## 2026-12-12 - M6.7: CHOOSE and the inter passes' vector search read ahead
 
 - Measured first: live, CHOOSE's four rounds took 0.118 ms of a P frame on the RX 9060 XT against
