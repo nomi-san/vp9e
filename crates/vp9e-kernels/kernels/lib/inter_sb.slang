@@ -533,12 +533,31 @@ uint inter_sad(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, int2 mv, u
     uint sad = 0;
     if (src.whole)
     {
-        for (uint k = t; k < size * size; k += 32)
+        // A thread's samples eight at a time, their loads all first (as quarter_sads); the block's
+        // side is a power of two. Past the block's last sample a thread loads that one again and
+        // sums nothing of it. This costs CANDIDATES 9 to 13% on the RTX 5060 under CUDA and saves
+        // PARTITION's 32x32 sums more on the RX 9060 XT (D219).
+        uint n = size * size;
+        uint shift = firstbitlow(size);
+        for (uint k0 = t; k0 < n; k0 += 32 * 8)
         {
-            uint r = k / size;
-            uint c = k % size;
-            int s = sample(f.source_y, f.stride_y, mi_col * 8 + c, mi_row * 8 + r);
-            sad += uint(abs(s - whole_sample(f, src, c, r)));
+            int s[8];
+            int l[8];
+            [ForceUnroll]
+            for (uint j = 0; j < 8; j++)
+            {
+                uint k = min(k0 + 32 * j, n - 1);
+                uint r = k >> shift;
+                uint c = k & (size - 1);
+                s[j] = sample(f.source_y, f.stride_y, mi_col * 8 + c, mi_row * 8 + r);
+                l[j] = whole_sample(f, src, c, r);
+            }
+            [ForceUnroll]
+            for (uint j = 0; j < 8; j++)
+            {
+                if (k0 + 32 * j < n)
+                    sad += uint(abs(s[j] - l[j]));
+            }
         }
         return group_sum(sad, t);
     }
@@ -573,17 +592,29 @@ static groupshared uint g_quarters[4];
 uint4 quarter_sads(InterFrame* f, uint mi_row, uint mi_col, int2 mv, uint t)
 {
     InterSource src = inter_source(f, 0, mi_row, mi_col, 4, mv);
-    uint upper = 0;
-    uint lower = 0;
-    for (uint r = 0; r < 32; r++)
+    // Sixteen rows at a time, their loads all first, so that they wait together rather than each
+    // for the one before: on the RX 9060 XT a loop that waits on every load runs at a fraction of
+    // the RTX 5060's speed (D208, D219).
+    uint halves[2];
+    [ForceUnroll]
+    for (uint half = 0; half < 2; half++)
     {
-        int s = sample(f.source_y, f.stride_y, mi_col * 8 + t, mi_row * 8 + r);
-        uint d = uint(abs(s - whole_sample(f, src, t, r)));
-        if (r < 16)
-            upper += d;
-        else
-            lower += d;
+        int s[16];
+        int l[16];
+        [ForceUnroll]
+        for (uint j = 0; j < 16; j++)
+        {
+            uint r = half * 16 + j;
+            s[j] = sample(f.source_y, f.stride_y, mi_col * 8 + t, mi_row * 8 + r);
+            l[j] = whole_sample(f, src, t, r);
+        }
+        halves[half] = 0;
+        [ForceUnroll]
+        for (uint j = 0; j < 16; j++)
+            halves[half] += uint(abs(s[j] - l[j]));
     }
+    uint upper = halves[0];
+    uint lower = halves[1];
     if (t < 4)
         g_quarters[t] = 0;
     GroupMemoryBarrierWithGroupSync();

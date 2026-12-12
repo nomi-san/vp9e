@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-12 - M6.7: PARTITION and CANDIDATES load whole-sample SADs' samples in batches
+
+- Measured first: live, PARTITION took 0.205 ms of a P frame on the RX 9060 XT against 0.087 to
+  0.105 on the RTX 5060, though it prices whole-sample vectors and filters nothing. Its sums walked
+  each thread's column of a 32x32 block a row at a time, each row's source and LAST samples loaded
+  from global memory and summed before the next row's loads, and the RX 9060 XT waited on nearly
+  every load. The whole-sample path of the SAD that CANDIDATES and PARTITION's 64x64 merges use
+  looped alike.
+- PARTITION's sums now load sixteen rows at a time before summing them, and the whole-sample SAD
+  eight samples a thread at a time; block sides are powers of two, so no sample's position takes a
+  division. Loading only the samples that exist rather than the last one again, or batching the
+  SAD for large blocks only, measured worse.
+- PARTITION takes 0.78 to 0.80 times as long on the RX 9060 XT, 0.78 to 0.92 on the Radeon iGPU,
+  0.93 to 1.02 on the RTX 5060 under CUDA and 0.89 to 0.92 under Vulkan; CANDIDATES 0.93 to 1.00,
+  0.73 to 0.95, 1.09 to 1.13 and 1.02 to 1.05. The streams are byte for byte the previous build's
+  on the RTX 5060 under CUDA and Vulkan, the RX 9060 XT and the Radeon iGPU; the GPU tests pass
+  there, on a Radeon 780M and on an Arc A380; the Khronos validation layer reports nothing. GPU
+  time per P frame against the previous build, p50 / p99 ms, timing builds with stamps between the
+  passes (two rounds, the iGPU one):
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 4.23 / 7.67 -> 4.16 / 7.65 | 2.95 / 5.65 -> 2.99 / 5.73 | 3.13 / 6.37 -> 3.15 / 6.48 | 33.4 / 72.7 -> 32.4 / 71.6 |
+  | Desktop animation, q 40 | 4.41 / 8.88 -> 4.34 / 8.81 | 3.07 / 6.39 -> 3.10 / 6.47 | 3.26 / 7.04 -> 3.25 / 7.06 | 35.3 / 90.6 -> 34.8 / 88.3 |
+  | Scrolling, q 100 | 3.84 / 4.85 -> 3.78 / 4.78 | 2.90 / 3.68 -> 2.92 / 3.72 | 2.83 / 3.76 -> 2.84 / 3.79 | 39.2 / 57.0 -> 38.0 / 55.7 |
+  | Minecraft, q 100 | 7.35 / 9.52 -> 7.31 / 9.45 | 5.32 / 7.26 -> 5.36 / 7.23 | 5.63 / 7.92 -> 5.63 / 7.95 | 107.5 / 121.7 -> 107.0 / 121.2 |
+  | Wikipedia, q 100 | 4.30 / 5.05 -> 4.23 / 4.97 | 3.05 / 3.71 -> 3.12 / 3.90 | 3.09 / 3.85 -> 3.12 / 3.92 | 32.4 / 41.1 -> 31.5 / 38.9 |
+  | Pan, 10 Mbps | 5.09 / 6.25 -> 5.04 / 6.22 | 3.81 / 4.79 -> 3.86 / 4.84 | 3.94 / 5.19 -> 4.02 / 5.44 | 53.3 / 62.8 -> 51.9 / 65.0 |
+
 ## 2026-12-11 - M6.7: the search's full-size refinement reads LAST from groupshared memory
 
 - Measured first: the motion search's full-size refinement, 26 candidates around the half-size
