@@ -2,6 +2,39 @@
 
 Working log, newest first.
 
+## 2026-12-12 - M6.7: CHOOSE and the inter passes' vector search read ahead
+
+- Measured first: live, CHOOSE's four rounds took 0.118 ms of a P frame on the RX 9060 XT against
+  0.061 to 0.072 on the RTX 5060. Each block's thread costed its seven candidate vectors in turn,
+  waiting on each candidate's vector, sum and rate-table entries before reading the next one's,
+  and the search for the block's nearest and near vectors read its eight neighbouring positions
+  one after another: up to about 250 waits a block on the RX 9060 XT.
+- CHOOSE now reads every candidate's vector and sum, and what their costs share, before costing
+  any, and costs them unrolled, at most 79 waits a block; a candidate the block lacks reads a
+  vector from inside the frame and is not taken. The vector search of CHOOSE, SETTLE and RELABEL
+  reads its eight positions' cells and vectors before weighing any; a position outside the frame
+  or the tile reads the block's own cell and counts nothing. The mode info coder's search reads as
+  before: it walks groupshared copies on one thread, which AMD's Vulkan compiler runs on scalar
+  registers, a wait per read whatever the order, and reading ahead there made the two mode passes
+  up to 1.21 times as long under NVIDIA's Vulkan driver.
+- CHOOSE takes 0.70 to 0.76 times as long on the RX 9060 XT, 0.75 to 0.79 on the RTX 5060 under
+  CUDA, 0.77 to 0.84 under Vulkan and 0.91 to 0.99 on the Radeon iGPU; RELABEL 0.88 to 0.92, 0.71
+  to 0.75, 0.75 to 0.82 and 0.84 to 0.93. The streams are byte for byte the previous build's on
+  the RTX 5060 under CUDA and Vulkan, the RX 9060 XT and the Radeon iGPU; the GPU tests pass there,
+  on a Radeon 780M and on an Arc A380; the Khronos validation layer reports nothing. GPU time per P
+  frame against the previous build, p50 / p99 ms, timing builds with stamps between the passes (two
+  rounds, the iGPU one); the RTX 5060's Vulkan figure for the desktop at q 100 moved between
+  rounds, no pass taking longer:
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 4.15 / 7.59 -> 4.09 / 7.55 | 2.99 / 5.70 -> 2.93 / 5.71 | 3.12 / 6.36 -> 3.19 / 6.39 | 31.9 / 71.5 -> 32.1 / 71.0 |
+  | Desktop animation, q 40 | 4.32 / 8.80 -> 4.27 / 8.74 | 3.14 / 6.81 -> 3.12 / 6.86 | 3.30 / 7.06 -> 3.20 / 7.04 | 34.2 / 88.1 -> 34.4 / 88.3 |
+  | Scrolling, q 100 | 3.75 / 4.79 -> 3.70 / 4.76 | 2.90 / 3.69 -> 2.88 / 3.67 | 2.82 / 3.73 -> 2.80 / 3.71 | 37.7 / 55.3 -> 37.8 / 55.1 |
+  | Minecraft, q 100 | 7.28 / 9.45 -> 7.25 / 9.39 | 5.35 / 7.14 -> 5.33 / 7.13 | 5.60 / 8.05 -> 5.57 / 7.87 | 106.9 / 122.2 -> 106.6 / 120.5 |
+  | Wikipedia, q 100 | 4.21 / 4.94 -> 4.18 / 4.90 | 3.12 / 4.01 -> 3.00 / 3.63 | 3.06 / 4.13 -> 3.05 / 3.82 | 31.2 / 38.7 -> 30.9 / 37.3 |
+  | Pan, 10 Mbps | 4.99 / 6.15 -> 4.94 / 6.12 | 3.83 / 4.90 -> 3.79 / 4.81 | 3.91 / 5.17 -> 3.88 / 5.20 | 51.3 / 61.5 -> 51.2 / 61.5 |
+
 ## 2026-12-12 - M6.7: change detection loads each row's words before comparing them
 
 - Measured first: live, change detection took 0.20 ms of a P frame on the RX 9060 XT against 0.12

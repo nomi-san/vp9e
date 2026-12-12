@@ -149,16 +149,86 @@ bool short_mv(int2 mv)
     return (abs(mv.x) >> 3) < 8 && (abs(mv.y) >> 3) < 8;
 }
 
+// find_best_ref_mvs: the list's vectors clamped near the frame, without the eighth-sample bit where
+// the frame or the vector's length rules it out, then clamped again.
+void best_ref_mvs(inout int2 list[2], bool allow_hp, uint mi_row, uint mi_col, uint size,
+                  uint mi_rows, uint mi_cols)
+{
+    for (uint j = 0; j < 2; j++)
+    {
+        int2 mv = clamp_mv(list[j], mi_row, mi_col, size, mi_rows, mi_cols, MV_BORDER);
+        if (!allow_hp || !short_mv(mv))
+        {
+            if ((mv.x & 1) != 0)
+                mv.x += mv.x > 0 ? -1 : 1;
+            if ((mv.y & 1) != 0)
+                mv.y += mv.y > 0 ? -1 : 1;
+        }
+        list[j] = clamp_mv(mv, mi_row, mi_col, size, mi_rows, mi_cols, MODE_BORDER);
+    }
+}
+
 // find_mv_refs and find_best_ref_mvs for the block of `size` at (mi_row, mi_col), in the tile whose
 // mi columns run from tile_start up to tile_end: candidates are not looked for across its sides.
+// As find_mv_refs_in, but the eight positions' cells and vectors are read before any is weighed:
+// a thread's reads from the frame's buffers otherwise wait each on the one before (D225). A
+// position outside the frame or the tile reads the block's own cell and counts nothing.
 public MvRefs find_mv_refs(MvRefSource s, uint mi_row, uint mi_col, uint size, uint tile_start,
                            uint tile_end)
 {
-    return find_mv_refs_in(s, s.mi_rows, s.mi_cols, s.use_prev, s.allow_hp, mi_row, mi_col, size,
-                           tile_start, tile_end);
+    uint mi_rows = s.mi_rows;
+    uint mi_cols = s.mi_cols;
+    bool use_prev = s.use_prev;
+    bool allow_hp = s.allow_hp;
+    bool inside[8];
+    uint cells[8];
+    uint vectors[8];
+    [ForceUnroll]
+    for (uint i = 0; i < 8; i++)
+    {
+        int2 offset = s.search(size, i);
+        int row = int(mi_row) + offset.x;
+        int col = int(mi_col) + offset.y;
+        inside[i] = row >= 0 && row < int(mi_rows) && col >= int(tile_start) && col < int(tile_end);
+        uint r = inside[i] ? uint(row) : mi_row;
+        uint c = inside[i] ? uint(col) : mi_col;
+        cells[i] = s.cell(r, c);
+        vectors[i] = s.mv(r, c);
+    }
+    uint prev_cell = 0;
+    uint prev_vector = 0;
+    if (use_prev)
+    {
+        prev_cell = s.prev_cell(mi_row, mi_col);
+        prev_vector = s.prev_mv(mi_row, mi_col);
+    }
+    // The nearest two positions also weigh the inter mode's context.
+    uint near0 = s.mode_2_counter((cells[0] >> 8) & 0xf);
+    uint near1 = s.mode_2_counter((cells[1] >> 8) & 0xf);
+    uint counter = (inside[0] ? near0 : 0) + (inside[1] ? near1 : 0);
+    int2 list[2] = { int2(0, 0), int2(0, 0) };
+    uint count = 0;
+    [ForceUnroll]
+    for (uint i = 0; i < 8; i++)
+    {
+        if (inside[i] && is_inter(cells[i]))
+            add(list, count, unpack_mv(vectors[i]));
+    }
+    if (use_prev && is_inter(prev_cell))
+        add(list, count, unpack_mv(prev_vector));
+    best_ref_mvs(list, allow_hp, mi_row, mi_col, size, mi_rows, mi_cols);
+    MvRefs refs;
+    refs.nearest = list[0];
+    refs.near = list[1];
+    refs.mode_context = s.counter_to_context(counter);
+    refs.use_hp = allow_hp && short_mv(list[0]);
+    return refs;
 }
 
-// find_mv_refs, reading through `g` in a frame of mi_rows by mi_cols cells.
+// find_mv_refs, reading through `g` in a frame of mi_rows by mi_cols cells, each position as it
+// weighs it: entropy_modes reads its grid from groupshared copies on one thread, which AMD's Vulkan
+// compiler runs scalar, a wait per read whatever the order, and reading ahead there cost NVIDIA's
+// Vulkan driver time (D225).
 public MvRefs find_mv_refs_in<G : IMvGrid>(G g, uint mi_rows, uint mi_cols, bool use_prev,
                                            bool allow_hp, uint mi_row, uint mi_col, uint size,
                                            uint tile_start, uint tile_end)
@@ -186,20 +256,7 @@ public MvRefs find_mv_refs_in<G : IMvGrid>(G g, uint mi_rows, uint mi_cols, bool
             add(list, count, unpack_mv(g.prev_mv(mi_row, mi_col)));
     }
 
-    // find_best_ref_mvs: clamped near the frame, without the eighth-sample bit where the frame
-    // or the vector's length rules it out, then clamped again.
-    for (uint j = 0; j < 2; j++)
-    {
-        int2 mv = clamp_mv(list[j], mi_row, mi_col, size, mi_rows, mi_cols, MV_BORDER);
-        if (!allow_hp || !short_mv(mv))
-        {
-            if ((mv.x & 1) != 0)
-                mv.x += mv.x > 0 ? -1 : 1;
-            if ((mv.y & 1) != 0)
-                mv.y += mv.y > 0 ? -1 : 1;
-        }
-        list[j] = clamp_mv(mv, mi_row, mi_col, size, mi_rows, mi_cols, MODE_BORDER);
-    }
+    best_ref_mvs(list, allow_hp, mi_row, mi_col, size, mi_rows, mi_cols);
     MvRefs refs;
     refs.nearest = list[0];
     refs.near = list[1];

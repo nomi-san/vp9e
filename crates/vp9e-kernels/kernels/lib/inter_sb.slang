@@ -682,11 +682,22 @@ Quantizer quant_at(InterFrame* f, uint plane, uint mi_row, uint mi_col)
     return plane == 0 ? f.quant_y : f.quant_uv;
 }
 
+// The sad_per_bit of the block at 8x8 cell (mi_row, mi_col).
+uint sad_per_bit_at(InterFrame* f, uint mi_row, uint mi_col)
+{
+    return refreshed(f, mi_row, mi_col) ? f.refresh.sad_per_bit : f.sad_per_bit;
+}
+
+// `cost` plus `rate` weighed by `per_bit`, a block's sad_per_bit.
+uint weighed(uint cost, uint rate, uint per_bit)
+{
+    return cost + ((rate * per_bit + 256) >> 9);
+}
+
 // `cost` plus `rate` weighed by the sad_per_bit of the block at 8x8 cell (mi_row, mi_col).
 uint weigh(InterFrame* f, uint cost, uint rate, uint mi_row, uint mi_col)
 {
-    uint per_bit = refreshed(f, mi_row, mi_col) ? f.refresh.sad_per_bit : f.sad_per_bit;
-    return cost + ((rate * per_bit + 256) >> 9);
+    return weighed(cost, rate, sad_per_bit_at(f, mi_row, mi_col));
 }
 
 // The motion search's vector for the 16x16 block holding 8x8 cell (r, c), without its eighth-sample
@@ -853,13 +864,14 @@ bool has_candidate(InterFrame* f, uint i, uint mi_row, uint mi_col, uint tile_st
     return true;
 }
 
-// The block's candidate `i`, which it must have.
+// The block's candidate `i`; for one it lacks (has_candidate), a vector read from inside the frame
+// that it must not take.
 int2 candidate(InterFrame* f, uint i, uint mi_row, uint mi_col)
 {
     if (i == 1)
-        return searched_at(f, mi_row - 1, mi_col);
+        return searched_at(f, max(mi_row, 1u) - 1, mi_col);
     if (i == 2)
-        return searched_at(f, mi_row, mi_col - 1);
+        return searched_at(f, mi_row, max(mi_col, 1u) - 1);
     if (i == 3)
     {
         int2 v = unpack_mv(f.prev_mvs[mi_row * f.mi_cols + mi_col]);
@@ -875,21 +887,35 @@ int2 candidate(InterFrame* f, uint i, uint mi_row, uint mi_col)
     return int2(0, 0);
 }
 
+// What the costs of a block's inter choices share (choice_cost): the inter mode context of
+// neighbours that predict with their nearest candidate, the references' costs of neighbours that
+// all predict from LAST, and the block's sad_per_bit.
+struct ChoiceTerms
+{
+    uint context;
+    uint reference;
+    uint per_bit;
+};
+
+ChoiceTerms choice_terms(InterFrame* f, uint mi_row, uint mi_col, uint tile_start)
+{
+    ChoiceTerms terms;
+    terms.context = f.mvref.counter_to_context[f.mvref.mode_2_counter[NEARESTMV] * 2];
+    terms.reference = reference_costs(f.costs, stand_in_neighbours(mi_row, mi_col, tile_start)).y;
+    terms.per_bit = sad_per_bit_at(f, mi_row, mi_col);
+    return terms;
+}
+
 // The cost of an inter choice of `mv`: the rate of the cheapest mode for it given the block's
-// candidates `refs` (cheapest_mode), in the inter mode context of neighbours that predict with
-// their nearest candidate, with the references' costs of neighbours that all predict from LAST,
-// weighed by sad_per_bit, plus `sad`.
-uint choice_cost(InterFrame* f, int2 mv, MvRefs refs, uint sad, uint mi_row, uint mi_col,
-                 uint tile_start)
+// candidates `refs` (cheapest_mode) and the block's `terms`, weighed by sad_per_bit, plus `sad`.
+uint choice_cost(InterFrame* f, ChoiceTerms terms, int2 mv, MvRefs refs, uint sad)
 {
     ModeCosts* c = f.costs;
-    uint context = f.mvref.counter_to_context[f.mvref.mode_2_counter[NEARESTMV] * 2];
     uint mode = cheapest_mode(mv, refs);
-    uint rate = reference_costs(c, stand_in_neighbours(mi_row, mi_col, tile_start)).y
-                + c.inter_mode[context][mode - NEARESTMV];
+    uint rate = terms.reference + c.inter_mode[terms.context][mode - NEARESTMV];
     if (mode == NEWMV)
         rate += mv_cost(c, mv - refs.nearest, false);
-    return weigh(f, sad, rate, mi_row, mi_col);
+    return weighed(sad, rate, terms.per_bit);
 }
 
 // Starts a decided block's choice (CANDIDATES pass): its cells inter, its vector zero, where every
@@ -941,7 +967,8 @@ void start_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
     zero.near = int2(0, 0);
     zero.mode_context = 0;
     zero.use_hp = false;
-    uint start = choice_cost(f, int2(0, 0), zero, sads[0], mi_row, mi_col, tile_start);
+    uint start = choice_cost(f, choice_terms(f, mi_row, mi_col, tile_start), int2(0, 0), zero,
+                             sads[0]);
     if (t == 0)
     {
         for (uint i = 0; i < CANDIDATES; i++)
@@ -968,6 +995,20 @@ void choose_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
         || (((mi_row / mi_size) + (mi_col / mi_size)) & 1) != (round & 1))
         return;
     uint at = mi_row * f.mi_cols + mi_col;
+    // The candidates, their sums and what their costs share are read first, then the candidates are
+    // costed side by side: a thread's reads otherwise wait each on the one before (D225). A
+    // candidate the block lacks is costed but not taken.
+    ChoiceTerms terms = choice_terms(f, mi_row, mi_col, tile_start);
+    bool has[CANDIDATES];
+    int2 vectors[CANDIDATES];
+    uint sads[CANDIDATES];
+    [ForceUnroll]
+    for (uint i = 0; i < CANDIDATES; i++)
+    {
+        has[i] = has_candidate(f, i, mi_row, mi_col, tile_start);
+        vectors[i] = candidate(f, i, mi_row, mi_col);
+        sads[i] = f.choices[at * CHOICE_WORDS + i];
+    }
     MvRefSource s;
     s.grid = f.grid;
     s.mvs = f.round_mvs;
@@ -981,16 +1022,13 @@ void choose_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     MvRefs refs = find_mv_refs(s, mi_row, mi_col, f.grid[at] & 0xf, tile_start, tile_end);
     int2 best_mv = int2(0, 0);
     uint best_cost = 0xffffffffu;
+    [ForceUnroll]
     for (uint i = 0; i < CANDIDATES; i++)
     {
-        if (!has_candidate(f, i, mi_row, mi_col, tile_start))
-            continue;
-        int2 v = candidate(f, i, mi_row, mi_col);
-        uint cost = choice_cost(f, v, refs, f.choices[at * CHOICE_WORDS + i], mi_row, mi_col,
-                                tile_start);
-        if (cost < best_cost)
+        uint cost = choice_cost(f, terms, vectors[i], refs, sads[i]);
+        if (has[i] && cost < best_cost)
         {
-            best_mv = v;
+            best_mv = vectors[i];
             best_cost = cost;
         }
     }
