@@ -2,6 +2,32 @@
 
 Working log, newest first.
 
+## 2026-12-12 - M6.7: change detection loads each row's words before comparing them
+
+- Measured first: live, change detection took 0.20 ms of a P frame on the RX 9060 XT against 0.12
+  on the RTX 5060. Each thread compares one row of a superblock, a word of four samples from each
+  frame at a time; the compiler had unrolled the row, but the RX 9060 XT still waited after every
+  pair of loads, 32 round trips a thread. The squared errors of unchanged superblocks, summed the
+  same way, did too.
+- Each thread now loads its row's words first and compares them after; the frame's right edge is
+  a mask rather than an early exit, and a word past it loads the row's first word again, so no
+  load leaves the visible row.
+- Change detection takes 0.70 to 0.77 times as long on the RX 9060 XT, 0.60 to 0.71 on the RTX
+  5060 under CUDA, 0.55 to 0.64 under Vulkan and 0.50 to 0.68 on the Radeon iGPU. The streams are
+  byte for byte the previous build's on the RTX 5060 under CUDA and Vulkan, the RX 9060 XT and the
+  Radeon iGPU; the GPU tests pass there, on a Radeon 780M and on an Arc A380; the Khronos
+  validation layer reports nothing. GPU time per P frame against the previous build, p50 / p99 ms,
+  timing builds with stamps between the passes (two rounds, the iGPU one):
+
+  | Clip | RX 9060 XT | RTX 5060, CUDA | RTX 5060, Vulkan | Radeon iGPU |
+  |---|---|---|---|---|
+  | Desktop animation, q 100 | 4.17 / 7.62 -> 4.15 / 7.60 | 2.99 / 5.74 -> 2.96 / 5.72 | 3.22 / 6.44 -> 3.10 / 6.38 | 32.5 / 71.9 -> 32.2 / 71.4 |
+  | Desktop animation, q 40 | 4.34 / 8.81 -> 4.31 / 8.80 | 3.10 / 6.48 -> 3.07 / 6.43 | 3.27 / 7.05 -> 3.24 / 7.01 | 34.9 / 88.7 -> 34.3 / 88.0 |
+  | Scrolling, q 100 | 3.78 / 4.79 -> 3.74 / 4.79 | 2.92 / 3.72 -> 2.90 / 3.73 | 2.84 / 3.77 -> 2.81 / 3.72 | 38.2 / 55.8 -> 37.7 / 55.4 |
+  | Minecraft, q 100 | 7.31 / 9.45 -> 7.29 / 9.41 | 5.37 / 7.19 -> 5.36 / 7.18 | 5.64 / 7.92 -> 5.62 / 7.91 | 107.4 / 122.0 -> 107.2 / 121.3 |
+  | Wikipedia, q 100 | 4.24 / 4.95 -> 4.18 / 4.96 | 3.03 / 3.66 -> 3.03 / 3.68 | 3.10 / 3.91 -> 3.06 / 3.93 | 32.0 / 37.5 -> 31.2 / 37.1 |
+  | Pan, 10 Mbps | 5.02 / 6.25 -> 4.98 / 6.14 | 3.93 / 4.86 -> 3.84 / 4.80 | 3.95 / 5.18 -> 3.91 / 5.15 | 51.7 / 61.7 -> 51.0 / 61.7 |
+
 ## 2026-12-12 - M6.7: PARTITION and CANDIDATES load whole-sample SADs' samples in batches
 
 - Measured first: live, PARTITION took 0.205 ms of a P frame on the RX 9060 XT against 0.087 to

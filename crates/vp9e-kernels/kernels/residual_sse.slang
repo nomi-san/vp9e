@@ -36,20 +36,51 @@ struct ResidualParams
 static groupshared uint g_sse[3];
 static groupshared uint g_skip;
 
+// A row's `count` samples (a multiple of 4, at most 64) from (x, y) of planes `a` and `b`, four
+// to a word, every word loaded before any is used, so that the loads wait together rather than
+// each for the one before (D208, D222). A word past `count`, or wholly at or past column `width`,
+// is the row's first word again, which visible_mask leaves out: no load leaves the visible row.
+struct RowWords
+{
+    uint a[16];
+    uint b[16];
+};
+
+RowWords load_row(uint* a, uint* b, uint stride, uint x, uint y, uint count, uint width)
+{
+    RowWords w;
+    [ForceUnroll]
+    for (uint j = 0; j < 16; j++)
+    {
+        uint x0 = x + 4 * j;
+        uint at = (y * stride + (4 * j < count && x0 < width ? x0 : x)) / 4;
+        w.a[j] = a[at];
+        w.b[j] = b[at];
+    }
+    return w;
+}
+
+// The bits of word j of a row from x whose samples are among its `count` and short of `width`.
+uint visible_mask(uint x, uint j, uint count, uint width)
+{
+    uint x0 = x + 4 * j;
+    if (4 * j >= count || x0 >= width)
+        return 0;
+    return x0 + 4 <= width ? 0xffffffffu : (1u << ((width - x0) * 8)) - 1;
+}
+
 // The summed squared differences between the `count` samples from (x, y) of planes `a` and `b`,
 // leaving out samples at or past column `width`.
 uint row_sse(uint* a, uint* b, uint stride, uint x, uint y, uint count, uint width)
 {
+    RowWords w = load_row(a, b, stride, x, y, count, width);
     uint sum = 0;
-    for (uint i = 0; i < count; i += 4)
+    [ForceUnroll]
+    for (uint j = 0; j < 16; j++)
     {
-        uint x0 = x + i;
-        if (x0 >= width)
-            break;
-        uint at = (y * stride + x0) / 4;
-        uint visible = x0 + 4 <= width ? 0xffffffffu : (1u << ((width - x0) * 8)) - 1;
-        uint wa = a[at] & visible;
-        uint wb = b[at] & visible;
+        uint visible = visible_mask(x, j, count, width);
+        uint wa = w.a[j] & visible;
+        uint wb = w.b[j] & visible;
         for (uint shift = 0; shift < 32; shift += 8)
         {
             int d = int((wa >> shift) & 0xff) - int((wb >> shift) & 0xff);
