@@ -21,7 +21,8 @@ through the Rust API or the C ABI in `include/vp9e.h`, with several frames in fl
 `vp9e-cli capture` codes a display live through Desktop Duplication. An application that streams
 beside a game can ask Windows to schedule its GPU work ahead of the game's, which the library
 never does on its own: beside a game stand-in holding an RTX 5060 at full load, the REALTIME class
-kept a session's latency near its idle latency. Sessions code at a constant
+kept a session's latency near its idle latency; `docs/gpu-priority.md` gives the defaults and what
+each choice cost a real game on NVIDIA and AMD. Sessions code at a constant
 quantizer or a constant bitrate, by libvpx's one-pass CBR, and no frame comes out larger than
 hardware decoders take. With a VBV of one frame, as low-latency streaming wants, a P frame aims
 near three quarters of a frame's share, as libvpx's do, so that one larger than predicted still

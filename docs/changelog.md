@@ -2,6 +2,24 @@
 
 Working log, newest first.
 
+## 2026-12-13 - M6.8: a guide to GPU priority beside games
+
+- Measured beside a real game: Unigine Superposition 1.1 (Direct3D 11, 1080p, Medium) on a second
+  display of the GPU under test, its game mode beside each latency capture and its benchmark
+  (about 175 s of scenes) for its frame rate, the encoder capturing throughout.
+- RTX 5060, acquired to bitstream p50 / p99 and the game's benchmark average (minimum): class
+  normal 17.5 to 18.5 / 27.2 to 29.5 ms, the game 147 to 148 (116 to 118) FPS; REALTIME CUDA
+  3.7 / 5.8 to 5.9 ms and Vulkan 3.6 to 3.7 / 6.0 to 6.4 ms, the game 136 (82) and 140 (103); the
+  game alone 179 (145). As beside the stand-in, REALTIME keeps a session near its idle latency, at
+  6 to 8% of the game's frame rate against the normal class.
+- RX 9060 XT, the game holding it 100% busy: the HIGH queue 5.0 to 5.5 / 7.9 to 12.3 ms, the game
+  136 (102) FPS; a REALTIME queue, as before 2026-12-12, 6.4 to 7.5 / 9.6 to 14.0 ms and 148 (98);
+  the game alone 157 (105). The capture's own Direct3D 11 copy took 2.2 to 2.4 ms of the median;
+  from its completion the encoder took 3.1 to 3.3 / 4.3 to 6.6 ms.
+- `docs/gpu-priority.md` says what vp9e does by default on each runtime, how an application raises
+  the process's class and what it gets back, these measurements and the stand-in's, the capture
+  copy on AMD, and which setting suits which situation.
+
 ## 2026-12-12 - M6.8: an opt-in helper raises the process's GPU scheduling class
 
 - Measured first: beside a game stand-in holding the RTX 5060 at full load, a session's latency
