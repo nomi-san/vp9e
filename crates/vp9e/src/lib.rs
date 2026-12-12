@@ -13,6 +13,8 @@ pub mod intra;
 pub mod loopfilter;
 pub mod motion;
 pub mod pick;
+#[cfg(windows)]
+pub mod priority;
 pub mod rate;
 pub mod replace;
 #[cfg(windows)]

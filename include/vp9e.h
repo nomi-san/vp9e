@@ -98,6 +98,12 @@ typedef enum vp9e_status {
 typedef struct vp9e_session vp9e_session;
 
 /**
+ * A process's GPU scheduling class, as Windows schedules its GPU work against other processes':
+ * a `VP9E_GPU_PRIORITY_` value.
+ */
+typedef uint32_t vp9e_gpu_priority;
+
+/**
  * A GPU runtime: a `VP9E_RUNTIME_` value.
  */
 typedef uint32_t vp9e_runtime;
@@ -336,6 +342,27 @@ typedef struct vp9e_output {
 } vp9e_output;
 
 /**
+ * The class this library recommends for streaming beside games, REALTIME today: to
+ * `vp9e_set_process_gpu_priority`, never written back.
+ */
+#define VP9E_GPU_PRIORITY_DEFAULT 0
+
+#define VP9E_GPU_PRIORITY_IDLE 1
+
+#define VP9E_GPU_PRIORITY_BELOW_NORMAL 2
+
+/**
+ * Every process's class until it asks for another.
+ */
+#define VP9E_GPU_PRIORITY_NORMAL 3
+
+#define VP9E_GPU_PRIORITY_ABOVE_NORMAL 4
+
+#define VP9E_GPU_PRIORITY_HIGH 5
+
+#define VP9E_GPU_PRIORITY_REALTIME 6
+
+/**
  * CUDA, on NVIDIA's devices.
  */
 #define VP9E_RUNTIME_CUDA 1
@@ -443,6 +470,21 @@ uint32_t vp9e_get_version(void) VP9E_NOEXCEPT;
  * NUL-terminated UTF-8 in the library's memory, kept until the thread's next failed call.
  */
 const char *vp9e_get_last_error_message(void) VP9E_NOEXCEPT;
+
+/**
+ * Asks Windows to schedule the calling process's GPU work at `priority` against other
+ * processes', and writes the class the process has afterwards to `*obtained`: the one asked for,
+ * unless the kernel refused it. The class is the whole process's, the application's own devices
+ * included; the library never changes it itself. Beside a game holding an RTX 5060 at full load,
+ * only REALTIME kept a session's latency near its idle latency, at the cost of up to 13% of the
+ * game's frames; HIGH changed nothing, and on an RX 9060 XT no class changed anything.
+ *
+ * # Safety
+ *
+ * `obtained` must point to a writable `vp9e_gpu_priority`.
+ */
+enum vp9e_status vp9e_set_process_gpu_priority(vp9e_gpu_priority priority,
+                                               vp9e_gpu_priority *obtained) VP9E_NOEXCEPT;
 
 /**
  * Describes device `device` of `runtime` in `*caps`, whose `size` the caller sets. Devices are

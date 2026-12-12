@@ -24,6 +24,8 @@ use std::panic::{AssertUnwindSafe, UnwindSafe, catch_unwind};
 use api::session::Error;
 
 #[cfg(windows)]
+pub mod priority;
+#[cfg(windows)]
 pub mod session;
 
 /// A call's outcome. Zero is success; every failure keeps its number across releases.

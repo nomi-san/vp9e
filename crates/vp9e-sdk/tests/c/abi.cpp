@@ -15,6 +15,8 @@ static_assert(noexcept(vp9e_register_input(nullptr, nullptr, nullptr)),
 static_assert(noexcept(vp9e_unregister_input(nullptr, 0)), "vp9e_unregister_input is noexcept");
 static_assert(noexcept(vp9e_set_completion_event(nullptr, 0, nullptr)),
               "vp9e_set_completion_event is noexcept");
+static_assert(noexcept(vp9e_set_process_gpu_priority(0, nullptr)),
+              "vp9e_set_process_gpu_priority is noexcept");
 
 int vp9e_abi_check_cpp();
 
@@ -33,6 +35,8 @@ int vp9e_abi_check_cpp() {
     vp9e_status (*unregister_input)(vp9e_session *, uint32_t) = vp9e_unregister_input;
     vp9e_status (*set_completion_event)(vp9e_session *, uint64_t, void *) =
         vp9e_set_completion_event;
+    vp9e_status (*set_process_gpu_priority)(vp9e_gpu_priority, vp9e_gpu_priority *) =
+        vp9e_set_process_gpu_priority;
     vp9e_status status = VP9E_ERROR_UNSUPPORTED;
     vp9e_runtime runtime = VP9E_RUNTIME_CUDA + VP9E_RUNTIME_VULKAN;
     vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE;
@@ -45,11 +49,15 @@ int vp9e_abi_check_cpp() {
                          VP9E_PRESET_P4 + VP9E_PRESET_P5 + VP9E_PRESET_P6 + VP9E_PRESET_P7;
     vp9e_tuning tuning = VP9E_TUNING_ULTRA_LOW_LATENCY + VP9E_TUNING_LOW_LATENCY;
     vp9e_content content = VP9E_CONTENT_DEFAULT + VP9E_CONTENT_SCREEN;
+    vp9e_gpu_priority priority = VP9E_GPU_PRIORITY_DEFAULT + VP9E_GPU_PRIORITY_IDLE +
+                                 VP9E_GPU_PRIORITY_BELOW_NORMAL + VP9E_GPU_PRIORITY_NORMAL +
+                                 VP9E_GPU_PRIORITY_ABOVE_NORMAL + VP9E_GPU_PRIORITY_HIGH +
+                                 VP9E_GPU_PRIORITY_REALTIME;
     return static_cast<int>(status) + (get_version != nullptr) +
            (get_last_error_message != nullptr) + (query_caps != nullptr) +
            (session_create != nullptr) + (session_destroy != nullptr) + (encode != nullptr) +
            (lock_output != nullptr) + (unlock_output != nullptr) +
            (register_input != nullptr) + (unregister_input != nullptr) +
-           (set_completion_event != nullptr) +
-           static_cast<int>(runtime + format + flags + timeout + rate_mode + vbv_unit + preset + tuning + content);
+           (set_completion_event != nullptr) + (set_process_gpu_priority != nullptr) +
+           static_cast<int>(runtime + format + flags + timeout + rate_mode + vbv_unit + preset + tuning + content + priority);
 }

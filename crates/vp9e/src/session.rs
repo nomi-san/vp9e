@@ -143,6 +143,8 @@ pub enum Error {
     UnknownInput,
     /// A Direct3D 11 call failed with this HRESULT.
     Direct3d(i32),
+    /// A call into the kernel's graphics thunks failed with this NTSTATUS.
+    Kernel(i32),
 }
 
 impl std::fmt::Display for Error {
@@ -166,6 +168,11 @@ impl std::fmt::Display for Error {
                 f,
                 "Direct3D 11 failed with HRESULT {:#010x}",
                 u32::from_ne_bytes(hr.to_ne_bytes())
+            ),
+            Self::Kernel(status) => write!(
+                f,
+                "a kernel graphics call failed with NTSTATUS {:#010x}",
+                u32::from_ne_bytes(status.to_ne_bytes())
             ),
         }
     }

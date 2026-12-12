@@ -30,9 +30,10 @@ use vp9e_ref::streams::{Rng, STREAM_TX_MODES, StreamConfig, TestStream, test_str
 
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
-       vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--frames N] [--check] INPUT OUTPUT.ivf
+       vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--frames N] [--check]
+                       [--gpu-priority CLASS] INPUT OUTPUT.ivf
        vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--frames N] [--serve PORT]
-                        OUTPUT.ivf
+                        [--gpu-priority CLASS] OUTPUT.ivf
        vp9e-cli browsers [--chrome PATH] [--firefox PATH] [--only BROWSER] STREAM.ivf...
 
 Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
@@ -79,6 +80,11 @@ rate, for encode and capture:
                    frame
   --max-frame-bytes N
                    and N bytes at most (default 6000000)
+
+--gpu-priority CLASS, for encode and capture, asks Windows to schedule this process's GPU work
+at CLASS against other processes': realtime, high or normal (every process's until it asks). It
+prints the class the process got. Beside a game holding an RTX 5060 at full load, only realtime
+kept the latency near its idle latency; on an RX 9060 XT no class changed it.
 
 `capture` codes the desktop of one display (Windows only), named as Windows names it, such as
 \\\\.\\DISPLAY2: duplicated on the adapter that drives it and coded live through a session on that
@@ -555,7 +561,7 @@ impl RateArgs {
 /// `vp9e-cli encode`; returns whether it succeeded.
 #[cfg(windows)]
 fn encode(args: &[String]) -> Result<bool, String> {
-    let (mut runtime, mut limit, mut check) = (None, usize::MAX, false);
+    let (mut runtime, mut limit, mut check, mut priority) = (None, usize::MAX, false, None);
     let mut rate = RateArgs::default();
     let mut size: Option<(usize, usize)> = None;
     let mut paths = Vec::new();
@@ -584,6 +590,7 @@ fn encode(args: &[String]) -> Result<bool, String> {
                     .map_err(|_| format!("--frames needs a count\n\n{USAGE}"))?;
             }
             "--check" => check = true,
+            "--gpu-priority" => priority = Some(value()?),
             flag if flag.starts_with("--") => {
                 return Err(format!("unknown option {flag}\n\n{USAGE}"));
             }
@@ -594,6 +601,9 @@ fn encode(args: &[String]) -> Result<bool, String> {
     else {
         return Err(USAGE.to_owned());
     };
+    if let Some(class) = &priority {
+        gpu_priority(class)?;
+    }
     let file = std::fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let mut reader = std::io::BufReader::new(file);
     let mut sources =
@@ -632,6 +642,31 @@ fn encode(args: &[String]) -> Result<bool, String> {
     Ok(true)
 }
 
+/// `--gpu-priority`: asks Windows to schedule this process's GPU work at `class`, before any
+/// device is opened, and says which class the process got.
+#[cfg(windows)]
+fn gpu_priority(class: &str) -> Result<(), String> {
+    use vp9e::priority::{GpuPriority, set_process_gpu_priority};
+    let wanted = match class {
+        "realtime" => GpuPriority::Realtime,
+        "high" => GpuPriority::High,
+        "normal" => GpuPriority::Normal,
+        other => {
+            return Err(format!(
+                "--gpu-priority takes realtime, high or normal, not {other}"
+            ));
+        }
+    };
+    let got = set_process_gpu_priority(wanted).map_err(|e| e.to_string())?;
+    let got = format!("{got:?}").to_lowercase();
+    if got == class {
+        println!("GPU scheduling class: {got}");
+    } else {
+        println!("GPU scheduling class: {got} ({class} refused)");
+    }
+    Ok(())
+}
+
 #[cfg(not(windows))]
 fn encode(_: &[String]) -> Result<bool, String> {
     Err("encode needs Windows".to_owned())
@@ -640,6 +675,7 @@ fn encode(_: &[String]) -> Result<bool, String> {
 #[cfg(windows)]
 fn capture(args: &[String]) -> Result<bool, String> {
     let (mut output, mut runtime, mut frames, mut serve) = (None, None, 600usize, None);
+    let mut priority = None;
     let mut rate = RateArgs::default();
     let mut paths = Vec::new();
     let mut args = args.iter();
@@ -657,6 +693,7 @@ fn capture(args: &[String]) -> Result<bool, String> {
         match arg.as_str() {
             "--output" => output = Some(value()?),
             "--gpu" => runtime = Some(value()?),
+            "--gpu-priority" => priority = Some(value()?),
             "--frames" => {
                 frames = value()?.parse().map_err(|_| {
                     format!(
@@ -693,6 +730,9 @@ fn capture(args: &[String]) -> Result<bool, String> {
         "vulkan" => vp9e::runtime::Runtime::Vulkan,
         other => return Err(format!("capture codes on cuda or vulkan, not {other}")),
     };
+    if let Some(class) = &priority {
+        gpu_priority(class)?;
+    }
     let settings = capture::CaptureSettings {
         output,
         runtime,

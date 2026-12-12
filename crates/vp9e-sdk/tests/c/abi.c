@@ -18,6 +18,8 @@ int vp9e_abi_check_c(void) {
     vp9e_status (*unregister_input)(vp9e_session *, uint32_t) = vp9e_unregister_input;
     vp9e_status (*set_completion_event)(vp9e_session *, uint64_t, void *) =
         vp9e_set_completion_event;
+    vp9e_status (*set_process_gpu_priority)(vp9e_gpu_priority, vp9e_gpu_priority *) =
+        vp9e_set_process_gpu_priority;
     vp9e_status status = VP9E_ERROR_UNSUPPORTED;
     vp9e_runtime runtime = VP9E_RUNTIME_CUDA + VP9E_RUNTIME_VULKAN;
     vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE;
@@ -30,8 +32,12 @@ int vp9e_abi_check_c(void) {
                          VP9E_PRESET_P4 + VP9E_PRESET_P5 + VP9E_PRESET_P6 + VP9E_PRESET_P7;
     vp9e_tuning tuning = VP9E_TUNING_ULTRA_LOW_LATENCY + VP9E_TUNING_LOW_LATENCY;
     vp9e_content content = VP9E_CONTENT_DEFAULT + VP9E_CONTENT_SCREEN;
+    vp9e_gpu_priority priority = VP9E_GPU_PRIORITY_DEFAULT + VP9E_GPU_PRIORITY_IDLE +
+                                 VP9E_GPU_PRIORITY_BELOW_NORMAL + VP9E_GPU_PRIORITY_NORMAL +
+                                 VP9E_GPU_PRIORITY_ABOVE_NORMAL + VP9E_GPU_PRIORITY_HIGH +
+                                 VP9E_GPU_PRIORITY_REALTIME;
     return (int)status + (get_version != 0) + (get_last_error_message != 0) + (query_caps != 0) +
            (session_create != 0) + (session_destroy != 0) + (encode != 0) + (lock_output != 0) +
            (unlock_output != 0) + (register_input != 0) + (unregister_input != 0) +
-           (set_completion_event != 0) + (int)(runtime + format + flags + timeout + rate_mode + vbv_unit + preset + tuning + content);
+           (set_completion_event != 0) + (set_process_gpu_priority != 0) + (int)(runtime + format + flags + timeout + rate_mode + vbv_unit + preset + tuning + content + priority);
 }

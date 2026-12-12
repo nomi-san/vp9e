@@ -137,6 +137,18 @@ static void checks(void) {
     vp9e_output output = empty_output();
     vp9e_session *session = NULL;
     uint64_t ticket = 0;
+    vp9e_gpu_priority priority = VP9E_GPU_PRIORITY_DEFAULT;
+
+    /* The process's GPU class: refused arguments, then NORMAL, every process's, which no kernel
+     * refuses. */
+    CHECK(vp9e_set_process_gpu_priority(VP9E_GPU_PRIORITY_NORMAL, NULL),
+          VP9E_ERROR_INVALID_ARGUMENT);
+    MESSAGE("vp9e_set_process_gpu_priority");
+    CHECK(vp9e_set_process_gpu_priority(VP9E_GPU_PRIORITY_REALTIME + 1, &priority),
+          VP9E_ERROR_INVALID_ARGUMENT);
+    MESSAGE("vp9e_set_process_gpu_priority");
+    CHECK(vp9e_set_process_gpu_priority(VP9E_GPU_PRIORITY_NORMAL, &priority), VP9E_OK);
+    EXPECT(priority == VP9E_GPU_PRIORITY_NORMAL);
 
     memset(&caps, 0, sizeof caps);
     CHECK(vp9e_query_caps(VP9E_RUNTIME_VULKAN, 0, NULL), VP9E_ERROR_INVALID_ARGUMENT);

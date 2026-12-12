@@ -2,6 +2,28 @@
 
 Working log, newest first.
 
+## 2026-12-12 - M6.8: an opt-in helper raises the process's GPU scheduling class
+
+- Measured first: beside a game stand-in holding the RTX 5060 at full load, a session's latency
+  rose to 11 to 15 ms at the median; with the process's GPU scheduling class at REALTIME it stayed
+  near its idle latency (CUDA p50 3.4 to 3.6 ms, p99 4.6 to 4.8; Vulkan 3.7 to 3.9 / 5.8 to 6.3),
+  the stand-in losing up to 13% of its frames. At HIGH nothing changed, and on the RX 9060 XT no
+  class changed anything.
+- The library never changes the class on its own: the application asks for it, through
+  `vp9e::priority::set_process_gpu_priority` or `vp9e_set_process_gpu_priority`, which return the
+  class the process has afterwards, the one asked for unless the kernel refused it.
+  `GpuPriority::RECOMMENDED` and `VP9E_GPU_PRIORITY_DEFAULT` ask for REALTIME on every GPU,
+  NVIDIA's with hardware scheduling on included. `vp9e-cli encode` and `capture` take
+  `--gpu-priority realtime|high|normal`, set before any device opens, and print the class they got.
+- With `--gpu-priority realtime` beside the stand-in on the RTX 5060 (7.7 ms passes), acquired to
+  bitstream p50 / p99: CUDA 14.44 / 23.48 -> 3.57 / 4.60 ms, Vulkan 10.71 / 17.48 -> 3.84 / 5.91
+  ms; the stand-in 101 to 102 -> 91 to 98 fps. The class set by the process itself did what the
+  class set from outside it did.
+- The Rust API sets and reads back HIGH and NORMAL; the C entry point is checked from Rust and from
+  a C program, which also has a null pointer and an unknown class refused; the header compiles as
+  C and C++. The tests pass here and on a Windows 10 machine, where the CLI got REALTIME and HIGH
+  as asked.
+
 ## 2026-12-12 - M6.8: the Vulkan queue asks for HIGH priority, never REALTIME
 
 - Measured first, beside a game: a contention bench captures and encodes one virtual 1080p
