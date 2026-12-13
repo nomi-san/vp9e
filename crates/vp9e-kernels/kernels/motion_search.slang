@@ -4,7 +4,7 @@
 // - refinements over +-2 samples at half size, then at full size, with the zero vector always
 //   among the candidates;
 // - half-, quarter- and, with high precision allowed, eighth-sample refinements with the frame's
-//   interpolation filter.
+//   interpolation filter, unless the full-size vector predicts the block exactly.
 // The cost is the sum of absolute differences. Ties go to the shorter vector, then to the earlier
 // candidate, and sums are integers, so every runtime finds the same vector. With `use_statics`, the
 // blocks of static superblocks are not searched: they get the zero vector and a cost of 0.
@@ -251,6 +251,18 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
     // a tie. A ring's candidates are the 3x3 square of vectors `step` apart around it, its centre
     // left out, in order. The block's source samples, four a thread, are read once for every ring.
     int2 mv = v * 8;
+    // A block its whole vector predicts exactly keeps it: a ring moves the vector only to a lower
+    // cost, and none is lower than 0. Every thread holds the same cost, so all of them return.
+    if (cost == 0)
+    {
+        if (t == 0)
+        {
+            uint block = by * f.blocks_wide + bx;
+            f.vectors[block] = (uint(mv.y) & 0xffffu) | (uint(mv.x) << 16);
+            f.costs[block] = 0;
+        }
+        return;
+    }
     int source[4];
     [ForceUnroll]
     for (uint j = 0; j < 4; j++)

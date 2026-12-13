@@ -2,6 +2,22 @@
 
 Working log, newest first.
 
+## 2026-12-14 - M6.9: the motion search keeps whole vectors that predict exactly
+
+- Measured first, as speed against quality for the presets to come: coding P frames with
+  whole-sample vectors takes 0.3 to 0.8 ms less GPU time a frame and costs nothing on text and
+  desktop content, but 8 to 24% more bits on games and many times that on a fractional pan. About
+  half of that time is the motion search's half- and quarter-sample rings.
+- A ring moves a block's vector only to a lower sum of absolute differences, so a block that its
+  whole-sample vector predicts exactly, a sum of 0, never moves. Such blocks now skip the rings;
+  scrolled and dragged screen content predicts exactly in many of its blocks.
+- Every stream is byte for byte what it was: 13 clips at constant q 148 and 236 and at 4 Mbps on
+  CUDA, and at q 148 on Vulkan on the RTX 5060, the RX 9060 XT and the Radeon iGPU.
+- GPU time of P frames against the build before, p50 / p99: RTX 5060 (CUDA) a pan at 10 Mbps
+  -0.11 / -0.13 ms, a scroll -0.08 / -0.12, a wikipedia page -0.05 / -0.14, a desktop at q 100
+  and 40 -0.08 / 0.00 and -0.04 / -0.03, a game 0; RX 9060 XT (Vulkan) -0.13 / -0.11,
+  -0.07 / -0.09, -0.06 / -0.03, -0.02 / -0.01 and -0.03 / -0.03, a game 0.
+
 ## 2026-12-13 - M6.8: a guide to GPU priority beside games
 
 - Measured beside a real game: Unigine Superposition 1.1 (Direct3D 11, 1080p, Medium) on a second
