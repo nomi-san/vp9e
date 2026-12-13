@@ -1,5 +1,6 @@
 //! Motion search on the GPU: a pyramid of the source's and LAST's luma at half and quarter size,
-//! then a search per 16x16 block from a quarter of the size down to an eighth of a sample.
+//! then a search per 16x16 block from a quarter of the size down to an eighth of a sample, or to
+//! a whole sample where the block's source is screen-like.
 
 use vp9e_core::header::InterpFilter;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;

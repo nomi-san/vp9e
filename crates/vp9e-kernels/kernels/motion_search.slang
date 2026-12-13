@@ -4,7 +4,8 @@
 // - refinements over +-2 samples at half size, then at full size, with the zero vector always
 //   among the candidates;
 // - half-, quarter- and, with high precision allowed, eighth-sample refinements with the frame's
-//   interpolation filter, unless the full-size vector predicts the block exactly.
+//   interpolation filter, unless the full-size vector predicts the block exactly or the block's
+//   source is screen-like.
 // The cost is the sum of absolute differences. Ties go to the shorter vector, then to the earlier
 // candidate, and sums are integers, so every runtime finds the same vector. With `use_statics`, the
 // blocks of static superblocks are not searched: they get the zero vector and a cost of 0.
@@ -120,6 +121,48 @@ static groupshared int g_samples[RINGS + 24 * SPAN];
 int first_row(int y, int v)
 {
     return (((y << 4) + 2 * v) >> 4) - 3;
+}
+
+// The most distinct luma values the source of an 8x8 cell holds where it is screen-like, as the
+// coding kernels choose 4x4 transforms (lib/inter_sb's SCREEN_VALUES).
+static const uint SCREEN_VALUES = 8;
+
+// The luma values each of the block's four 8x8 cells holds, a 256-bit set each.
+static groupshared uint g_values[4 * 8];
+
+// Whether most of the block's 8x8 cells inside the frame are screen-like, as the coding kernels'
+// screen_like (lib/inter_sb) counts them: their source holds at most SCREEN_VALUES distinct values.
+// `source` holds thread t's four samples of the block, as the rings read them.
+bool screen_like(int source[4], uint bx, uint by, uint width, uint height, uint t)
+{
+    if (t < 32)
+        g_values[t] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    [ForceUnroll]
+    for (uint j = 0; j < 4; j++)
+    {
+        // The sample at (t % 16, t / 16 + 4 j), in cell (j / 2) * 2 + (t % 16) / 8.
+        uint v = uint(source[j]);
+        InterlockedOr(g_values[((j / 2) * 2 + (t % 16) / 8) * 8 + v / 32], 1u << (v % 32));
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint cells = 0;
+    uint screen = 0;
+    [ForceUnroll]
+    for (uint c = 0; c < 4; c++)
+    {
+        if (bx * 16 + (c % 2) * 8 < width && by * 16 + (c / 2) * 8 < height)
+        {
+            uint distinct = 0;
+            [ForceUnroll]
+            for (uint w = 0; w < 8; w++)
+                distinct += countbits(g_values[c * 8 + w]);
+            cells++;
+            if (distinct <= SCREEN_VALUES)
+                screen++;
+        }
+    }
+    return screen * 2 > cells;
 }
 
 [shader("compute")]
@@ -270,6 +313,20 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         uint k = t + 64 * j;
         source[j] = at(f.source0, f.stride0, int(bx) * 16 + int(k % 16), int(by) * 16 + int(k / 16),
                        f.width0, f.height0);
+    }
+    // A screen-like block keeps its whole vector too: text, interface, flat areas and pixel art
+    // gain nothing from fractions, which there fit LAST's coding noise, and their rings and the
+    // 8-tap predictions they bring to the candidates' pricing took 0.1-0.4 ms of a P frame (D264).
+    // Every thread finds the same, so all of them return.
+    if (screen_like(source, bx, by, f.width0, f.height0, t))
+    {
+        if (t == 0)
+        {
+            uint block = by * f.blocks_wide + bx;
+            f.vectors[block] = (uint(mv.y) & 0xffffu) | (uint(mv.x) << 16);
+            f.costs[block] = cost;
+        }
+        return;
     }
     for (int step = 4; step >= 1; step /= 2)
     {

@@ -2,6 +2,30 @@
 
 Working log, newest first.
 
+## 2026-12-14 - M6.9: screen-like blocks keep the motion search's whole vectors
+
+- The motion search stops at the whole-sample vector for a 16x16 block whose source is
+  screen-like by the colour count that already picks 4x4 transforms: most of its 8x8 cells hold
+  at most 8 distinct luma values. Other blocks refine to quarter and eighth samples as before.
+- The count takes text, interface and flat areas, and in games pixel-art textures and sky: 58 to
+  97% of the blocks of the desktop clips, 27 to 72% of minecraft's, 28% of starcraft's and 3 to 5%
+  of eurotruck's.
+- Bits at equal quality (BD-rate, PSNR-Y of P frames at constant q 148 to 236) against the build
+  before: -0.2 to -1.5% on 11 of the 13 clips, games included (minecraft -0.6%, starcraft -0.5%),
+  eurotruck 0.0%, and +0.8% on a synthetic pan by fractions of a sample through VP9's own filter.
+  Whole-sample vectors for every block had cost games 8 to 24%.
+- GPU time of P frames against the build before, p50 / p99: RTX 5060 (CUDA) a pan at 10 Mbps
+  -0.38 / -0.47 ms, minecraft -0.21 / -0.47, a desktop at q 100 and 40 -0.20 / -0.23 and
+  -0.19 / -0.22, a scroll -0.19 / -0.32, a wikipedia page -0.11 / -0.13; RX 9060 XT (Vulkan)
+  -0.36 / -0.66, -0.20 / -0.59, -0.12 / -0.27 and -0.13 / -0.26, -0.15 / -0.40, -0.12 / -0.17.
+  On eurotruck, where few blocks qualify, the count costs about 0.01 ms.
+- Every runtime codes the same streams (13 clips at q 148 on CUDA and on Vulkan on the RTX 5060,
+  the RX 9060 XT and the Radeon iGPU), and FFmpeg's libvpx-vp9 and vp9 decoders give the
+  encoder's reconstruction of every frame (q 148, and 4 Mbps screen content).
+- A new test moves text-like luma by a fraction of a sample: every block keeps a whole vector,
+  within a sample of the motion. The GPU tests pass on the RTX 5060 under CUDA and Vulkan, the RX
+  9060 XT and the Radeon iGPU, and on a Radeon 780M and an Arc A380.
+
 ## 2026-12-14 - M6.9: the motion search keeps whole vectors that predict exactly
 
 - Measured first, as speed against quality for the presets to come: coding P frames with

@@ -140,6 +140,73 @@ fn known_vectors_are_found<G: Gpu>(gpu: &G) {
 }
 
 #[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_screen_like_blocks_keep_whole_vectors() {
+    screen_like_blocks_keep_whole_vectors(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_screen_like_blocks_keep_whole_vectors() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        screen_like_blocks_keep_whole_vectors(&instance.open(device).unwrap());
+    }
+}
+
+/// Text-like luma, each 2x2 square dark or light, moved by a fraction of a sample: every block,
+/// those whose last row of 8x8 cells lies past the frame's bottom included, holds two values, so
+/// it keeps a whole vector, within a sample of the motion where clear of the edges.
+fn screen_like_blocks_keep_whole_vectors<G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu).unwrap();
+    let mut rng = Rng::new(0x7465_7874);
+    let (width, height) = (352, 280);
+    let mut source = Picture::new(width, height, 128);
+    let stride = source.strides[0];
+    let squares: Vec<bool> = (0..(width / 2) * (height / 2))
+        .map(|_| rng.below(2) == 0)
+        .collect();
+    for y in 0..height {
+        for x in 0..width {
+            source.planes[0][y * stride + x] = if squares[(y / 2) * (width / 2) + x / 2] {
+                30
+            } else {
+                220
+            };
+        }
+    }
+    source.extend_edges();
+    let mv = Mv { row: 7, col: -3 };
+    let last = translate(
+        &source,
+        Mv {
+            row: -mv.row,
+            col: -mv.col,
+        },
+        InterpFilter::Regular,
+    );
+    let params = MotionParams {
+        filter: InterpFilter::Regular,
+        allow_high_precision_mv: true,
+    };
+    let found = search(gpu, &searcher, &source, &last, &params);
+    let mut checked = 0;
+    for (i, &got) in found.iter().enumerate() {
+        let (bx, by) = (i % width.div_ceil(16), i / width.div_ceil(16));
+        let what = format!("block ({bx}, {by}) on {}: {got:?}", gpu.name());
+        assert!(got.row % 8 == 0 && got.col % 8 == 0, "{what}");
+        if clear_of_the_edges(bx, by, mv, width, height) {
+            checked += 1;
+            assert!(
+                (got.row - mv.row).abs() < 8 && (got.col - mv.col).abs() < 8,
+                "{what}"
+            );
+        }
+    }
+    assert!(checked > 100, "{checked} blocks checked");
+}
+
+#[test]
 #[ignore = "needs an NVIDIA GPU and Vulkan"]
 fn every_runtime_finds_the_same_vectors() {
     let mut rng = Rng::new(0x7361_6d65);
