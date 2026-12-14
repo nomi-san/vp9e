@@ -1,7 +1,7 @@
 // Motion search of 16x16 blocks against LAST, one 64-thread workgroup per block:
 // - an exhaustive search over +-16 samples at a quarter of the size, with an 8x8 window around
-//   the block, and over +-4 around the block's vector in the previous frame where that lies
-//   farther out;
+//   the block, and over +-4 around the block's vector in the previous frame and around its
+//   superblock's jump (motion_jumps) where those lie farther out;
 // - refinements over +-2 samples at half size, then at full size, with the zero vector always
 //   among the candidates;
 // - half-, quarter- and, with high precision allowed, eighth-sample refinements with the frame's
@@ -39,6 +39,8 @@ struct SearchFrame
     // in raster order, mi_cols to a row (lib/mvref).
     uint* prev_grid;
     uint* prev_mvs;
+    // Per superblock in raster order: its jump at a quarter of the size (motion_jumps).
+    uint* jumps;
     // Samples per row, and the visible size, at each level.
     uint stride0;
     uint stride1;
@@ -145,6 +147,40 @@ int2 previous_vector(SearchFrame* f, uint bx, uint by)
     return int2((mv.y + 16) >> 5, (mv.x + 16) >> 5);
 }
 
+// The jump of the block's superblock at a quarter of the size, as (column, row); zero for none.
+int2 jump_vector(SearchFrame* f, uint bx, uint by)
+{
+    int2 v = unpack_mv(f.jumps[(by / 4) * ((f.blocks_wide + 3) / 4) + bx / 4]);
+    return int2(v.y, v.x);
+}
+
+// The least of `best` and the keys of every vector within +-4 of `centre` at a quarter of the
+// size, candidates `first` to `first` + 80, their lengths held to 63, where `centre` lies beyond
+// +-12, so the window reaches past the one around zero. The block's source at that size is at
+// WINDOW in g_samples, as the quarter-size search leaves it; (wx, wy) is its first sample.
+uint around(SearchFrame* f, int2 centre, uint first, int wx, int wy, uint best, uint t)
+{
+    if (max(abs(centre.x), abs(centre.y)) <= 12)
+        return best;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint k = t; k < 16 * 16; k += 64)
+        g_samples[k] = at(f.last2, f.stride2, wx + centre.x - 4 + int(k % 16),
+                          wy + centre.y - 4 + int(k / 16), f.width2, f.height2);
+    GroupMemoryBarrierWithGroupSync();
+    for (uint i = t; i < 9 * 9; i += 64)
+    {
+        int2 d = centre + int2(int(i % 9) - 4, int(i / 9) - 4);
+        uint at_first = (i / 9) * 16 + i % 9;
+        uint sad = 0;
+        [ForceUnroll]
+        for (uint k = 0; k < 64; k++)
+            sad += uint(abs(g_samples[WINDOW + k] - g_samples[at_first + (k / 8) * 16 + k % 8]));
+        uint length = min(uint(abs(d.x) + abs(d.y)), 63u);
+        best = min(best, (sad << 17) | (length << 11) | (first + i));
+    }
+    return best;
+}
+
 // The most distinct luma values the source of an 8x8 cell holds where it is screen-like, as the
 // coding kernels choose 4x4 transforms (lib/inter_sb's SCREEN_VALUES).
 static const uint SCREEN_VALUES = 8;
@@ -232,30 +268,18 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
     }
     // Where the block's vector in the previous frame lies beyond that reach, every vector within
     // +-4 of it too: sustained fast motion, a scroll or a camera turn, goes on near where it was
-    // (D266). Its candidates follow the window's 1089 in the keys, their lengths held to 63.
+    // (D266). And so around its superblock's jump, unless that is the same: a pane that jumps in
+    // a single frame (D267). Their candidates follow the window's 1089 in the keys.
     int2 prev = previous_vector(f, bx, by);
-    if (max(abs(prev.x), abs(prev.y)) > 12)
-    {
-        GroupMemoryBarrierWithGroupSync();
-        for (uint k = t; k < 16 * 16; k += 64)
-            g_samples[k] = at(f.last2, f.stride2, wx + prev.x - 4 + int(k % 16),
-                              wy + prev.y - 4 + int(k / 16), f.width2, f.height2);
-        GroupMemoryBarrierWithGroupSync();
-        for (uint i = t; i < 9 * 9; i += 64)
-        {
-            int2 d = prev + int2(int(i % 9) - 4, int(i / 9) - 4);
-            uint first = (i / 9) * 16 + i % 9;
-            uint sad = 0;
-            [ForceUnroll]
-            for (uint k = 0; k < 64; k++)
-                sad += uint(abs(g_samples[WINDOW + k] - g_samples[first + (k / 8) * 16 + k % 8]));
-            uint length = min(uint(abs(d.x) + abs(d.y)), 63u);
-            best = min(best, (sad << 17) | (length << 11) | (33 * 33 + i));
-        }
-    }
+    int2 jump = jump_vector(f, bx, by);
+    best = around(f, prev, 33 * 33, wx, wy, best, t);
+    if (jump.x != prev.x || jump.y != prev.y)
+        best = around(f, jump, 33 * 33 + 81, wx, wy, best, t);
     uint found = least(best, t) & 0x7ff;
     int2 v = int2(int(found % 33) - 16, int(found / 33) - 16);
-    if (found >= 33 * 33)
+    if (found >= 33 * 33 + 81)
+        v = jump + int2(int((found - 33 * 33 - 81) % 9) - 4, int((found - 33 * 33 - 81) / 9) - 4);
+    else if (found >= 33 * 33)
         v = prev + int2(int((found - 33 * 33) % 9) - 4, int((found - 33 * 33) / 9) - 4);
 
     // Half size: +-2 around it, the block's 8x8, one sample a thread.

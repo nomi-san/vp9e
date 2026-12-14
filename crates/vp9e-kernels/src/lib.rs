@@ -694,6 +694,9 @@ pub mod motion_search {
         /// per 8x8 cell in raster order, `mi_cols` to a row.
         pub prev_grid: u64,
         pub prev_mvs: u64,
+        /// Per superblock in raster order: its jump at a quarter of the size, from
+        /// [`super::motion_jumps`].
+        pub jumps: u64,
         pub stride0: u32,
         pub stride1: u32,
         pub stride2: u32,
@@ -716,10 +719,44 @@ pub mod motion_search {
         pub mi_cols: u32,
     }
 
-    // SAFETY: repr(C), twelve 8-byte addresses then sixteen 4-byte words, no padding, the order
+    // SAFETY: repr(C), thirteen 8-byte addresses then sixteen 4-byte words, no padding, the order
     // of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 160);
+    const _: () = assert!(size_of::<Frame>() == 168);
+}
+
+/// `kernels/motion_jumps.slang`: each changed superblock's move straight up, down, left or right
+/// beyond the motion search's reach, one workgroup per superblock.
+pub mod motion_jumps {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("motion_jumps", group = [256, 1, 1]);
+
+    /// `JumpParams`. The planes are at a quarter of the size; the stride counts samples, a
+    /// multiple of 4.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub source: u64,
+        pub last: u64,
+        /// With `use_statics`: one word per superblock in raster order, 1 where it is static.
+        pub statics: u64,
+        /// Per superblock in raster order: its jump (row in the low 16 bits, column in the high
+        /// 16, samples at a quarter of the size), 0 for none.
+        pub jumps: u64,
+        pub stride: u32,
+        pub width: u32,
+        pub height: u32,
+        pub sb_cols: u32,
+        /// Whether static superblocks are left without a jump.
+        pub use_statics: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), four 8-byte addresses then six 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 56);
 }
 
 /// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot, for

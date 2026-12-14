@@ -1,6 +1,7 @@
 //! GPU motion search on pictures moved by known vectors: every block clear of the frame's edges
 //! must find its vector exactly, beyond the search's reach where the previous frame's blocks moved
-//! near it, and every runtime must find the same vectors.
+//! near it or where a pane jumps straight up, down or across, and every runtime must find the same
+//! vectors.
 
 #![cfg(windows)]
 
@@ -239,16 +240,17 @@ fn vulkan_motion_beyond_the_reach_follows_the_previous_frame() {
     }
 }
 
-/// A textured picture moved 100 samples across and 20 up, beyond the search's reach of +-64
-/// samples around zero: every block clear of the edges finds the vector where the previous
-/// frame's blocks moved near it (7 and 5 samples off), and none without them.
+/// A textured picture moved 100 samples across and 60 up, beyond the search's reach of +-64
+/// samples around zero and off the straight moves a superblock's jump takes: every block clear of
+/// the edges finds the vector where the previous frame's blocks moved near it (7 and 5 samples
+/// off), and none without them.
 fn motion_beyond_the_reach_follows_the_previous_frame<G: Gpu>(gpu: &G) {
     let searcher = MotionSearch::new(gpu).unwrap();
     let mut rng = Rng::new(0x0066_6172);
     let (width, height) = (352, 288);
     let last = textured_picture(width, height, &mut rng);
     let mv = Mv {
-        row: -160,
+        row: -480,
         col: 800,
     };
     let source = translate(&last, mv, InterpFilter::Regular);
@@ -284,6 +286,57 @@ fn motion_beyond_the_reach_follows_the_previous_frame<G: Gpu>(gpu: &G) {
         }
     }
     assert!(checked > 100, "{checked} blocks checked");
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_a_pane_jump_is_found_in_its_frame() {
+    a_pane_jump_is_found_in_its_frame(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_a_pane_jump_is_found_in_its_frame() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        a_pane_jump_is_found_in_its_frame(&instance.open(device).unwrap());
+    }
+}
+
+/// A textured picture whose pane, four superblocks across and two down, shows LAST's content from
+/// 100 samples higher, the rest unchanged: with no previous frame, every block of the pane a block
+/// in from its edges finds the jump, beyond the search's reach around zero. (Blocks on the edges
+/// search at a quarter of the size with a window reaching past the pane.)
+fn a_pane_jump_is_found_in_its_frame<G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu).unwrap();
+    let mut rng = Rng::new(0x6a75_6d70);
+    let (width, height) = (352, 288);
+    let last = textured_picture(width, height, &mut rng);
+    let mut source = last.clone();
+    let stride = source.strides[0];
+    let (left, right, top, bottom) = (64, 320, 128, 256);
+    for y in top..bottom {
+        for x in left..right {
+            source.planes[0][y * stride + x] = last.planes[0][(y - 100) * stride + x];
+        }
+    }
+    let mv = Mv { row: -800, col: 0 };
+    let params = MotionParams {
+        filter: InterpFilter::Regular,
+        allow_high_precision_mv: true,
+    };
+    let found = search(gpu, &searcher, &source, &last, &params, None);
+    let mut checked = 0;
+    for (i, &got) in found.iter().enumerate() {
+        let (bx, by) = (i % width.div_ceil(16), i / width.div_ceil(16));
+        if (left + 16..right - 16).contains(&(bx * 16))
+            && (top + 16..bottom - 16).contains(&(by * 16))
+        {
+            checked += 1;
+            assert_eq!(got, mv, "block ({bx}, {by}) on {}", gpu.name());
+        }
+    }
+    assert_eq!(checked, 14 * 6);
 }
 
 #[test]

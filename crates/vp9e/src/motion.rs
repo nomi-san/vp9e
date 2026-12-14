@@ -1,12 +1,13 @@
 //! Motion search on the GPU: a pyramid of the source's and LAST's luma at half and quarter size,
 //! then a search per 16x16 block from a quarter of the size down to an eighth of a sample, or to
 //! a whole sample where the block's source is screen-like. Each block also searches around its
-//! vector in the previous frame where that lies beyond the search's reach around zero.
+//! vector in the previous frame, and around its superblock's jump straight up, down, left or right,
+//! where those lie beyond the search's reach around zero.
 
 use vp9e_core::header::InterpFilter;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{downsample, inter_sb, motion_search, param_bytes};
+use vp9e_kernels::{downsample, inter_sb, motion_jumps, motion_search, param_bytes};
 
 use crate::frame::FrameOutput;
 use crate::inter::upload;
@@ -52,6 +53,8 @@ pub struct MotionOutput<B> {
     pub costs: B,
     /// The source's and LAST's luma at half and quarter size.
     pyramid: [B; 4],
+    /// Per superblock in raster order: its jump.
+    jumps: B,
     frame: B,
     staging: B,
     pub(crate) width: usize,
@@ -72,6 +75,7 @@ impl<B: GpuBuffer> MotionOutput<B> {
             vectors: gpu.alloc(blocks * 4, Memory::Device)?,
             costs: gpu.alloc(blocks * 4, Memory::Device)?,
             pyramid: [plane(half)?, plane(quarter)?, plane(half)?, plane(quarter)?],
+            jumps: gpu.alloc(width.div_ceil(64) * height.div_ceil(64) * 4, Memory::Device)?,
             frame: gpu.alloc(size_of::<motion_search::Frame>(), Memory::Device)?,
             staging: gpu.alloc(size_of::<motion_search::Frame>(), Memory::Host)?,
             width,
@@ -84,6 +88,7 @@ impl<B: GpuBuffer> MotionOutput<B> {
 #[derive(Debug)]
 pub struct MotionSearch<K, B> {
     downsample: K,
+    jumps: K,
     search: K,
     filters: B,
 }
@@ -96,6 +101,7 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
         };
         Ok(Self {
             downsample: gpu.load(&downsample::KERNEL)?,
+            jumps: gpu.load(&motion_jumps::KERNEL)?,
             search: gpu.load(&motion_search::KERNEL)?,
             filters: upload(gpu, &filters)?,
         })
@@ -104,7 +110,8 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
     /// Records the search of every 16x16 block of `source` in `last`, of the same size, into
     /// `out`; with `statics`, of the blocks of the superblocks that are not static, the others
     /// getting the zero vector; with `prev`, the previous frame's coded blocks, each block also
-    /// around its vector there.
+    /// around its vector there; and each block around its superblock's jump, where that lies
+    /// beyond the search's reach.
     ///
     /// The host writes the search's parameters into `out`'s staging memory now, so no earlier
     /// recording into the same `out` may still be in flight.
@@ -162,6 +169,20 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
                 &params,
             )?;
         }
+        let (sb_cols, sb_rows) = (width.div_ceil(64), height.div_ceil(64));
+        let jumps = motion_jumps::Params {
+            source: source2.address(),
+            last: last2.address(),
+            statics: statics.map_or(0, |s| s.statics.address()),
+            jumps: out.jumps.address(),
+            stride: word(quarter.stride)?,
+            width: word(quarter.width)?,
+            height: word(quarter.height)?,
+            sb_cols: word(sb_cols)?,
+            use_statics: u32::from(statics.is_some()),
+            pad: 0,
+        };
+        gpu.dispatch(batch, &self.jumps, [word(sb_cols * sb_rows)?, 1, 1], &jumps)?;
         let (blocks_wide, blocks_high) = (width.div_ceil(16), height.div_ceil(16));
         let frame = motion_search::Frame {
             source0: source.planes[0].address(),
@@ -176,6 +197,7 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
             statics: statics.map_or(0, |s| s.statics.address()),
             prev_grid: prev.map_or(0, |p| p.grid.address()),
             prev_mvs: prev.map_or(0, |p| p.mvs.address()),
+            jumps: out.jumps.address(),
             stride0: word(full.stride)?,
             stride1: word(half.stride)?,
             stride2: word(quarter.stride)?,

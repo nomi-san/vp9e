@@ -2,6 +2,33 @@
 
 Working log, newest first.
 
+## 2026-12-14 - M6.9: the motion search finds panes that jump in a single frame
+
+- A new kernel gives each superblock whose source changed its jump: of the moves straight up,
+  down, left or right by 52 to 256 samples, the one that predicts it best at a quarter of the
+  size, where it leaves less than half the error of every straight move of up to 48 samples, not
+  moving among them, which the search reaches around zero. The superblock's blocks then also
+  search 16 samples each way around the jump, as around their vectors in the previous frame.
+- A code pane that a debugger moves 96 to 130 samples in one frame was out of the search's
+  reach, and its blocks were coded anew. A debugger session now takes 18.9% fewer bits at equal
+  quality (BD-rate, PSNR-Y of P frames at constant q 148 to 236), most of it in the four frames
+  where the pane jumps; minecraft 0.7% fewer, the slides 0.6% fewer, wikipedia 0.4% more, the
+  other 9 clips within 0.3%.
+- A jump that had only to beat not moving took pans and scrolls, which the search follows near
+  zero, to far matches that cost more bits than they saved (a pan +1.4%, wikipedia +0.8%); a
+  pane's jump leaves far less than half the error of the near moves, and the half keeps it.
+- The kernel runs a thread per move, 256 to a superblock. Its first version read LAST's column
+  strip with every thread of a warp on two shared-memory banks and cost up to 0.26 ms a P frame;
+  with the strip's rows padded, the search stage takes 0.02 to 0.05 ms more on the RTX 5060
+  (CUDA) and 0.03 to 0.06 ms more on the RX 9060 XT (Vulkan).
+- Every runtime codes the same streams (13 clips at q 148 on CUDA and on Vulkan on the RTX 5060,
+  the RX 9060 XT and the Radeon iGPU), and FFmpeg's libvpx-vp9 and vp9 decoders give the
+  encoder's reconstruction of every frame (q 148, and 4 Mbps screen content).
+- New test: a pane that jumps 100 samples is found in that frame, with no previous frame. The
+  previous frame's test now moves diagonally, which no straight jump reaches. The GPU tests pass
+  on the RTX 5060 under CUDA and Vulkan, the RX 9060 XT and the Radeon iGPU, and on a Radeon 780M
+  and an Arc A380.
+
 ## 2026-12-14 - M6.9: the motion search also looks where each block moved in the last frame
 
 - Where a block's vector in the previous frame lies beyond the reach of the search around zero
