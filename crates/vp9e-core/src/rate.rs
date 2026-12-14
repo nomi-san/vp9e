@@ -41,7 +41,10 @@
 //!   re-coding: text refined from such histories came out 5 to 7 times its price, frames of 4 to
 //!   5 times a one-frame VBV. The model alone misprices content whose histories are right, the
 //!   slides'. The refinement factor learns only from frames whose history part is at least the
-//!   model's.
+//!   model's, and whose refinement it priced at half their target or more (D271): the small last
+//!   steps of a refinement came in at half to three quarters of their price and cut the factor by
+//!   up to a fifth each, and the next whole screen's refinement then came out a fifth to a third
+//!   over.
 //! - Frames may be in flight: a planned frame is charged its target at once, and its size
 //!   corrects the buffer when it is known ([`RateControl::update`]).
 //! - The buffer is a VBV: a frame's target never exceeds what the buffer holds after its fill,
@@ -764,7 +767,7 @@ impl RateControl {
                     .saturating_sub(refined)
                     .max(0);
                 if parts.refinement_bits > 0 || parts.recoded_mbs > 0 {
-                    self.correct_refinement(&parts, refined);
+                    self.correct_refinement(&parts, refined, coded.target);
                 }
                 changed
             }
@@ -1032,8 +1035,9 @@ impl RateControl {
     /// at their own quantizer are priced by the re-coding term alone and cost a fraction of it,
     /// and each such frame took the factor to a third of itself or less, down to its floor,
     /// until the next refinement of a whole screen was priced at nothing and came out several
-    /// times the VBV.
-    fn correct_refinement(&mut self, parts: &Parts, bits: i64) {
+    /// times the VBV. Nor does a frame whose prediction is under half its `target`, which spent
+    /// what it had rather than what its budget allowed (D271).
+    fn correct_refinement(&mut self, parts: &Parts, bits: i64, target: i64) {
         let factor = self.refinement_factor();
         let scaled = trunc(f64::from(parts.refinement_bits) * factor);
         let recoded = i64::from(recode_bits(parts.recoded_mbs));
@@ -1047,6 +1051,9 @@ impl RateControl {
             .saturating_add(model)
             .saturating_add(recoded)
             .max(FRAME_OVERHEAD_BITS);
+        if projected < target / 2 {
+            return;
+        }
         let (factor, _) = correct(factor, &mut self.refinement_damped, projected, bits);
         self.refinement = factor;
     }
@@ -2922,8 +2929,12 @@ mod tests {
     fn each_factor_learns_from_its_own_superblocks() {
         // A P frame that codes its change as predicted and refines at ten times its prediction
         // corrects the refinement factor alone, and the bits outside its parts come off the
-        // targets of the frames after it (D47).
-        let mut rc = RateControl::new(cbr(1920, 1080, 10_000_000, 60)).unwrap();
+        // targets of the frames after it (D47). A VBV of 20 frames, which a refinement of several
+        // frames' size leaves above empty.
+        let mut config = cbr(1920, 1080, 10_000_000, 60);
+        config.vbv *= 20;
+        config.vbv_initial *= 20;
+        let mut rc = RateControl::new(config).unwrap();
         let plan = rc.plan(true, 0);
         rc.update(&Coded {
             key: true,
@@ -2960,13 +2971,15 @@ mod tests {
         let parts = Parts {
             changed_bits: u64::try_from(projected(inter, changed_mbs << 8)).unwrap(),
             refined_bits: 0,
-            refinement_bits: 12_000,
+            refinement_bits: 120_000,
             recoded_mbs: 50,
             model_bits: 0,
         };
-        // At the factor 1 it starts from, the bits before it, and 5 a macroblock re-coded.
+        // At the factor 1 it starts from, the bits before it, and 5 a macroblock re-coded: at
+        // least half the target, which the factor learns from (D271).
         assert!((refinement - 1.0).abs() < 1e-12);
-        let predicted_refinement = 12_000 + 50 * 5;
+        let predicted_refinement = 120_000 + 50 * 5;
+        assert!(2 * predicted_refinement >= plan.target);
         let parts = Parts {
             refined_bits: u64::try_from(10 * predicted_refinement).unwrap(),
             ..parts
@@ -3003,8 +3016,8 @@ mod tests {
         // again at the factor held now.
         let parts = Parts {
             changed_bits: 0,
-            refined_bits: 10 * 12_000 + 50 * 5,
-            refinement_bits: 12_000,
+            refined_bits: 10 * 120_000 + 50 * 5,
+            refinement_bits: 120_000,
             recoded_mbs: 50,
             model_bits: 0,
         };
@@ -3056,19 +3069,19 @@ mod tests {
             sent_bytes: 50_000,
             target: plan.target,
         });
-        // Four superblocks re-coded at their quantizer, 320 bits predicted, 35 coded; and a price
-        // of the factor's under the re-coding term.
+        // A whole frame re-coded at its quantizer, 40,800 bits predicted, 4,500 coded; and a
+        // price of the factor's under the re-coding term: both at least half the target (D271).
         for _ in 0..8 {
-            refine(&mut rc, 0, 64, 35);
+            refine(&mut rc, 0, 8160, 4500);
         }
-        refine(&mut rc, 300, 64, 3200);
+        refine(&mut rc, 30_000, 8160, 70_000);
         assert!(
             (rc.refinement_factor() - 1.0).abs() < 1e-12,
             "{}",
             rc.refinement_factor()
         );
         // Twice a price mostly the factor's doubles it, its first correction undamped.
-        refine(&mut rc, 12_000, 50, 2 * (12_000 + 50 * 5));
+        refine(&mut rc, 40_000, 50, 2 * (40_000 + 50 * 5));
         assert!(
             (rc.refinement_factor() - 2.0).abs() < 1e-9,
             "{}",
@@ -3823,7 +3836,7 @@ mod tests {
             model_bits: 5_000,
             ..Parts::default()
         };
-        rc.correct_refinement(&parts, 20_000);
+        rc.correct_refinement(&parts, 20_000, 10_000);
         assert!((rc.refinement_factor() - factor).abs() < 1e-12);
         let parts = Parts {
             refinement_bits: 10_000,
@@ -3834,8 +3847,32 @@ mod tests {
         let projected = trunc(10_000.0 * factor) + 2_000 + 50;
         let mut expected = (factor, rc.refinement_damped);
         expected.0 = correct(expected.0, &mut expected.1, projected, 30_000).0;
-        rc.correct_refinement(&parts, 30_000);
+        rc.correct_refinement(&parts, 30_000, 10_000);
         assert!((rc.refinement_factor() - expected.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_refinement_factor_learns_where_the_budget_is_in_play() {
+        // A frame whose refinement was priced under half its target, the small last step of a
+        // refinement, leaves the factor; one priced at half its target corrects it (D271).
+        let mut rc = at_q_120(true);
+        let factor = rc.refinement_factor();
+        let parts = Parts {
+            refinement_bits: 10_000,
+            recoded_mbs: 10,
+            ..Parts::default()
+        };
+        let projected = trunc(10_000.0 * factor) + 50;
+        rc.correct_refinement(&parts, projected / 2, 2 * projected + 2);
+        assert!((rc.refinement_factor() - factor).abs() < 1e-12);
+        let mut expected = (factor, rc.refinement_damped);
+        expected.0 = correct(expected.0, &mut expected.1, projected, projected / 2).0;
+        rc.correct_refinement(&parts, projected / 2, 2 * projected);
+        assert!(
+            (rc.refinement_factor() - expected.0).abs() < 1e-12 && expected.0 < factor,
+            "{} from {factor}",
+            rc.refinement_factor()
+        );
     }
 
     #[test]

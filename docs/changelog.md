@@ -2,6 +2,28 @@
 
 Working log, newest first.
 
+## 2026-12-14 - M6.9: the refinement factor learns only from refinements priced near their target
+
+- The rate control's refinement factor, which scales the price of refining unchanged
+  superblocks, now learns only from P frames whose refinement it priced at half the frame's
+  target or more. A smaller refinement, the last steps of one, coded what was left, not what its
+  budget allowed.
+- Those small refinements came in at half to three quarters of their price, and each cut the
+  factor by up to a fifth. Once the factor was low, the residual model priced much of the next
+  refinement of a whole screen, which kept the factor from learning (it learns only where the
+  history part of a price is at least the model's), and those frames came out a fifth to a third
+  over their price.
+- On the slides and the single slide at 6 to 32 Mbps with a one-frame VBV, P frames after a scene
+  change over the VBV: 63 -> 53 in all, their excess 4.56 -> 2.89 VBVs, the largest 1.47 -> 1.22
+  times the VBV. On the other 11 clips at 2 to 16 Mbps most streams are unchanged (P frames over
+  the VBV 740 -> 736 in all).
+- The slides' mean PSNR-Y stays within 0.07 dB at 2 to 16 Mbps, except with a one-second VBV at
+  4 Mbps, where refinement after a change takes longer: -0.30 dB, the single slide -0.10 dB.
+- New test: a refinement priced under half its frame's target leaves the factor, and one priced
+  at half of it corrects it. The tests whose refinements teach the factor now price them at half
+  their target or more. The rate control's tests pass, and the session tests on the RTX 5060
+  under CUDA and Vulkan, the RX 9060 XT and the Radeon iGPU.
+
 ## 2026-12-14 - M6.9: the motion search finds panes that jump in a single frame
 
 - A new kernel gives each superblock whose source changed its jump: of the moves straight up,
