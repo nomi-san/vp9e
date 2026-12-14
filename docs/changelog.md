@@ -2,6 +2,44 @@
 
 Working log, newest first.
 
+## 2026-12-14 - M6.9: a scene change takes the finest quantizer at which a bound on its size fits
+
+- Screen content under a bitrate coded a frame in which scene detection found a change at the
+  configured worst quantizer, as libvpx codes one. A new kernel now measures such a frame before
+  it is coded: each 8x8 block of the three planes takes the cheaper of two Hadamard transforms,
+  of its source without the DC coefficient or of its difference from the last frame, and the
+  magnitudes of its coefficients go into a histogram of 52 bins, four an octave. The quantizer
+  pick weighs the histogram by each quantizer's weights, a bound on the frame's size there, and
+  takes the finest quantizer whose bound fits the frame's target, else the worst as before; the
+  rate control resets at that quantizer.
+- The weights come from an offline study of 27 changes, new content after unrelated content: per
+  coefficient, log2(1 + 2|c| / step), times a factor per quantizer at the top of the typical
+  changes' spread. The bound held for all 27, and typical changes come in at 70 to 100% of it.
+- On the slides at 16 Mbps with a one-frame VBV, four of the six changes are coded finer, at 0.71
+  to 0.93 times the VBV, and show 30.8 to 43.8 dB PSNR-Y in their first frame where the worst
+  quantizer gave 21.4 to 29.0. With a one-second VBV at 8 and 16 Mbps, first frames show 25.1 to
+  44.8 dB where they showed 21.6 to 29.2. The stream's mean PSNR-Y rises by up to 0.43 dB at up
+  to 2.6% fewer bits (16 Mbps, one-second VBV).
+- Where the worst quantizer already fills the VBV, at 2 and 4 Mbps, nothing changes. Near the
+  worst quantizer the bound runs to about twice the frame's size, so a change that the worst
+  quantizer codes at half the VBV or more stays there: the single slide's, up to 24 Mbps.
+- Every change coded finer came out within a one-frame VBV, at 0.62 to 0.93 of it (6 to 32
+  Mbps). P frames after the changes over the VBV: 53 -> 56 in all, their excess 2.89 -> 2.71
+  VBVs, the largest 1.22 times either way.
+- GPU time: the kernel runs on each P frame of screen content under a bitrate and returns at once
+  unless the frame is a change, 0.006 ms on the RTX 5060 (CUDA) and 0.009 ms on the RX 9060 XT
+  (Vulkan). On a change it takes 0.07 and 0.09 ms, and the finer quantizer codes more bits (0.3
+  to 0.9 ms more). Each workgroup adds its histogram into the frame's with atomics: the pick
+  summing every superblock's, a bin a thread, cost a change 0.18 ms on the RX 9060 XT.
+- Every other clip codes the same streams (13 clips at 4 Mbps). The slides at 8 and 16 Mbps code
+  alike on CUDA and on Vulkan on the RTX 5060, the RX 9060 XT and the Radeon iGPU, and FFmpeg's
+  libvpx-vp9 and vp9 decoders give the encoder's reconstruction of every frame.
+- New tests: the GPU's histogram against the host's on random pictures and sizes; the pick with
+  the target at the bound of a random quantizer or a bit under, the histogram zeroed after; a
+  session's slide change coded finer than the worst quantizer, within its one-frame VBV. The GPU
+  tests pass on the RTX 5060 under CUDA and Vulkan, the RX 9060 XT and the Radeon iGPU, and on a
+  Radeon 780M and an Arc A380.
+
 ## 2026-12-14 - M6.9: the refinement factor learns only from refinements priced near their target
 
 - The rate control's refinement factor, which scales the price of refining unchanged

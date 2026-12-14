@@ -7,6 +7,7 @@
 #[cfg(windows)]
 mod d3d11;
 pub mod entropy;
+pub mod estimate;
 pub mod frame;
 pub mod inter;
 pub mod intra;

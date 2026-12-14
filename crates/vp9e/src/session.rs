@@ -56,12 +56,13 @@ use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
-use vp9e_core::rate::{Choice, Coded, History, Parts, RateControl, pick_q, refresh_q};
+use vp9e_core::rate::{Choice, Coded, History, Parts, RateControl, Scene, pick_q, refresh_q};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
 
 use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM};
+use crate::estimate::SceneEstimate;
 use crate::frame::{Decisions, FrameOutput};
 use crate::inter::{InterCoder, InterFrameParams, Merge};
 use crate::intra::kernel_quantizer;
@@ -503,6 +504,7 @@ struct Coders<G: Gpu> {
     inter: InterCoder<G::Kernel, G::Buffer>,
     motion: MotionSearch<G::Kernel, G::Buffer>,
     changes: ChangeDetector<G::Kernel>,
+    estimate: SceneEstimate<G::Kernel>,
     filter: FrameFilter<G::Kernel>,
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
     pick: QuantizerPick<G::Kernel, G::Buffer>,
@@ -845,6 +847,7 @@ impl<G: Gpu> Session<G> {
             inter: InterCoder::new(&gpu)?,
             motion: MotionSearch::new(&gpu)?,
             changes: ChangeDetector::new(&gpu)?,
+            estimate: SceneEstimate::new(&gpu)?,
             filter: FrameFilter::new(&gpu)?,
             entropy: EntropyCoder::new(&gpu)?,
             pick: QuantizerPick::new(&gpu, &p_frame_table(q_range))?,
@@ -1202,6 +1205,17 @@ impl<G: Gpu> Session<G> {
                 &self.statics,
                 floor,
             )?;
+            // A scene change's measure, before the pick that detects it (D270).
+            if plan.pick.scene == Scene::Detect {
+                coders.estimate.record(
+                    gpu,
+                    &mut batch,
+                    &slot.source,
+                    &prev.out.recon,
+                    &self.statics,
+                    plan.pick.scene,
+                )?;
+            }
             let mi = (
                 self.params.height.div_ceil(8),
                 self.params.width.div_ceil(8),
@@ -1454,9 +1468,10 @@ impl<G: Gpu> Session<G> {
             }
             self.rate()
                 .refreshed(chosen.refreshed_mbs, chosen.changed_mbs, chosen.refresh_q);
-            // A scene change (D156): the rate control resets, as libvpx's does for one.
+            // A scene change (D156): the rate control resets, as libvpx's does for one, at the
+            // frame's quantizer (D270).
             if chosen.scene {
-                self.rate().scene_changed(target);
+                self.rate().scene_changed(target, chosen.q);
             }
             effective_mbs = chosen.changed_mbs.saturating_mul(256);
             let [changed_bits, refined_bits] = slot.entropy.parts()?;

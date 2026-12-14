@@ -1204,6 +1204,53 @@ pub mod gather_tiles {
     const _: () = assert!(size_of::<Params>() == 72);
 }
 
+/// `kernels/scene_estimate.slang`: a scene change's histogram of its blocks' coefficient magnitudes
+/// per superblock, for the pick's bound on its size, one workgroup per superblock (D270).
+pub mod scene_estimate {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("scene_estimate", group = [64, 1, 1]);
+
+    /// The histogram's bins: `vp9e_core::rate::ESTIMATE_BINS`.
+    pub const BINS: usize = 52;
+
+    /// `EstimateParams`. The planes are the source's and LAST's, Y, U and V, of one size.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub source_y: u64,
+        pub source_u: u64,
+        pub source_v: u64,
+        pub last_y: u64,
+        pub last_u: u64,
+        pub last_v: u64,
+        /// One word per superblock: change detection's classes (bit 1 where unchanged) and luma
+        /// sums of absolute differences.
+        pub statics: u64,
+        pub sads: u64,
+        /// One word: scene detection's running average.
+        pub scene: u64,
+        /// [`BINS`] words, zero before the frame: on a scene change, each superblock's histogram
+        /// added in.
+        pub histogram: u64,
+        /// Samples per row, luma and chroma; the luma's visible size.
+        pub stride_y: u32,
+        pub stride_uv: u32,
+        pub width: u32,
+        pub height: u32,
+        pub sb_cols: u32,
+        pub sb_count: u32,
+        /// `vp9e_core::rate::Scene`: 0 off, 1 track, 2 detect; only 2 measures.
+        pub scene_mode: u32,
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), ten 8-byte addresses then eight 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 112);
+}
+
 /// `kernels/rate_pick.slang`: a P frame's quantizer, from the macroblocks of the superblocks that
 /// are not static, as `vp9e_core::rate::pick_q` chooses it, and what depends on it, into the
 /// frame's coding and filter parameters and its header. One 256-thread workgroup.
@@ -1338,13 +1385,28 @@ pub mod rate_pick {
         /// [`ResidualTables`].
         pub sse: u64,
         pub residual: u64,
+        /// On a scene change (D270): [`super::scene_estimate::BINS`] words, the frame's
+        /// histogram, which the kernel zeroes once it has read them; and a [`Bounds`].
+        pub histogram: u64,
+        pub bounds: u64,
     }
 
     // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, sixteen 4-byte words, an
-    // 8-byte address, two 4-byte words and five 8-byte addresses, no padding, the order of the
+    // 8-byte address, two 4-byte words and seven 8-byte addresses, no padding, the order of the
     // Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 208);
+    const _: () = assert!(size_of::<Frame>() == 224);
+
+    /// A scene change's bound on its size at each quantizer index (D270): for each, the bits each
+    /// bin of the histogram's coefficients may take, scaled by 2^8.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Bounds {
+        pub weights: [[u32; super::scene_estimate::BINS]; 256],
+    }
+
+    // SAFETY: repr(C), 4-byte words.
+    unsafe impl KernelParams for Bounds {}
 
     /// The residual model's tables (D163): `vp9e_core::rate`'s `RESIDUAL_RATE_Q10` and
     /// `RESIDUAL_XSQ_Q10`, then `residual_step` at each quantizer index.

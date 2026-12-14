@@ -9,8 +9,9 @@
 //! frame's header carries the quantizer and loop filter level its blocks were coded with. A frame
 //! over the size cap is replaced, a key frame by a flat grey one, a P frame by one showing the
 //! frame before again, and the frames after it code as if it had never been coded. Screen content
-//! under a bitrate codes a new picture after a still one, a scene change, at the configured worst
-//! quantizer, and a change to half the picture at a quantizer of its own (D156).
+//! under a bitrate codes a new picture after a still one, a scene change, at the finest quantizer
+//! at which a bound on its size fits its target, the configured worst for one that fits nowhere
+//! (D156, D270), and a change to half the picture at a quantizer of its own.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -327,7 +328,7 @@ fn a_replaced_frame_leaves_no_trace<G: Gpu>(open: impl Fn() -> G) {
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_bitrate_streams_carry_their_quantizers() {
     bitrate_streams_carry_their_quantizers(CudaDevice::open(0).unwrap());
-    a_scene_change_takes_the_worst_quantizer(CudaDevice::open(0).unwrap());
+    scene_changes_take_the_quantizers_their_bounds_fit(CudaDevice::open(0).unwrap());
 }
 
 /// With the scene change, in the same test: one more test with a Vulkan device of its own, running
@@ -338,7 +339,7 @@ fn vulkan_bitrate_streams_carry_their_quantizers() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
         bitrate_streams_carry_their_quantizers(instance.open(device).unwrap());
-        a_scene_change_takes_the_worst_quantizer(instance.open(device).unwrap());
+        scene_changes_take_the_quantizers_their_bounds_fit(instance.open(device).unwrap());
     }
 }
 
@@ -511,17 +512,43 @@ fn scrolling_refreshes_moved_content<G: Gpu>(gpu: G) {
     );
 }
 
+/// A slide: a flat background and lines of two-level text, dark or light 2x2 squares at random.
+fn slide(width: usize, height: usize, rng: &mut Rng) -> Source {
+    let mut luma = vec![200u8; width * height];
+    for line in 0..height.saturating_sub(40) / 40 {
+        for y in 40 + line * 40..52 + line * 40 {
+            for x in 40..width.saturating_sub(40) {
+                if (x + y) % 2 == 0 && rng.below(3) == 0 {
+                    for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                        if y + dy < height && x + dx < width {
+                            luma[(y + dy) * width + x + dx] = 30;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Source {
+        luma,
+        uv: vec![128; 2 * width.div_ceil(2) * height.div_ceil(2)],
+        bgra: vec![0; 4 * width * height],
+    }
+}
+
 /// Screen content under a bitrate, a one-frame VBV (D156), run by the bitrate streams' tests: a
-/// still picture, then its right half changed, still again, then a new picture. Half the sampled
-/// superblocks unchanged is no scene change, so that frame takes a quantizer of its own, far finer
-/// than the configured worst; the new picture is one, coded at the worst, which its header
-/// carries. Every frame decodes to its reconstruction.
-fn a_scene_change_takes_the_worst_quantizer<G: Gpu>(gpu: G) {
+/// still picture, then its right half changed, still again, then a new picture, still for long
+/// enough that detection's average settles, then a slide. Half the sampled superblocks unchanged
+/// is no scene change, so that frame takes a quantizer of its own, far finer than the configured
+/// worst; the new picture, random runs, is one whose bound fits no finer quantizer, coded at the
+/// worst; the slide is one coded finer, inside the buffer (D270). Headers carry the quantizers,
+/// and every frame decodes to its reconstruction.
+fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
     let (width, height) = (640, 360);
     let mut rng = Rng::new(0x0073_6365_6e65);
     let first = source(width, height, &mut rng);
     let other = source(width, height, &mut rng);
     let third = source(width, height, &mut rng);
+    let fourth = slide(width, height, &mut rng);
     let mut half = Source {
         luma: first.luma.clone(),
         uv: first.uv.clone(),
@@ -550,7 +577,8 @@ fn a_scene_change_takes_the_worst_quantizer<G: Gpu>(gpu: G) {
     let order: Vec<&Source> = (0..6)
         .map(|_| &first)
         .chain((0..7).map(|_| &half))
-        .chain((0..3).map(|_| &third))
+        .chain((0..12).map(|_| &third))
+        .chain((0..2).map(|_| &fourth))
         .collect();
     let (mut frames, mut recons, mut qs) = (Vec::new(), Vec::new(), Vec::new());
     for (n, source) in order.into_iter().enumerate() {
@@ -590,6 +618,14 @@ fn a_scene_change_takes_the_worst_quantizer<G: Gpu>(gpu: G) {
         qs[6]
     );
     assert_eq!(qs[13], worst, "{what}: the new picture: {qs:?}");
+    // One frame's share of the buffer: 8 Mbit/s at 30 frames a second.
+    let vbv = 8_000_000 / 30;
+    assert!(
+        qs[25] < worst && 8 * frames[25].len() <= vbv,
+        "{what}: the slide at {} in {} bytes: {qs:?}",
+        qs[25],
+        frames[25].len()
+    );
     for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
         assert!(decoded == recon, "{what}: frame {n} decodes differently");
     }

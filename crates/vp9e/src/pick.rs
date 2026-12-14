@@ -8,7 +8,9 @@
 //!
 //! Under a bitrate the kernel first runs scene detection on change detection's sums (D156,
 //! [`vp9e_core::rate::detect_scene`]), moving its running average in the [`StaticMap`], and picks
-//! a frame that finds a scene change at the configured worst quantizer. A refinement costs no less
+//! a frame that finds a scene change at the finest quantizer at which the bound on its size from
+//! [`crate::estimate`]'s histogram fits its target, else at the configured worst (D270,
+//! [`vp9e_core::rate::change_q`]). A refinement costs no less
 //! than its residual's model (D163, [`vp9e_core::rate::residual_price`]), from the squared errors
 //! change detection leaves in the [`StaticMap`] and the model's tables, which the kernel reads
 //! from device memory.
@@ -31,13 +33,14 @@ const _: () = assert!(size_of::<rate_pick::Frame>() <= BITS_AT);
 /// What depends on a P frame's quantizer, at each index: [`rate_pick::Picked`].
 pub type Table = rate_pick::Table;
 
-/// The kernel, and its tables in device memory: what depends on the quantizer, and the residual
-/// model's.
+/// The kernel, and its tables in device memory: what depends on the quantizer, the residual
+/// model's, and a scene change's bounds ([`crate::estimate::bound_weights`]).
 #[derive(Debug)]
 pub struct QuantizerPick<K, B> {
     kernel: K,
     table: B,
     residual: B,
+    bounds: B,
 }
 
 /// Where one frame's pick goes.
@@ -109,6 +112,7 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             kernel: gpu.load(&rate_pick::KERNEL)?,
             table: crate::inter::upload(gpu, table)?,
             residual: crate::inter::upload(gpu, &residual_tables())?,
+            bounds: crate::inter::upload(gpu, &*crate::estimate::bounds())?,
         })
     }
 
@@ -193,6 +197,8 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             saved_scene: statics.saved_scene.address(),
             sse: statics.sse.address(),
             residual: self.residual.address(),
+            histogram: statics.histogram.address(),
+            bounds: self.bounds.address(),
         };
         let mut bits = [0u8; 256 * 4];
         for (to, from) in bits

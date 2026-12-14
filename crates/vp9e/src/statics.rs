@@ -154,6 +154,10 @@ pub struct StaticMap<B> {
     /// frame's reconstruction, luma, U and V, for the unchanged superblocks last coded above the
     /// refinement's floor, zeros for the others (D163).
     pub sse: B,
+    /// [`crate::estimate::BINS`] words: on a scene change, the frame's histogram of coefficient
+    /// magnitudes, which the quantizer choice bounds the frame's size with and then zeroes
+    /// (D270).
+    pub histogram: B,
     /// The frame's size.
     pub width: usize,
     pub height: usize,
@@ -175,6 +179,7 @@ impl<B: GpuBuffer> StaticMap<B> {
             scene: gpu.alloc(4, Memory::Device)?,
             saved_scene: gpu.alloc(4, Memory::Device)?,
             sse: gpu.alloc(12 * superblocks, Memory::Device)?,
+            histogram: gpu.alloc(4 * crate::estimate::BINS, Memory::Device)?,
             width,
             height,
         })
@@ -195,13 +200,15 @@ impl<B: GpuBuffer> StaticMap<B> {
     }
 
     /// Records the start of scene detection's running average at zero, as libvpx's starts, for a
-    /// session's first frame: the key frames after it keep the average (D156).
+    /// session's first frame: the key frames after it keep the average (D156). And of the scene
+    /// change's histogram, which each pick that reads it zeroes again (D270).
     pub fn start_scene<G: Gpu<Buffer = B>>(
         &self,
         gpu: &G,
         batch: &mut G::Batch,
     ) -> Result<(), Error> {
-        gpu.fill(batch, &self.scene, 0, self.scene.size(), 0)
+        gpu.fill(batch, &self.scene, 0, self.scene.size(), 0)?;
+        gpu.fill(batch, &self.histogram, 0, self.histogram.size(), 0)
     }
 }
 

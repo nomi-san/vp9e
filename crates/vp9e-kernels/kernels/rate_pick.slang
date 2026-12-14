@@ -34,8 +34,11 @@
 // - Before all this, scene detection (D156), vp9e_core::rate::detect_scene: the mean of change
 //   detection's sums over the superblocks off the frame's border on a checkerboard against the
 //   running average, which it moves. A frame that finds a scene change is picked as
-//   vp9e_core::rate::Pick::scene_change describes: regulation searches the configured worst
-//   quantizer alone, without the window, and a frame with nothing changed takes it as its worst.
+//   vp9e_core::rate::Pick::scene_change describes, at the quantizer vp9e_core::rate::change_q
+//   gives (D270): the finest of the range at which scene_estimate's histogram, weighed by the
+//   quantizer's bounds, fits the target, the configured worst where none does. Regulation
+//   searches that quantizer alone, without the window, and a frame with nothing changed takes it
+//   as its worst.
 //
 // The kernel then copies what depends on the quantizer from the session's table for the frame's
 // coding and filter kernels, and that of the refresh quantizer after it, marks the superblocks the
@@ -123,6 +126,12 @@ struct PickFrame
     // residual_step).
     uint* sse;
     uint* residual;
+    // On a scene change (D270): BINS words, scene_estimate's histogram of the frame's
+    // coefficients' magnitudes, which the kernel zeroes once it has read them; and BINS weights for
+    // each quantizer index, the bits each bin's coefficient may take there, scaled by 2^8
+    // (vp9e::estimate::bound_weights).
+    uint* histogram;
+    uint* bounds;
 };
 
 struct PickParams
@@ -157,6 +166,8 @@ static const uint64_t RESIDUAL_MAX_XSQ_Q10 = 245727;
 // vp9e_core::rate's SCENE_MIN_SAD and SCENE_RATIO (D156).
 static const uint64_t SCENE_MIN_SAD = 20000;
 static const uint64_t SCENE_RATIO = 8;
+// The bins of scene_estimate's histogram: vp9e_core::rate's ESTIMATE_BINS.
+static const uint BINS = 52;
 
 // A thread's sums, then the scan of the partial rank's costs.
 static groupshared uint g_mbs[256];
@@ -190,6 +201,9 @@ static groupshared uint64_t g_sads[256];
 static groupshared uint g_samples;
 static groupshared uint g_zero;
 static groupshared uint g_scene;
+// A scene change's histogram over the frame, and its quantizer (D270).
+static groupshared uint64_t g_total[BINS];
+static groupshared uint g_scene_q;
 
 // libvpx's macroblocks of superblock i: 16x16 blocks of the 8x8 grid, rounded up.
 uint superblock_mbs(PickFrame* f, uint i)
@@ -328,11 +342,12 @@ int64_t predicted(PickFrame* f, uint q, uint coded)
 }
 
 // The quantizer of `coded` changed macroblocks under a bitrate, for a target of `goal` bits:
-// vp9e_core::rate::pick_q. A scene change searches the configured worst alone, without the window.
-uint regulate(PickFrame* f, uint coded, int64_t goal, bool scene)
+// vp9e_core::rate::pick_q. A scene change searches its own quantizer alone, `scene_q`, without the
+// window.
+uint regulate(PickFrame* f, uint coded, int64_t goal, bool scene, uint scene_q)
 {
-    uint best = scene ? f.range_high : f.best;
-    uint worst = scene ? f.range_high : f.worst;
+    uint best = scene ? scene_q : f.best;
+    uint worst = scene ? scene_q : f.worst;
     uint window = scene ? 0u : f.window;
     uint64_t target = goal > 0 ? uint64_t(goal) : uint64_t(0);
     int64_t per_target = int64_t(min((target << MB_BITS) / uint64_t(coded), uint64_t(INT_MAX)));
@@ -427,6 +442,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         g_samples = 0;
         g_zero = 0;
         g_scene = 0;
+        g_scene_q = f.range_high;
         f.saved_scene[0] = f.scene[0];
     }
     GroupMemoryBarrierWithGroupSync();
@@ -517,6 +533,27 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         GroupMemoryBarrierWithGroupSync();
     }
 
+    // A scene change's quantizer (D270, vp9e_core::rate::change_q): the frame's histogram, a bin a
+    // thread, zeroed for the next scene change once read; then a quantizer index a thread, the
+    // finest of the range whose bound fits the target.
+    if (g_scene != 0)
+    {
+        uint* histogram = f.histogram;
+        if (t < BINS)
+        {
+            g_total[t] = histogram[t];
+            histogram[t] = 0;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint* bounds = f.bounds;
+        uint64_t bound = 0;
+        for (uint b = 0; b < BINS; b++)
+            bound += g_total[b] * uint64_t(bounds[t * BINS + b]);
+        if (t >= f.range_low && t <= f.range_high && int64_t(bound >> 8) <= f.target)
+            InterlockedMin(g_scene_q, t);
+        GroupMemoryBarrierWithGroupSync();
+    }
+
     if (f.fixed != 0)
     {
         // A constant quantizer, raised while everything the frame may code passes half the cap.
@@ -553,7 +590,9 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         // target; twice, from the quantizer the whole target gives (D97).
         int64_t whole = max(f.target, int64_t(0));
         if (t == 0)
-            g_q = changed_mbs > 0 && !few ? regulate(f, changed_mbs, whole, g_scene != 0) : 0u;
+            g_q = changed_mbs > 0 && !few
+                ? regulate(f, changed_mbs, whole, g_scene != 0, g_scene_q)
+                : 0u;
         GroupMemoryBarrierWithGroupSync();
         if (changed_mbs > 0 && !few && g_coarsest != 0)
         {
@@ -572,7 +611,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
                 if (t == 0)
                 {
                     int64_t demand = min(whole * RESERVE_QUARTERS / 4, int64_t(g_sum));
-                    g_q = regulate(f, changed_mbs, whole - demand, g_scene != 0);
+                    g_q = regulate(f, changed_mbs, whole - demand, g_scene != 0, g_scene_q);
                     g_sum = 0;
                 }
                 GroupMemoryBarrierWithGroupSync();
@@ -615,7 +654,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
             }
             else
             {
-                q = g_unsettled != 0 ? floor : (g_scene != 0 ? f.range_high : f.worst);
+                q = g_unsettled != 0 ? floor : (g_scene != 0 ? g_scene_q : f.worst);
             }
             // And they fit the room themselves, so that small motion stays regulated.
             uint high = f.range_high;

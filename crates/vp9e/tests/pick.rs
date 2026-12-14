@@ -10,7 +10,10 @@
 //! random starts, past the end now and then, with quotas from none to past the frame (D137).
 //! Scene detection (D156) runs on random sums, running averages and modes, with rounds of changes
 //! across the frame against small averages, some exactly at its thresholds, so that frames find
-//! scene changes and are picked at the configured worst quantizer. Superblocks carry random
+//! scene changes, each picked at the finest quantizer at which the bound from a random histogram
+//! fits the target (D270), which the pick then zeroes: the rounds across the frame set the target at the bound of a random
+//! quantizer of the range, or a bit under, the rest come out at the worst or anywhere. Superblocks
+//! carry random
 //! residual errors, none, small or up to a superblock's most, so that the residual model prices
 //! some refinements (D163). Frames that change a few superblocks, under 1% of their macroblocks,
 //! are planned as frames with nothing changed, their targets paying the change at the
@@ -19,10 +22,11 @@
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
+use vp9e::estimate::{BINS, bound_weights};
 use vp9e::pick::{PickOutput, QuantizerPick, Table};
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_TREE_PROB, StaticMap};
 use vp9e_core::rate::{
-    Change, Choice, History, Pick, Scene, Superblock, Window, detect_scene, few_changed,
+    Change, Choice, History, Pick, Scene, Superblock, Window, change_q, detect_scene, few_changed,
     pick_frame, pick_q, refinement_cost, refinement_q,
 };
 use vp9e_gpu::cuda::CudaDevice;
@@ -592,7 +596,17 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let out = PickOutput::new(gpu).unwrap();
     let (mut partial, mut whole, mut none, mut done, mut reserved, mut held) = (0, 0, 0, 0, 0, 0);
     let (mut refreshes, mut wraps) = (0, 0);
-    let (mut scenes, mut quiet) = (0, 0);
+    let (mut scenes, mut quiet, mut finer) = (0, 0, 0);
+    let weights = bound_weights();
+    // The bound of `total` at quantizer index q, in bits.
+    let bound = |total: &[u64; BINS], q: u8| -> i64 {
+        let sum: u64 = total
+            .iter()
+            .zip(&weights[usize::from(q)])
+            .map(|(&n, &w)| n * u64::from(w))
+            .sum();
+        (sum >> 8) as i64
+    };
     let mut modelled = 0;
     let (mut few, mut raised) = (0, 0);
     for round in 0..215 {
@@ -651,7 +665,18 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         if few_round {
             pick.scene = Scene::Off;
         }
+        // The scene change's histogram; across the frame, a target at the bound of a random
+        // quantizer of the range, or a bit under it.
+        let histogram: Vec<u32> = (0..BINS)
+            .map(|_| scene_rng.below(200 * count as u64) as u32)
+            .collect();
+        let total: [u64; BINS] = core::array::from_fn(|b| u64::from(histogram[b]));
+        if across && let Choice::Regulate { range, .. } = pick.choice {
+            let q = range.0 + scene_rng.below(u64::from(range.1 - range.0) + 1) as u8;
+            pick.target = bound(&total, q) - scene_rng.below(2) as i64;
+        }
         let map = StaticMap::new(gpu, width, height).unwrap();
+        write_words(gpu, &map.histogram, &histogram);
         write_words(gpu, &map.sads, &sads);
         let sse: Vec<u32> = superblocks.iter().flat_map(|sb| sb.sse).collect();
         write_words(gpu, &map.sse, &sse);
@@ -676,7 +701,12 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         let mut coded = vec![false; superblocks.len()];
         let detected = detect_scene(pick.scene, &sads, sb_cols, average);
         let pick = if detected.change {
-            pick.scene_change()
+            match pick.choice {
+                Choice::Regulate { range, .. } => {
+                    pick.scene_change(change_q(&total, &weights, pick.target, range))
+                }
+                Choice::Fixed(_) => pick,
+            }
         } else {
             pick
         };
@@ -710,12 +740,23 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             [average],
             "{what}: the average kept for a replaced frame"
         );
+        assert_eq!(
+            read_words(gpu, &map.histogram),
+            if detected.change {
+                vec![0; BINS]
+            } else {
+                histogram.clone()
+            },
+            "{what}: the histogram, zeroed once read"
+        );
         if let Choice::Regulate { range, .. } = pick.choice
             && got.scene
             && got.changed_mbs > 0
         {
-            assert!(got.q >= range.1, "{what}: a scene change at {}", got.q);
             scenes += 1;
+            if got.q < range.1 {
+                finer += 1;
+            }
         } else if across && !got.scene {
             quiet += 1;
         }
@@ -844,8 +885,8 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     }
     // The rounds took refinement whole, in part and not at all, and some had nothing left; in
     // some, refinement's demand moved the quantizer, and in some superblocks would only settle.
-    // Some refreshed moved content, now and then every candidate. Some found a scene change, and
-    // some of those changed across the frame did not. Some changed a few superblocks, and in some
+    // Some refreshed moved content, now and then every candidate. Some found a scene change, some
+    // of them coded finer than the worst, and some of those changed across the frame did not. Some changed a few superblocks, and in some
     // of those the change's fit raised the quantizer.
     assert!(
         partial > 10
@@ -857,12 +898,14 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             && refreshes > 8
             && wraps > 2
             && scenes > 8
+            && finer > 3
             && quiet > 3
             && modelled > 20
             && few > 5
             && raised > 1,
         "{}: {partial} partial, {whole} whole, {none} none, {done} done, {reserved} reserved, \
-         {held} held, {refreshes} refreshes, {wraps} wraps, {scenes} scenes, {quiet} quiet, \
+         {held} held, {refreshes} refreshes, {wraps} wraps, {scenes} scenes, {finer} finer, \
+         {quiet} quiet, \
          {modelled} modelled, {few} few, {raised} raised",
         gpu.name()
     );

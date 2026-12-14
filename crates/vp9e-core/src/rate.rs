@@ -75,9 +75,12 @@
 //! - For screen content, a P frame from the third after a key frame whose luma changed throughout
 //!   is a scene change, a slide change most often (D156): libvpx's `vp9_scene_detection_onepass`
 //!   ([`detect_scene`]), which the GPU runs on change detection's sums. Such a frame is coded at
-//!   the configured worst quantizer ([`Pick::scene_change`]) and the rate control resets as
-//!   libvpx's `vp9_encodedframe_overshoot` resets it ([`RateControl::scene_changed`]); a scene
-//!   change otherwise comes out several times its target, held at the active worst. It takes
+//!   the finest quantizer at which a bound on its size, measured on the GPU before it is coded,
+//!   fits its target, else at the configured worst, as libvpx codes every one ([`change_q`],
+//!   [`Pick::scene_change`], D270); and the rate control resets as libvpx's
+//!   `vp9_encodedframe_overshoot` resets it, at the frame's quantizer
+//!   ([`RateControl::scene_changed`]). A scene change picked as any other frame comes out several
+//!   times its target, held at the active worst. It takes
 //!   three quarters of the sampled superblocks changed, where libvpx takes a quarter: changes to
 //!   part of a screen, an editor's panels, lost up to 16% coded at the worst (D153 to D155). And it
 //!   takes the worst whatever quantizer the frame would have had, where libvpx takes it only for
@@ -244,10 +247,11 @@ pub struct Pick {
 
 impl Pick {
     /// The pick of a P frame in which scene detection found a scene change (D156): its quantizer
-    /// at the configured worst, as libvpx's `vp9_encodedframe_overshoot` sets it, without the
-    /// window; the size cap may still raise it. A constant quantizer stays.
+    /// at `q`, [`change_q`]'s, the configured worst where nothing finer fits (as libvpx's
+    /// `vp9_encodedframe_overshoot` sets every one), without the window; the size cap may still
+    /// raise it. A constant quantizer stays.
     #[must_use]
-    pub fn scene_change(self) -> Self {
+    pub fn scene_change(self, q: u8) -> Self {
         match self.choice {
             Choice::Regulate {
                 range,
@@ -255,8 +259,8 @@ impl Pick {
                 ..
             } => Self {
                 choice: Choice::Regulate {
-                    best: range.1,
-                    worst: range.1,
+                    best: q,
+                    worst: q,
                     window: None,
                     range,
                     beyond_worst,
@@ -266,6 +270,32 @@ impl Pick {
             Choice::Fixed(_) => self,
         }
     }
+}
+
+/// Magnitude bins of a scene change's size estimate (D270): the GPU's histogram of transform
+/// coefficients over the frame's blocks, four bins an octave (`vp9e::estimate`).
+pub const ESTIMATE_BINS: usize = 52;
+
+/// The quantizer of a scene change (D270): the finest index in `range` at which the bound on its
+/// size, `histogram` weighted by `weights[q]` and scaled down by 2^8, is at most `target` bits;
+/// the range's worst where none is. The GPU's pick makes the same choice on the same integers.
+#[must_use]
+pub fn change_q(
+    histogram: &[u64; ESTIMATE_BINS],
+    weights: &[[u32; ESTIMATE_BINS]; 256],
+    target: i64,
+    range: (u8, u8),
+) -> u8 {
+    (range.0..=range.1)
+        .find(|&q| {
+            let bound = weights.get(usize::from(q)).map_or(u64::MAX, |w| {
+                histogram.iter().zip(w).fold(0u64, |sum, (&n, &w)| {
+                    sum.wrapping_add(n.wrapping_mul(u64::from(w)))
+                })
+            }) >> 8;
+            i64::try_from(bound).is_ok_and(|bound| bound <= target)
+        })
+        .unwrap_or(range.1)
 }
 
 /// A frame's plan: what it is charged, and how its quantizer is chosen.
@@ -698,25 +728,24 @@ impl RateControl {
         }
     }
 
-    /// Takes a P frame charged `target` that its pick coded as a scene change
-    /// ([`FramePick::scene`], D156), before [`RateControl::update`] takes the frame: libvpx's
-    /// `vp9_encodedframe_overshoot`, which resets the rate control when it sets such a frame's
-    /// quantizer. The average P-frame quantizer goes to the configured worst, the buffer to its
-    /// optimal level less the frame's charge, as libvpx's goes after the frame's fill, and the
-    /// record of the last frames' misses is cleared; the P-frame factor rises to the one that
-    /// predicts a frame's share at the worst quantizer, at most doubling. Frames planned since the
-    /// frame lose what their plans did to the buffer.
-    pub fn scene_changed(&mut self, target: i64) {
+    /// Takes a P frame charged `target` that its pick coded as a scene change at quantizer index
+    /// `q` ([`FramePick::scene`], D156, D270), before [`RateControl::update`] takes the frame:
+    /// libvpx's `vp9_encodedframe_overshoot`, which resets the rate control when it sets such a
+    /// frame's quantizer, at the configured worst there. The average P-frame quantizer goes to
+    /// `q`, the buffer to its optimal level less the frame's charge, as libvpx's goes after the
+    /// frame's fill, and the record of the last frames' misses is cleared; the P-frame factor
+    /// rises to the one that predicts a frame's share at `q`, at most doubling. Frames planned
+    /// since the frame lose what their plans did to the buffer.
+    pub fn scene_changed(&mut self, target: i64, q: u8) {
         let Mode::Cbr { .. } = self.config.mode else {
             return;
         };
-        let worst = self.config.q_range.1;
-        self.avg_q.set(false, worst);
+        self.avg_q.set(false, q);
         self.bits_off_target = (self.optimal - target).max(-self.maximum);
         self.rc_1 = 0;
         self.rc_2 = 0;
         let per_mb = (self.avg_frame_bandwidth << BPER_MB_NORMBITS) / i64::from(self.mbs.max(1));
-        let q = q_value(worst);
+        let q = q_value(q);
         let enumerator = 1_800_000 + (trunc(1_800_000.0 * q) >> 12);
         #[expect(
             clippy::cast_precision_loss,
@@ -3675,8 +3704,11 @@ mod tests {
         let picked = pick_frame(&pick, &superblocks, 0, &mut coded);
         assert_eq!(picked.q, 60);
         assert!(!picked.scene);
-        let changed = pick.scene_change();
+        let changed = pick.scene_change(200);
         assert_eq!(pick_frame(&changed, &superblocks, 0, &mut coded).q, 200);
+        // At the quantizer the estimate gives, without the window.
+        let estimated = pick.scene_change(150);
+        assert_eq!(pick_frame(&estimated, &superblocks, 0, &mut coded).q, 150);
         // Half a cap that 200 would pass.
         let capped = Pick {
             cap: 2 * estimate_bits(false, 210, 4 * 16, 1.0),
@@ -3688,7 +3720,27 @@ mod tests {
             choice: Choice::Fixed(100),
             ..pick
         };
-        assert_eq!(fixed.scene_change(), fixed);
+        assert_eq!(fixed.scene_change(150), fixed);
+    }
+
+    #[test]
+    fn a_scene_change_takes_the_finest_quantizer_its_bound_fits() {
+        // Weights falling with the quantizer: 1000 >> 8 bits a coefficient at 0, one less each
+        // index; 256 coefficients in bin 3.
+        let weights: [[u32; ESTIMATE_BINS]; 256] = core::array::from_fn(|q| {
+            core::array::from_fn(|b| if b == 3 { 1000 - q as u32 } else { 0 })
+        });
+        let mut histogram = [0u64; ESTIMATE_BINS];
+        histogram[3] = 256;
+        // Bound at q: 1000 - q bits.
+        assert_eq!(change_q(&histogram, &weights, 900, (4, 200)), 100);
+        assert_eq!(change_q(&histogram, &weights, 899, (4, 200)), 101);
+        // Fits at the best already; fits nowhere: the worst.
+        assert_eq!(change_q(&histogram, &weights, 10_000, (4, 200)), 4);
+        assert_eq!(change_q(&histogram, &weights, 100, (4, 200)), 200);
+        assert_eq!(change_q(&histogram, &weights, -1, (4, 200)), 200);
+        // Nothing to code fits anywhere.
+        assert_eq!(change_q(&[0; ESTIMATE_BINS], &weights, 0, (4, 200)), 4);
     }
 
     #[test]
@@ -3702,7 +3754,7 @@ mod tests {
         rc.rc_1 = -1;
         rc.rc_2 = 1;
         rc.factors.set(false, 0.01);
-        rc.scene_changed(plan.target);
+        rc.scene_changed(plan.target, 255);
         assert_eq!(rc.avg_q.get(false), 255);
         assert_eq!((rc.avg_q.get(true), rc.factor(true)), (key_q, key_factor));
         assert_eq!(rc.bits_off_target, rc.optimal - plan.target);
@@ -3714,7 +3766,7 @@ mod tests {
         );
         // Raised no further than the factor that predicts a frame's share at 255.
         rc.factors.set(false, 8.0);
-        rc.scene_changed(plan.target);
+        rc.scene_changed(plan.target, 255);
         let share = estimate_bits(false, 255, rc.mbs(), rc.factor(false));
         assert!(
             (share - rc.avg_frame_bandwidth).abs() <= rc.avg_frame_bandwidth / 100,
@@ -3723,15 +3775,28 @@ mod tests {
         );
         // And never lowered.
         rc.factors.set(false, 40.0);
-        rc.scene_changed(plan.target);
+        rc.scene_changed(plan.target, 255);
         assert!((rc.factor(false) - 40.0).abs() < 1e-12);
+        // At the quantizer the estimate chose (D270), the average goes there, and the factor rises
+        // to the one that predicts a frame's share at it: from three quarters of that factor,
+        // estimates being linear in it.
+        let wanted =
+            rc.avg_frame_bandwidth as f64 / estimate_bits(false, 180, rc.mbs(), 1.0) as f64;
+        rc.factors.set(false, 0.75 * wanted);
+        rc.scene_changed(plan.target, 180);
+        assert_eq!(rc.avg_q.get(false), 180);
+        assert!(
+            (rc.factor(false) / wanted - 1.0).abs() < 0.01,
+            "{} {wanted}",
+            rc.factor(false)
+        );
         // At a constant quantizer, nothing.
         let mut config = cbr(1920, 1080, 50_000_000, 60);
         config.mode = Mode::ConstantQ(100);
         let mut fixed = RateControl::new(config).unwrap();
         fixed.plan(true, 0);
         let before = fixed.clone();
-        fixed.scene_changed(0);
+        fixed.scene_changed(0, 255);
         assert_eq!(std::format!("{fixed:?}"), std::format!("{before:?}"));
     }
 
