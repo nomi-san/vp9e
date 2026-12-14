@@ -1,12 +1,15 @@
 //! GPU motion search on pictures moved by known vectors: every block clear of the frame's edges
-//! must find its vector exactly, and every runtime must find the same vectors.
+//! must find its vector exactly, beyond the search's reach where the previous frame's blocks moved
+//! near it, and every runtime must find the same vectors.
 
 #![cfg(windows)]
 
+use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
+use vp9e_core::block::{BlockSize, TxSize};
 use vp9e_core::header::InterpFilter;
-use vp9e_core::modes::Mv;
+use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
@@ -14,14 +17,15 @@ use vp9e_ref::encoder::Picture;
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{Rng, synthetic_picture, textured_picture};
 
-/// Uploads `source` and `last`, searches every 16x16 block of `source` in `last`, and reads the
-/// vectors back.
+/// Uploads `source` and `last`, and with `prev` the previous frame's blocks, one per 8x8 cell in
+/// raster order; searches every 16x16 block of `source` in `last`, and reads the vectors back.
 fn search<G: Gpu>(
     gpu: &G,
     searcher: &MotionSearch<G::Kernel, G::Buffer>,
     source: &Picture,
     last: &Picture,
     params: &MotionParams,
+    prev: Option<&[BlockInfo]>,
 ) -> Vec<Mv> {
     let (width, height) = (source.width, source.height);
     let out = MotionOutput::new(gpu, width, height).unwrap();
@@ -36,6 +40,19 @@ fn search<G: Gpu>(
             keep.push(host);
         }
     }
+    let mut prev_frame = None;
+    if let Some(blocks) = prev {
+        let frame = FrameOutput::new(gpu, width, height).unwrap();
+        let words: Vec<[u32; 2]> = blocks.iter().map(cell_words).collect();
+        for (i, to) in [&frame.grid, &frame.mvs].into_iter().enumerate() {
+            let bytes: Vec<u8> = words.iter().flat_map(|w| w[i].to_le_bytes()).collect();
+            let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
+            host.write(0, &bytes).unwrap();
+            gpu.copy(&mut batch, &host, 0, to, 0, bytes.len()).unwrap();
+            keep.push(host);
+        }
+        prev_frame = Some(frame);
+    }
     searcher
         .record(
             gpu,
@@ -44,6 +61,7 @@ fn search<G: Gpu>(
             &pictures[1],
             params,
             None,
+            prev_frame.as_ref(),
             &out,
         )
         .unwrap();
@@ -120,7 +138,7 @@ fn known_vectors_are_found<G: Gpu>(gpu: &G) {
                 filter,
                 allow_high_precision_mv: true,
             };
-            let found = search(gpu, &searcher, &source, &last, &params);
+            let found = search(gpu, &searcher, &source, &last, &params, None);
             let mut checked = 0;
             for (i, &got) in found.iter().enumerate() {
                 let (bx, by) = (i % width.div_ceil(16), i / width.div_ceil(16));
@@ -189,7 +207,7 @@ fn screen_like_blocks_keep_whole_vectors<G: Gpu>(gpu: &G) {
         filter: InterpFilter::Regular,
         allow_high_precision_mv: true,
     };
-    let found = search(gpu, &searcher, &source, &last, &params);
+    let found = search(gpu, &searcher, &source, &last, &params, None);
     let mut checked = 0;
     for (i, &got) in found.iter().enumerate() {
         let (bx, by) = (i % width.div_ceil(16), i / width.div_ceil(16));
@@ -201,6 +219,68 @@ fn screen_like_blocks_keep_whole_vectors<G: Gpu>(gpu: &G) {
                 (got.row - mv.row).abs() < 8 && (got.col - mv.col).abs() < 8,
                 "{what}"
             );
+        }
+    }
+    assert!(checked > 100, "{checked} blocks checked");
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_motion_beyond_the_reach_follows_the_previous_frame() {
+    motion_beyond_the_reach_follows_the_previous_frame(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_motion_beyond_the_reach_follows_the_previous_frame() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        motion_beyond_the_reach_follows_the_previous_frame(&instance.open(device).unwrap());
+    }
+}
+
+/// A textured picture moved 100 samples across and 20 up, beyond the search's reach of +-64
+/// samples around zero: every block clear of the edges finds the vector where the previous
+/// frame's blocks moved near it (7 and 5 samples off), and none without them.
+fn motion_beyond_the_reach_follows_the_previous_frame<G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu).unwrap();
+    let mut rng = Rng::new(0x0066_6172);
+    let (width, height) = (352, 288);
+    let last = textured_picture(width, height, &mut rng);
+    let mv = Mv {
+        row: -160,
+        col: 800,
+    };
+    let source = translate(&last, mv, InterpFilter::Regular);
+    let near = BlockInfo {
+        size: BlockSize::B8x8,
+        skip: false,
+        segment_id: 0,
+        prediction: Prediction::Inter {
+            reference: RefFrame::Last,
+            mode: InterMode::New,
+            mv: Mv {
+                row: mv.row + 40,
+                col: mv.col - 56,
+            },
+        },
+        tx_size: TxSize::Tx8x8,
+    };
+    let prev = vec![near; width.div_ceil(8) * height.div_ceil(8)];
+    let params = MotionParams {
+        filter: InterpFilter::Regular,
+        allow_high_precision_mv: true,
+    };
+    let with = search(gpu, &searcher, &source, &last, &params, Some(&prev));
+    let without = search(gpu, &searcher, &source, &last, &params, None);
+    let mut checked = 0;
+    for (i, (&found, &alone)) in with.iter().zip(&without).enumerate() {
+        let (bx, by) = (i % width.div_ceil(16), i / width.div_ceil(16));
+        let what = format!("block ({bx}, {by}) on {}", gpu.name());
+        assert_ne!(alone, mv, "{what} without the previous frame");
+        if clear_of_the_edges(bx, by, mv, width, height) {
+            checked += 1;
+            assert_eq!(found, mv, "{what}");
         }
     }
     assert!(checked > 100, "{checked} blocks checked");
@@ -222,6 +302,30 @@ fn every_runtime_finds_the_same_vectors() {
         filter: InterpFilter::Smooth,
         allow_high_precision_mv: true,
     };
+    // The previous frame's blocks: intra, or moved anywhere within 200 samples.
+    let prev: Vec<BlockInfo> = (0..width.div_ceil(8) * height.div_ceil(8))
+        .map(|_| {
+            let [row, col] = [0; 2].map(|_| i16::try_from(rng.below(3201)).unwrap() - 1600);
+            let prediction = match rng.below(3) {
+                0 => Prediction::Intra {
+                    y: IntraMode::Dc,
+                    uv: IntraMode::Dc,
+                },
+                _ => Prediction::Inter {
+                    reference: RefFrame::Last,
+                    mode: InterMode::New,
+                    mv: Mv { row, col },
+                },
+            };
+            BlockInfo {
+                size: BlockSize::B8x8,
+                skip: false,
+                segment_id: 0,
+                prediction,
+                tx_size: TxSize::Tx8x8,
+            }
+        })
+        .collect();
     let cuda = CudaDevice::open(0).unwrap();
     let expected = search(
         &cuda,
@@ -229,6 +333,7 @@ fn every_runtime_finds_the_same_vectors() {
         &source,
         &last,
         &params,
+        Some(&prev),
     );
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
@@ -239,6 +344,7 @@ fn every_runtime_finds_the_same_vectors() {
             &source,
             &last,
             &params,
+            Some(&prev),
         );
         assert!(found == expected, "{} differs from CUDA", gpu.name());
     }

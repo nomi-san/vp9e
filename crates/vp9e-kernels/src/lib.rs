@@ -690,6 +690,10 @@ pub mod motion_search {
         pub costs: u64,
         /// With `use_statics`: one word per superblock in raster order, 1 where it is static.
         pub statics: u64,
+        /// With `use_prev`: the previous frame's mode-info cells and their vectors, a word each
+        /// per 8x8 cell in raster order, `mi_cols` to a row.
+        pub prev_grid: u64,
+        pub prev_mvs: u64,
         pub stride0: u32,
         pub stride1: u32,
         pub stride2: u32,
@@ -706,12 +710,16 @@ pub mod motion_search {
         pub allow_hp: u32,
         /// Whether the blocks of static superblocks are left unsearched.
         pub use_statics: u32,
+        /// Whether each block also searches around its vector in the previous frame.
+        pub use_prev: u32,
+        /// 8x8 cells across.
+        pub mi_cols: u32,
     }
 
-    // SAFETY: repr(C), ten 8-byte addresses then fourteen 4-byte words, no padding, the order
+    // SAFETY: repr(C), twelve 8-byte addresses then sixteen 4-byte words, no padding, the order
     // of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 136);
+    const _: () = assert!(size_of::<Frame>() == 160);
 }
 
 /// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot, for

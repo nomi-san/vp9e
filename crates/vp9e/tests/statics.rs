@@ -213,7 +213,9 @@ fn find<G: Gpu>(
     };
     for (out, map) in outputs.iter().zip([Some(&statics), None]) {
         search
-            .record(gpu, &mut batch, source_gpu, last_gpu, &params, map, out)
+            .record(
+                gpu, &mut batch, source_gpu, last_gpu, &params, map, None, out,
+            )
             .unwrap();
     }
     let flags = words(gpu, &mut batch, &statics.statics);

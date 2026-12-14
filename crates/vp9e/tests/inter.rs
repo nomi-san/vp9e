@@ -183,6 +183,7 @@ fn code_on_gpu<G: Gpu>(
                         params.last,
                         &search,
                         params.statics,
+                        params.prev,
                         motion,
                     )
                     .unwrap();

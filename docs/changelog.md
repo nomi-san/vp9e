@@ -2,6 +2,29 @@
 
 Working log, newest first.
 
+## 2026-12-14 - M6.9: the motion search also looks where each block moved in the last frame
+
+- Where a block's vector in the previous frame lies beyond the reach of the search around zero
+  (64 samples each way), the quarter-size stage also searches 16 samples each way around that
+  vector, and the better of the two goes on to the half- and full-size refinements.
+- Sustained fast motion goes on near where it was. Minecraft, whose camera turns move it 30 to
+  52 samples a frame and nearer things further, takes 1.2% fewer bits at equal quality (BD-rate,
+  PSNR-Y of P frames at constant q 148 to 236), wikipedia 0.3% fewer; the other 11 clips move by
+  0.2% or less.
+- A debugger session, which a search window of 128 samples each way had coded in 21.7% fewer
+  bits, gains nothing: its far motion is a code pane jumping 96 to 130 samples in single frames,
+  and text matched far away, which the previous frame does not predict.
+- GPU time of P frames is unchanged within run-to-run noise on the RTX 5060 (CUDA) and the RX
+  9060 XT (Vulkan): the search stage moves by 0.004 ms or less on a pan, a scroll, a wikipedia
+  page, a desktop at q 100 and 40, and a game.
+- Every runtime codes the same streams (13 clips at q 148 on CUDA and on Vulkan on the RTX 5060,
+  the RX 9060 XT and the Radeon iGPU), and FFmpeg's libvpx-vp9 and vp9 decoders give the
+  encoder's reconstruction of every frame (q 148, and 4 Mbps screen content).
+- New tests: a picture moved 100 samples is found where the previous frame's blocks moved near
+  it, and never without them; every runtime finds the same vectors beside previous-frame blocks
+  moved anywhere within 200 samples. The GPU tests pass on the RTX 5060 under CUDA and Vulkan,
+  the RX 9060 XT and the Radeon iGPU, and on a Radeon 780M and an Arc A380.
+
 ## 2026-12-14 - M6.9: screen-like blocks keep the motion search's whole vectors
 
 - The motion search stops at the whole-sample vector for a 16x16 block whose source is

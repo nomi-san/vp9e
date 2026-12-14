@@ -1221,6 +1221,7 @@ impl<G: Gpu> Session<G> {
                 &prev.out.recon,
                 &search,
                 Some(&self.statics),
+                Some(&prev.out),
                 &slot.motion,
             )?;
             gpu.timestamp(&mut batch)?;

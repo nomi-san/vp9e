@@ -1,6 +1,7 @@
 // Motion search of 16x16 blocks against LAST, one 64-thread workgroup per block:
 // - an exhaustive search over +-16 samples at a quarter of the size, with an 8x8 window around
-//   the block;
+//   the block, and over +-4 around the block's vector in the previous frame where that lies
+//   farther out;
 // - refinements over +-2 samples at half size, then at full size, with the zero vector always
 //   among the candidates;
 // - half-, quarter- and, with high precision allowed, eighth-sample refinements with the frame's
@@ -15,6 +16,7 @@
 
 import tx_block;
 import sizes32;
+import mvref;
 
 struct SearchFrame
 {
@@ -33,6 +35,10 @@ struct SearchFrame
     uint* costs;
     // With use_statics: one word per superblock in raster order, bit 0 set where it is static.
     uint* statics;
+    // With use_prev: the previous frame's mode-info cells and their vectors, a word each per 8x8
+    // in raster order, mi_cols to a row (lib/mvref).
+    uint* prev_grid;
+    uint* prev_mvs;
     // Samples per row, and the visible size, at each level.
     uint stride0;
     uint stride1;
@@ -50,6 +56,8 @@ struct SearchFrame
     uint filter;
     uint allow_hp;
     uint use_statics;
+    uint use_prev;
+    uint mi_cols;
 };
 
 struct SearchParams
@@ -121,6 +129,20 @@ static groupshared int g_samples[RINGS + 24 * SPAN];
 int first_row(int y, int v)
 {
     return (((y << 4) + 2 * v) >> 4) - 3;
+}
+
+// The block's vector in the previous frame at a quarter of the size, rounded, as (column, row):
+// that of its top-left 8x8 where the previous frame coded it inter, else zero.
+int2 previous_vector(SearchFrame* f, uint bx, uint by)
+{
+    if (f.use_prev == 0)
+        return int2(0, 0);
+    uint cell = by * 2 * f.mi_cols + bx * 2;
+    if (!is_inter(f.prev_grid[cell]))
+        return int2(0, 0);
+    // (row, column) in eighths of a sample, 32 to a sample at a quarter of the size.
+    int2 mv = unpack_mv(f.prev_mvs[cell]);
+    return int2((mv.y + 16) >> 5, (mv.x + 16) >> 5);
 }
 
 // The most distinct luma values the source of an 8x8 cell holds where it is screen-like, as the
@@ -208,8 +230,33 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         uint length = uint(abs(dx) + abs(dy));
         best = min(best, (sad << 17) | (length << 11) | i);
     }
+    // Where the block's vector in the previous frame lies beyond that reach, every vector within
+    // +-4 of it too: sustained fast motion, a scroll or a camera turn, goes on near where it was
+    // (D266). Its candidates follow the window's 1089 in the keys, their lengths held to 63.
+    int2 prev = previous_vector(f, bx, by);
+    if (max(abs(prev.x), abs(prev.y)) > 12)
+    {
+        GroupMemoryBarrierWithGroupSync();
+        for (uint k = t; k < 16 * 16; k += 64)
+            g_samples[k] = at(f.last2, f.stride2, wx + prev.x - 4 + int(k % 16),
+                              wy + prev.y - 4 + int(k / 16), f.width2, f.height2);
+        GroupMemoryBarrierWithGroupSync();
+        for (uint i = t; i < 9 * 9; i += 64)
+        {
+            int2 d = prev + int2(int(i % 9) - 4, int(i / 9) - 4);
+            uint first = (i / 9) * 16 + i % 9;
+            uint sad = 0;
+            [ForceUnroll]
+            for (uint k = 0; k < 64; k++)
+                sad += uint(abs(g_samples[WINDOW + k] - g_samples[first + (k / 8) * 16 + k % 8]));
+            uint length = min(uint(abs(d.x) + abs(d.y)), 63u);
+            best = min(best, (sad << 17) | (length << 11) | (33 * 33 + i));
+        }
+    }
     uint found = least(best, t) & 0x7ff;
     int2 v = int2(int(found % 33) - 16, int(found / 33) - 16);
+    if (found >= 33 * 33)
+        v = prev + int2(int((found - 33 * 33) % 9) - 4, int((found - 33 * 33) / 9) - 4);
 
     // Half size: +-2 around it, the block's 8x8, one sample a thread.
     int2 center = v * 2;

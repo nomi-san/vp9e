@@ -1,12 +1,14 @@
 //! Motion search on the GPU: a pyramid of the source's and LAST's luma at half and quarter size,
 //! then a search per 16x16 block from a quarter of the size down to an eighth of a sample, or to
-//! a whole sample where the block's source is screen-like.
+//! a whole sample where the block's source is screen-like. Each block also searches around its
+//! vector in the previous frame where that lies beyond the search's reach around zero.
 
 use vp9e_core::header::InterpFilter;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{downsample, inter_sb, motion_search, param_bytes};
 
+use crate::frame::FrameOutput;
 use crate::inter::upload;
 use crate::intra::word;
 use crate::source::GpuPicture;
@@ -101,13 +103,14 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
 
     /// Records the search of every 16x16 block of `source` in `last`, of the same size, into
     /// `out`; with `statics`, of the blocks of the superblocks that are not static, the others
-    /// getting the zero vector.
+    /// getting the zero vector; with `prev`, the previous frame's coded blocks, each block also
+    /// around its vector there.
     ///
     /// The host writes the search's parameters into `out`'s staging memory now, so no earlier
     /// recording into the same `out` may still be in flight.
     #[expect(
         clippy::too_many_arguments,
-        reason = "two pictures, the static superblocks and the output"
+        reason = "two pictures, the static superblocks, the previous frame and the output"
     )]
     pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
@@ -117,12 +120,14 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
         last: &GpuPicture<B>,
         params: &MotionParams,
         statics: Option<&StaticMap<B>>,
+        prev: Option<&FrameOutput<B>>,
         out: &MotionOutput<B>,
     ) -> Result<(), Error> {
         let (width, height) = (source.width, source.height);
         if (last.width, last.height) != (width, height)
             || (out.width, out.height) != (width, height)
             || statics.is_some_and(|s| (s.width, s.height) != (width, height))
+            || prev.is_some_and(|p| (p.recon.width, p.recon.height) != (width, height))
         {
             return Err(Error::OutOfBounds);
         }
@@ -169,6 +174,8 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
             vectors: out.vectors.address(),
             costs: out.costs.address(),
             statics: statics.map_or(0, |s| s.statics.address()),
+            prev_grid: prev.map_or(0, |p| p.grid.address()),
+            prev_mvs: prev.map_or(0, |p| p.mvs.address()),
             stride0: word(full.stride)?,
             stride1: word(half.stride)?,
             stride2: word(quarter.stride)?,
@@ -183,6 +190,8 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
             filter: params.filter as u32,
             allow_hp: u32::from(params.allow_high_precision_mv),
             use_statics: u32::from(statics.is_some()),
+            use_prev: u32::from(prev.is_some()),
+            mi_cols: word(width.div_ceil(8))?,
         };
         let bytes = param_bytes(&frame);
         out.staging.write(0, bytes)?;
