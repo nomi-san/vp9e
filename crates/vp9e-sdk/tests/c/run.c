@@ -298,7 +298,7 @@ static void take(vp9e_session *session, uint64_t ticket, FILE *out) {
     EXPECT(output.ticket == ticket);
     EXPECT(output.timestamp == ticket * 1000 + 1);
     EXPECT(((output.flags & VP9E_FRAME_KEY) != 0) == (n == 0 || n == FORCED_KEY));
-    /* Every key frame leaves refinement pending, and no flag is unknown. */
+    /* Every key frame leaves refinement pending, and no flag is unknown or a bitrate's. */
     EXPECT((output.flags & VP9E_FRAME_KEY) == 0 ||
            (output.flags & VP9E_FRAME_REFINEMENT_PENDING) != 0);
     EXPECT((output.flags &

@@ -127,20 +127,23 @@ pub struct StaticMap<B> {
     /// One word per superblock: how many frames in a row its source has been unchanged, up to
     /// [`SETTLE_FRAMES`].
     pub ages: B,
-    /// The counts before the last frame's change detection, for a frame that is replaced.
+    /// The counts before the last frame's change detection, for a frame that is replaced or coded
+    /// again.
     pub saved: B,
     /// One word per superblock: the quantizer index it was last coded at, and the indices before
-    /// the last frame's quantizer choice, for a frame that is replaced.
+    /// the last frame's quantizer choice, for a frame that is replaced or coded again.
     pub last_q: B,
     pub saved_q: B,
     /// One word per superblock: its [`vp9e_core::rate::History`], which the entropy coder sets,
-    /// and the words before the last frame's quantizer choice, for a frame that is replaced.
+    /// and the words before the last frame's quantizer choice, for a frame that is replaced or
+    /// coded again.
     pub history: B,
     pub saved_history: B,
-    /// Two words for the refresh of moved content (D137): the superblock the next frame's scan
-    /// starts from, which the quantizer choice moves; and the segment tree's probability 1 it
-    /// chose for its frame, [`REFRESH_TREE_PROB`] if the frame refreshes and
-    /// [`PLAIN_TREE_PROB`] if not, which the entropy coder reads.
+    /// Three words for the refresh of moved content (D137): the superblock the next frame's scan
+    /// starts from, which the quantizer choice moves; the segment tree's probability 1 it chose
+    /// for its frame, [`REFRESH_TREE_PROB`] if the frame refreshes and [`PLAIN_TREE_PROB`] if
+    /// not, which the entropy coder reads; and the superblock its frame's scan started from, for
+    /// a frame that is coded again.
     pub refresh: B,
     /// One word per superblock: the sum of absolute differences between its visible luma samples
     /// and the previous frame's, from change detection (D156).
@@ -174,7 +177,7 @@ impl<B: GpuBuffer> StaticMap<B> {
             saved_q: gpu.alloc(4 * superblocks, Memory::Device)?,
             history: gpu.alloc(4 * superblocks, Memory::Device)?,
             saved_history: gpu.alloc(4 * superblocks, Memory::Device)?,
-            refresh: gpu.alloc(8, Memory::Device)?,
+            refresh: gpu.alloc(12, Memory::Device)?,
             sads: gpu.alloc(4 * superblocks, Memory::Device)?,
             scene: gpu.alloc(4, Memory::Device)?,
             saved_scene: gpu.alloc(4, Memory::Device)?,
@@ -197,6 +200,22 @@ impl<B: GpuBuffer> StaticMap<B> {
         gpu.fill(batch, &self.ages, 0, self.ages.size(), 0)?;
         gpu.fill(batch, &self.last_q, 0, self.last_q.size(), u32::from(q))?;
         gpu.fill(batch, &self.refresh, 0, self.refresh.size(), 0)
+    }
+
+    /// Records the map's return to what the last frame's change detection started from, for
+    /// another attempt at the frame (D279): its counts of unchanged frames, last quantizers and
+    /// histories, and the refresh's start, so that the attempt refreshes the same superblocks and
+    /// its size follows from the last attempt's. Scene detection's average has taken the frame
+    /// already.
+    pub fn rewind<G: Gpu<Buffer = B>>(&self, gpu: &G, batch: &mut G::Batch) -> Result<(), Error> {
+        for (from, to) in [
+            (&self.saved, &self.ages),
+            (&self.saved_q, &self.last_q),
+            (&self.saved_history, &self.history),
+        ] {
+            gpu.copy(batch, from, 0, to, 0, to.size())?;
+        }
+        gpu.copy(batch, &self.refresh, 8, &self.refresh, 0, 4)
     }
 
     /// Records the start of scene detection's running average at zero, as libvpx's starts, for a

@@ -65,6 +65,18 @@
 //! - The frame rate follows the timestamps by `adjust_frame_rate`, each timestamp read as the end
 //!   of its frame and the one before as its start.
 //! - The chosen quantizer keeps the frame's predicted size within half of a cap on frame size.
+//! - A P frame that comes out over one and a half times the VBV may be coded again (D279), at the
+//!   finest quantizer at which its changed content fits its target, priced from what it just took
+//!   ([`RateControl::next_attempt`]). On 138 such frames the bits fell faster than libvpx's model:
+//!   with the square of its bits per macroblock, or, where the frame before was coarser, along a
+//!   straight line to that frame's bits at its quantizer. A picture coded finer than its reference
+//!   codes the error its reference kept too, and coded as coarse as the reference, next to nothing;
+//!   priced by the model, more than half of them came out at under half of their target. Later
+//!   attempts follow the line through the last two. What an index finer than the last frame costs
+//!   then limits how much finer the frames after it go: the correction factor learns from the
+//!   attempt that stood, and alone would send the next frame back to the quantizer that failed.
+//!   Each finer frame measures the cost again. libvpx codes a frame again only for a scene change,
+//!   at the configured worst.
 //! - For screen content, a P frame's quantizer index is at most 8 below the last frame's when that
 //!   frame coded fresh content (D102): `vp9_cyclic_refresh_limit_q`, which libvpx's `adjust_q_cbr`
 //!   applies to screen content with cyclic refresh, there after every frame. On motion, a frame
@@ -144,6 +156,10 @@ const REFRESH_MAX_DELTA_PERCENT: i32 = 60;
 const SCENE_MIN_SAD: u64 = 20_000;
 const SCENE_RATIO: u64 = 8;
 const SCENE_START_FRAMES: u64 = 2;
+/// How many halves of the VBV a P frame must pass to be coded again (D279): three, one and a half
+/// VBVs. Up to about one and a quarter, the link takes no longer over what is past the VBV than
+/// the GPU takes over the attempt.
+const AGAIN_HALVES: i64 = 3;
 
 /// How a session's frames get their quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -517,6 +533,14 @@ pub struct RateControl {
     rc_2: i8,
     /// The last frame coded fresh content, and so set `q_1`.
     last_fresh: bool,
+    /// The bits the last frame with fresh content spent on it, at `q_1`; the most there are for a
+    /// key frame, whose bits say nothing of a P frame's. And what each index finer than the last
+    /// frame's costs, in bits, 0 until an attempt fails for it (D279).
+    bits_1: i64,
+    finer_bits: i64,
+    /// The last attempt at the frame to be updated next that was not let stand (D279): its
+    /// quantizer and its changed macroblocks' bits.
+    attempt: Option<(u8, i64)>,
     /// The refresh quantizer at each quantizer index (D137); the last frame's refreshed share of
     /// its changed macroblocks, which weighs the next frames' bits per macroblock; and the share
     /// and refresh quantizer of the frame being updated, for its projection.
@@ -595,6 +619,9 @@ impl RateControl {
             rc_1: 0,
             rc_2: 0,
             last_fresh: false,
+            bits_1: i64::MAX,
+            finer_bits: 0,
+            attempt: None,
             refresh_q: core::array::from_fn(|q| {
                 refresh_q(u8::try_from(q).unwrap_or(u8::MAX), best, worst)
             }),
@@ -643,20 +670,7 @@ impl RateControl {
                 *bits = saturate_i32(round((1.0 - w) * f64::from(*bits) + w * at));
             }
         }
-        // The refresh's quota (D137): screen content under a bitrate, P frames.
-        let refresh_cells = match self.config.mode {
-            Mode::Cbr { .. } if !key && self.config.screen => {
-                let percent = if self.since_key <= REFRESH_START_FRAMES {
-                    REFRESH_PERCENT_START
-                } else {
-                    REFRESH_PERCENT
-                };
-                let cells = u64::from(self.config.width.div_ceil(8))
-                    * u64::from(self.config.height.div_ceil(8));
-                u32::try_from(percent * cells / 100).unwrap_or(u32::MAX)
-            }
-            _ => 0,
-        };
+        let refresh_cells = if key { 0 } else { self.refresh_cells() };
         // Scene detection (D156): screen content under a bitrate, P frames; it detects from the
         // third frame after a key frame, and moves the average on every one.
         let scene = match self.config.mode {
@@ -669,8 +683,6 @@ impl RateControl {
             }
             _ => Scene::Off,
         };
-        let refinement_scale =
-            u32::try_from(round(self.refinement_factor() * 65536.0)).unwrap_or(u32::MAX);
         let (target, choice) = match self.config.mode {
             Mode::ConstantQ(q) => (0, Choice::Fixed(q)),
             Mode::Cbr { .. } => {
@@ -690,6 +702,14 @@ impl RateControl {
                 // the last frame's, so the two give the same quantizer.
                 let best = if !key && self.config.screen && self.last_fresh {
                     best.max(self.q_1.saturating_sub(MAX_Q_DROP)).min(worst)
+                } else {
+                    best
+                };
+                // As many indices finer than the last frame as the target pays for (D279).
+                let best = if !key && self.last_fresh && self.finer_bits > 0 {
+                    let room = (target - self.overhead).saturating_sub(self.bits_1).max(0);
+                    let indices = u8::try_from(room / self.finer_bits).unwrap_or(u8::MAX);
+                    best.max(self.q_1.saturating_sub(indices)).min(worst)
                 } else {
                     best
                 };
@@ -721,14 +741,14 @@ impl RateControl {
             target,
             pick: Pick {
                 bits_per_mb,
-                refinement_scale,
+                refinement_scale: self.refinement_scale(),
                 target: if key {
                     target
                 } else {
                     (target - self.overhead).max(0)
                 },
                 choice,
-                cap: i64::try_from(self.config.cap.saturating_mul(8)).unwrap_or(i64::MAX),
+                cap: self.cap_bits(),
                 refresh_cells,
                 refresh_q: self.refresh_q,
                 scene,
@@ -752,6 +772,7 @@ impl RateControl {
         self.bits_off_target = (self.optimal - target).max(-self.maximum);
         self.rc_1 = 0;
         self.rc_2 = 0;
+        self.finer_bits = 0;
         let per_mb = (self.avg_frame_bandwidth << BPER_MB_NORMBITS) / i64::from(self.mbs.max(1));
         let q = q_value(q);
         let enumerator = 1_800_000 + (trunc(1_800_000.0 * q) >> 12);
@@ -765,6 +786,102 @@ impl RateControl {
             self.factors
                 .set(false, (2.0 * factor).min(wanted).min(MAX_FACTOR));
         }
+    }
+
+    /// The pick of the next attempt at a P frame charged `target` (D279), whose last attempt picked
+    /// `tried` and came out with `parts`; `None` where that one stands: at a constant quantizer, its
+    /// superblocks within one and a half times the VBV, nothing coarser left, or a frame that only
+    /// refines ([`few_changed`]), on which nobody waits.
+    ///
+    /// The attempt codes the changed macroblocks at the finest quantizer that fits them into the
+    /// target ([`RateControl::fitting`]), not held by the active worst and the window that held the
+    /// last one. Its prices give them the whole target, so it refines nothing. It refreshes moved
+    /// content as the last attempt did, whose bits hold the refresh's, but detects no scene change:
+    /// the first attempt moved the average.
+    pub fn next_attempt(&mut self, target: i64, tried: &FramePick, parts: &Parts) -> Option<Pick> {
+        let Mode::Cbr { .. } = self.config.mode else {
+            return None;
+        };
+        let range = self.config.q_range;
+        let wide = |bits: u64| i64::try_from(bits).unwrap_or(i64::MAX);
+        let changed = wide(parts.changed_bits);
+        let bits = changed.saturating_add(wide(parts.refined_bits));
+        if bits.saturating_mul(2) <= self.maximum.saturating_mul(AGAIN_HALVES)
+            || tried.q >= range.1
+            || tried.changed_mbs == 0
+            || few_changed(tried.changed_mbs, self.mbs)
+        {
+            return None;
+        }
+        if self.coarser_last(changed, tried.q) {
+            self.finer_bits = (changed - self.bits_1) / i64::from(self.q_1 - tried.q);
+        }
+        let target = (target - self.overhead).max(0);
+        let before = self.attempt.replace((tried.q, changed));
+        let q = self.fitting(changed, tried.q, before, target);
+        // The model's prices, at the factor that puts the changed macroblocks at the target.
+        let wanted = (target << BPER_MB_NORMBITS) / i64::from(tried.changed_mbs) + 1;
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a macroblock's bits are far under 2^53"
+        )]
+        let factor = wanted as f64 / f64::from(bits_per_mb(false, q, 1.0).max(1));
+        Some(Pick {
+            bits_per_mb: table(false, factor),
+            refinement_scale: self.refinement_scale(),
+            target,
+            choice: Choice::Regulate {
+                best: q,
+                worst: q,
+                window: None,
+                range,
+                beyond_worst: false,
+            },
+            cap: self.cap_bits(),
+            refresh_cells: self.refresh_cells(),
+            refresh_q: self.refresh_q,
+            scene: Scene::Off,
+        })
+    }
+
+    /// The last frame coded its changed macroblocks coarser than `q` and for less than `bits`.
+    fn coarser_last(&self, bits: i64, q: u8) -> bool {
+        self.last_fresh && self.q_1 > q && self.bits_1 < bits
+    }
+
+    /// The finest quantizer, no finer than `from`, at which changed macroblocks that took `bits`
+    /// bits there fit into `room` (D279); the range's worst if none.
+    ///
+    /// They fall along a straight line: from the attempt `before` this one, its quantizer and bits,
+    /// on past this one; or, without one, to the last frame's bits at its quantizer, where that
+    /// frame was coarser and took less. Past the last frame's quantizer, or without a line, they
+    /// fall with the square of the model's bits per macroblock.
+    fn fitting(&self, bits: i64, from: u8, before: Option<(u8, i64)>, room: i64) -> u8 {
+        let line = |(a, at_a): (u8, i64), (b, at_b): (u8, i64), q: u8| {
+            let along = i64::from(q) - i64::from(a);
+            at_a + (at_b - at_a) * along / (i64::from(b) - i64::from(a))
+        };
+        let fall = |(from, bits): (u8, i64), q: u8| {
+            let per_mb = |q: u8| f64::from(bits_per_mb(false, q, 1.0));
+            let ratio = per_mb(q) / per_mb(from);
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a frame's bits are far under 2^53"
+            )]
+            let bits = bits as f64 * ratio * ratio;
+            round(bits)
+        };
+        let (this, last) = ((from, bits), (self.q_1, self.bits_1));
+        let before = before.filter(|&(q, more)| q < from && more > bits);
+        let coarser = self.coarser_last(bits, from);
+        let at = |q: u8| match before {
+            Some(before) => line(before, this, q),
+            None if coarser && q < last.0 => line(this, last, q),
+            None if coarser => fall(last, q),
+            None => fall(this, q),
+        };
+        let worst = self.config.q_range.1;
+        (from..worst).find(|&q| at(q) <= room).unwrap_or(worst)
     }
 
     /// Takes a P frame's refresh as its pick made it (D137), `mbs` macroblocks of its `changed`
@@ -789,6 +906,7 @@ impl RateControl {
     /// [`few_changed`] macroblocks counts as none.
     pub fn update(&mut self, coded: &Coded) {
         let bits = |bytes: u64| i64::try_from(bytes.saturating_mul(8)).unwrap_or(i64::MAX);
+        self.attempt = None;
         if let Mode::Cbr { .. } = self.config.mode {
             // update_buffer_level_postencode, with the floor libvpx keeps for screen content and
             // a second's bits for games and video.
@@ -817,8 +935,15 @@ impl RateControl {
             return;
         }
         let correction = self.update_factor(coded.key, coded.q, coded.effective_mbs, fresh_bits);
+        if coded.key {
+            self.finer_bits = 0;
+        } else if self.finer_bits > 0 && coded.q < self.q_1 {
+            let took = (fresh_bits - self.bits_1) / i64::from(self.q_1 - coded.q);
+            self.finer_bits = (self.finer_bits + took.max(0)) / 2;
+        }
         self.q_2 = self.q_1;
         self.q_1 = coded.q;
+        self.bits_1 = if coded.key { i64::MAX } else { fresh_bits };
         self.rc_2 = self.rc_1;
         self.rc_1 = if correction > 110 {
             -1
@@ -846,6 +971,33 @@ impl RateControl {
     /// The factor that prices refinement (D47).
     fn refinement_factor(&self) -> f64 {
         self.refinement.clamp(MIN_FACTOR, MAX_FACTOR)
+    }
+
+    /// The same as a pick takes it, 16.16.
+    fn refinement_scale(&self) -> u32 {
+        u32::try_from(round(self.refinement_factor() * 65536.0)).unwrap_or(u32::MAX)
+    }
+
+    /// The refresh's quota in a P frame's 8x8 blocks (D137): screen content under a bitrate.
+    fn refresh_cells(&self) -> u32 {
+        match self.config.mode {
+            Mode::Cbr { .. } if self.config.screen => {
+                let percent = if self.since_key <= REFRESH_START_FRAMES {
+                    REFRESH_PERCENT_START
+                } else {
+                    REFRESH_PERCENT
+                };
+                let cells = u64::from(self.config.width.div_ceil(8))
+                    * u64::from(self.config.height.div_ceil(8));
+                u32::try_from(percent * cells / 100).unwrap_or(u32::MAX)
+            }
+            _ => 0,
+        }
+    }
+
+    /// The largest frame, in bits.
+    fn cap_bits(&self) -> i64 {
+        i64::try_from(self.config.cap.saturating_mul(8)).unwrap_or(i64::MAX)
     }
 
     /// vp9_new_framerate and vp9_rc_update_framerate, and the optimal level the frame's share
@@ -3919,6 +4071,292 @@ mod tests {
         let before = fixed.clone();
         fixed.scene_changed(0, 255);
         assert_eq!(std::format!("{fixed:?}"), std::format!("{before:?}"));
+    }
+
+    /// The VBV of [`game`]: a frame at 24 Mbps and 60 frames a second.
+    const GAME_VBV: i64 = 24_000_000 / 60;
+
+    /// A 1080p game at 24 Mbps with a one-frame VBV whose last frame came at `last_q`, every
+    /// macroblock changed at the model's bits and 4,000 bits of headers, and the plan of its next.
+    fn game(last_q: u8) -> (RateControl, Plan) {
+        let mut rc = RateControl::new(Config {
+            screen: false,
+            ..cbr(1920, 1080, 24_000_000, 60)
+        })
+        .unwrap();
+        code_frame(&mut rc, true, 8160, Some(200));
+        for _ in 0..30 {
+            code_frame(&mut rc, false, 8160, None);
+        }
+        code_frame(&mut rc, false, 8160, Some(last_q));
+        rc.overhead = 4000;
+        let plan = rc.plan(false, 0);
+        (rc, plan)
+    }
+
+    /// Takes a frame that changes every macroblock, at `q` in `bits` bits.
+    fn take(rc: &mut RateControl, key: bool, q: u8, bits: i64) {
+        let target = rc.plan(key, 0).target;
+        let bytes = u64::try_from(bits / 8).unwrap();
+        rc.update(&Coded {
+            key,
+            q,
+            effective_mbs: 8160 << 8,
+            parts: None,
+            coded_bytes: bytes,
+            sent_bytes: bytes,
+            target,
+        });
+    }
+
+    /// `bits` at quantizer `from`, at `q` as the square of the model's bits has them.
+    fn square(bits: i64, from: u8, q: u8) -> i64 {
+        let per_mb = |q: u8| f64::from(bits_per_mb(false, q, 1.0));
+        let ratio = per_mb(q) / per_mb(from);
+        round(bits as f64 * ratio * ratio)
+    }
+
+    fn attempt(q: u8, changed_mbs: u32) -> FramePick {
+        FramePick {
+            q,
+            changed_mbs,
+            ..FramePick::default()
+        }
+    }
+
+    fn took(changed_bits: i64, refined_bits: i64) -> Parts {
+        Parts {
+            changed_bits: u64::try_from(changed_bits).unwrap(),
+            refined_bits: u64::try_from(refined_bits).unwrap(),
+            ..Parts::default()
+        }
+    }
+
+    #[test]
+    fn a_frame_is_coded_again_past_one_and_a_half_vbvs() {
+        let (mut rc, plan) = game(180);
+        let vbv = GAME_VBV;
+        let mut again = |q, mbs, parts| rc.next_attempt(plan.target, &attempt(q, mbs), &parts);
+        assert_eq!(again(180, 8160, took(vbv, 0)), None);
+        assert_eq!(again(180, 8160, took(3 * vbv / 2, 0)), None);
+        assert!(again(180, 8160, took(3 * vbv / 2 + 1, 0)).is_some());
+        assert!(again(180, 8160, took(vbv, vbv / 2 + 1)).is_some());
+        // Nothing coarser is left; or the frame refines what stood still, which can wait.
+        assert_eq!(again(255, 8160, took(5 * vbv, 0)), None);
+        assert_eq!(again(180, 0, took(0, 5 * vbv)), None);
+        assert_eq!(again(180, 81, took(vbv, 4 * vbv)), None);
+        assert!(again(180, 82, took(vbv, 4 * vbv)).is_some());
+        // Only the application sets the quantizer; or the VBV holds such a frame.
+        let constant = Config {
+            mode: Mode::ConstantQ(100),
+            ..cbr(1920, 1080, 24_000_000, 60)
+        };
+        let second = Config {
+            vbv: 24_000_000,
+            vbv_initial: 24_000_000,
+            ..cbr(1920, 1080, 24_000_000, 60)
+        };
+        for config in [constant, second] {
+            let mut rc = RateControl::new(config).unwrap();
+            rc.plan(true, 0);
+            let plan = rc.plan(false, 0);
+            let parts = took(5 * vbv, 0);
+            assert_eq!(
+                rc.next_attempt(plan.target, &attempt(100, 8160), &parts),
+                None
+            );
+        }
+    }
+
+    /// Codes a frame at `q`, whose bits at each quantizer are `at`'s, again: at the finest quantizer
+    /// that takes it to its target, which it returns.
+    fn fits(rc: &mut RateControl, plan: &Plan, q: u8, at: impl Fn(u8) -> i64) -> u8 {
+        let target = plan.pick.target;
+        assert_eq!(target, (plan.target - 4000).max(0));
+        let again = rc
+            .next_attempt(plan.target, &attempt(q, 8160), &took(at(q), 0))
+            .unwrap();
+        let next = pick_q(&again, 8160);
+        assert_eq!(again.target, target);
+        assert!(next == 255 || at(next) <= target, "{q} to {next}");
+        assert!(at(next - 1) > target, "{q} to {next}");
+        next
+    }
+
+    #[test]
+    fn a_frame_is_coded_again_where_its_bits_fit_the_target() {
+        // The last frame as fine as the attempt or finer: bits fall with the square of the model's.
+        for last in [60, 150, 180] {
+            for q in [180, 200, 230] {
+                for times in [2, 3, 8] {
+                    let (mut rc, plan) = game(last);
+                    fits(&mut rc, &plan, q, |x| square(times * GAME_VBV, q, x));
+                    assert_eq!(rc.finer_bits, 0);
+                }
+            }
+        }
+        // The last frame was coarser: along the line to its bits at its quantizer, and past it
+        // where those alone are over the target.
+        let (mut rc, plan) = game(220);
+        let last = rc.bits_1;
+        assert!(last < plan.pick.target);
+        let line = |x: u8| last + (4 * GAME_VBV - last) * (220 - i64::from(x)) / (220 - 180);
+        let next = fits(&mut rc, &plan, 180, line);
+        assert!((200..=220).contains(&next), "{next}");
+        let (mut rc, plan) = game(140);
+        let last = rc.bits_1;
+        assert!(last > plan.pick.target && last < 4 * GAME_VBV, "{last}");
+        let at = |x: u8| {
+            if x < 140 {
+                4 * GAME_VBV
+            } else {
+                square(last, 140, x)
+            }
+        };
+        let next = fits(&mut rc, &plan, 130, at);
+        assert!(next > 140, "{next}");
+        // But no line to a key frame's bits, to a frame that took more, or past one that refined.
+        let frames: [fn(&mut RateControl); 3] = [
+            |rc| take(rc, true, 220, GAME_VBV / 2),
+            |rc| take(rc, false, 220, 5 * GAME_VBV),
+            |rc| {
+                take(rc, false, 220, GAME_VBV / 2);
+                code_frame(rc, false, 0, Some(220));
+            },
+        ];
+        for last in frames {
+            let (mut rc, _) = game(200);
+            last(&mut rc);
+            rc.overhead = 4000;
+            rc.bits_off_target = GAME_VBV;
+            let plan = rc.plan(false, 0);
+            fits(&mut rc, &plan, 180, |x| square(4 * GAME_VBV, 180, x));
+            assert_eq!(rc.finer_bits, 0);
+        }
+    }
+
+    #[test]
+    fn later_attempts_follow_the_last_two() {
+        // Bits that fall slower than the second attempt took them to: it is still over, and the
+        // third, on the line through the two, fits.
+        let (mut rc, plan) = game(180);
+        let flat = |x: u8| GAME_VBV * 6 - GAME_VBV * 11 * (i64::from(x) - 60) / 320;
+        let first = took(flat(60), 0);
+        let again = rc.next_attempt(plan.target, &attempt(60, 8160), &first);
+        let second = pick_q(&again.unwrap(), 8160);
+        assert!(second > 170 && 2 * flat(second) > 3 * GAME_VBV, "{second}");
+        let third = fits(&mut rc, &plan, second, flat);
+        assert!(third < 230, "{third}");
+        // One that took more than the one before it, at a coarser quantizer, follows no line.
+        let (mut rc, plan) = game(180);
+        rc.attempt = Some((180, 2 * GAME_VBV));
+        fits(&mut rc, &plan, 190, |x| square(3 * GAME_VBV, 190, x));
+        // The next frame's attempts start over.
+        take(&mut rc, false, 210, GAME_VBV);
+        assert_eq!(rc.attempt, None);
+    }
+
+    #[test]
+    fn a_frame_coded_again_refines_nothing() {
+        // A tenth of a still screen changes while the rest waits to be refined.
+        let mut rc = RateControl::new(cbr(1920, 1080, 4_000_000, 60)).unwrap();
+        code_frame(&mut rc, true, 8160, Some(200));
+        for _ in 0..5 {
+            code_frame(&mut rc, false, 0, Some(200));
+        }
+        let plan = rc.plan(false, 0);
+        let mut superblocks = vec![superblock(Change::Settled, 200, 2000, 0); 510];
+        superblocks[..51].fill(superblock(Change::Changed, 200, 0, 0));
+        let mut coded = vec![false; 510];
+        let first = pick_frame(&plan.pick, &superblocks, 0, &mut coded);
+        assert!(first.refined > 0 && first.changed_mbs == 816, "{first:?}");
+        let vbv = 4_000_000 / 60;
+        // The refinement alone took it over: the changes keep their quantizer. Or they did.
+        for (parts, finer) in [(took(vbv / 4, 2 * vbv), true), (took(2 * vbv, vbv), false)] {
+            let again = rc.next_attempt(plan.target, &first, &parts).unwrap();
+            let second = pick_frame(&again, &superblocks, 0, &mut coded);
+            assert_eq!((second.refined, second.changed_mbs), (0, 816));
+            assert!(coded.iter().enumerate().all(|(i, &c)| c == (i < 51)));
+            assert_eq!(second.q == first.q, finer, "{} {}", first.q, second.q);
+            // The refresh's share stays, and the scene was looked for already.
+            assert!(again.refresh_cells > 0 && again.refresh_cells == plan.pick.refresh_cells);
+            assert_eq!((plan.pick.scene, again.scene), (Scene::Detect, Scene::Off));
+        }
+    }
+
+    #[test]
+    fn a_failed_attempt_slows_the_frames_after_it() {
+        let bounds = |rc: &RateControl| match rc.clone().plan(false, 0).pick.choice {
+            Choice::Regulate { best, worst, .. } => (best, worst),
+            Choice::Fixed(_) => panic!("a bitrate regulates"),
+        };
+        let best = |rc: &RateControl| bounds(rc).0;
+        // What the next frame could take had no attempt failed.
+        let free = |rc: &RateControl| {
+            let finer_bits = 0;
+            best(&RateControl {
+                finer_bits,
+                ..rc.clone()
+            })
+        };
+        // After frames at 220 of half a VBV, one at 150 takes four: 1/70 of the difference an
+        // index. Coded again at 210 it takes 10,000 bits more than they did, 1,000 an index; the
+        // cost is the mean of the two.
+        let half = GAME_VBV / 2;
+        let failed = || {
+            let (mut rc, _) = game(200);
+            for _ in 0..10 {
+                take(&mut rc, false, 220, half);
+            }
+            assert_eq!(best(&rc), free(&rc));
+            let parts = took(4 * GAME_VBV, 0);
+            rc.next_attempt(GAME_VBV, &attempt(150, 8160), &parts)
+                .unwrap();
+            let failed = (4 * GAME_VBV - half) / 70;
+            assert_eq!(rc.finer_bits, failed);
+            take(&mut rc, false, 210, half + 10_000);
+            assert_eq!(rc.finer_bits, (failed + 1000) / 2);
+            rc
+        };
+        // The next frame goes as many indices finer as its target pays for past the last one's
+        // bits; one over its target lets no finer one follow.
+        let mut rc = failed();
+        let target = rc.clone().plan(false, 0).pick.target;
+        let indices = (target - half - 10_000) / rc.finer_bits;
+        assert!(indices > 2 && 210 - indices > i64::from(free(&rc)));
+        assert_eq!(i64::from(best(&rc)), 210 - indices);
+        take(&mut rc, false, 206, 2 * GAME_VBV);
+        assert!(best(&rc) == 206 && free(&rc) < 206);
+        // Finer frames that take no more wear the cost down, however slowly they start, and one
+        // that takes less halves it.
+        let mut rc = failed();
+        let mut q = 210;
+        let mut frames = 0;
+        while best(&rc) > free(&rc) {
+            q = best(&rc).min(q - 1);
+            take(&mut rc, false, q, half + 10_000);
+            frames += 1;
+        }
+        assert!((1..8).contains(&frames), "{frames}");
+        let mut rc = failed();
+        let cost = rc.finer_bits;
+        take(&mut rc, false, 209, half / 2);
+        assert_eq!(rc.finer_bits, cost / 2);
+        // A full buffer's highest quantizer stays above the bound.
+        let (mut rc, _) = game(220);
+        let parts = took(40 * GAME_VBV, 0);
+        rc.next_attempt(GAME_VBV, &attempt(150, 8160), &parts)
+            .unwrap();
+        take(&mut rc, false, 219, half);
+        let (best_q, worst_q) = bounds(&rc);
+        assert!(best_q == worst_q && worst_q < 210, "{best_q} {worst_q}");
+        // A key frame and a scene change end it.
+        let mut rc = failed();
+        take(&mut rc, true, 210, half);
+        assert_eq!(best(&rc), free(&rc));
+        let mut rc = failed();
+        rc.scene_changed(0, 210);
+        assert_eq!(best(&rc), free(&rc));
     }
 
     #[test]

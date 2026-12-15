@@ -45,6 +45,13 @@
 #define VP9E_FRAME_REFINEMENT_PENDING 4
 
 /**
+ * `vp9e_output.flags`: the frame came out over one and a half times the VBV and was coded again,
+ * at a coarser quantizer, when it was locked (`vp9e_lock_output`). `times` holds its attempts'
+ * together.
+ */
+#define VP9E_FRAME_CODED_AGAIN 8
+
+/**
  * A timeout that waits as long as it takes.
  */
 #define VP9E_INFINITE UINT32_MAX
@@ -523,6 +530,10 @@ enum vp9e_status vp9e_encode(struct vp9e_session *session,
  * in `*output`, whose `size` the caller sets. A zero timeout only checks, and `VP9E_INFINITE`
  * waits as long as it takes. The frame keeps its slot, one of the frames in flight, until
  * `vp9e_unlock_output`.
+ *
+ * A frame that came out over one and a half times the VBV is coded again, coarser, before it is
+ * locked, if no later frame has been encoded (`VP9E_FRAME_CODED_AGAIN`): the wait covers that
+ * too, and a lock that times out meanwhile leaves the frame to the next.
  */
 enum vp9e_status vp9e_lock_output(struct vp9e_session *session,
                                   uint64_t ticket,

@@ -25,6 +25,12 @@
 //! segment's quantizer delta and the segment tree's probability into the header once the frame
 //! is done.
 //!
+//! A P frame that comes out over one and a half times the VBV would reach its viewer late, so
+//! [`Session::lock`] codes it again, coarser, until it does not ([`FrameInfo::coded_again`], D279):
+//! at the quantizer its own size says fits, from the same motion search, with what the last
+//! attempt left in the static map undone. Only a frame that is the last one encoded: a later one
+//! would predict from the attempt before.
+//!
 //! No frame comes out larger than the session's cap on frame size (D39): one that would is
 //! replaced, a P frame by a frame that shows the previous one again, a key frame by a flat grey
 //! key frame, and the GPU puts the state later frames read back as the decoder has it
@@ -37,8 +43,8 @@
 
 #[cfg(windows)]
 use core::ffi::c_void;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
+use std::time::{Duration, Instant};
 
 use vp9e_core::WriteError;
 use vp9e_core::bits::BitWriter;
@@ -56,7 +62,9 @@ use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
-use vp9e_core::rate::{Choice, Coded, History, Parts, RateControl, Scene, pick_q, refresh_q};
+use vp9e_core::rate::{
+    Choice, Coded, FramePick, History, Parts, Pick, RateControl, Scene, pick_q, refresh_q,
+};
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
@@ -315,6 +323,17 @@ pub struct StageTimes {
     pub entropy: u64,
 }
 
+impl core::ops::AddAssign for StageTimes {
+    fn add_assign(&mut self, other: Self) {
+        self.convert += other.convert;
+        self.detect += other.detect;
+        self.search += other.search;
+        self.code += other.code;
+        self.filter += other.filter;
+        self.entropy += other.entropy;
+    }
+}
+
 /// What a frame is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameInfo {
@@ -331,8 +350,12 @@ pub struct FrameInfo {
     /// changed frames sends its last one again while this holds. Every key frame and replaced
     /// frame sets it.
     pub refinement_pending: bool,
+    /// The frame came out over one and a half times the VBV and was coded again, at a coarser
+    /// quantizer (D279). The rest describes its last attempt.
+    pub coded_again: bool,
     /// The input's timestamp.
     pub timestamp: u64,
+    /// All its attempts' together, where the frame was coded again.
     pub times: StageTimes,
 }
 
@@ -444,6 +467,8 @@ enum SlotState<P> {
         effective_mbs: u32,
         /// The GPU chose the frame's quantizer: its choice is in the slot's pick.
         picked: bool,
+        /// An attempt before found a scene change, which the next does not look for.
+        scene: bool,
     },
     /// Locked by an [`Output`], or by [`Session::lock_raw`] until unlocked. A replaced frame has
     /// no header.
@@ -481,6 +506,19 @@ struct Slot<G: Gpu> {
 impl<G: Gpu> Slot<G> {
     fn state(&self) -> MutexGuard<'_, SlotState<G::Pending>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Once the slot's frame is done: a P frame's bits by superblock, and what its pick, `chosen`,
+    /// predicted of its refinement.
+    fn parts(&self, chosen: &FramePick) -> Result<Parts, vp9e_gpu::Error> {
+        let [changed_bits, refined_bits] = self.entropy.parts()?;
+        Ok(Parts {
+            changed_bits: changed_bits.into(),
+            refined_bits: refined_bits.into(),
+            refinement_bits: chosen.refinement_bits,
+            recoded_mbs: chosen.recoded_mbs,
+            model_bits: chosen.model_bits,
+        })
     }
 
     /// The header of the slot's frame, once locked, unless it was replaced.
@@ -1079,17 +1117,175 @@ impl<G: Gpu> Session<G> {
         Ok(())
     }
 
+    /// The slot at `index`, and the one of the frame before its.
+    fn slot_pair(&self, index: usize) -> Option<(&Slot<G>, &Slot<G>)> {
+        let slots = self.slots.len();
+        let prev = self.slots.get((index + slots - 1) % slots)?;
+        Some((self.slots.get(index)?, prev))
+    }
+
+    /// Records a P frame in the slot at `index` up to its loop filter, with the timestamps between
+    /// the stages: its change detection, its choice of quantizer by `pick`, its motion search, which
+    /// a frame coded `again` has from its first attempt, and its blocks.
+    fn record_inter(
+        &self,
+        batch: &mut G::Batch,
+        index: usize,
+        pick: &Pick,
+        quantization: Quantization,
+        again: bool,
+    ) -> Result<(), Error> {
+        let (gpu, coders) = (&self.gpu, &self.coders);
+        let (slot, prev) = self.slot_pair(index).ok_or(Error::InvalidParams)?;
+        // The finest quantizer a refinement reaches, above which a superblock's residual is
+        // priced (D163).
+        let floor = match pick.choice {
+            Choice::Fixed(q) => q,
+            Choice::Regulate { range, .. } => range.0,
+        };
+        coders.changes.record(
+            gpu,
+            batch,
+            &slot.source,
+            &prev.source,
+            &prev.out,
+            &self.statics,
+            floor,
+        )?;
+        // A scene change's measure, before the pick that detects it (D270).
+        if pick.scene == Scene::Detect {
+            coders.estimate.record(
+                gpu,
+                batch,
+                &slot.source,
+                &prev.out.recon,
+                &self.statics,
+                pick.scene,
+            )?;
+        }
+        let mi = (
+            self.params.height.div_ceil(8),
+            self.params.width.div_ceil(8),
+        );
+        coders
+            .pick
+            .record(gpu, batch, &self.statics, pick, mi, &slot.pick)?;
+        gpu.timestamp(batch)?;
+        if !again {
+            let search = MotionParams {
+                filter: FILTER,
+                allow_high_precision_mv: HIGH_PRECISION_MV,
+            };
+            coders.motion.record(
+                gpu,
+                batch,
+                &slot.source,
+                &prev.out.recon,
+                &search,
+                Some(&self.statics),
+                Some(&prev.out),
+                &slot.motion,
+            )?;
+        }
+        gpu.timestamp(batch)?;
+        let params = InterFrameParams {
+            decisions: &self.blocks,
+            motion: Some(&slot.motion),
+            statics: Some(&self.statics),
+            last: &prev.out.recon,
+            prev: Some(&prev.out),
+            tiles: self.tiles,
+            tx_mode: tx_mode(false),
+            quantization,
+            picked: Some(&slot.pick.picked),
+            filter: FILTER,
+            allow_high_precision_mv: HIGH_PRECISION_MV,
+            merge: Some(MERGE),
+        };
+        coders
+            .inter
+            .record(gpu, batch, &slot.source, &params, &slot.out)?;
+        Ok(())
+    }
+
+    /// Records the rest of the frame in the slot at `index` once its blocks are coded, with the
+    /// timestamps between the stages: its loop filter, with the adjustments `deltas`, its entropy
+    /// coding, its replacement if it comes out over the cap, and its readback.
+    fn record_output(
+        &self,
+        batch: &mut G::Batch,
+        index: usize,
+        header: &FrameHeader,
+        deltas: &Deltas,
+    ) -> Result<(), Error> {
+        let (gpu, coders) = (&self.gpu, &self.coders);
+        let (slot, prev) = self.slot_pair(index).ok_or(Error::InvalidParams)?;
+        let key = matches!(header.frame_type, FrameType::Key);
+        gpu.timestamp(batch)?;
+        let seg = &header.segmentation;
+        let filter = FilterParams {
+            levels: levels(
+                &header.loop_filter,
+                deltas,
+                seg.data.as_ref().filter(|_| seg.enabled),
+            ),
+            sharpness: header.loop_filter.sharpness,
+            tx_mode: tx_mode(key),
+        };
+        let picked_levels = if key {
+            None
+        } else {
+            let at = u64::try_from(core::mem::offset_of!(Picked, levels))
+                .map_err(|_| Error::InvalidParams)?;
+            Some(slot.pick.picked.address() + at)
+        };
+        coders
+            .filter
+            .record_at(gpu, batch, &slot.out, &filter, picked_levels)?;
+        gpu.timestamp(batch)?;
+        let frame = EntropyFrame {
+            header,
+            tx_mode: tx_mode(key),
+            blocks: &slot.out,
+            prev: (!key).then_some(&prev.out),
+            map: Some(&self.statics),
+        };
+        // The uncompressed header's length, which neither the quantizer nor the compressed
+        // header's length changes: the cap leaves the rest to the compressed header and the
+        // tiles. The host writes it once the frame is done (`lock_slot`).
+        let headers = write_uncompressed_header(header, 0, &mut [0u8; HEADER_ROOM])?;
+        let limit = u32::try_from(self.cap.saturating_sub(headers)).unwrap_or(u32::MAX);
+        coders
+            .entropy
+            .record_within(gpu, batch, &frame, &slot.entropy, limit)?;
+        let restore = self
+            .restores
+            .get(index)
+            .and_then(|r| r.get(usize::from(key)))
+            .ok_or(Error::InvalidParams)?;
+        // An inter frame whose intra blocks went wrong (never) is replaced too.
+        let status = (!key).then(|| slot.out.intra_status());
+        coders
+            .replace
+            .record(gpu, batch, slot.entropy.length_address(), status, restore)?;
+        gpu.timestamp(batch)?;
+        if let Some(back) = &slot.readback {
+            let out = &slot.out;
+            let pairs = out.recon.planes.iter().zip(&back.recon);
+            let pairs = pairs.chain(out.levels.iter().zip(&back.levels));
+            for (from, to) in pairs.chain([(&out.grid, &back.cells), (&out.mvs, &back.mvs)]) {
+                gpu.copy(batch, from, 0, to, 0, from.size())?;
+            }
+        }
+        Ok(())
+    }
+
     /// Encodes `input`: records the frame into the next slot and submits it, without waiting.
     pub fn encode(&self, input: &Input<'_>) -> Result<Ticket, Error> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let slots = self.slots.len();
         let index = usize::try_from(state.next % slots as u64).map_err(|_| Error::Busy)?;
-        let (Some(slot), Some(prev)) = (
-            self.slots.get(index),
-            self.slots.get((index + slots - 1) % slots),
-        ) else {
-            return Err(Error::Busy);
-        };
+        let slot = self.slots.get(index).ok_or(Error::Busy)?;
         let mut slot_state = slot.state();
         if !matches!(*slot_state, SlotState::Free) {
             return Err(Error::Busy);
@@ -1130,10 +1326,6 @@ impl<G: Gpu> Session<G> {
             (rate.plan(key, input.timestamp), rate.mbs())
         };
         let header = self.header(key, pick_q(&plan.pick, mbs));
-        // The uncompressed header's length, which neither the quantizer nor the compressed
-        // header's length changes: the cap leaves the rest to the compressed header and the
-        // tiles. The host writes it once the frame is done (`finish`).
-        let headers = write_uncompressed_header(&header, 0, &mut [0u8; HEADER_ROOM])?;
         if key {
             state.deltas = Deltas::DEFAULT;
         }
@@ -1143,16 +1335,6 @@ impl<G: Gpu> Session<G> {
             key || deltas == p_frame_deltas(),
             "the P frames' table holds"
         );
-        let seg = &header.segmentation;
-        let filter = FilterParams {
-            levels: levels(
-                &header.loop_filter,
-                &deltas,
-                seg.data.as_ref().filter(|_| seg.enabled),
-            ),
-            sharpness: header.loop_filter.sharpness,
-            tx_mode: tx_mode(key),
-        };
 
         let gpu = &self.gpu;
         let coders = &self.coders;
@@ -1189,119 +1371,9 @@ impl<G: Gpu> Session<G> {
                 .intra
                 .record(gpu, &mut batch, &slot.source, &slot.out, &params)?;
         } else {
-            // The finest quantizer a refinement reaches, above which a superblock's residual is
-            // priced (D163).
-            let floor = match plan.pick.choice {
-                Choice::Fixed(q) => q,
-                Choice::Regulate { range, .. } => range.0,
-            };
-            coders.changes.record(
-                gpu,
-                &mut batch,
-                &slot.source,
-                &prev.source,
-                &prev.out,
-                &self.statics,
-                floor,
-            )?;
-            // A scene change's measure, before the pick that detects it (D270).
-            if plan.pick.scene == Scene::Detect {
-                coders.estimate.record(
-                    gpu,
-                    &mut batch,
-                    &slot.source,
-                    &prev.out.recon,
-                    &self.statics,
-                    plan.pick.scene,
-                )?;
-            }
-            let mi = (
-                self.params.height.div_ceil(8),
-                self.params.width.div_ceil(8),
-            );
-            coders
-                .pick
-                .record(gpu, &mut batch, &self.statics, &plan.pick, mi, &slot.pick)?;
-            gpu.timestamp(&mut batch)?;
-            let search = MotionParams {
-                filter: FILTER,
-                allow_high_precision_mv: HIGH_PRECISION_MV,
-            };
-            coders.motion.record(
-                gpu,
-                &mut batch,
-                &slot.source,
-                &prev.out.recon,
-                &search,
-                Some(&self.statics),
-                Some(&prev.out),
-                &slot.motion,
-            )?;
-            gpu.timestamp(&mut batch)?;
-            let params = InterFrameParams {
-                decisions: &self.blocks,
-                motion: Some(&slot.motion),
-                statics: Some(&self.statics),
-                last: &prev.out.recon,
-                prev: Some(&prev.out),
-                tiles: self.tiles,
-                tx_mode: tx_mode(key),
-                quantization,
-                picked: Some(&slot.pick.picked),
-                filter: FILTER,
-                allow_high_precision_mv: HIGH_PRECISION_MV,
-                merge: Some(MERGE),
-            };
-            coders
-                .inter
-                .record(gpu, &mut batch, &slot.source, &params, &slot.out)?;
+            self.record_inter(&mut batch, index, &plan.pick, quantization, false)?;
         }
-        gpu.timestamp(&mut batch)?;
-        let levels = if key {
-            None
-        } else {
-            let at = u64::try_from(core::mem::offset_of!(Picked, levels))
-                .map_err(|_| Error::InvalidParams)?;
-            Some(slot.pick.picked.address() + at)
-        };
-        coders
-            .filter
-            .record_at(gpu, &mut batch, &slot.out, &filter, levels)?;
-        gpu.timestamp(&mut batch)?;
-        let frame = EntropyFrame {
-            header: &header,
-            tx_mode: tx_mode(key),
-            blocks: &slot.out,
-            prev: (!key).then_some(&prev.out),
-            map: Some(&self.statics),
-        };
-        let limit = u32::try_from(self.cap.saturating_sub(headers)).unwrap_or(u32::MAX);
-        coders
-            .entropy
-            .record_within(gpu, &mut batch, &frame, &slot.entropy, limit)?;
-        let restore = self
-            .restores
-            .get(index)
-            .and_then(|r| r.get(usize::from(key)))
-            .ok_or(Error::InvalidParams)?;
-        // An inter frame whose intra blocks went wrong (never) is replaced too.
-        let status = (!key).then(|| slot.out.intra_status());
-        coders.replace.record(
-            gpu,
-            &mut batch,
-            slot.entropy.length_address(),
-            status,
-            restore,
-        )?;
-        gpu.timestamp(&mut batch)?;
-        if let Some(back) = &slot.readback {
-            let out = &slot.out;
-            let pairs = out.recon.planes.iter().zip(&back.recon);
-            let pairs = pairs.chain(out.levels.iter().zip(&back.levels));
-            for (from, to) in pairs.chain([(&out.grid, &back.cells), (&out.mvs, &back.mvs)]) {
-                gpu.copy(&mut batch, from, 0, to, 0, from.size())?;
-            }
-        }
+        self.record_output(&mut batch, index, &header, &deltas)?;
         #[cfg(windows)]
         if let Some(link) = &self.d3d11 {
             gpu.signal_fence(&mut batch, &link.completion_in, state.next + 1)?;
@@ -1318,6 +1390,7 @@ impl<G: Gpu> Session<G> {
                 base_q_idx: quantization.base_q_idx,
                 replaced: false,
                 refinement_pending: true,
+                coded_again: false,
                 timestamp: input.timestamp,
                 times: StageTimes::default(),
             },
@@ -1325,6 +1398,7 @@ impl<G: Gpu> Session<G> {
             target: plan.target,
             effective_mbs: mbs << 8,
             picked: !key,
+            scene: false,
         };
         state.next += 1;
         state.key = false;
@@ -1335,6 +1409,10 @@ impl<G: Gpu> Session<G> {
     /// Waits up to `timeout` for the frame of `ticket`, and locks it in its slot until the output
     /// is dropped. A zero timeout only checks, a nonzero one shorter than a millisecond waits a
     /// millisecond, and `Duration::MAX` waits as long as it takes.
+    ///
+    /// A P frame that came out over one and a half times the VBV is coded again here, if no later
+    /// frame has been encoded ([`FrameInfo::coded_again`]): the wait covers that too, and a lock
+    /// that times out meanwhile leaves the frame to the next.
     pub fn lock(&self, ticket: Ticket, timeout: Duration) -> Result<Output<'_, G>, Error> {
         let (slot, info, bytes) = self.lock_slot(ticket, timeout, false)?;
         Ok(Output {
@@ -1379,40 +1457,30 @@ impl<G: Gpu> Session<G> {
         Ok((index, slot))
     }
 
-    /// Waits for `ticket`'s frame and locks its slot, which `raw` leaves for [`Session::unlock`]
-    /// to free: the slot's index, the frame's information and its bytes.
-    fn lock_slot(
+    /// Waits up to `timeout` for the work of `ticket`'s frame, pending in `state`, and adds its
+    /// stages' times to the frame's.
+    fn wait_for(
         &self,
         ticket: Ticket,
+        state: &mut SlotState<G::Pending>,
         timeout: Duration,
-        raw: bool,
-    ) -> Result<(usize, FrameInfo, &[u8]), Error> {
-        let (index, slot) = self.slot(ticket)?;
-        let mut state = slot.state();
+    ) -> Result<(), Error> {
         let SlotState::Pending {
             ticket: pending_ticket,
             pending,
             info,
-            header,
-            target,
-            effective_mbs,
-            picked,
-        } = &*state
+            ..
+        } = state
         else {
             return Err(Error::UnknownTicket);
         };
         if *pending_ticket != ticket {
             return Err(Error::UnknownTicket);
         }
-        let timeout = if timeout.is_zero() {
-            timeout
-        } else {
-            timeout.max(Duration::from_millis(1))
-        };
         if !self.gpu.wait_timeout(pending, timeout)? {
             // A frame sets the completion fence at the end of its work, as the runtime's own end
-            // comes: once the fence has the frame, the runtime has it a moment later, and a lock
-            // after the application's event never times out.
+            // comes: once the fence has the frame, the runtime has it a moment later, or its next
+            // attempt, and a lock after the application's event never times out.
             #[cfg(windows)]
             let done = self.d3d11.as_ref().is_some_and(|link| link.done(ticket));
             #[cfg(not(windows))]
@@ -1429,18 +1497,125 @@ impl<G: Gpu> Session<G> {
             (Some(a), Some(b)) => b.saturating_sub(*a),
             _ => 0,
         };
-        let mut info = FrameInfo {
-            times: StageTimes {
-                convert: span(0),
-                detect: span(1),
-                search: span(2),
-                code: span(3),
-                filter: span(4),
-                entropy: span(5),
-            },
-            ..*info
+        info.times += StageTimes {
+            convert: span(0),
+            detect: span(1),
+            search: span(2),
+            code: span(3),
+            filter: span(4),
+            entropy: span(5),
         };
-        let (mut header, target) = (*header, *target);
+        Ok(())
+    }
+
+    /// Codes `ticket`'s frame, done and pending in `state`, again if it came out far over the VBV
+    /// (D279, [`RateControl::next_attempt`]) and no later frame has been encoded: submits the
+    /// attempt, which `state` then waits for, and returns whether it did.
+    fn try_again(
+        &self,
+        ticket: Ticket,
+        index: usize,
+        state: &mut SlotState<G::Pending>,
+    ) -> Result<bool, Error> {
+        let slot = self.slots.get(index).ok_or(Error::UnknownTicket)?;
+        // A later frame predicts from this attempt: one already encoded, or one another thread is
+        // encoding now, which holds the session's state while it waits for this slot's.
+        let encoder = match self.state.try_lock() {
+            Ok(encoder) => encoder,
+            Err(TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(TryLockError::WouldBlock) => return Ok(false),
+        };
+        if encoder.next != ticket.0 + 1 {
+            return Ok(false);
+        }
+        let (tried, pick) = match state {
+            // A replaced frame's picture and state are the frame before's by now.
+            SlotState::Pending {
+                target,
+                picked: true,
+                ..
+            } if slot.entropy.over()?.is_none() => {
+                let tried = slot.pick.result()?;
+                let parts = slot.parts(&tried)?;
+                match self.rate().next_attempt(*target, &tried, &parts) {
+                    Some(pick) => (tried, pick),
+                    None => return Ok(false),
+                }
+            }
+            _ => return Ok(false),
+        };
+        let SlotState::Pending {
+            pending,
+            mut info,
+            header,
+            target,
+            effective_mbs,
+            picked,
+            scene,
+            ..
+        } = core::mem::replace(state, SlotState::Free)
+        else {
+            return Ok(false);
+        };
+        // The next attempt's batch takes the resources of this one's, whose work is done.
+        drop(pending);
+        let gpu = &self.gpu;
+        let mut batch = gpu.batch()?;
+        gpu.timestamp(&mut batch)?;
+        self.statics.rewind(gpu, &mut batch)?;
+        gpu.timestamp(&mut batch)?;
+        self.record_inter(&mut batch, index, &pick, header.quantization, true)?;
+        self.record_output(&mut batch, index, &header, &p_frame_deltas())?;
+        info.coded_again = true;
+        *state = SlotState::Pending {
+            ticket,
+            pending: gpu.submit(batch)?,
+            info,
+            header,
+            target,
+            effective_mbs,
+            picked,
+            scene: scene || tried.scene,
+        };
+        Ok(true)
+    }
+
+    /// Waits for `ticket`'s frame and locks its slot, which `raw` leaves for [`Session::unlock`]
+    /// to free: the slot's index, the frame's information and its bytes.
+    fn lock_slot(
+        &self,
+        ticket: Ticket,
+        timeout: Duration,
+        raw: bool,
+    ) -> Result<(usize, FrameInfo, &[u8]), Error> {
+        let (index, slot) = self.slot(ticket)?;
+        let mut state = slot.state();
+        let timeout = if timeout.is_zero() {
+            timeout
+        } else {
+            timeout.max(Duration::from_millis(1))
+        };
+        let deadline = Instant::now().checked_add(timeout);
+        self.wait_for(ticket, &mut state, timeout)?;
+        while self.try_again(ticket, index, &mut state)? {
+            let left = deadline.map_or(Duration::MAX, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
+            self.wait_for(ticket, &mut state, left)?;
+        }
+        let SlotState::Pending {
+            info,
+            header,
+            target,
+            effective_mbs,
+            picked,
+            scene,
+            ..
+        } = &*state
+        else {
+            return Err(Error::UnknownTicket);
+        };
+        let (mut info, mut header, target) = (*info, *header, *target);
         let (mut effective_mbs, mut parts) = (*effective_mbs, None);
         if *picked {
             let chosen = slot.pick.result()?;
@@ -1469,18 +1644,11 @@ impl<G: Gpu> Session<G> {
                 .refreshed(chosen.refreshed_mbs, chosen.changed_mbs, chosen.refresh_q);
             // A scene change (D156): the rate control resets, as libvpx's does for one, at the
             // frame's quantizer (D270).
-            if chosen.scene {
+            if chosen.scene || *scene {
                 self.rate().scene_changed(target, chosen.q);
             }
             effective_mbs = chosen.changed_mbs.saturating_mul(256);
-            let [changed_bits, refined_bits] = slot.entropy.parts()?;
-            parts = Some(Parts {
-                changed_bits: changed_bits.into(),
-                refined_bits: refined_bits.into(),
-                refinement_bits: chosen.refinement_bits,
-                recoded_mbs: chosen.recoded_mbs,
-                model_bits: chosen.model_bits,
-            });
+            parts = Some(slot.parts(&chosen)?);
             info.refinement_pending = chosen.pending > 0;
         }
         // The uncompressed header, with the quantizer the frame was coded at and the length of

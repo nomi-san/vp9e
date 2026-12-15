@@ -119,6 +119,11 @@ pub const VP9E_FRAME_REPLACED: u32 = 2;
 /// replaced frame sets it.
 pub const VP9E_FRAME_REFINEMENT_PENDING: u32 = 4;
 
+/// `vp9e_output.flags`: the frame came out over one and a half times the VBV and was coded again,
+/// at a coarser quantizer, when it was locked (`vp9e_lock_output`). `times` holds its attempts'
+/// together.
+pub const VP9E_FRAME_CODED_AGAIN: u32 = 8;
+
 /// A timeout that waits as long as it takes.
 pub const VP9E_INFINITE: u32 = u32::MAX;
 
@@ -602,6 +607,10 @@ pub unsafe extern "C" fn vp9e_encode(
 /// in `*output`, whose `size` the caller sets. A zero timeout only checks, and `VP9E_INFINITE`
 /// waits as long as it takes. The frame keeps its slot, one of the frames in flight, until
 /// `vp9e_unlock_output`.
+///
+/// A frame that came out over one and a half times the VBV is coded again, coarser, before it is
+/// locked, if no later frame has been encoded (`VP9E_FRAME_CODED_AGAIN`): the wait covers that
+/// too, and a lock that times out meanwhile leaves the frame to the next.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vp9e_lock_output(
     session: *mut vp9e_session,
@@ -625,6 +634,7 @@ pub unsafe extern "C" fn vp9e_lock_output(
             base_q_idx,
             replaced,
             refinement_pending,
+            coded_again,
             timestamp,
             times,
         } = locked.info;
@@ -644,6 +654,11 @@ pub unsafe extern "C" fn vp9e_lock_output(
                     | (if replaced { VP9E_FRAME_REPLACED } else { 0 })
                     | (if refinement_pending {
                         VP9E_FRAME_REFINEMENT_PENDING
+                    } else {
+                        0
+                    })
+                    | (if coded_again {
+                        VP9E_FRAME_CODED_AGAIN
                     } else {
                         0
                     }),

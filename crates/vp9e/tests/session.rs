@@ -336,10 +336,12 @@ fn a_replaced_frame_leaves_no_trace<G: Gpu>(open: impl Fn() -> G) {
 fn cuda_bitrate_streams_carry_their_quantizers() {
     bitrate_streams_carry_their_quantizers(CudaDevice::open(0).unwrap());
     scene_changes_take_the_quantizers_their_bounds_fit(CudaDevice::open(0).unwrap());
+    a_frame_far_over_the_vbv_is_coded_again(|| CudaDevice::open(0).unwrap());
 }
 
-/// With the scene change, in the same test: one more test with a Vulkan device of its own, running
-/// alongside the others, makes a driver refuse a device (out of host memory).
+/// With the scene change and the frame coded again, in the same test: one more test with a Vulkan
+/// device of its own, running alongside the others, makes a driver refuse a device (out of host
+/// memory).
 #[test]
 #[ignore = "needs a GPU"]
 fn vulkan_bitrate_streams_carry_their_quantizers() {
@@ -347,6 +349,7 @@ fn vulkan_bitrate_streams_carry_their_quantizers() {
     for device in instance.physical_devices().unwrap() {
         bitrate_streams_carry_their_quantizers(instance.open(device).unwrap());
         scene_changes_take_the_quantizers_their_bounds_fit(instance.open(device).unwrap());
+        a_frame_far_over_the_vbv_is_coded_again(|| instance.open(device).unwrap());
     }
 }
 
@@ -645,6 +648,96 @@ fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
     for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
         assert!(decoded == recon, "{what}: frame {n} decodes differently");
     }
+}
+
+/// A game's stream at a one-frame VBV, run by the bitrate streams' tests: a strip of it changes
+/// every frame, until random runs fill the picture, which at the strip's quantizer take some three
+/// VBVs, then stay. The frame they come in is coded again (D279), coarser and smaller, when it is
+/// locked with no later frame encoded, by locks that only check; it keeps its first attempt when a
+/// later one is. Either way every frame decodes to its reconstruction, while the picture refines
+/// and turns static.
+fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x0073_6563_6f6e_6421);
+    let strips: Vec<Source> = (0..3).map(|_| source(width, 64, &mut rng)).collect();
+    let runs = source(width, height, &mut rng);
+    let pictures: Vec<Source> = (0..12)
+        .map(|n| {
+            let mut picture = flat(width, height, 200);
+            let at = 64 * width;
+            picture.luma[at..2 * at].copy_from_slice(&strips[n % 3].luma);
+            picture
+        })
+        .collect();
+    let order: Vec<&Source> = pictures.iter().chain((0..14).map(|_| &runs)).collect();
+    let runs_at = pictures.len();
+    let rate = Rate::cbr(4_000_000, (30, 1));
+    let vbv = 4_000_000 / 30 / 8;
+    // Each frame's quantizer, size and whether it was coded again, with a later frame encoded
+    // before the runs' first frame is locked or not.
+    let stream = |later: bool| -> Vec<(u8, usize, bool)> {
+        let session = Session::new(
+            open(),
+            SessionParams {
+                readback: true,
+                ..SessionParams::new(width, height, rate)
+            },
+        )
+        .unwrap();
+        let what = format!("later {later} on {}", session.gpu().name());
+        let encode = |n: usize| {
+            let input = Input {
+                picture: nv12(order[n], width),
+                timestamp: n as u64,
+                force_key: false,
+            };
+            session.encode(&input).unwrap()
+        };
+        let (mut frames, mut recons, mut infos) = (Vec::new(), Vec::new(), Vec::new());
+        let mut next = encode(0);
+        for n in 0..order.len() {
+            let ticket = next;
+            if later && n == runs_at {
+                next = encode(n + 1);
+            }
+            let output = loop {
+                match session.lock(ticket, Duration::ZERO) {
+                    Err(Error::Timeout) => std::thread::yield_now(),
+                    output => break output.unwrap(),
+                }
+            };
+            let info = output.info();
+            infos.push((info.base_q_idx, output.bytes().len(), info.coded_again));
+            let back = output.readback().unwrap().unwrap();
+            assert_eq!(
+                back.header.quantization.base_q_idx, info.base_q_idx,
+                "{what}"
+            );
+            recons.push(visible(back.recon, back.strides, width, height));
+            frames.push(output.bytes().to_vec());
+            drop(output);
+            if n + 1 < order.len() && !(later && n == runs_at) {
+                next = encode(n + 1);
+            }
+        }
+        for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+            assert!(decoded == recon, "{what}: frame {n} decodes differently");
+        }
+        infos
+    };
+    let (alone, kept) = (stream(false), stream(true));
+    // The same stream up to the runs, whose first attempt the one with a later frame keeps.
+    assert_eq!(alone[..runs_at], kept[..runs_at]);
+    let ((q, size, again), (first_q, first_size, kept_again)) = (alone[runs_at], kept[runs_at]);
+    assert!(again && !kept_again, "{alone:?} {kept:?}");
+    assert!(
+        2 * first_size > 3 * vbv && q > first_q && size < first_size,
+        "{alone:?} {kept:?}"
+    );
+    assert!(
+        q == 255 || 2 * size <= 3 * vbv,
+        "the last attempt, at {q}, takes {size} bytes of {vbv}"
+    );
 }
 
 #[test]

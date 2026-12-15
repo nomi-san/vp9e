@@ -26,29 +26,31 @@ each choice cost a real game on NVIDIA and AMD. Sessions code at a constant
 quantizer or a constant bitrate, by libvpx's one-pass CBR, and no frame comes out larger than
 hardware decoders take. With a VBV of one frame, as low-latency streaming wants, a P frame aims
 near three quarters of a frame's share, as libvpx's do, so that one larger than predicted still
-fits; such a stream runs up to a quarter under its bitrate. The frames after an overshoot pay it
-back, up to a second's bits for games and video and up to the VBV's size for screen content. For
-screen content a P frame's quantizer comes down at most 8 indices from the frame before's, as
-libvpx's does, so motion does not swing between frames that code everything again and frames left
-with nothing; and a frame that changes most of the picture, as a game, a pan or a scroll does, codes
-a rotating share of its changed superblocks at a finer quantizer, in a segment of their own, as
-libvpx's cyclic refresh does, so that motion spends its bitrate on content that then stays sharp. A
-new picture after a still one, a slide change, would come out several times a frame's share at the
-quantizer its bitrate gives; it is measured on the GPU before it is coded and takes the finest
-quantizer at which a bound on its size fits its budget, or the session's coarsest where none does,
-as libvpx's encoder codes every one, and the rate control resets. A change to part of the screen
-keeps the quantizer its bitrate gives. Under a bitrate, each frame's budget
-refines the superblocks that stopped changing at a coarse quantizer, the coarsest first, down to the
-session's minimum quantizer (40 by default): a frame's changes leave refinement what it would cost,
-up to three quarters of the budget. A frame that changes under 1% of the picture, as a blinking
-cursor does, refines as a still frame does and leaves the rate control's averages as they are, so
-that the next change is not held at the fine quantizer refinement reached. Each superblock is priced
-from its own last coding, and no lower than libvpx's model of the error refining it codes, so that
-detail a coarse coding dropped, as text's, is not priced as if it cost nothing. So a slide shown
-after a change sharpens instead of staying as coarse as the frame that brought it, and a still
-desktop around a playing video sharpens while it plays; each frame says whether refinement is
-pending, so a capture that codes only changed frames, as `vp9e-cli capture` does, codes its last one
-again until it is done.
+fits; such a stream runs up to a quarter under its bitrate. One that comes out over one and a half
+times the VBV all the same is coded again, coarser, when the application locks it, unless it has
+encoded the next one already: some 3 ms more on an RTX 5060 at 1080p, where the link would take 8 or
+more over the excess. The frames after an overshoot pay it back, up to a second's bits for games and
+video and up to the VBV's size for screen content. For screen content a P frame's quantizer comes
+down at most 8 indices from the frame before's, as libvpx's does, so motion does not swing between
+frames that code everything again and frames left with nothing; and a frame that changes most of the
+picture, as a game, a pan or a scroll does, codes a rotating share of its changed superblocks at a
+finer quantizer, in a segment of their own, as libvpx's cyclic refresh does, so that motion spends
+its bitrate on content that then stays sharp. A new picture after a still one, a slide change, would
+come out several times a frame's share at the quantizer its bitrate gives; it is measured on the GPU
+before it is coded and takes the finest quantizer at which a bound on its size fits its budget, or
+the session's coarsest where none does, as libvpx's encoder codes every one, and the rate control
+resets. A change to part of the screen keeps the quantizer its bitrate gives. Under a bitrate, each
+frame's budget refines the superblocks that stopped changing at a coarse quantizer, the coarsest
+first, down to the session's minimum quantizer (40 by default): a frame's changes leave refinement
+what it would cost, up to three quarters of the budget. A frame that changes under 1% of the
+picture, as a blinking cursor does, refines as a still frame does and leaves the rate control's
+averages as they are, so that the next change is not held at the fine quantizer refinement reached.
+Each superblock is priced from its own last coding, and no lower than libvpx's model of the error
+refining it codes, so that detail a coarse coding dropped, as text's, is not priced as if it cost
+nothing. So a slide shown after a change sharpens instead of staying as coarse as the frame that
+brought it, and a still desktop around a playing video sharpens while it plays; each frame says
+whether refinement is pending, so a capture that codes only changed frames, as `vp9e-cli capture`
+does, codes its last one again until it is done.
 
 ## Requirements
 

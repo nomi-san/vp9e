@@ -2,6 +2,43 @@
 
 Working log, newest first.
 
+## 2026-12-15 - M6.9: a P frame far over the VBV is coded again
+
+- With a one-frame VBV, about 3% of games' P frames and 1% of desktop clips', at 4 to 16 Mbps, came
+  out at one and a half to six times the VBV: a camera jump, a window opening, the first frames of
+  a pan. At 60 fps each VBV holds a link for 17 ms, and the frames after it wait. Locking such a
+  frame now codes it again, coarser, until it is within one and a half VBVs or at the coarsest
+  quantizer, from the same motion search and for the same displayed picture. An attempt takes about
+  3 ms at 1080p on an RTX 5060 and 4 ms on an RX 9060 XT.
+- The 99th percentile of the delay from a frame's arrival to its last bit on a link of its bitrate,
+  live at 60 fps: games at 4, 8 and 16 Mbps 54 -> 35, 52 -> 30 and 45 -> 32 ms on the RTX 5060,
+  and 56 -> 37, 54 -> 33 and 47 -> 34 on the RX 9060 XT; the latest frames 85 -> 36, 66 -> 33 and
+  59 -> 35 ms. Desktop clips 85 -> 75, 40 -> 29 and 27 -> 27 ms, the latest frames 112 -> 99, 101
+  -> 43 and 84 -> 48; at 2 Mbps 282 -> 237. About 4% of games' P frames are coded again and 1% of
+  desktop clips', in 7 and 9 ms in all at the median on the two GPUs.
+- The price is the quality those bits bought: clips with such frames lose up to 0.9 dB of their
+  mean PSNR-Y, most of it on pans and scrolls of a second, at up to 13% fewer bits (BD-rate by
+  PSNR-Y +1.2% on ten desktop clips and +1.9% on three games), and the others none. Streams with a
+  one-second VBV are unchanged (26 of 26), as are those of an application that encodes the next
+  frame before it locks this one, which then keeps its first attempt.
+- The quantizer comes from the frame's own size. On 138 such frames, each coded at up to 25
+  quantizers, the bits fell with the square of libvpx's bits per macroblock, or, where the frame
+  before was coarser, along a straight line to its bits at its quantizer: coded a few indices finer
+  than its reference, a picture also codes the error its reference kept. Priced by libvpx's model
+  alone, more than half of them came out at under half their target, and a game lost 3 dB.
+- The frames after one that was coded again may go only as many indices finer as their targets pay
+  for, at what an index cost there, measured again by each finer frame. Without that, one in six
+  of games' P frames at 4 Mbps was coded again.
+- `VP9E_FRAME_CODED_AGAIN` (`FrameInfo::coded_again`) marks such a frame, and its stages' times
+  are its attempts' together. `vp9e_lock_output`'s timeout covers the attempts, and a lock after a
+  Direct3D 11 session's completion event waits for them past it.
+- Tests: when a frame is coded again, where its quantizer lands under each rule, and what it
+  leaves the frames after it (32 mutants, two left, which pick the same quantizers); a session's
+  frame coded again decodes to its reconstruction, with and without a later frame, as do the frames
+  after it. The GPU tests pass on the RTX 5060 under CUDA and Vulkan, under Vulkan on the RX 9060
+  XT, the Radeon iGPU, a Radeon 780M and an Arc A380, and the sessions' with the compiled kernels
+  run on the CPU.
+
 ## 2026-12-15 - M6.9: a Vulkan batch waits for the one before it
 
 - In a Vulkan batch, every operation but the first waited behind a memory barrier for the ones

@@ -132,7 +132,8 @@ fn read(host: &impl GpuBuffer) -> Vec<u32> {
 /// superblocks' counts of unchanged frames `ages`, the counts it updates, the sums of absolute
 /// luma differences, the squared errors against `last` as the previous reconstruction of the
 /// superblocks last coded (`last_q`) above `floor`, and the vectors its motion search finds in
-/// `last` with the static map and without.
+/// `last` with the static map and without. `again`: found a second time (D279), the map rewound from
+/// what a frame's quantizer choice and entropy coding leave in it.
 struct Found {
     changes: Vec<Change>,
     ages: Vec<u32>,
@@ -144,7 +145,7 @@ struct Found {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the pictures, the frame before's state and the floor"
+    reason = "the pictures, the frame before's state, the floor and the attempt"
 )]
 fn find<G: Gpu>(
     gpu: &G,
@@ -155,6 +156,7 @@ fn find<G: Gpu>(
     last: &Picture,
     last_q: &[u32],
     floor: u8,
+    again: bool,
 ) -> Found {
     let (width, height) = (source.width, source.height);
     let detector = ChangeDetector::new(gpu).unwrap();
@@ -182,7 +184,12 @@ fn find<G: Gpu>(
     gpu.copy(&mut batch, &host, 0, &prev_frame.grid, 0, cells.len())
         .unwrap();
     keep.push(host);
-    for (words, to) in [(ages, &statics.ages), (last_q, &statics.last_q)] {
+    let history: Vec<u32> = last_q.iter().map(|q| q.wrapping_mul(0x9e37_79b9)).collect();
+    for (words, to) in [
+        (ages, &statics.ages),
+        (last_q, &statics.last_q),
+        (&history, &statics.history),
+    ] {
         let bytes: Vec<u8> = words.iter().flat_map(|a| a.to_le_bytes()).collect();
         let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
         host.write(0, &bytes).unwrap();
@@ -196,17 +203,37 @@ fn find<G: Gpu>(
         keep.push(host);
     }
     let [source_gpu, prev_gpu, last_gpu] = &pictures;
-    detector
-        .record(
-            gpu,
-            &mut batch,
-            source_gpu,
-            prev_gpu,
-            &prev_frame,
-            &statics,
-            floor,
-        )
-        .unwrap();
+    let detect = |batch: &mut G::Batch| {
+        detector
+            .record(
+                gpu,
+                batch,
+                source_gpu,
+                prev_gpu,
+                &prev_frame,
+                &statics,
+                floor,
+            )
+            .unwrap();
+    };
+    detect(&mut batch);
+    if again {
+        for (from, to) in [
+            (&statics.last_q, &statics.saved_q),
+            (&statics.history, &statics.saved_history),
+        ] {
+            gpu.copy(&mut batch, from, 0, to, 0, to.size()).unwrap();
+        }
+        for written in [&statics.statics, &statics.last_q, &statics.history] {
+            gpu.fill(&mut batch, written, 0, written.size(), 5).unwrap();
+        }
+        for (word, value) in [5, 6, 7].into_iter().enumerate() {
+            gpu.fill(&mut batch, &statics.refresh, 4 * word, 4, value)
+                .unwrap();
+        }
+        statics.rewind(gpu, &mut batch).unwrap();
+        detect(&mut batch);
+    }
     let params = MotionParams {
         filter: InterpFilter::Regular,
         allow_high_precision_mv: true,
@@ -222,9 +249,20 @@ fn find<G: Gpu>(
     let counted = words(gpu, &mut batch, &statics.ages);
     let sads = words(gpu, &mut batch, &statics.sads);
     let sse = words(gpu, &mut batch, &statics.sse);
+    let kept = [&statics.last_q, &statics.history].map(|b| words(gpu, &mut batch, b));
+    let refresh = words(gpu, &mut batch, &statics.refresh);
     let with = words(gpu, &mut batch, &outputs[0].vectors);
     let without = words(gpu, &mut batch, &outputs[1].vectors);
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+    assert_eq!(
+        kept.map(|b| read(&b)),
+        [last_q.to_vec(), history],
+        "the last quantizers and histories"
+    );
+    assert!(
+        !again || read(&refresh)[0] == 7,
+        "where the refresh started"
+    );
     Found {
         changes: read(&flags)
             .into_iter()
@@ -290,7 +328,10 @@ fn changes_match_the_reference<G: Gpu>(gpu: &G) {
                     _ => u32::from(floor) + rng.below(80) as u32 - 40,
                 })
                 .collect();
-            let found = find(gpu, &source, &prev, &grid, &ages, &last, &last_q, floor);
+            let again = round % 2 == 1;
+            let found = find(
+                gpu, &source, &prev, &grid, &ages, &last, &last_q, floor, again,
+            );
             let expected = superblock_changes(&source, &prev, &grid, &mut ages, SETTLE_FRAMES);
             assert_eq!(
                 found.changes,

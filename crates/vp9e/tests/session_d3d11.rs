@@ -276,4 +276,62 @@ fn sessions_take_d3d11_textures<G: Gpu>(open: impl Fn() -> G, luid: [u8; 8]) {
         Err(Error::Unsupported),
         "{name}"
     );
+
+    // Under a bitrate, the lock after a frame's event codes a frame far over the VBV again (D279),
+    // and does not time out meanwhile: a strip that changes every frame, then noise.
+    let rate = Rate::cbr(4_000_000, (30, 1));
+    // SAFETY: as above, with the application's fence.
+    let bitrate = unsafe {
+        Session::with_d3d11(
+            open(),
+            SessionParams::new(width, height, rate),
+            device.as_ptr().cast(),
+            fence.as_ptr().cast(),
+        )
+    }
+    .unwrap();
+    // SAFETY: the texture is on the session's adapter.
+    let id = unsafe { bitrate.register_input(textures[1].as_ptr().cast()) }.unwrap();
+    let mut pixels = vec![200u8; 4 * width * height];
+    let strip = 4 * width * 64;
+    let mut hiss = 1u32;
+    for n in 0..13u64 {
+        if n < 12 {
+            pixels[..strip].copy_from_slice(&pictures[n as usize % 8][..strip]);
+        } else {
+            for sample in &mut pixels {
+                hiss = hiss.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *sample = (hiss >> 24) as u8;
+            }
+        }
+        let wait = 100 + n;
+        let input = Input {
+            picture: Picture::Texture { input: id, wait },
+            timestamp: n,
+            force_key: false,
+        };
+        let ticket = bitrate.encode(&input).unwrap();
+        context
+            .update_texture(&textures[1], &pixels, 4 * width as u32)
+            .unwrap();
+        context.signal(&fence, wait).unwrap();
+        context.flush().unwrap();
+        let done = event();
+        // SAFETY: the event stays open until it is waited for.
+        unsafe { bitrate.completion_event(ticket, done.as_raw()) }.unwrap();
+        // SAFETY: the event is live.
+        let set = unsafe { WaitForSingleObject(done.as_raw(), 10_000) };
+        assert_eq!(set, WAIT_OBJECT_0, "{name}: frame {n} never completed");
+        let output = bitrate
+            .lock(ticket, Duration::ZERO)
+            .unwrap_or_else(|e| panic!("{name}: frame {n} set its event, then {e:?}"));
+        let info = output.info();
+        assert_eq!(
+            info.coded_again,
+            n == 12,
+            "{name}: frame {n} at {} in {} bytes",
+            info.base_q_idx,
+            output.bytes().len()
+        );
+    }
 }

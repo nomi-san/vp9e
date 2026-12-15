@@ -106,9 +106,9 @@ struct PickFrame
     // The refinement factor, 16.16.
     uint refinement_scale;
     // The static map's refresh words (D137): the superblock the refresh's scan starts from, kept
-    // from frame to frame, and out, the frame's segment tree probability 1 (REFRESH_TREE_PROB
-    // where it refreshes, PLAIN_TREE_PROB where not). And the refresh's quota of 8x8 blocks, 0 for
-    // none.
+    // from frame to frame; out, the frame's segment tree probability 1 (REFRESH_TREE_PROB where it
+    // refreshes, PLAIN_TREE_PROB where not); and out, where this frame's scan started, for a frame
+    // that is coded again (D279). And the refresh's quota of 8x8 blocks, 0 for none.
     uint* refresh;
     uint refresh_cells;
     // Scene detection (D156): 0 none, 1 the running average only, 2 the average and the detection
@@ -792,6 +792,7 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
         uint quota = f.refresh_cells;
         uint count = f.sb_count;
         uint stored = words[0];
+        words[2] = stored;
         uint frame_mbs = ((f.mi_cols + 1) / 2) * ((f.mi_rows + 1) / 2);
         uint rq = min(f.table[q * PICKED_WORDS + REFRESH_WORD], 255u);
         uint mbs = 0;

@@ -688,7 +688,7 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         write_words(gpu, &map.last_q, &last);
         let history: Vec<u32> = superblocks.iter().map(|sb| sb.history.word()).collect();
         write_words(gpu, &map.history, &history);
-        write_words(gpu, &map.refresh, &[start, 0xdead]);
+        write_words(gpu, &map.refresh, &[start, 0xdead, 0xbeef]);
 
         let mut batch = gpu.batch().unwrap();
         kernel
@@ -793,7 +793,7 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         };
         assert_eq!(
             read_words(gpu, &map.refresh),
-            [got.refresh_next, u32::from(prob)],
+            [got.refresh_next, u32::from(prob), start],
             "{what}: the refresh words"
         );
         let statics = read_words(gpu, &map.statics);
