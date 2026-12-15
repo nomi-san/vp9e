@@ -61,7 +61,7 @@ use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
 
-use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM};
+use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM, byte_room};
 use crate::estimate::SceneEstimate;
 use crate::frame::{Decisions, FrameOutput};
 use crate::inter::{InterCoder, InterFrameParams, Merge};
@@ -321,9 +321,9 @@ pub struct FrameInfo {
     pub ticket: Ticket,
     pub key: bool,
     pub base_q_idx: u8,
-    /// The frame came out over the session's cap on frame size and its bytes are its
-    /// replacement: a frame that shows the previous one again, or for a key frame a flat grey key
-    /// frame. The rest describes the frame as it was coded.
+    /// The frame came out over the session's cap on frame size, or past the entropy coder's room,
+    /// and its bytes are its replacement: a frame that shows the previous one again, or for a key
+    /// frame a flat grey key frame. The rest describes the frame as it was coded.
     pub replaced: bool,
     /// The frame left something to gain from the same picture (D11, D41): superblocks it coded,
     /// which may not have settled, or last coded at a quantizer the rate control may still lower.
@@ -351,10 +351,6 @@ pub struct Readback<'a> {
     /// as [`crate::frame::block_info`] reads them.
     pub cells: &'a [u8],
     pub mvs: &'a [u8],
-    /// Whether the frame's probabilities were chosen from its own symbols' counts, which happens
-    /// where its symbols fit the entropy coder's room: what the CPU writer is told to write the
-    /// same bytes ([`vp9e_core::frame::Frame::updates`]).
-    pub updates: bool,
 }
 
 /// An encoded frame locked by [`Session::lock_raw`], held in its slot until [`Session::unlock`].
@@ -421,7 +417,6 @@ impl<G: Gpu> Output<'_, G> {
             ],
             cells: view(&buffers.cells)?,
             mvs: view(&buffers.mvs)?,
-            updates: slot.entropy.counted()?,
         }))
     }
 }
@@ -720,13 +715,13 @@ fn nv12_layout(width: usize, height: usize) -> Nv12Layout {
     }
 }
 
-/// The room a tile's coded bytes get: four times its share of the raw picture, by its largest
-/// tile, which no tile has come near; at the highest quality, frames reach 1.4 times the raw size.
+/// The room a tile's coded bytes get: twice its share of the raw picture, by the largest tile's; at
+/// the highest quality, frames reach 1.4 times the raw size.
 fn tile_capacity(width: usize, height: usize, tiles: TileLayout) -> usize {
     let (sb_cols, sb_rows) = (width.div_ceil(64), height.div_ceil(64));
     let widest = sb_cols.div_ceil(1 << tiles.log2_cols);
     let tallest = sb_rows.div_ceil(1 << tiles.log2_rows);
-    4 * (widest * 64) * (tallest * 64) * 3 / 2
+    2 * (widest * 64) * (tallest * 64) * 3 / 2
 }
 
 /// Copies `rows` rows of `row_bytes` from `data`, `pitch` apart, into `to` at `offset`, `to_pitch`
@@ -799,7 +794,7 @@ impl<G: Gpu> Session<G> {
             return Err(Error::InvalidParams);
         }
         // As many tile columns as the width allows, up to four, and four tile rows from a
-        // megapixel on: one GPU thread codes each tile.
+        // megapixel on: one GPU thread follows each tile from its start (entropy_walk).
         let (_, max_cols) =
             tile_cols_log2_range(u32::try_from(width).map_err(|_| Error::InvalidParams)?);
         let tiles = TileLayout {
@@ -822,6 +817,10 @@ impl<G: Gpu> Session<G> {
             .cap
             .max(4 * u64::try_from(grey_bytes.len()).unwrap_or(u64::MAX));
         let cap = usize::try_from(config.cap).map_err(|_| Error::InvalidParams)?;
+        // A frame the entropy coder has no room for is replaced as one over the cap is, so the
+        // quantizers keep a frame's predicted size within half of either.
+        let room = u64::try_from(byte_room(width, height)).map_err(|_| Error::InvalidParams)?;
+        config.cap = config.cap.min(room);
         let q_range = config.q_range;
         let rate = RateControl::new(config).map_err(|_| Error::InvalidParams)?;
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
@@ -1495,8 +1494,8 @@ impl<G: Gpu> Session<G> {
         // output, which borrows the bytes, drops and frees it, or until a raw lock is unlocked.
         let gathered = unsafe { slot.entropy.frame(uncompressed) }.and_then(|bytes| match bytes {
             Some(bytes) => Ok((bytes, bytes.len(), false)),
-            // Over the cap: the frame's replacement goes out, and the rate control learns from
-            // the frame as it was coded.
+            // Over the cap, or past the entropy coder's room: the frame's replacement goes out,
+            // and the rate control learns from the frame as it was coded, or would have been.
             None => {
                 let tiles = slot.entropy.over()?.unwrap_or(0);
                 let (repeat, grey) = self.replacements.split_at(1.min(self.replacements.len()));

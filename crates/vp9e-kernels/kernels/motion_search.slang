@@ -227,7 +227,7 @@ bool screen_like(int source[4], uint bx, uint by, uint width, uint height, uint 
 [numthreads(64, 1, 1)]
 void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform SearchParams p)
 {
-    // Read through the pointer at every use (see tile_entropy).
+    // Read through the pointer at every use (see entropy_modes).
     SearchFrame* f = p.frame;
     uint t = local.x;
     uint bx = group.x % f.blocks_wide;

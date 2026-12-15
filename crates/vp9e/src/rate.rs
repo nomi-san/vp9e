@@ -50,7 +50,8 @@ pub struct Rate {
     pub q_range: (u8, u8),
     /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
     /// bytes, 75% and 6,000,000 by default, under every hardware decoder's limit found (D39, D42).
-    /// A frame that would be larger is replaced.
+    /// A frame that would be larger is replaced, and so is one the entropy coder has no room for
+    /// ([`crate::entropy::byte_room`]), about 30% of the raw picture from 640x360 up.
     pub max_frame_percent: u32,
     pub max_frame_bytes: u64,
 }

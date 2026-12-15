@@ -464,7 +464,7 @@ struct Neighbours
     uint left;
 };
 
-// The costs of the reference, intra in x and LAST in y, with the contexts tile_entropy codes them
+// The costs of the reference, intra in x and LAST in y, with the contexts lib/entropy codes them
 // with: every inter neighbour predicts from LAST.
 uint2 reference_costs(ModeCosts* c, Neighbours n)
 {
@@ -1640,7 +1640,7 @@ int2 priced_at(InterFrame* f, uint r, uint c)
 // workgroup takes it as one.
 void partition_superblock(uint3 group, uint3 local, InterParams p)
 {
-    // Read through the pointer at every use (see tile_entropy).
+    // Read through the pointer at every use (see entropy_modes).
     InterFrame* f = p.frame;
     uint t = local.x;
     uint sb_cols = f.sb_cols;
@@ -2001,7 +2001,7 @@ void intra_dataflow(uint3 local, InterParams p)
 // The pass PASS for the workgroup `group`, of 32 threads (kernels/inter_sb_<pass>.slang).
 void run<let PASS : uint>(uint3 group, uint3 local, InterParams p)
 {
-    // Read through the pointer at every use (see tile_entropy).
+    // Read through the pointer at every use (see entropy_modes).
     InterFrame* f = p.frame;
     uint t = local.x;
     uint sb_row;

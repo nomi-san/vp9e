@@ -44,8 +44,6 @@ struct Coded {
     /// The uncompressed header the host wrote, then the compressed header and the tiles the GPU
     /// coded.
     frame: Vec<u8>,
-    /// Whether the GPU chose its probabilities from its symbols' counts.
-    updates: bool,
 }
 
 fn bytes_of<G: Gpu>(buffer: &G::Buffer) -> Vec<u8> {
@@ -140,7 +138,6 @@ fn code_on_gpu<G: Gpu>(
             })
             .collect(),
         frame,
-        updates: entropy_out.counted().unwrap(),
     }
 }
 
@@ -255,7 +252,7 @@ fn key_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     header: key_header(width, height, tiles, base_q_idx),
                     tx_mode,
                     probs: &FrameContext::DEFAULT,
-                    updates: gpu_coded.updates,
+                    updates: true,
                     blocks: &gpu_coded.grid,
                     levels: Some(levels),
                     prev_blocks: None,

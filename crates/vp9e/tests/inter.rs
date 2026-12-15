@@ -10,7 +10,7 @@
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
-use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
+use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, SymbolRoom};
 use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams, Merge};
 use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
@@ -72,8 +72,6 @@ struct Coded {
     /// The uncompressed header the host wrote, then the compressed header and the tiles the GPU
     /// coded.
     bytes: Vec<u8>,
-    /// Whether the GPU chose its probabilities from its symbols' counts.
-    updates: bool,
 }
 
 fn bytes_of<G: Gpu>(buffer: &G::Buffer) -> Vec<u8> {
@@ -118,9 +116,11 @@ fn code_on_gpu<G: Gpu>(
     let (width, height) = (source.width, source.height);
     let gpu_source = GpuPicture::new(gpu, width, height).unwrap();
     let tiles = 1 << (header.tiles.log2_cols + header.tiles.log2_rows);
-    // Any tile fits in the frame's size at 16 bytes a pixel.
-    let entropy_out =
-        EntropyOutput::new(gpu, width, height, tiles, 4096 + 16 * width * height).unwrap();
+    // Any tile fits in the frame's size at 16 bytes a pixel, and its symbols at 16 a pixel; those
+    // of the smallest frames, coded past their edges, take more a pixel.
+    let capacity = 4096 + 16 * width * height;
+    let room = SymbolRoom::new((16 * width * height).max(1 << 20));
+    let entropy_out = EntropyOutput::with_room(gpu, width, height, tiles, capacity, room).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     let prev_gpu = GpuPicture::new(gpu, width, height).unwrap();
@@ -251,7 +251,6 @@ fn code_on_gpu<G: Gpu>(
             .map(|(cell, mv)| block_info(cell, mv, tx_mode).unwrap())
             .collect(),
         bytes,
-        updates: entropy_out.counted().unwrap(),
     }
 }
 
@@ -274,7 +273,7 @@ fn cpu_bytes(
         header,
         tx_mode,
         probs: &FrameContext::DEFAULT,
-        updates: coded.updates,
+        updates: true,
         blocks: &coded.grid,
         levels: Some(levels),
         prev_blocks: prev,

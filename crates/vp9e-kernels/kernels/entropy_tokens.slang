@@ -1,4 +1,4 @@
-// The tokens of the entropy coder's parallel path, one thread per job that entropy_modes listed: a
+// The entropy coder's tokens, one thread per job that entropy_modes listed: a
 // transform block's bool symbols (lib/entropy's write_tokens), from a whole word on, where
 // entropy_modes placed them, with the token context the nonzero map gives it.
 

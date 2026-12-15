@@ -25,9 +25,7 @@ public uint unit(uint count, uint bits)
 }
 
 // What the header's coding takes. In host memory: `room` bytes, a multiple of 4, that end where
-// the tiles start; and two words, for the header's length and for whether the frame's symbols
-// were counted (the parallel path's layout said they fit, so the probabilities may have been
-// updated).
+// the tiles start; and a word, for the header's length.
 public struct HeaderWalk
 {
     public EntropyFrame* frame;
@@ -140,31 +138,25 @@ Segment header_segment(uint k, HeaderWalk p, uint any)
 
 static groupshared uint g_header_units[HEADER_ENTRIES];
 static groupshared uint g_header_any;
-static groupshared uint g_header_counted;
 static groupshared uint g_header_length;
 
 // The header's coding by a workgroup of `threads`, `t` this thread, `p` taken by value (Slang
 // 2026.23 aborts compiling a function that indexes an array through a struct pointer read straight
 // from the entry point's uniform parameters): the staged units, HEADER_ENTRIES words, then the
-// transform sizes whose coefficient probabilities change, a bit each, then whether the frame's
-// symbols were counted, into groupshared memory; one thread walks the syntax and codes the symbols
-// into the scratch; then every thread copies the bytes into host memory, and the first writes
-// their length, then whether the symbols were counted.
+// transform sizes whose coefficient probabilities change, a bit each, into groupshared memory; one
+// thread walks the syntax and codes the symbols into the scratch; then every thread copies the
+// bytes into host memory, and the first writes their length.
 public void walk_header(HeaderWalk p, uint* units, uint threads, uint t)
 {
     for (uint j = t; j < HEADER_ENTRIES; j += threads)
         g_header_units[j] = units[j];
     if (t == 0)
-    {
         g_header_any = units[HEADER_ENTRIES];
-        g_header_counted = units[HEADER_ENTRIES + 1];
-    }
     GroupMemoryBarrierWithGroupSync();
     if (t == 0)
     {
         BoolWriter w;
         w.buf = p.scratch;
-        w.table = p.frame.probs;
         w.capacity = p.scratch_bytes;
         w.pos = 0;
         w.low = 0;
@@ -210,8 +202,5 @@ public void walk_header(HeaderWalk p, uint* units, uint threads, uint t)
         p.out[word] = value;
     }
     if (t == 0)
-    {
         p.length[0] = length;
-        p.length[1] = g_header_counted;
-    }
 }

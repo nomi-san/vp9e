@@ -1,9 +1,9 @@
-// The layout of the entropy coder's parallel path, one workgroup: where each superblock's symbols
-// and jobs start in tile order (exclusive prefix sums of entropy_modes' counts), the frame's
-// totals, and whether its symbols fit, which picks the path that codes it; and each tile's symbol
-// words, chunks and groups, and the frame's, for the bool coder (lib/coder). A frame whose tiles'
-// words, chunks or groups would pass the room for them is coded serially too: the bool coder's
-// loops run over these counts, and no error in them may take it past its buffers.
+// The entropy coder's layout, one workgroup: where each superblock's symbols and jobs start in
+// tile order (exclusive prefix sums of entropy_modes' counts), the frame's totals, and whether its
+// symbols fit, as a frame whose do not is not coded; and each tile's symbol words, chunks and
+// groups, and the frame's, for the bool coder (lib/coder). Nor is a frame whose tiles' words,
+// chunks or groups would pass the room for them: the bool coder's loops run over these counts,
+// and no error in them may take it past its buffers.
 
 import entropy;
 import coder;
@@ -107,6 +107,9 @@ void entropy_scan(uint3 thread: SV_GroupThreadID, uniform ScanParams params)
         f.tile_layout[t * TILE_WORDS + TILE_WORD_COUNT] = words;
         f.tile_layout[t * TILE_WORDS + TILE_CHUNKS] = chunks;
         f.tile_layout[t * TILE_WORDS + TILE_GROUPS] = groups;
+        // entropy_output's sums.
+        f.parts[2 * t] = 0;
+        f.parts[2 * t + 1] = 0;
     }
     g_chunks[t] = chunks;
     g_groups[t] = groups;

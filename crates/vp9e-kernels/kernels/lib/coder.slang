@@ -33,7 +33,7 @@ public static const uint TILE_FIRST_OUTPUT = 8;
 public static const uint TILE_END = 9;
 
 // The frame's layout words after entropy_scan's first three: its chunks and groups, which
-// entropy_scan counts; the digits it uses, 0 unless the parallel path codes it, and its words of
+// entropy_scan counts; the digits it uses, 0 where they do not fit, and its words of
 // output, which entropy_walk counts.
 public static const uint LAYOUT_CHUNKS = 3;
 public static const uint LAYOUT_GROUPS = 4;

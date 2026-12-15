@@ -4,12 +4,10 @@
 //! inter mode, with the previous frame's motion vectors; segment ids, coded by the tree, against
 //! the previous frame's map or not at all, and what segments imply. The bits of the changed and
 //! the refined superblocks a static map names come out as the CPU writer counts them, and each
-//! coded superblock's history as `vp9e_core::rate::History` keeps it. Every frame is coded by both
-//! paths: the parallel one, with room for its symbols, in the bool coder's chunks and in small
-//! ones, and the serial one, with none; through outputs that code frame after frame. A frame whose
-//! symbols fit has them counted, and its probabilities updated where they pay, even where its
-//! coded bytes do not fit and the serial path codes it; one whose symbols do not fit codes with
-//! the defaults.
+//! coded superblock's history as `vp9e_core::rate::History` keeps it. Every frame is coded with
+//! room for it, in the bool coder's chunks and in small ones, and with no room for its symbols or
+//! for its coded bytes, which leaves it not coded and its size estimated; through outputs that
+//! code frame after frame.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -30,7 +28,7 @@ use vp9e_core::rate::History;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{entropy_output, entropy_spec, param_bytes, tile_entropy};
+use vp9e_kernels::{entropy, entropy_output, entropy_spec, param_bytes};
 use vp9e_ref::encoder::{CodedFrame, Layout, encode_inter_frame, encode_key_frame, nonzero_maps};
 use vp9e_ref::streams::{
     INTRA_MODES, Rng, STREAM_TX_MODES, assign_segments, inter_header, key_header, key_tx_mode,
@@ -49,22 +47,9 @@ struct RandomFrame {
     prev: Option<Vec<BlockInfo>>,
     levels: [Vec<i32>; 3],
     strides: [usize; 3],
-    /// The CPU writer's bytes, and each superblock's bits, raster order, as it counts them: with
-    /// the probabilities the frame's own counts choose, and with the defaults.
-    updated: (Vec<u8>, Vec<u32>),
-    defaults: (Vec<u8>, Vec<u32>),
-}
-
-impl RandomFrame {
-    /// What the CPU writer makes of the frame, updated where the GPU has the frame's symbols to
-    /// count.
-    fn expected(&self, counted: bool) -> &(Vec<u8>, Vec<u32>) {
-        if counted {
-            &self.updated
-        } else {
-            &self.defaults
-        }
-    }
+    /// The CPU writer's bytes, and each superblock's bits, raster order, as it counts them.
+    bytes: Vec<u8>,
+    superblock_bits: Vec<u32>,
 }
 
 fn write(
@@ -74,7 +59,6 @@ fn write(
     coded: &CodedFrame,
     prev: Option<&[BlockInfo]>,
     prev_segment_ids: Option<&[u8]>,
-    updates: bool,
 ) -> (Vec<u8>, Vec<u32>) {
     let levels = [0, 1, 2].map(|p| Levels {
         levels: &coded.levels[p],
@@ -87,7 +71,7 @@ fn write(
         header,
         tx_mode,
         probs: &FrameContext::DEFAULT,
-        updates,
+        updates: true,
         blocks: grid,
         levels: Some(levels),
         prev_blocks: prev,
@@ -188,17 +172,14 @@ fn random_frame(
     }
     // The last frame's transform mode.
     let tx_mode = if inter { tx_mode } else { key_layout.tx_mode };
-    let [updated, defaults] = [true, false].map(|updates| {
-        write(
-            header,
-            tx_mode,
-            &grid,
-            &coded,
-            prev.as_deref(),
-            prev_map.as_deref(),
-            updates,
-        )
-    });
+    let (bytes, superblock_bits) = write(
+        header,
+        tx_mode,
+        &grid,
+        &coded,
+        prev.as_deref(),
+        prev_map.as_deref(),
+    );
     RandomFrame {
         width,
         height,
@@ -208,8 +189,8 @@ fn random_frame(
         prev,
         strides: coded.recon.strides,
         levels: coded.levels,
-        updated,
-        defaults,
+        bytes,
+        superblock_bits,
     }
 }
 
@@ -265,9 +246,9 @@ impl MapWords {
     }
 }
 
-/// A path that codes a frame: room for `symbols` bool symbols and `bytes` coded bytes a sample,
-/// and the bool coder's chunk and group sizes.
-struct Path {
+/// The room a frame is coded in: for `symbols` bool symbols and `bytes` coded bytes a sample, and
+/// the bool coder's chunk and group sizes.
+struct Room {
     name: &'static str,
     symbols: usize,
     bytes: usize,
@@ -275,46 +256,40 @@ struct Path {
     group_chunks: usize,
 }
 
-impl Path {
-    /// Whether the path generates and codes the frame's symbols side by side.
-    fn parallel(&self) -> bool {
+impl Room {
+    /// Whether it holds a frame.
+    fn fits(&self) -> bool {
         self.symbols != 0 && self.bytes != 0
-    }
-
-    /// Whether the frame's symbols, generated side by side, are counted: whatever codes them.
-    fn counted(&self) -> bool {
-        self.symbols != 0
     }
 }
 
-/// The paths that code a frame: the parallel one, with room for any frame's symbols (the random
-/// frames take 13 a sample at most) and bytes, in the coder's chunks and groups, and in small
-/// ones, which the runs, carries and superblocks of every frame cross; and the serial one, for a
-/// frame whose symbols do not fit, and for one whose symbols fit and whose bytes do not.
-const PATHS: [Path; 4] = [
-    Path {
-        name: "parallel",
+/// Room for any frame's symbols (the random frames take 13 a sample at most) and bytes, in the
+/// coder's chunks and groups, and in small ones, which the runs, carries and superblocks of every
+/// frame cross; room for no symbols; and for the symbols, but not for the bytes.
+const ROOMS: [Room; 4] = [
+    Room {
+        name: "room",
         symbols: 64,
         bytes: 32,
         chunk_words: CHUNK_WORDS,
         group_chunks: GROUP_CHUNKS,
     },
-    Path {
-        name: "parallel, small chunks",
+    Room {
+        name: "room, small chunks",
         symbols: 16,
         bytes: 8,
         chunk_words: 8,
         group_chunks: 2,
     },
-    Path {
-        name: "serial",
+    Room {
+        name: "no room for symbols",
         symbols: 0,
         bytes: 0,
         chunk_words: CHUNK_WORDS,
         group_chunks: GROUP_CHUNKS,
     },
-    Path {
-        name: "serial, its bytes past the room",
+    Room {
+        name: "no room for bytes",
         symbols: 64,
         bytes: 0,
         chunk_words: CHUNK_WORDS,
@@ -322,19 +297,19 @@ const PATHS: [Path; 4] = [
     },
 ];
 
-/// Room for `frame`'s tiles, `capacity` bytes each, on `path`.
+/// Room for `frame`'s tiles, `capacity` bytes each, with `room` for their symbols.
 fn output<G: Gpu>(
     gpu: &G,
     frame: &RandomFrame,
     capacity: usize,
-    path: &Path,
+    room: &Room,
 ) -> EntropyOutput<G::Buffer> {
     let tiles = frame.header.tiles;
     let room = SymbolRoom {
-        symbols: path.symbols * frame.width * frame.height,
-        bytes: path.bytes * frame.width * frame.height,
-        chunk_words: path.chunk_words,
-        group_chunks: path.group_chunks,
+        symbols: room.symbols * frame.width * frame.height,
+        bytes: room.bytes * frame.width * frame.height,
+        chunk_words: room.chunk_words,
+        group_chunks: room.group_chunks,
     };
     let count = 1 << (tiles.log2_cols + tiles.log2_rows);
     EntropyOutput::with_room(gpu, frame.width, frame.height, count, capacity, room).unwrap()
@@ -342,15 +317,14 @@ fn output<G: Gpu>(
 
 /// What [`code_on_gpu`] reads back.
 struct Coded {
-    /// The frame's bytes, `None` if a tile did not fit.
+    /// The frame's bytes, `None` if there was no room for it or a tile did not fit in its slot;
+    /// then the length of its tiles as the coder tells it.
     bytes: Option<Vec<u8>>,
+    over: Option<usize>,
     /// The bits of its changed and of its refined superblocks.
     parts: [u32; 2],
     /// The histories the map holds after it.
     history: Option<Vec<u32>>,
-    /// Whether its symbols were generated side by side, and whether they were counted.
-    parallel: bool,
-    counted: bool,
 }
 
 /// Codes `frame`'s tiles and compressed header on the GPU into `out`, after the uncompressed header
@@ -454,10 +428,9 @@ fn code_on_gpu<G: Gpu>(
     });
     Coded {
         bytes: out.read(&mut bytes).unwrap().map(|_| bytes),
+        over: out.over().unwrap(),
         parts,
         history,
-        parallel: out.parallel().unwrap(),
-        counted: out.counted().unwrap(),
     }
 }
 
@@ -512,7 +485,7 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
     for (width, height) in SIZES {
         // Any tile fits in the frame's size at 16 bytes a pixel.
         let capacity = 4096 + 16 * width * height;
-        // Per path and tile count, an output that codes frame after frame, as a session's does.
+        // Per room and tile count, an output that codes frame after frame, as a session's does.
         let mut outputs = HashMap::new();
         for (inter, ids) in CASES {
             // Lossless frames take the Walsh-Hadamard transform, which the GPU does not.
@@ -520,80 +493,86 @@ fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
             let frame = random_frame(width, height, q, inter, ids, None, &mut rng);
             // Inter frames: changed, refined and static superblocks at random; key frames count
             // every superblock as changed, whatever the map says.
-            let map = MapWords::random(frame.updated.1.len(), &mut rng);
-            for (i, path) in PATHS.iter().enumerate() {
+            let map = MapWords::random(frame.superblock_bits.len(), &mut rng);
+            let (expected, histories) = accounted(&frame, &map);
+            for (i, room) in ROOMS.iter().enumerate() {
                 let tiles = frame.header.tiles;
                 let out = outputs
                     .entry((i, tiles.log2_cols, tiles.log2_rows))
-                    .or_insert_with(|| output(gpu, &frame, capacity, path));
-                let Coded {
-                    bytes,
-                    parts,
-                    history,
-                    parallel,
-                    counted,
-                } = code_on_gpu(gpu, &coder, &frame, out, Some(&map));
-                assert_eq!(counted, path.counted(), "{width}x{height}: counted");
-                let expected = path.parallel();
-                let (cpu_bytes, superblock_bits) = frame.expected(path.counted());
-                let path = path.name;
-                assert_eq!(
-                    parallel,
-                    expected,
-                    "{width}x{height} {:?} on {}, {path}: the path taken",
-                    frame.header.tiles,
-                    gpu.name()
+                    .or_insert_with(|| output(gpu, &frame, capacity, room));
+                let coded = code_on_gpu(gpu, &coder, &frame, out, Some(&map));
+                let what = format!(
+                    "{width}x{height} {} {:?} {tiles:?} ids {ids:?} q {q} on {}, {}",
+                    if inter { "inter" } else { "key" },
+                    frame.tx_mode,
+                    gpu.name(),
+                    room.name,
                 );
-                let first = bytes.as_ref().map(|b| {
+                let history = coded.history.unwrap();
+                if !room.fits() {
+                    assert!(coded.bytes.is_none(), "{what}: the frame was coded");
+                    let estimate = coded.parts.iter().sum::<u32>();
+                    assert_eq!(coded.over, Some(estimate as usize / 8), "{what}: its size");
+                    // Where bits are few, symbols take far fewer each than is estimated.
+                    let bits = expected.iter().sum::<u32>();
+                    assert!(
+                        (bits as usize) < width * height
+                            || (bits / 2..=2 * bits).contains(&estimate),
+                        "{what}: {estimate} bits estimated of {bits}"
+                    );
+                    let from = |words: &[u32]| -> Vec<u8> {
+                        words
+                            .iter()
+                            .map(|&w| History::from_word(w).from_q)
+                            .collect()
+                    };
+                    assert_eq!(from(&history), from(&histories), "{what}: the histories");
+                    continue;
+                }
+                let first = coded.bytes.as_ref().map(|b| {
                     b.iter()
-                        .zip(cpu_bytes)
+                        .zip(&frame.bytes)
                         .position(|(x, y)| x != y)
-                        .unwrap_or(b.len().min(cpu_bytes.len()))
+                        .unwrap_or(b.len().min(frame.bytes.len()))
                 });
                 assert!(
-                    bytes.as_ref() == Some(cpu_bytes),
-                    "{width}x{height} {} {:?} {:?} ids {ids:?} q {q} on {}, {path}: the frame's bytes \
-                 differ: {:?} bytes against {}, first at {first:?}",
-                    if frame.prev.is_some() { "inter" } else { "key" },
-                    frame.tx_mode,
-                    frame.header.tiles,
-                    gpu.name(),
-                    bytes.as_ref().map(Vec::len),
-                    cpu_bytes.len(),
+                    coded.bytes.as_ref() == Some(&frame.bytes),
+                    "{what}: the frame's bytes differ: {:?} bytes against {}, first at {first:?}",
+                    coded.bytes.as_ref().map(Vec::len),
+                    frame.bytes.len(),
                 );
-                let mut expected = [0u32; 2];
-                let mut histories = map.history.clone();
-                for (i, &bits) in superblock_bits.iter().enumerate() {
-                    // A refreshed superblock (bit 2) counts as changed.
-                    let kind = if inter { map.statics[i] & 3 } else { 0 };
-                    match kind {
-                        0 => expected[0] += bits,
-                        2 => expected[1] += bits,
-                        _ => {}
-                    }
-                    if kind != 3 {
-                        let q = |words: &[u32]| u8::try_from(words[i]).unwrap();
-                        histories[i] = History::from_word(map.history[i])
-                            .coded(kind == 0, q(&map.saved_q), q(&map.last_q), bits)
-                            .word();
-                    }
-                }
-                assert_eq!(
-                    parts,
-                    expected,
-                    "{width}x{height} {:?} ids {ids:?} on {}, {path}: changed and refined bits",
-                    frame.header.tiles,
-                    gpu.name()
-                );
-                assert!(
-                    history.as_ref() == Some(&histories),
-                    "{width}x{height} {:?} ids {ids:?} on {}, {path}: the histories",
-                    frame.header.tiles,
-                    gpu.name()
-                );
+                assert_eq!(coded.parts, expected, "{what}: changed and refined bits");
+                assert!(history == histories, "{what}: the histories");
             }
         }
     }
+}
+
+/// The bits of `frame`'s changed superblocks and of its refined ones by `map`, as the CPU writer
+/// counts them, and the histories the map holds after it.
+fn accounted(frame: &RandomFrame, map: &MapWords) -> ([u32; 2], Vec<u32>) {
+    let mut parts = [0u32; 2];
+    let mut histories = map.history.clone();
+    for (i, &bits) in frame.superblock_bits.iter().enumerate() {
+        // A refreshed superblock (bit 2) counts as changed.
+        let kind = if frame.prev.is_some() {
+            map.statics[i] & 3
+        } else {
+            0
+        };
+        match kind {
+            0 => parts[0] += bits,
+            2 => parts[1] += bits,
+            _ => {}
+        }
+        if kind != 3 {
+            let q = |words: &[u32]| u8::try_from(words[i]).unwrap();
+            histories[i] = History::from_word(map.history[i])
+                .coded(kind == 0, q(&map.saved_q), q(&map.last_q), bits)
+                .word();
+        }
+    }
+    (parts, histories)
 }
 
 #[test]
@@ -616,15 +595,12 @@ fn tiles_that_overflow_their_slots_are_reported<G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x6f76_6572);
     let mut frame = random_frame(64, 64, 40, false, Ids::Off, None, &mut rng);
     let tiles = frame.header.tiles;
-    for path in &PATHS {
-        let name = path.name;
+    for room in ROOMS.iter().filter(|r| r.fits()) {
+        let name = room.name;
         frame.header.tiles = tiles;
-        let out = output(gpu, &frame, 1 << 16, path);
+        let out = output(gpu, &frame, 1 << 16, room);
         let fits = code_on_gpu(gpu, &coder, &frame, &out, None).bytes;
-        assert!(
-            fits.as_ref() == Some(&frame.expected(path.counted()).0),
-            "{name}"
-        );
+        assert!(fits.as_ref() == Some(&frame.bytes), "{name}");
         for log2_rows in [0, 1] {
             // Of two tile rows, the first holds no superblock row: that empty tile fits in 8
             // bytes, the other does not.
@@ -632,7 +608,7 @@ fn tiles_that_overflow_their_slots_are_reported<G: Gpu>(gpu: &G) {
                 log2_rows,
                 ..frame.header.tiles
             };
-            let out = output(gpu, &frame, 8, path);
+            let out = output(gpu, &frame, 8, room);
             let over = code_on_gpu(gpu, &coder, &frame, &out, None).bytes;
             assert!(over.is_none(), "{name}, tile rows {log2_rows}");
         }
@@ -666,16 +642,15 @@ fn a_frame_of_256_superblocks_codes_alike<G: Gpu>(gpu: &G) {
     };
     let frame = random_frame(64 * 255 + 1, 8, 100, false, Ids::Off, Some(tiles), &mut rng);
     let capacity = 4096 + 16 * frame.width * frame.height;
-    for path in &PATHS {
-        let out = output(gpu, &frame, capacity, path);
+    for room in ROOMS.iter().filter(|r| r.fits()) {
+        let out = output(gpu, &frame, capacity, room);
         let coded = code_on_gpu(gpu, &coder, &frame, &out, None);
-        let name = path.name;
         assert!(
-            coded.bytes.as_ref() == Some(&frame.expected(path.counted()).0),
-            "{name} on {}",
+            coded.bytes.as_ref() == Some(&frame.bytes),
+            "{} on {}",
+            room.name,
             gpu.name()
         );
-        assert_eq!(coded.parallel, path.parallel(), "{name} on {}", gpu.name());
     }
 }
 
@@ -777,7 +752,7 @@ fn tile_bytes_take_their_carries<G: Gpu>(gpu: &G) {
         let sizes = host_words(gpu, &[0; 8]);
         let (digits, tile_layout) = (host_words(gpu, &digits), host_words(gpu, &layout));
         let layout = host_words(gpu, &frame_layout);
-        let frame = tile_entropy::Frame {
+        let frame = entropy::Frame {
             output: slots.address(),
             sizes: sizes.address(),
             layout: layout.address(),
@@ -788,7 +763,7 @@ fn tile_bytes_take_their_carries<G: Gpu>(gpu: &G) {
             ..Default::default()
         };
         let params = gpu
-            .alloc(size_of::<tile_entropy::Frame>(), Memory::Host)
+            .alloc(size_of::<entropy::Frame>(), Memory::Host)
             .unwrap();
         params.write(0, param_bytes(&frame)).unwrap();
         // Fewer threads than words: each takes its turns.

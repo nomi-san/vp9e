@@ -154,7 +154,7 @@ void filter_line(uint at, int step, uint lvl, uint sharpness, uint size)
 [numthreads(64, 1, 1)]
 void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform FilterParams p)
 {
-    // Read through the pointer at every use (see tile_entropy).
+    // Read through the pointer at every use (see entropy_modes).
     FilterFrame* f = p.frame;
     uint t = local.x;
     // The diagonal's superblocks, from the first row whose column is in the frame.

@@ -2,7 +2,9 @@
 // its digit and the next two's high bytes, which bring it to at most 257, and the carry the bytes
 // after it pass on, from past those of 255 at the first other; the padding byte and the tile's
 // size. Then a thread per superblock: its bits, between the starts entropy_contribute found,
-// into its tile's parts, and its history.
+// into its tile's parts, and its history. A frame there was no room to code has no bytes; its
+// superblocks' bits are estimated from their symbols, as the rate control learns from its size
+// all the same.
 
 import entropy;
 import coder;
@@ -15,6 +17,10 @@ struct OutputParams
     uint threads;
     uint pad;
 };
+
+// Bits per bool symbol, in fifths: key frames of 1080p desktops and games at quantizer indices 10
+// to 80, whose symbols are three to six a luma sample, take 0.75 to 0.81.
+static const uint SYMBOL_FIFTHS = 4;
 
 // Byte `j` of the tile whose digits start at `digits`, before the carry from the bytes after it:
 // two passes of each digit's high byte into the one before, at most 257.
@@ -44,9 +50,9 @@ uint carry_from(EntropyFrame* f, uint digits, uint length, uint j)
 void entropy_output(uint3 id: SV_DispatchThreadID, uniform OutputParams params)
 {
     EntropyFrame* f = params.frame;
-    if (f.layout[1] == 0)
-        return;
-    for (uint i = id.x; i < f.layout[LAYOUT_OUTPUT]; i += params.threads)
+    bool coded = f.layout[1] != 0;
+    uint words = coded ? f.layout[LAYOUT_OUTPUT] : 0;
+    for (uint i = id.x; i < words; i += params.threads)
     {
         uint tile = tile_holding(f, TILE_FIRST_OUTPUT, i);
         uint w = i - tile_field(f, tile, TILE_FIRST_OUTPUT);
@@ -66,7 +72,7 @@ void entropy_output(uint3 id: SV_DispatchThreadID, uniform OutputParams params)
             }
         }
         // The word holding the last byte sizes the tile: with a padding byte after a last byte
-        // that looks like a superframe index's marker (BoolWriter.finish).
+        // that looks like a superframe index's marker (vpx_stop_encode).
         if (w == (length - 1) / 4)
         {
             uint last = (word >> (8 * ((length - 1) % 4))) & 0xff;
@@ -88,7 +94,7 @@ void entropy_output(uint3 id: SV_DispatchThreadID, uniform OutputParams params)
         // A tile's last superblock ends where its symbols do.
         bool last = mi_row + 8 >= b.y && mi_col + 8 >= b.w;
         uint end = last ? tile_field(f, tile, TILE_END) : f.sb_starts[order + 1];
-        uint bits = end - f.sb_starts[order];
+        uint bits = coded ? end - f.sb_starts[order] : f.counts[2 * order] * SYMBOL_FIFTHS / 5;
         uint kind = account_history(f, sb, bits);
         if (kind == 0)
             InterlockedAdd(f.parts[2 * tile], bits);

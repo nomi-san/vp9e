@@ -759,15 +759,12 @@ pub mod motion_jumps {
     const _: () = assert!(size_of::<Params>() == 56);
 }
 
-/// `kernels/tile_entropy.slang`: each tile of a frame bool-coded by one thread into its slot, for
-/// the frames whose symbols, or coded bytes, the parallel path has no room for; and
 /// `kernels/lib/entropy.slang`'s structs, which every entropy kernel reads.
-pub mod tile_entropy {
-    use super::{CStr, Kernel, KernelParams};
+pub mod entropy {
+    use super::KernelParams;
 
-    pub const KERNEL: Kernel = kernel!("tile_entropy", group = [1, 1, 1]);
-
-    /// `EntropyParams`.
+    /// The parameter of the kernels that take the frame alone: `ScanParams`, `TokensParams` and
+    /// `WalkParams`.
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
@@ -775,7 +772,7 @@ pub mod tile_entropy {
         pub frame: u64,
     }
 
-    // SAFETY: repr(C), one 8-byte address, the Slang struct.
+    // SAFETY: repr(C), one 8-byte address, the Slang structs.
     unsafe impl KernelParams for Params {}
     const _: () = assert!(size_of::<Params>() == 8);
 
@@ -821,13 +818,13 @@ pub mod tile_entropy {
         pub history: u64,
         pub saved_q: u64,
         pub last_q: u64,
-        /// The parallel path: `symbol_capacity` bool symbols, two a 32-bit word, the first in the
+        /// `symbol_capacity` bool symbols, two a 32-bit word, the first in the
         /// low half, each (prob << 1) | bit or 0 for the padding of a writer's run; per
         /// superblock in tile order, two words of counts, its symbols and its transform blocks,
         /// and two of firsts, where they start; three words per transform block, the token
         /// writer's jobs; and seven words of layout: the frame's symbols, 1 where they and its
-        /// digits fit and the parallel path codes the frame, its jobs, chunks, groups, digits and
-        /// words of output.
+        /// digits fit, 0 where they do not and the frame is not coded, its jobs, chunks, groups,
+        /// digits and words of output.
         pub symbols: u64,
         pub counts: u64,
         pub firsts: u64,
@@ -934,8 +931,8 @@ pub mod tile_entropy {
     const _: () = assert!(size_of::<Tables>() == 10_365 * 4);
 }
 
-/// `kernels/entropy_count.slang`: on the parallel path, how often the frame's symbols code each
-/// probability its compressed header can update, workgroups taking the symbols in turns.
+/// `kernels/entropy_count.slang`: how often the frame's symbols code each probability its
+/// compressed header can update, workgroups taking the symbols in turns.
 pub mod entropy_count {
     use super::{CStr, Kernel, KernelParams};
 
@@ -945,7 +942,7 @@ pub mod entropy_count {
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
-        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        /// Device address of the frame's [`super::entropy::Frame`].
         pub frame: u64,
         /// Device address of the frame's counts: per slot, the symbols coded 0 and those coded
         /// 1, zero before the frame.
@@ -975,7 +972,7 @@ pub mod entropy_choose {
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
-        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        /// Device address of the frame's [`super::entropy::Frame`].
         pub frame: u64,
         /// Device address of the frame's counts, which the kernel clears.
         pub counts: u64,
@@ -1013,16 +1010,16 @@ pub mod entropy_header {
 
     pub const KERNEL: Kernel = kernel!("entropy_header", group = [256, 1, 1]);
 
-    /// Room in words for the staged symbols: one per probability the header may update, one with a
-    /// bit per transform size whose coefficient probabilities change, and one saying whether the
-    /// frame's symbols were counted: `lib/header_coding`'s `HEADER_ENTRIES` + 2, 1789 words.
+    /// Room in words for the staged symbols: one per probability the header may update, and one
+    /// with a bit per transform size whose coefficient probabilities change:
+    /// `lib/header_coding`'s `HEADER_ENTRIES` + 1, 1788 words.
     pub const UNIT_WORDS: usize = 2048;
 
     /// `HeaderParams`.
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
-        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        /// Device address of the frame's [`super::entropy::Frame`].
         pub frame: u64,
         /// Device address of the probabilities every frame starts from, a word per slot.
         pub defaults: u64,
@@ -1037,9 +1034,8 @@ pub mod entropy_header {
     const _: () = assert!(size_of::<Params>() == 32);
 }
 
-/// `kernels/entropy_modes.slang`: the entropy coder's parallel path, one workgroup per
-/// superblock, counting its symbols and transform blocks, or writing its mode info and listing
-/// them.
+/// `kernels/entropy_modes.slang`: the entropy coder's superblocks, a workgroup each, counting its
+/// symbols and transform blocks, or writing its mode info and listing them.
 pub mod entropy_modes {
     use super::{CStr, Kernel, KernelParams};
 
@@ -1049,7 +1045,7 @@ pub mod entropy_modes {
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
-        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        /// Device address of the frame's [`super::entropy::Frame`].
         pub frame: u64,
         /// 0 to count, 1 to write.
         pub write: u32,
@@ -1061,14 +1057,14 @@ pub mod entropy_modes {
     const _: () = assert!(size_of::<Params>() == 16);
 }
 
-/// `kernels/entropy_scan.slang`: the parallel path's layout, in one workgroup.
+/// `kernels/entropy_scan.slang`: the entropy coder's layout, in one workgroup.
 pub mod entropy_scan {
     use super::{CStr, Kernel};
 
     pub const KERNEL: Kernel = kernel!("entropy_scan", group = [256, 1, 1]);
 }
 
-/// `kernels/entropy_tokens.slang`: the parallel path's tokens, one thread per transform block.
+/// `kernels/entropy_tokens.slang`: the entropy coder's tokens, one thread per transform block.
 pub mod entropy_tokens {
     use super::{CStr, Kernel};
 
@@ -1087,7 +1083,7 @@ pub mod entropy_spec {
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
-        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        /// Device address of the frame's [`super::entropy::Frame`].
         pub frame: u64,
         /// The workgroups dispatched (entropy_spec, entropy_group) or the threads (entropy_
         /// contribute, entropy_output).
@@ -1128,7 +1124,7 @@ pub mod entropy_contribute {
     #[repr(C)]
     #[derive(Debug, Clone, Copy)]
     pub struct Params {
-        /// Device address of the frame's [`super::tile_entropy::Frame`].
+        /// Device address of the frame's [`super::entropy::Frame`].
         pub frame: u64,
         /// The threads dispatched for the chunks, which take the frame's chunks in turn.
         pub threads: u32,
@@ -1138,8 +1134,7 @@ pub mod entropy_contribute {
         pub scratch: u64,
         /// Device address, in host memory, of `room` bytes that end where the tiles start.
         pub out: u64,
-        /// Device address, in host memory, of two words: the header's length, and whether the
-        /// frame's symbols were counted.
+        /// Device address, in host memory, of a word for the header's length.
         pub length: u64,
         /// Device address of the symbols [`entropy_header`] staged.
         pub units: u64,
@@ -1179,14 +1174,15 @@ pub mod gather_tiles {
         pub slots: u64,
         pub sizes: u64,
         pub out: u64,
-        /// Four words: the output's length in bytes, with the top bit set where the frame was
-        /// not gathered, its tiles over `limit` or one over its slot, and the rest is their
-        /// length; then the bits of the frame's changed superblocks and of its refined ones; then
-        /// the entropy coder's path, 1 where the frame's symbols were generated side by side.
+        /// Three words: the output's length in bytes, with the top bit set where the frame was
+        /// not gathered, its tiles over `limit`, one over its slot or the frame not coded for
+        /// want of room, and the rest is their length, estimated for a frame not coded; then the
+        /// bits of the frame's changed superblocks and of its refined ones. And a fourth, the
+        /// compressed header's length, which [`entropy_contribute`] wrote.
         pub length: u64,
         /// Per tile, the bits of its changed superblocks and of its refined ones.
         pub parts: u64,
-        /// The entropy coder's layout (see [`super::tile_entropy::Frame`]), and its digits, of
+        /// The entropy coder's layout (see [`super::entropy::Frame`]), and its digits, of
         /// which the gather clears those the frame used.
         pub layout: u64,
         pub digits: u64,

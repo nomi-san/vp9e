@@ -1,8 +1,7 @@
 // The parallel bool coder's tiles, a thread each in one workgroup (lib/coder): from the tile's
 // start, after its marker bit, each group's start through the groups' specs; the position after
 // its last symbol and after the 32 stop symbols, and so its length; where its digits and its
-// words of output start; and whether the frame's digits fit, which picks the path that codes it:
-// tile_entropy codes a frame whose digits do not.
+// words of output start; and whether the frame's digits fit: a frame whose do not is not coded.
 
 import entropy;
 import coder;
@@ -40,8 +39,8 @@ void entropy_walk(uint3 thread: SV_GroupThreadID, uniform WalkParams params)
             follow(f.group_spec, g, range, position);
         }
         f.tile_layout[t * TILE_WORDS + TILE_END] = position;
-        // The stop symbols, 32 zeros at probability 128 (BoolWriter.finish), move the position
-        // past 24, after which the encoder writes a byte for every 8 bits.
+        // The stop symbols (vpx_stop_encode), 32 zeros at probability 128, move the position past
+        // 24, after which the encoder writes a byte for every 8 bits.
         for (uint i = 0; i < 32; i++)
             advance(range, position, 128 << 1);
         uint length = (position - 24) / 8 + 1;
@@ -50,8 +49,6 @@ void entropy_walk(uint3 thread: SV_GroupThreadID, uniform WalkParams params)
         // padding byte, in words.
         digits = length + 2;
         output = length / 4 + 1;
-        f.parts[2 * t] = 0;
-        f.parts[2 * t + 1] = 0;
     }
     g_digits[t] = digits;
     g_output[t] = output;

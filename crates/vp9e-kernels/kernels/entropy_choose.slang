@@ -5,8 +5,7 @@
 // intra or inter, the references, the luma modes, the partitions and the motion vectors, and
 // under TX_MODE_SELECT the transform sizes. Each
 // writes its slots of the frame's table, the defaults where nothing pays and the coefficient tails
-// from their pivots, and clears the counts it read. A frame the parallel path does not code has no
-// counts, so its table is the defaults.
+// from their pivots, and clears the counts it read.
 
 import entropy;
 import updates;

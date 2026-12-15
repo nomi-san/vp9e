@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
+use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, SymbolRoom};
 use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
 use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
@@ -50,8 +50,6 @@ struct Coded {
     /// The uncompressed header the host wrote, then the compressed header and the tiles the GPU
     /// coded.
     frame: Vec<u8>,
-    /// Whether the GPU chose its probabilities from its symbols' counts.
-    updates: bool,
 }
 
 /// How `vp9e-cli encode` codes a sequence. Frame `n`'s timestamp is `n`.
@@ -169,7 +167,7 @@ fn cpu_bytes(
         header,
         tx_mode,
         probs: &FrameContext::DEFAULT,
-        updates: coded.updates,
+        updates: true,
         blocks: &coded.grid,
         levels: Some(levels),
         prev_blocks: prev,
@@ -333,7 +331,6 @@ fn coded_of(
         levels,
         grid,
         frame: frame.to_vec(),
-        updates: back.updates,
     })
 }
 
@@ -529,7 +526,6 @@ impl Checker {
                 levels: coded.levels.clone(),
                 grid: coded.grid.clone(),
                 frame: Vec::new(),
-                updates: coded.updates,
             },
             source.clone(),
         ));
@@ -702,8 +698,11 @@ impl<G: Gpu> Coders<G> {
         let tiles = 1 << (header.tiles.log2_cols + header.tiles.log2_rows);
         // Twice a tile's share of the frame at 16 bytes a pixel, which no tile comes near.
         let capacity = (1 << 16) + 32 * width * height / tiles;
-        let tile_out =
-            EntropyOutput::new(gpu, width, height, tiles, capacity).map_err(gpu_error)?;
+        // The random streams' frames take up to 13 symbols a sample, and the smallest more, coded
+        // past their edges.
+        let room = SymbolRoom::new((16 * width * height).max(1 << 20));
+        let tile_out = EntropyOutput::with_room(gpu, width, height, tiles, capacity, room)
+            .map_err(gpu_error)?;
         let mut batch = gpu.batch().map_err(gpu_error)?;
         let mut keep = Vec::new();
         for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
@@ -803,7 +802,6 @@ impl<G: Gpu> Coders<G> {
                 .map_err(|_| "three level planes".to_owned())?,
             grid: cells,
             frame,
-            updates: tile_out.counted().map_err(gpu_error)?,
         })
     }
 }

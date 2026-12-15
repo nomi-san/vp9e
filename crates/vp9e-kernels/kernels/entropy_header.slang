@@ -1,10 +1,8 @@
 // The frame's compressed header (lib/header_coding), staged from the frame's table against the
 // defaults (lib/updates): the workgroup describes every probability the header may update, each
 // its bool symbols in a word, finds the transform sizes whose coefficient probabilities change,
-// and leaves both in device memory, with whether the frame's symbols were counted (the parallel
-// path's layout said they fit, so the probabilities may have been updated; WALK may yet send the
-// tiles to the serial path), where entropy_contribute's last workgroup codes them beside the
-// tiles' contributions.
+// and leaves both in device memory, where entropy_contribute's last workgroup codes them beside
+// the tiles' contributions.
 
 import entropy;
 import updates;
@@ -16,8 +14,8 @@ struct HeaderParams
     // The probabilities every frame starts from, a word per slot.
     uint* defaults;
     UpdateTables* tables;
-    // Device memory: HEADER_ENTRIES + 2 words, each probability's unit, then a bit per transform
-    // size whose coefficient probabilities change, then whether the frame's symbols were counted.
+    // Device memory: HEADER_ENTRIES + 1 words, each probability's unit, then a bit per transform
+    // size whose coefficient probabilities change.
     uint* units;
 };
 
@@ -87,10 +85,7 @@ void header(HeaderParams p, uint t)
     for (uint j = t; j < HEADER_ENTRIES; j += THREADS)
         p.units[j] = g_units[j];
     if (t == 0)
-    {
         p.units[HEADER_ENTRIES] = g_any;
-        p.units[HEADER_ENTRIES + 1] = f.layout[1];
-    }
 }
 
 [shader("compute")]

@@ -3,13 +3,13 @@
 // normally host memory, so the result needs no further copy. The host cannot know the length
 // when it dispatches, so each thread makes every `threads`th 32-bit word of the output. The
 // length goes into `length`; a frame whose tiles take more than `limit` bytes less its compressed
-// header's, whose length entropy_contribute put in the fifth word of `length`, or whose tile
-// overflowed its slot, is not gathered, and its length goes in with the top bit set, the
-// overflowing tile counted at its slot's capacity. The two words after the length take the bits
-// of the frame's changed superblocks and of its refined ones, summed over the tiles' `parts`,
-// gathered or not, and the next one the entropy coder's path, 1 where the frame's symbols were
-// generated side by side (lib/entropy's layout). It also clears the parallel bool coder's digits
-// that the frame used, for the next frame (lib/coder).
+// header's, whose length entropy_contribute put in the fourth word of `length`, or whose tile
+// overflowed its slot, or that there was no room to code, is not gathered, and its length goes in
+// with the top bit set: the overflowing tile counted at its slot's capacity, the frame there was
+// no room for at its parts' bits, which entropy_output estimated. The two words after the length
+// take the bits of the frame's changed superblocks and of its refined ones, summed over the tiles'
+// `parts`, gathered or not. It also clears the parallel bool coder's digits that the frame used,
+// for the next frame (lib/coder).
 
 struct GatherParams
 {
@@ -20,8 +20,8 @@ struct GatherParams
     uint* length;
     // Per tile, the bits of its changed superblocks and of its refined ones.
     uint* parts;
-    // The entropy coder's layout: its second word is the path, its sixth the digits the frame
-    // used (lib/coder's LAYOUT_DIGITS).
+    // The entropy coder's layout: its second word is whether there was room for the frame, its
+    // sixth the digits the frame used (lib/coder's LAYOUT_DIGITS).
     uint* layout;
     uint* digits;
     uint tiles;
@@ -50,12 +50,12 @@ void gather_tiles(uint3 id: SV_DispatchThreadID, uniform GatherParams p)
         overflow = overflow || size == 0xffffffffu;
         total += (t + 1 < p.tiles ? 4 : 0) + (size == 0xffffffffu ? p.capacity : size);
     }
-    bool over = overflow || total + p.length[4] > p.limit;
+    bool coded = p.layout[1] != 0;
+    bool over = !coded || overflow || total + p.length[3] > p.limit;
     for (uint i = id.x; i < p.layout[5]; i += p.threads)
         p.digits[i] = 0;
     if (id.x == 0)
     {
-        p.length[0] = over ? 0x80000000u | min(total, 0x7fffffffu) : total;
         uint changed = 0;
         uint refined = 0;
         for (uint t = 0; t < p.tiles; t++)
@@ -63,9 +63,10 @@ void gather_tiles(uint3 id: SV_DispatchThreadID, uniform GatherParams p)
             changed += p.parts[t * 2];
             refined += p.parts[t * 2 + 1];
         }
+        uint bytes = coded ? total : (changed + refined) / 8;
+        p.length[0] = over ? 0x80000000u | min(bytes, 0x7fffffffu) : bytes;
         p.length[1] = changed;
         p.length[2] = refined;
-        p.length[3] = p.layout[1];
     }
     if (over)
         return;

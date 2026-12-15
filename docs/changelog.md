@@ -2,6 +2,38 @@
 
 Working log, newest first.
 
+## 2026-12-15 - M6.9: no GPU thread codes a tile on its own any more
+
+- A frame with more bool symbols than the entropy coder had room for, three a luma sample, was
+  coded by one GPU thread a tile, in one dispatch: 0.14 s for a 620 KB key frame of a 1080p desktop
+  on a Radeon 780M, 0.34 s on an Arc A380, and 2.3 s for a tile of 1.4 MB on an RTX 5060, past the
+  two seconds after which Windows resets a GPU. The desktop waits meanwhile. That path is gone,
+  and its kernel: the entropy stage of such key frames takes 11 and 8 ms on the first two, and no
+  thread works longer than 0.3 million instructions on one, where one worked 58 million.
+- The room is now 4.5 symbols a luma sample, and 2^20 at least, in no more memory: at 1080p, 54 MB
+  of GPU memory a frame in flight where it was 56, and 8 MB of host memory where it was 16. The
+  coder's digits take a sixth of the symbols where they took half, and a tile's slot twice its
+  share of the raw picture where it took four times.
+- A frame past the room is not coded but replaced, as one over the size cap is
+  (`VP9E_FRAME_REPLACED`): a P frame by the frame before, a key frame by a grey one. The rate
+  control learns its size, estimated from its symbols, and the next frames take coarser quantizers
+  until one fits. And the quantizers keep every frame's predicted size within half of what the
+  room holds, 466 KB at 1080p, where half of the cap allowed 1.17 MB.
+- At quantizer 40, key frames of four of eight 1080p clips took the old path, and now code in 2.6
+  to 7.6% fewer bytes, with probabilities of their own; none of the eight clips' is past the room.
+  A first key frame asked for finer than quantizer 40 comes out at 40 (from 10, it came out at
+  12), and later ones of a dense picture at about 100; refinement goes on from there. A picture
+  that is all noise starts grey, and takes a few frames to come through.
+- Frames that fit before code the same bytes (the first three frames of eleven 1080p streams), in
+  the same time, within 1% on the Radeon 780M and the Arc A380.
+- `vp9e-cli oracle` codes frames of a megapixel and more in fewer than four tiles too, which it
+  had kept from the GPU. `Readback::updates` is gone: every coded frame has its own probabilities.
+- Tests: the random frames of the entropy tests coded with room, and with none for their symbols
+  or their bytes, not coded then and their sizes estimated within a factor of two; a session's
+  noise past the room, replaced until it fits. The GPU tests pass on an RTX 5060 under CUDA and
+  on a Radeon 780M and an Arc A380 under Vulkan, as do 88 random streams of the oracle on each of
+  the last two, and with the compiled kernels run on the CPU, which found no access out of bounds.
+
 ## 2026-12-15 - M6.9: games and video keep their bitrate at a one-frame VBV
 
 - With the default content hint, games' and video's, and a one-frame VBV, sessions sent up to

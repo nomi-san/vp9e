@@ -1,8 +1,9 @@
 // The syntax of a frame's tiles, shared by the entropy kernels: the partition trees, each block's
 // mode info, and each transform block's tokens, as bool symbols, generic over where the symbols
-// go (ISymbols, ICoder): libvpx's bool encoder (vpx_dsp/bitwriter.h and bitwriter.c), a buffer of
-// symbols, or a count of them. A port of vp9e-core's tile writer (tile.rs, tokens.rs and mv.rs),
-// whose output the coded symbols must equal byte for byte.
+// go (ISymbols, ICoder): a buffer of symbols, or a count of them. A port of vp9e-core's tile
+// writer (tile.rs, tokens.rs and mv.rs), whose output the coded symbols must equal byte for byte.
+// And libvpx's bool encoder (vpx_dsp/bitwriter.h and bitwriter.c), for the compressed header
+// (lib/header_coding).
 //
 // Every context is read from data, not from running state: partition, skip, mode and reference
 // contexts from the mode-info grid, motion vector candidates from the grid's and the previous
@@ -44,8 +45,8 @@ public struct EntropyTables
 // The slots of the probabilities a frame's compressed header can update, and of each coefficient
 // context's Pareto tail (vp9e-core's probs::slot, numbered alike). A symbol coded with one of
 // them carries SLOT_CODE + its slot where a probability would go: the frame's table
-// (EntropyFrame.probs) holds the probability, and the coders look it up (BoolWriter, entropy_spec)
-// once entropy_count has counted the symbols and entropy_choose has filled the table.
+// (EntropyFrame.probs) holds the probability, and entropy_spec looks it up once entropy_count has
+// counted the symbols and entropy_choose has filled the table.
 public static const uint SLOT_CODE = 256;
 // Coefficients, COEF_NODES per context, [tx size][plane type][is inter][band][context]: node 0
 // says whether more coefficients follow, 1 whether the token is zero, 2 whether it is one (the
@@ -148,15 +149,15 @@ public struct EntropyFrame
     public uint* history;
     public uint* saved_q;
     public uint* last_q;
-    // The parallel path (entropy_modes, entropy_scan, entropy_tokens, then the bool coder of
-    // lib/coder): the frame's bool symbols, `symbol_capacity` of them, two a word, the first in
+    // What entropy_modes, entropy_scan and entropy_tokens make, for the bool coder of
+    // lib/coder: the frame's bool symbols, `symbol_capacity` of them, two a word, the first in
     // the low half, each (prob << 1) | bit, prob a slot's code until entropy_spec looks it up,
     // or 0 where a writer pads its run to whole words, which
     // no other writer then shares; per superblock in tile order (superblock_order), two words of
     // counts, its symbols and its transform blocks, and two of firsts, where they start; three
     // words per transform block, the token writer's jobs; the frame's layout: its symbols, 1 where
-    // they and its digits fit and the parallel path codes it, 0 where tile_entropy does, its jobs,
-    // then lib/coder's LAYOUT_ words.
+    // they and its digits fit, 0 where they do not and the frame is not coded, its jobs, then
+    // lib/coder's LAYOUT_ words.
     public uint* symbols;
     public uint* counts;
     public uint* firsts;
@@ -223,7 +224,7 @@ static const uint HORZ = 1;
 static const uint VERT = 2;
 static const uint SPLIT = 3;
 
-// Where the syntax's bool symbols go: a bool coder, a buffer of them, or a count.
+// Where the syntax's bool symbols go: a buffer of them, or a count.
 public interface ISymbols
 {
     [mutating] void put(bool bit, uint prob);
@@ -252,12 +253,10 @@ void put_path_at<W : ISymbols>(inout W w, uint length, uint code, uint nodes, ui
         w.put(((code >> i) & 1) != 0, first + ((nodes >> (4 * i)) & 0xf));
 }
 
-// libvpx's vpx_writer, writing bytes into 32-bit words, a slot's code looked up in `table`.
-// Tokens it writes in place.
-public struct BoolWriter : ICoder
+// libvpx's vpx_writer, writing bytes into 32-bit words.
+public struct BoolWriter
 {
     public uint* buf;
-    public uint* table;
     public uint capacity;
     public uint pos;
     public uint low;
@@ -303,9 +302,8 @@ public struct BoolWriter : ICoder
             set(uint(i), get(uint(i)) + 1);
     }
 
-    [mutating] public void put(bool bit, uint code)
+    [mutating] public void put(bool bit, uint prob)
     {
-        uint prob = code >= SLOT_CODE ? table[code - SLOT_CODE] : code;
         uint split = 1 + (((range - 1) * prob) >> 8);
         uint lo = bit ? low + split : low;
         uint rg = bit ? range - split : split;
@@ -332,28 +330,8 @@ public struct BoolWriter : ICoder
         range = rg;
     }
 
-    [mutating] public void tokens(EntropyFrame* f, uint plane, uint x4, uint y4, uint tx,
-                                  uint tx_type, uint tile_start, uint inter)
-    {
-        uint ctx0 = nonzero_context(f, plane, x4, y4, 1u << tx, tile_start);
-        write_tokens(this, f, plane, x4, y4, tx, tx_type, ctx0, inter);
-    }
-
-    // The bits coded so far: bytes written times 8 plus the bits waiting in the interval.
-    public uint position()
-    {
-        return pos * 8 + bits;
-    }
-
-    [mutating] public uint finish()
-    {
-        for (uint i = 0; i < 32; i++)
-            put(false, 128);
-        return close();
-    }
-
-    // What finish does after its 32 zero bits, for a caller that coded them itself: the padding
-    // that keeps the last byte from reading as a superframe index marker, and the length.
+    // vpx_stop_encode after its 32 zero bits, which the caller has coded: the padding that keeps
+    // the last byte from reading as a superframe index marker, and the length.
     [mutating] public uint close()
     {
         if (pos > 0 && (get(pos - 1) & 0xe0) == 0xc0)
@@ -1121,17 +1099,6 @@ public uint superblock_order(EntropyFrame* f, uint mi_row, uint mi_col)
     uint cols = (b.w - b.z + 7) / 8;
     // The tile rows above, the tiles to the left in this row, then raster order in this tile.
     return (b.x / 8) * sb_cols + rows * (b.z / 8) + ((mi_row - b.x) / 8) * cols + (mi_col - b.z) / 8;
-}
-
-// A coded superblock's `bits`, in raster order `sb`: its share of the tile's bits of changed and
-// of refined superblocks and, with a static map, its history (D47, D48).
-public void account(EntropyFrame* f, uint sb, uint bits, inout uint changed, inout uint refined)
-{
-    uint kind = account_history(f, sb, bits);
-    if (kind == 0)
-        changed += bits;
-    else if (kind == 2)
-        refined += bits;
 }
 
 // With a static map, the history of a coded superblock's `bits`, in raster order `sb`. Returns

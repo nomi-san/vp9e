@@ -77,7 +77,7 @@ Edge edge_at(FilterFrame* f, uint plane, bool vertical, uint x, uint y, uint edg
 void loop_filter_edges(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID,
                        uniform FilterParams p)
 {
-    // Read through the pointer at every use (see tile_entropy), but `edges`, used in the loop and
+    // Read through the pointer at every use (see entropy_modes), but `edges`, used in the loop and
     // after it, is read before the loop (see lib/entropy's tile_of).
     FilterFrame* f = p.frame;
     uint t = local.x;

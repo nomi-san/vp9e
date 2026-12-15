@@ -49,8 +49,8 @@ options:
   --gpu RUNTIME    code the streams on the GPU, on `cuda` or on `vulkan:N`, the Vulkan loader's
                    Nth device: the key frames on the GPU's decisions, the P frames on random
                    ones, each frame checked against the CPU reference encoder given the same
-                   decisions; the repeat P frame stays on the CPU, lossless streams are left
-                   out, and frames of a megapixel or more get at least four tiles
+                   decisions; the repeat P frame stays on the CPU, and lossless streams are
+                   left out
   --keep DIR       write the streams there as IVF files instead of a temporary directory, each
                    with a .md5 file beside it: the MD5 of each reconstructed frame's visible Y, U
                    and V samples, one line a frame
@@ -77,7 +77,7 @@ rate, for encode and capture:
   --content KIND   default or screen: screen content takes libvpx's screen rate control
   --max-frame P    the largest frame, P percent of the raw picture (default 75); a frame that
                    would be larger is replaced by one showing the frame before, or a grey key
-                   frame
+                   frame, and so is one there is no room to code, about 30% of the raw picture
   --max-frame-bytes N
                    and N bytes at most (default 6000000)
 
@@ -130,10 +130,6 @@ const GPU_BLOCKS: [BlockSize; 4] = [
 ];
 const QUANTIZERS: [u8; 5] = [0, 1, 40, 120, 255];
 const INTER_FRAMES: usize = 3;
-/// On the GPU, frames of at least this many pixels get four tiles or more. One GPU thread codes
-/// each tile, and a whole 1080p frame of these noisy pictures takes it over two seconds, past
-/// Windows' GPU watchdog. A parallel bool coder will lift this.
-const GPU_SPLIT_PIXELS: usize = 1 << 20;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -275,13 +271,10 @@ fn oracle(options: &Options) -> Result<bool, String> {
                 } else {
                     rng.pick(&STREAM_TX_MODES)
                 };
-                let mut tiles = TileLayout {
+                let tiles = TileLayout {
                     log2_cols: min + u8::try_from(i).unwrap_or(0) % (max - min + 1),
                     log2_rows: rng.pick(&[0, 1, 2]),
                 };
-                if options.gpu.is_some() && width * height >= GPU_SPLIT_PIXELS {
-                    tiles.log2_rows = tiles.log2_rows.max(2u8.saturating_sub(tiles.log2_cols));
-                }
                 let config = StreamConfig {
                     width,
                     height,
@@ -548,7 +541,7 @@ impl RateArgs {
         } else {
             println!("frames: the largest {largest} bytes");
         }
-        println!("replaced over the cap: {replaced}");
+        println!("replaced: {replaced}");
         let mean = qs.iter().map(|&q| f64::from(q)).sum::<f64>() / qs.len().max(1) as f64;
         println!(
             "q: {} to {}, mean {mean:.1}",

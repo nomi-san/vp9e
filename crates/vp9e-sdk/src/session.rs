@@ -108,9 +108,9 @@ pub const VP9E_ENCODE_FORCE_KEY: u32 = 1;
 pub const VP9E_FRAME_KEY: u32 = 1;
 
 /// `vp9e_output.flags`: the frame came out over the session's cap on frame size
-/// (`max_frame_percent`, `max_frame_bytes`), and its bytes are its replacement: a frame that shows
-/// the previous one again, or, for a key frame, a flat grey key frame. The rest of the output
-/// describes the frame as coded.
+/// (`max_frame_percent`, `max_frame_bytes`) or past the encoder's room for one, and its bytes are
+/// its replacement: a frame that shows the previous one again, or, for a key frame, a flat grey
+/// key frame. The rest of the output describes the frame as coded.
 pub const VP9E_FRAME_REPLACED: u32 = 2;
 
 /// `vp9e_output.flags`: the frame left something to gain from the same picture: encoding it again
@@ -174,7 +174,8 @@ pub struct vp9e_session_params {
     pub max_q: u32,
     /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
     /// bytes; zero is 75% and 6,000,000 bytes, under every hardware decoder's limit found. A
-    /// frame that would be larger is replaced (`VP9E_FRAME_REPLACED`).
+    /// frame that would be larger is replaced (`VP9E_FRAME_REPLACED`), and so is one the
+    /// encoder has no room to code, about 30% of the raw picture from 640x360 up.
     pub max_frame_percent: u32,
     pub max_frame_bytes: u64,
     pub preset: vp9e_preset,

@@ -208,22 +208,29 @@ fn decodes_as_coded(frames: &[Coded], what: &str) {
 /// as the frame before, until the quantizer, which the cap raises, brings them under it; a key
 /// frame asked for midway is replaced too. A flat key frame before it sets the key frames' rate
 /// model low, so that the noise overshoots its prediction: one the model predicts comes in under
-/// the cap. No frame is larger than the cap.
+/// the cap. No frame is larger than the cap. And all the same with a cap no frame comes near,
+/// for want of room in the entropy coder: the frames have more symbols than it holds.
 fn frames_over_the_cap_are_replaced<G: Gpu>(open: impl Fn() -> G) {
+    for percent in [5, 1000] {
+        frames_over_a_cap_are_replaced(open(), percent);
+    }
+}
+
+fn frames_over_a_cap_are_replaced<G: Gpu>(gpu: G, percent: u32) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x6361_7070_6564);
     let sources: Vec<Source> = (0..4).map(|_| noise(width, height, &mut rng)).collect();
     let mut rate = Rate::constant_q(1);
-    rate.max_frame_percent = 5;
+    rate.max_frame_percent = percent;
     let session = Session::new(
-        open(),
+        gpu,
         SessionParams {
             readback: true,
             ..SessionParams::new(width, height, rate)
         },
     )
     .unwrap();
-    let what = format!("{width}x{height} on {}", session.gpu().name());
+    let what = format!("{width}x{height} at {percent}% on {}", session.gpu().name());
     let still = flat(width, height, 90);
     let order: Vec<(&Source, bool)> = (0..10)
         .map(|n| match n {
@@ -232,7 +239,7 @@ fn frames_over_the_cap_are_replaced<G: Gpu>(open: impl Fn() -> G) {
         })
         .collect();
     let frames = code(&session, &order);
-    let cap = width * height * 3 / 2 * 5 / 100;
+    let cap = width * height * 3 / 2 * percent as usize / 100;
     for (n, (bytes, ..)) in frames.iter().enumerate() {
         assert!(
             bytes.len() <= cap,
@@ -545,7 +552,16 @@ fn slide(width: usize, height: usize, rng: &mut Rng) -> Source {
 fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
     let (width, height) = (640, 360);
     let mut rng = Rng::new(0x0073_6365_6e65);
-    let first = source(width, height, &mut rng);
+    let mut first = source(width, height, &mut rng);
+    // Its left half flat: a key frame of nothing but random runs has more symbols than the entropy
+    // coder has room for.
+    for row in first
+        .luma
+        .chunks_mut(width)
+        .chain(first.uv.chunks_mut(width))
+    {
+        row[..width / 2].fill(128);
+    }
     let other = source(width, height, &mut rng);
     let third = source(width, height, &mut rng);
     let fourth = slide(width, height, &mut rng);

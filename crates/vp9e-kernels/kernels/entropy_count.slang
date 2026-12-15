@@ -1,5 +1,5 @@
-// The entropy coder's counts, on the parallel path: how often the frame's symbols code a 0 and a 1
-// with each probability its compressed header can update, read from their slot codes
+// The entropy coder's counts: how often the frame's symbols code a 0 and a 1 with each
+// probability its compressed header can update, read from their slot codes
 // (lib/entropy), for entropy_choose. Workgroups take chunks of symbol words in turn and count them
 // in a groupshared histogram, two 16-bit counts a slot, which they add into the frame's counts,
 // two words a slot, before a count could wrap. Symbols with fixed probabilities, and the padding,
@@ -56,7 +56,7 @@ void entropy_count(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID,
                    uniform CountParams params)
 {
     EntropyFrame* f = params.frame;
-    // tile_entropy codes a frame whose symbols do not fit, with no counts.
+    // A frame whose symbols do not fit has none to count.
     if (f.layout[1] == 0)
         return;
     uint words = (f.layout[0] + 1) / 2;

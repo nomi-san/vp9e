@@ -1,4 +1,4 @@
-// The superblocks of the entropy coder's parallel path, a workgroup each (lib/entropy): first
+// The entropy coder's superblocks, a workgroup each (lib/entropy): first
 // counting the bool symbols each takes and the jobs its transform blocks' tokens make; then, once
 // entropy_scan has placed them, writing its partition and mode info symbols where they go and
 // listing the jobs, with where their tokens go, for entropy_tokens: a job a transform block. The
@@ -313,7 +313,7 @@ void entropy_modes(uint3 group: SV_GroupID, uint3 thread: SV_GroupThreadID,
     // taken from a copy of the struct once anything has been stored.
     EntropyFrame* f = params.frame;
     bool write = params.write != 0;
-    // tile_entropy codes a frame whose symbols do not fit.
+    // A frame whose symbols do not fit is not coded.
     if (write && f.layout[1] == 0)
         return;
     FrameInfo frame = frame_info(f);

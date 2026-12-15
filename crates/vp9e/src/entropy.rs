@@ -4,15 +4,16 @@
 //! tile's symbols is run from every range the coder can be in, the runs are followed from each
 //! tile's start, and each chunk adds its symbols' contributions into the tile's bytes, which take
 //! their carries last. The tiles are gathered into host memory as the frame carries them. A frame
-//! whose symbols, or coded bytes, do not fit in [`EntropyOutput`]'s room for them is coded by one
-//! thread per tile generating and coding its symbols as they come.
+//! whose symbols, or coded bytes, do not fit in [`EntropyOutput`]'s room for them is not coded, and
+//! is marked as one over its limit is, its size estimated from its symbols
+//! ([`EntropyOutput::over`]): one thread coding a tile that large holds the GPU for a tenth of a
+//! second or more in a dispatch, which the desktop waits for and the system's watchdog can end.
 //!
 //! The symbols coded with a probability the compressed header can update carry its slot
-//! ([`vp9e_core::probs::slot`]) rather than the probability. On the parallel path they are counted
-//! per slot, the frame's probabilities chosen from the counts ([`vp9e_core::updates`]), and the
-//! bool coder looks each slot up as it reads the symbols; a frame on the serial path has no counts
-//! and codes with the defaults. The GPU writes the compressed header, where it ends at the tiles;
-//! the host writes the uncompressed header before it once the frame is done
+//! ([`vp9e_core::probs::slot`]) rather than the probability. They are counted per slot, the
+//! frame's probabilities chosen from the counts ([`vp9e_core::updates`]), and the bool coder looks
+//! each slot up as it reads the symbols. The GPU writes the compressed header, where it ends at
+//! the tiles; the host writes the uncompressed header before it once the frame is done
 //! ([`EntropyOutput::frame`]).
 
 use vp9e_core::compressed::TxMode;
@@ -23,26 +24,35 @@ use vp9e_core::tables::{mode, scan, token};
 use vp9e_core::updates::{MAP_TABLE, UPDATE_BITS};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{
-    entropy_choose, entropy_contribute, entropy_count, entropy_group, entropy_header,
+    entropy, entropy_choose, entropy_contribute, entropy_count, entropy_group, entropy_header,
     entropy_modes, entropy_output, entropy_scan, entropy_spec, entropy_tokens, entropy_walk,
-    gather_tiles, param_bytes, tile_entropy,
+    gather_tiles, param_bytes,
 };
 
 use crate::frame::FrameOutput;
 use crate::inter::{mvref_tables, upload};
 use crate::statics::StaticMap;
 
-/// The tile kernel's parameters: the frame, then its segmentation.
-const PARAMS: usize = size_of::<tile_entropy::Frame>() + size_of::<tile_entropy::Segments>();
+/// What the kernels read of the frame: its parameters, then its segmentation.
+const PARAMS: usize = size_of::<entropy::Frame>() + size_of::<entropy::Segments>();
 
 /// Workgroups of the gather, 64 threads each. The host cannot size the dispatch to the coded
 /// length, so this many threads share the words of any length.
 const GATHER_GROUPS: u32 = 64;
 
-/// The bool symbols a frame of [`EntropyOutput::new`] has room for, per sample of its luma plane:
-/// every P frame of the desktop measured at 1080p, and key frames down to q 100. A frame with more
-/// takes the serial path.
-pub const SYMBOLS_PER_SAMPLE: usize = 3;
+/// The bool symbols a frame of [`EntropyOutput::new`] has room for: 4.5 per sample of its luma
+/// plane, and 2^20 at least. At quantizer index 40, the finest a bitrate chooses by default, key
+/// frames of eight 1080p desktops and games took up to 4.2 a sample; noise takes over 20 at the
+/// finest indices.
+pub fn symbol_room(width: usize, height: usize) -> usize {
+    (width * height * 9 / 2).max(1 << 20)
+}
+
+/// The size of a frame that fills [`symbol_room`], in bytes, at the 0.8 bits a symbol that such
+/// frames take (entropy_output's SYMBOL_FIFTHS).
+pub fn byte_room(width: usize, height: usize) -> usize {
+    symbol_room(width, height) / 10
+}
 
 /// Symbol words per chunk of the bool coder, which runs each chunk from every range the coder can
 /// be in, a thread per range, the chunk's words a thread each: 128 at most.
@@ -71,8 +81,8 @@ const CHOOSE_GROUPS: u32 = 5;
 
 const _: () = assert!(slot::COUNT == entropy_choose::SLOTS);
 
-/// The room an [`EntropyOutput`] has for the parallel path: a frame with more bool symbols, or
-/// whose tiles code to more bytes, takes the serial path.
+/// The room an [`EntropyOutput`] has: a frame with more bool symbols, or whose tiles code to more
+/// bytes, is not coded.
 #[derive(Debug, Clone, Copy)]
 pub struct SymbolRoom {
     pub symbols: usize,
@@ -83,12 +93,13 @@ pub struct SymbolRoom {
 }
 
 impl SymbolRoom {
-    /// Room for `symbols` bool symbols and a coded byte per two of them, far more than coded
-    /// frames take, in chunks of [`CHUNK_WORDS`] and groups of [`GROUP_CHUNKS`].
+    /// Room for `symbols` bool symbols and a coded byte per six of them, two thirds more than
+    /// the 0.8 bits a symbol that large frames take, in chunks of [`CHUNK_WORDS`] and groups of
+    /// [`GROUP_CHUNKS`].
     pub fn new(symbols: usize) -> Self {
         Self {
             symbols,
-            bytes: symbols / 2,
+            bytes: symbols / 6,
             chunk_words: CHUNK_WORDS,
             group_chunks: GROUP_CHUNKS,
         }
@@ -103,8 +114,8 @@ fn widen<T: Copy + Into<u32>, const N: usize>(table: &[T; N]) -> [u32; N] {
     table.map(Into::into)
 }
 
-/// VP9's static tables, as the tile kernel reads them.
-fn tables() -> Box<tile_entropy::Tables> {
+/// VP9's static tables, as the kernels read them.
+fn tables() -> Box<entropy::Tables> {
     use scan::*;
     let cat_probs = [
         &token::CAT1_PROBS[..],
@@ -115,7 +126,7 @@ fn tables() -> Box<tile_entropy::Tables> {
         &token::CAT6_PROBS,
     ]
     .concat();
-    Box::new(tile_entropy::Tables {
+    Box::new(entropy::Tables {
         scan4: [
             widen(&DEFAULT_SCAN_4X4),
             widen(&COL_SCAN_4X4),
@@ -179,15 +190,15 @@ fn default_probs() -> Vec<u8> {
         .collect()
 }
 
-/// The frame's segmentation, as the tile kernel reads it; with `map_prob`, the tree's
-/// probability 1 from the static map's refresh word rather than `seg`'s.
-fn segments(seg: &Segmentation, map_prob: bool) -> tile_entropy::Segments {
+/// The frame's segmentation, as the kernels read it; with `map_prob`, the tree's probability 1
+/// from the static map's refresh word rather than `seg`'s.
+fn segments(seg: &Segmentation, map_prob: bool) -> entropy::Segments {
     let features = seg
         .data
         .filter(|_| seg.enabled)
         .map_or([SegmentFeatures::default(); 8], |d| d.features);
     let temporal = seg.map.and_then(|m| m.temporal);
-    tile_entropy::Segments {
+    entropy::Segments {
         enabled: u32::from(seg.enabled),
         update_map: u32::from(seg.map.is_some()),
         temporal: u32::from(temporal.is_some()),
@@ -225,19 +236,17 @@ pub struct EntropyFrame<'a, B> {
 pub const HEADER_ROOM: usize = 4096;
 
 /// The bytes before the headers' room in [`EntropyOutput`]'s host memory: the gathered length,
-/// the bits of the frame's changed superblocks and of its refined ones, the path that coded it,
-/// the compressed header's length and whether the frame's symbols were counted, a word each; then
-/// padding.
+/// the bits of the frame's changed superblocks and of its refined ones, and the compressed
+/// header's length, a word each; then padding.
 const HEAD: usize = 32;
-const COMPRESSED_LENGTH: usize = 16;
-const COUNTED: usize = 20;
+const COMPRESSED_LENGTH: usize = 12;
 
 /// Where one frame's tiles are coded, and gathered for the host.
 #[derive(Debug)]
 pub struct EntropyOutput<B> {
-    /// The parallel path's bool symbols, two a word; per superblock, two words of counts and two
-    /// of firsts; three words per transform block, its jobs; and [`LAYOUT_WORDS`] of layout (see
-    /// [`tile_entropy::Frame`]).
+    /// The frame's bool symbols, two a word; per superblock, two words of counts and two of
+    /// firsts; three words per transform block, its jobs; and [`LAYOUT_WORDS`] of layout (see
+    /// [`entropy::Frame`]).
     symbols: B,
     counts: B,
     firsts: B,
@@ -272,7 +281,7 @@ pub struct EntropyOutput<B> {
     /// headers, the compressed header the GPU writes and the uncompressed header the host writes
     /// before it, then the tiles.
     gathered: B,
-    /// The tile kernel's frame parameters, and where the host writes them first.
+    /// The kernels' frame parameters, and where the host writes them first.
     frame: B,
     staging: B,
     tiles: usize,
@@ -288,7 +297,7 @@ pub struct EntropyOutput<B> {
 
 impl<B: GpuBuffer> EntropyOutput<B> {
     /// Room for `width` by `height` frames of `tiles` tiles of at most `capacity` coded bytes each,
-    /// and for [`SYMBOLS_PER_SAMPLE`] bool symbols per sample.
+    /// and for [`symbol_room`]'s bool symbols.
     pub fn new<G: Gpu<Buffer = B>>(
         gpu: &G,
         width: usize,
@@ -296,18 +305,11 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         tiles: usize,
         capacity: usize,
     ) -> Result<Self, Error> {
-        let symbols = SYMBOLS_PER_SAMPLE * width * height;
-        Self::with_room(
-            gpu,
-            width,
-            height,
-            tiles,
-            capacity,
-            SymbolRoom::new(symbols),
-        )
+        let room = SymbolRoom::new(symbol_room(width, height));
+        Self::with_room(gpu, width, height, tiles, capacity, room)
     }
 
-    /// [`Self::new`] with `room` for the parallel path.
+    /// [`Self::new`] with room for `room`'s symbols and bytes.
     pub fn with_room<G: Gpu<Buffer = B>>(
         gpu: &G,
         width: usize,
@@ -376,7 +378,7 @@ impl<B: GpuBuffer> EntropyOutput<B> {
 
     /// Once the work recorded into this output is done: appends the compressed header and the
     /// tiles to `out`, as the frame carries them after its uncompressed header, and returns their
-    /// length. `None`, with nothing appended, if a tile did not fit in its slot.
+    /// length. `None`, with nothing appended, if the frame was not gathered ([`Self::over`]).
     pub fn read(&self, out: &mut Vec<u8>) -> Result<Option<usize>, Error> {
         let Some(length) = self.tiles_length()? else {
             return Ok(None);
@@ -399,18 +401,9 @@ impl<B: GpuBuffer> EntropyOutput<B> {
         usize::try_from(u32::from_le_bytes(word)).map_err(|_| Error::OutOfBounds)
     }
 
-    /// Once the work recorded into this output is done: whether the frame's symbols were counted
-    /// and its probabilities chosen from the counts, which happens where its symbols fit in the
-    /// parallel path's room, whichever path codes them (see [`Self::parallel`]).
-    pub fn counted(&self) -> Result<bool, Error> {
-        let mut word = [0; 4];
-        self.gathered.read(COUNTED, &mut word)?;
-        Ok(u32::from_le_bytes(word) != 0)
-    }
-
     /// Once the work recorded into this output is done: writes the frame's uncompressed header,
     /// `uncompressed`, where it ends at the compressed header, and returns the whole frame in
-    /// place, its headers and its tiles. `None` if a tile did not fit in its slot.
+    /// place, its headers and its tiles. `None` if it was not gathered ([`Self::over`]).
     ///
     /// # Safety
     ///
@@ -427,8 +420,8 @@ impl<B: GpuBuffer> EntropyOutput<B> {
     }
 
     /// Once the work recorded into this output is done: `None` if the frame's tiles were
-    /// gathered, otherwise their length, at least, the frame being over its limit or a tile over
-    /// its slot.
+    /// gathered, otherwise their length: at least that, the frame being over its limit or a tile
+    /// over its slot, or about that, estimated from its symbols, there being no room to code it.
     pub fn over(&self) -> Result<Option<usize>, Error> {
         let length = self.length_word()?;
         if length >> 31 == 0 {
@@ -440,7 +433,8 @@ impl<B: GpuBuffer> EntropyOutput<B> {
     }
 
     /// Once the work recorded into this output is done: the bits of the frame's changed
-    /// superblocks and of its refined ones, gathered or not (D47).
+    /// superblocks and of its refined ones, gathered or not (D47), estimated where there was no
+    /// room to code it.
     pub fn parts(&self) -> Result<[u32; 2], Error> {
         let mut words = [0; 8];
         self.gathered.read(4, &mut words)?;
@@ -449,15 +443,6 @@ impl<B: GpuBuffer> EntropyOutput<B> {
             u32::from_le_bytes([a, b, c, d]),
             u32::from_le_bytes([e, f, g, h]),
         ])
-    }
-
-    /// Once the work recorded into this output is done: whether the frame's symbols were generated
-    /// and its tiles bool-coded side by side, rather than each tile's as they came, for a frame
-    /// with more symbols, or coded bytes, than there is room for.
-    pub fn parallel(&self) -> Result<bool, Error> {
-        let mut word = [0; 4];
-        self.gathered.read(12, &mut word)?;
-        Ok(u32::from_le_bytes(word) != 0)
     }
 
     /// The tiles' slots in device memory, `capacity` bytes each. Bytes past a tile's size are
@@ -495,7 +480,6 @@ impl<B: GpuBuffer> EntropyOutput<B> {
 pub struct EntropyCoder<K, B> {
     modes: K,
     scan: K,
-    tile: K,
     tokens: K,
     count: K,
     choose: K,
@@ -526,7 +510,6 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         let coder = Self {
             modes: gpu.load(&entropy_modes::KERNEL)?,
             scan: gpu.load(&entropy_scan::KERNEL)?,
-            tile: gpu.load(&tile_entropy::KERNEL)?,
             tokens: gpu.load(&entropy_tokens::KERNEL)?,
             count: gpu.load(&entropy_count::KERNEL)?,
             choose: gpu.load(&entropy_choose::KERNEL)?,
@@ -558,8 +541,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
 
     /// Records the coding of `frame`'s tiles, and their gathering into `out`.
     ///
-    /// The host writes the tile kernel's parameters into `out`'s staging memory now, so no
-    /// earlier recording into the same `out` may still be in flight.
+    /// The host writes the frame's parameters into `out`'s staging memory now, so no earlier
+    /// recording into the same `out` may still be in flight.
     pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
@@ -605,8 +588,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         let map_prob = frame
             .map
             .filter(|_| allow_hp.is_some() && seg.enabled && seg.map.is_some());
-        let frame_bytes = size_of::<tile_entropy::Frame>();
-        let params = tile_entropy::Frame {
+        let frame_bytes = size_of::<entropy::Frame>();
+        let params = entropy::Frame {
             grid: blocks.grid.address(),
             mvs: blocks.mvs.address(),
             prev_grid: prev.grid.address(),
@@ -665,8 +648,9 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             .write(frame_bytes, param_bytes(&segments(seg, map_prob.is_some())))?;
         gpu.copy(batch, &out.staging, 0, &out.frame, 0, PARAMS)?;
         // Count each superblock's symbols and lay them out, write them side by side, and bool-code
-        // them side by side; or code the frame serially if they, or its coded bytes, do not fit.
-        let frame_at = tile_entropy::Params {
+        // them side by side. Past the layout, the passes leave a frame whose symbols, or coded
+        // bytes, do not fit, but for its superblocks' bits.
+        let frame_at = entropy::Params {
             frame: out.frame.address(),
         };
         let superblocks = word(out.mi_rows.div_ceil(8) * out.mi_cols.div_ceil(8))?;
@@ -730,7 +714,6 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         let group = turns(out.groups, 1)?;
         gpu.dispatch(batch, &self.group, [group, 1, 1], &stride(group))?;
         gpu.dispatch(batch, &self.walk, [1, 1, 1], &frame_at)?;
-        gpu.dispatch(batch, &self.tile, [count, 1, 1], &frame_at)?;
         // One more workgroup, the last, codes the compressed header beside the contributions: its
         // coding is one thread's, and the tiles' need not wait on it.
         let threads = entropy_contribute::KERNEL.group[0];
@@ -814,7 +797,7 @@ mod tests {
         let coder = EntropyCoder::new(gpu).unwrap();
         let mut rng = Rng::new(0x0063_686f_6f73_6531);
         let words = 4 * slot::COUNT;
-        let frame_bytes = size_of::<tile_entropy::Frame>();
+        let frame_bytes = size_of::<entropy::Frame>();
         let probs = gpu.alloc(words, Memory::Device).unwrap();
         let counts = gpu.alloc(2 * words, Memory::Device).unwrap();
         let frame = gpu.alloc(frame_bytes, Memory::Device).unwrap();
@@ -839,7 +822,7 @@ mod tests {
                     allow_high_precision_mv,
                 }),
             };
-            let params = tile_entropy::Frame {
+            let params = entropy::Frame {
                 tables: coder.tables.address(),
                 probs: probs.address(),
                 tx_mode: tx_mode.largest() as u32,

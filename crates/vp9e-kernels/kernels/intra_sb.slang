@@ -222,7 +222,7 @@ void code_block(IntraFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
 [numthreads(32, 1, 1)]
 void intra_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform IntraParams p)
 {
-    // Read through the pointer at every use (see tile_entropy).
+    // Read through the pointer at every use (see entropy_modes).
     IntraFrame* f = p.frame;
     uint t = local.x;
     uint first_row = p.diagonal >= f.sb_cols ? p.diagonal - (f.sb_cols - 1) : 0;
