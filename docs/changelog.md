@@ -2,6 +2,18 @@
 
 Working log, newest first.
 
+## 2026-12-15 - M6.9: a Vulkan batch waits for the one before it
+
+- In a Vulkan batch, every operation but the first waited behind a memory barrier for the ones
+  before it. Nothing in Vulkan's rules kept the first from starting before the previous batch's
+  last operations had finished, though the runtime's interface promises that it sees their results.
+  It now waits like the others. In a session the two touch different memory, so no frame is known
+  to have come out wrong, and on a Radeon 780M and an Arc A380 the drivers kept batches apart on
+  their own. The frames of two clips take the same time there, within 1%.
+- A new test queues an upload, a kernel and a copy of the kernel's last words behind a busy batch,
+  each a batch of its own, and waits for nothing in between. The GPU tests pass under Vulkan on
+  the RTX 5060, the RX 9060 XT, the Radeon iGPU, the 780M and the A380.
+
 ## 2026-12-15 - M6.9: no GPU thread codes a tile on its own any more
 
 - A frame with more bool symbols than the entropy coder had room for, three a luma sample, was

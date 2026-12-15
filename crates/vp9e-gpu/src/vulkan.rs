@@ -3,9 +3,9 @@
 //! work.
 //!
 //! Every object holds the device. A batch records into a command buffer of its own, with a
-//! memory barrier between consecutive operations, so each sees the complete results of the ones
-//! before it, as on the CUDA stream. Submitting signals the device's timeline semaphore, which
-//! waiting and polling read.
+//! memory barrier before every operation, so each sees the complete results of the ones before
+//! it, in its batch and the earlier ones, as on the CUDA stream. Submitting signals the device's
+//! timeline semaphore, which waiting and polling read.
 //!
 //! Vulkan forbids destroying what in-flight work uses, so dropping a buffer, a kernel or a
 //! pending result first waits for the work submitted so far.
@@ -438,7 +438,6 @@ impl Device {
             buffer,
             queries: vk::QueryPool::null(),
             timestamps: 0,
-            operations: 0,
         })
     }
 
@@ -729,8 +728,6 @@ struct Commands {
     /// Null until a batch first records a timestamp.
     queries: vk::QueryPool,
     timestamps: u32,
-    /// Operations recorded, so each but the first waits behind a barrier.
-    operations: u32,
 }
 
 impl fmt::Debug for Device {
@@ -867,35 +864,34 @@ impl Drop for VulkanPending {
 }
 
 impl VulkanDevice {
-    /// Every operation but the first waits for all writes of the ones before it.
+    /// Every operation waits for all writes of the ones before it, a batch's first for those of the
+    /// batches submitted before: the queue starts batches in order, but nothing else keeps one's
+    /// work from overlapping the next one's.
     ///
     /// The operations are dispatches, buffer copies and fills, and copies from textures, so the
     /// barrier names the compute and transfer stages and their reads and writes: every command
     /// and all memory cost the RTX 5060 about 4.1 us a dependent dispatch, these about 1.2 (D63).
     /// It names `SHADER_WRITE` and `SHADER_READ`, not their equals for storage buffers: the Arc
     /// A380's driver makes no writes available for `SHADER_STORAGE_WRITE`.
-    fn barrier(&self, commands: &mut Commands) {
-        if commands.operations > 0 {
-            use vk::AccessFlags2 as A;
-            use vk::PipelineStageFlags2 as S;
-            let stages = S::COMPUTE_SHADER | S::ALL_TRANSFER;
-            let barrier = vk::MemoryBarrier2::default()
-                .src_stage_mask(stages)
-                .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
-                .dst_stage_mask(stages)
-                .dst_access_mask(
-                    A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE,
-                );
-            let barriers = [barrier];
-            let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
-            // SAFETY: the command buffer is recording, on this device.
-            unsafe {
-                self.device
-                    .device
-                    .cmd_pipeline_barrier2(commands.buffer, &dependency);
-            };
-        }
-        commands.operations += 1;
+    fn barrier(&self, commands: &Commands) {
+        use vk::AccessFlags2 as A;
+        use vk::PipelineStageFlags2 as S;
+        let stages = S::COMPUTE_SHADER | S::ALL_TRANSFER;
+        let barrier = vk::MemoryBarrier2::default()
+            .src_stage_mask(stages)
+            .src_access_mask(A::SHADER_WRITE | A::TRANSFER_WRITE)
+            .dst_stage_mask(stages)
+            .dst_access_mask(
+                A::SHADER_READ | A::SHADER_WRITE | A::TRANSFER_READ | A::TRANSFER_WRITE,
+            );
+        let barriers = [barrier];
+        let dependency = vk::DependencyInfo::default().memory_barriers(&barriers);
+        // SAFETY: the command buffer is recording, on this device.
+        unsafe {
+            self.device
+                .device
+                .cmd_pipeline_barrier2(commands.buffer, &dependency);
+        };
     }
 }
 
@@ -1042,7 +1038,6 @@ impl Gpu for VulkanDevice {
         };
         let commands = batch.commands()?;
         commands.timestamps = 0;
-        commands.operations = 0;
         // SAFETY: the pool's earlier work, if any, is done (its pending result waited for it
         // before handing it back), so its buffer may be reset and recorded again.
         unsafe { device.reset_command_pool(commands.pool, vk::CommandPoolResetFlags::empty()) }?;

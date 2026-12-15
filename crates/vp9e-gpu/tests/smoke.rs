@@ -1,6 +1,6 @@
 //! The smoke kernel on every runtime and device, against its CPU reference: the outputs must
 //! agree bit for bit, which checks the compiled SPIR-V and PTX, parameter passing, and each
-//! runtime's buffers, copies, fills, dispatch, completion and timestamps.
+//! runtime's buffers, copies, fills, dispatch, order, completion and timestamps.
 
 #![cfg(windows)]
 
@@ -188,6 +188,52 @@ fn batches_run_their_own_work<G: Gpu>(gpu: &G) {
     );
 }
 
+/// Each batch sees the results of those submitted before it, with nothing waited for in between.
+/// While a first batch keeps the GPU busy, three of one operation each queue up behind it: an
+/// upload, the kernel over as many words as one dispatch takes, and a copy of the last of them, which
+/// the upload and the kernel write last: an operation that did not wait would read them too early.
+fn batches_see_those_before_them<G: Gpu>(gpu: &G) {
+    let groups = [u32::from(u16::MAX), 1, 1];
+    let count = groups[0] * smoke::KERNEL.group[0];
+    let bytes = count as usize * 4;
+    let tail = bytes - BYTES;
+    let kernel = gpu.load(&smoke::KERNEL).unwrap();
+    let from = gpu.alloc(bytes, Memory::Host).unwrap();
+    let to = gpu.alloc(BYTES, Memory::Host).unwrap();
+    let [busy, device] = [(); 2].map(|()| gpu.alloc(bytes, Memory::Device).unwrap());
+    let params = |data: &G::Buffer| smoke::Params {
+        data: data.address(),
+        count,
+        seed: SEED,
+    };
+    for round in 0..8u32 {
+        let words: Vec<u32> = (0..count).map(|i| i ^ (round << 28)).collect();
+        from.write(0, &to_bytes(&words)).unwrap();
+        let mut batches = [(); 4].map(|()| gpu.batch().unwrap());
+        let [first, upload, hash, download] = &mut batches;
+        for _ in 0..8 {
+            gpu.dispatch(first, &kernel, groups, &params(&busy))
+                .unwrap();
+        }
+        gpu.copy(upload, &from, 0, &device, 0, bytes).unwrap();
+        gpu.dispatch(hash, &kernel, groups, &params(&device))
+            .unwrap();
+        gpu.copy(download, &device, tail, &to, 0, BYTES).unwrap();
+        for pending in batches.map(|batch| gpu.submit(batch).unwrap()) {
+            gpu.wait(&pending).unwrap();
+        }
+        let mut out = vec![0; BYTES];
+        to.read(0, &mut out).unwrap();
+        let expected = reference(&words);
+        let wrong = from_bytes(&out)
+            .iter()
+            .zip(&expected[tail / 4..])
+            .filter(|(a, b)| a != b)
+            .count();
+        assert_eq!(wrong, 0, "words wrong in round {round} on {}", gpu.name());
+    }
+}
+
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_matches_the_reference() {
@@ -223,6 +269,8 @@ fn every_vulkan_device_matches_the_reference() {
         );
         host_memory_fills_and_errors(&gpu);
         batches_run_their_own_work(&gpu);
+        // A CUDA stream runs its work in order; a Vulkan queue only starts it in order.
+        batches_see_those_before_them(&gpu);
         // The device is usable from any thread: the queue is behind a lock, and each batch has
         // its own command pool.
         std::thread::scope(|s| {
