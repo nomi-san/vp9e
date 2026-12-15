@@ -47,8 +47,16 @@
 //!   over.
 //! - Frames may be in flight: a planned frame is charged its target at once, and its size
 //!   corrects the buffer when it is known ([`RateControl::update`]).
-//! - The buffer is a VBV: a frame's target never exceeds what the buffer holds after its fill,
-//!   and the buffer never falls below minus its size.
+//! - The buffer is a VBV: a frame's target never exceeds what the buffer holds after its fill.
+//!   For screen content it never falls below minus its size, as libvpx's; for games and video,
+//!   whose debt libvpx does not bound, it owes up to a second's bits (D273). With that debt
+//!   forgiven at one buffer too, a one-frame VBV paid back a frame of five in two, and a game's
+//!   stream came out at up to twice its bitrate.
+//! - A buffer above its optimal level lowers the highest quantizer a P frame may take, by up to a
+//!   third for games and video and an eighth for screen content, as libvpx's does, but for games
+//!   and video no further than what the buffer holds above that level pays for by the model
+//!   (D273). A one-frame VBV is full after any small frame, and a third took a game's next frame
+//!   to quantizer 170 and five to nine times the VBV, whatever the model said.
 //! - The buffer's optimal level is libvpx's 5/6 of its size, but a VBV larger than a frame's share
 //!   takes it no higher than its size less a frame's share at the frame rate the timestamps give,
 //!   so that a slow encoder's fill does not overflow it every frame. A one-frame VBV keeps
@@ -699,7 +707,7 @@ impl RateControl {
                     range: self.config.q_range,
                     beyond_worst: target >= self.max_frame_bandwidth,
                 };
-                self.bits_off_target = (level - target).max(-self.maximum);
+                self.bits_off_target = (level - target).max(-self.debt());
                 (target, choice)
             }
         };
@@ -782,9 +790,10 @@ impl RateControl {
     pub fn update(&mut self, coded: &Coded) {
         let bits = |bytes: u64| i64::try_from(bytes.saturating_mul(8)).unwrap_or(i64::MAX);
         if let Mode::Cbr { .. } = self.config.mode {
-            // update_buffer_level_postencode, with the floor libvpx keeps for screen content.
+            // update_buffer_level_postencode, with the floor libvpx keeps for screen content and
+            // a second's bits for games and video.
             self.bits_off_target = (self.bits_off_target + coded.target - bits(coded.sent_bytes))
-                .clamp(-self.maximum, self.maximum);
+                .clamp(-self.debt(), self.maximum);
         }
         let fresh_bits = match coded.parts {
             None => bits(coded.coded_bytes),
@@ -951,6 +960,17 @@ impl RateControl {
             .min(self.max_frame_bandwidth)
     }
 
+    /// The most the buffer owes, in bits: its size for screen content, as libvpx's; for games and
+    /// video, whose debt libvpx does not bound, a second's bits, or its size where that is more.
+    fn debt(&self) -> i64 {
+        match self.config.mode {
+            Mode::Cbr { bitrate } if !self.config.screen => {
+                self.maximum.max(i64::try_from(bitrate).unwrap_or(i64::MAX))
+            }
+            _ => self.maximum,
+        }
+    }
+
     /// The best and worst quantizer a frame may take: rc_pick_q_and_bounds_one_pass_cbr's
     /// bounds, at the buffer's `level` after the frame's fill.
     fn bounds(&self, key: bool, level: i64) -> (u8, u8) {
@@ -997,7 +1017,9 @@ impl RateControl {
     }
 
     /// calc_active_worst_quality_one_pass_cbr for a P frame: from the ambient quantizer, lower
-    /// when the buffer is above its optimal level, up to the worst when below.
+    /// when the buffer is above its optimal level, up to the worst when below. For games and
+    /// video the drop stops at the finest quantizer at which the model puts a frame at no more
+    /// than the ambient quantizer's plus the bits above the optimal level (D273).
     fn active_worst(&self, level: i64) -> i64 {
         let worst_q = i64::from(self.config.q_range.1);
         let critical = self.optimal >> 3;
@@ -1018,6 +1040,17 @@ impl RateControl {
                 if step != 0 {
                     worst -= (level - self.optimal) / step;
                 }
+            }
+            if !self.config.screen {
+                let share = self.avg_frame_bandwidth.max(1);
+                let per_mb = |q: u8| i64::from(bits_per_mb(false, q, 1.0));
+                let most = per_mb(clamp_q(ambient))
+                    .saturating_mul(share.saturating_add(level - self.optimal))
+                    / share;
+                let paid = (0..=clamp_q(ambient))
+                    .find(|&q| per_mb(q) <= most)
+                    .map_or(ambient, i64::from);
+                worst = worst.max(paid);
             }
         } else if level > critical {
             if critical != 0 {
@@ -3329,6 +3362,94 @@ mod tests {
             code_frame(&mut rc, false, all, Some(120));
         }
         rc
+    }
+
+    /// A session whose frames came at `q`, with a VBV of `frames` frames at 4 Mbps and 60 frames
+    /// a second.
+    fn settled(frames: u64, q: u8, screen: bool) -> RateControl {
+        let mut config = cbr(1920, 1080, 4_000_000, 60);
+        config.screen = screen;
+        config.vbv *= frames;
+        config.vbv_initial = config.vbv;
+        let mut rc = RateControl::new(config).unwrap();
+        let plan = rc.plan(true, 0);
+        rc.update(&Coded {
+            key: true,
+            q,
+            effective_mbs: rc.mbs() << 8,
+            parts: None,
+            coded_bytes: 1000,
+            sent_bytes: 1000,
+            target: plan.target,
+        });
+        rc.avg_q.set(true, q);
+        rc.avg_q.set(false, q);
+        rc.frames = 100;
+        rc
+    }
+
+    #[test]
+    fn a_full_buffer_lowers_a_games_quantizer_by_what_it_holds_to_spare() {
+        // Games and video at a one-frame VBV: above the optimal level it holds a sixth of a
+        // frame's share, and the highest quantizer drops to the finest at which the model puts a
+        // frame at a seventh sixth of the ambient quantizer's (D273). libvpx's third would take it
+        // to 170, as it does from a second's VBV, and screen content's eighth to 224.
+        let rc = settled(1, 240, false);
+        let worst = rc.active_worst(rc.maximum);
+        let per_mb = |q: i64| i64::from(bits_per_mb(false, clamp_q(q), 1.0));
+        assert!(
+            (225..240).contains(&worst),
+            "{worst} for a game at a one-frame VBV"
+        );
+        assert!(per_mb(worst) * 6 <= per_mb(240) * 7 && per_mb(worst - 1) * 6 > per_mb(240) * 7);
+        assert_eq!(
+            settled(60, 240, false).active_worst(60 * 4_000_000 / 60),
+            170
+        );
+        let screen = settled(1, 240, true);
+        assert_eq!(screen.active_worst(screen.maximum), 224);
+    }
+
+    #[test]
+    fn games_pay_back_an_overshoot_in_full() {
+        // A frame of five shares, then frames of half a share: the game's buffer is back at
+        // empty after about eight of them, where screen content, whose debt stops at its size as
+        // libvpx's, is back after two; and a game's debt stops at a second's bits (D273).
+        let pay = |screen: bool, first: i64| {
+            let mut rc = settled(1, 200, screen);
+            let share = rc.avg_frame_bandwidth;
+            let code = |rc: &mut RateControl, bits: i64| {
+                let plan = rc.plan(false, 0);
+                let bytes = u64::try_from(bits / 8).unwrap();
+                rc.update(&Coded {
+                    key: false,
+                    q: 200,
+                    effective_mbs: rc.mbs() << 8,
+                    parts: None,
+                    coded_bytes: bytes,
+                    sent_bytes: bytes,
+                    target: plan.target,
+                });
+            };
+            code(&mut rc, first * share);
+            let owed = rc.bits_off_target;
+            let mut frames = 0;
+            while rc.bits_off_target < 0 {
+                code(&mut rc, share / 2);
+                frames += 1;
+            }
+            (owed, frames)
+        };
+        let share = 4_000_000 / 60;
+        let (owed, frames) = pay(false, 5);
+        assert!(
+            owed <= -7 * share / 2 && (7..=10).contains(&frames),
+            "{owed} {frames}"
+        );
+        let (owed, frames) = pay(true, 5);
+        assert!(owed >= -share - 1 && frames <= 2, "{owed} {frames}");
+        let (owed, _) = pay(false, 200);
+        assert_eq!(owed, -4_000_000);
     }
 
     #[test]

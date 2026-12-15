@@ -2,6 +2,41 @@
 
 Working log, newest first.
 
+## 2026-12-15 - M6.9: games and video keep their bitrate at a one-frame VBV
+
+- With the default content hint, games' and video's, and a one-frame VBV, sessions sent up to
+  twice the bitrate asked of them: a game at 4 Mbps took 7.9, and its frames reached a link of
+  4 Mbps over a second late. A buffer above its optimal level lowers the highest quantizer a
+  frame may take, by up to a third, as libvpx's does, and a one-frame buffer is full after any
+  small frame: the next frame was held at quantizer 170 and came out at five to nine times the
+  VBV, whatever the rate model said. And the buffer's debt stopped at one VBV, as libvpx's does
+  for screen content alone, so two small frames paid back a frame of five and the next full
+  buffer did it again. Screen content, whose highest quantizer drops by an eighth at most, kept
+  its bitrate, and the rate control had been measured on games coded as screen content.
+- Games' and video's debt is now paid back in full, up to a second's bits; libvpx pays it back
+  without a bound. And a full buffer lowers their highest quantizer no further than the finest at
+  which the model puts a frame at the recent quantizers' bits and the buffer's spare ones: a few
+  steps for a one-frame VBV, as far as libvpx's third for a second's. Screen content codes the
+  same streams (13 clips at 4 Mbps), and so do games with a one-second VBV.
+- A game at 4 Mbps with a one-frame VBV, its bitrate and the 99th percentile of its frames' delay
+  on a link of that rate: eurotruck 7.9 -> 3.8 Mbps and 2138 -> 23 ms (libvpx realtime 4.1 Mbps
+  and 150 ms), minecraft 6.0 -> 3.8 and 1045 -> 30 (4.1 and 144), starcraft 4.3 -> 3.2 and 219 ->
+  64 (3.9 and 123). Against libvpx at 2 to 16 Mbps (BD-rate, PSNR-Y, the bitrates sent):
+  minecraft -3.5%, eurotruck +8.8%, starcraft +35.4%, where the streams over their bitrate gave
+  +4.2%, +3.9% and +26.0%; libvpx lets frames of up to 16 VBVs through, these at most 4.8.
+- Desktop clips coded with the default hint, as by an application that sets none: pans and scrolls
+  at 4 Mbps come to 2.8 to 3.5 Mbps where they took 5.8 to 8.2, their frames at most 97 ms late
+  (99th percentile) where they came up to 1091 ms late.
+- After content that cannot fit its bitrate, the queue empties faster than libvpx's and the
+  picture is coarser meanwhile: a queue of 330 ms is down to 50 after 40 frames, where libvpx's
+  was after 80 to 90, at up to 3 dB below libvpx.
+- New tests: a full one-frame buffer lowers a game's highest quantizer by what it holds to spare,
+  a one-second one and screen content's as libvpx's; a game pays back a frame of five shares in
+  full, screen content up to its VBV, and a game's debt stops at a second's bits. The rate
+  control's tests pass, the session tests on the RTX 5060 under CUDA, and the Vulkan tests on a
+  Radeon 780M and an Arc A380; FFmpeg's libvpx-vp9 and vp9 decoders give the encoder's
+  reconstruction of every frame of the games.
+
 ## 2026-12-14 - M6.9: a scene change takes the finest quantizer at which a bound on its size fits
 
 - Screen content under a bitrate coded a frame in which scene detection found a change at the

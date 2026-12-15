@@ -26,15 +26,18 @@ each choice cost a real game on NVIDIA and AMD. Sessions code at a constant
 quantizer or a constant bitrate, by libvpx's one-pass CBR, and no frame comes out larger than
 hardware decoders take. With a VBV of one frame, as low-latency streaming wants, a P frame aims
 near three quarters of a frame's share, as libvpx's do, so that one larger than predicted still
-fits; such a stream runs up to a quarter under its bitrate. For screen content a P frame's
-quantizer comes down at most 8 indices from the frame before's, as libvpx's does, so motion does
-not swing between frames that code everything again and frames left with nothing; and a frame that
-changes most of the picture, as a game, a pan or a scroll does, codes a rotating share of its
-changed superblocks at a finer quantizer, in a segment of their own, as libvpx's cyclic refresh
-does, so that motion spends its bitrate on content that then stays sharp. A new picture after a
-still one, a slide change, is coded at the session's coarsest quantizer and the rate control
-resets, as libvpx's encoder does, where it would come out several times a frame's share; a change
-to part of the screen keeps the quantizer its bitrate gives. Under a bitrate, each frame's budget
+fits; such a stream runs up to a quarter under its bitrate. The frames after an overshoot pay it
+back, up to a second's bits for games and video and up to the VBV's size for screen content. For
+screen content a P frame's quantizer comes down at most 8 indices from the frame before's, as
+libvpx's does, so motion does not swing between frames that code everything again and frames left
+with nothing; and a frame that changes most of the picture, as a game, a pan or a scroll does, codes
+a rotating share of its changed superblocks at a finer quantizer, in a segment of their own, as
+libvpx's cyclic refresh does, so that motion spends its bitrate on content that then stays sharp. A
+new picture after a still one, a slide change, would come out several times a frame's share at the
+quantizer its bitrate gives; it is measured on the GPU before it is coded and takes the finest
+quantizer at which a bound on its size fits its budget, or the session's coarsest where none does,
+as libvpx's encoder codes every one, and the rate control resets. A change to part of the screen
+keeps the quantizer its bitrate gives. Under a bitrate, each frame's budget
 refines the superblocks that stopped changing at a coarse quantizer, the coarsest first, down to the
 session's minimum quantizer (40 by default): a frame's changes leave refinement what it would cost,
 up to three quarters of the budget. A frame that changes under 1% of the picture, as a blinking
