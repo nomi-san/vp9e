@@ -18,8 +18,8 @@ pub enum RateMode {
     Cbr { bitrate: u32 },
 }
 
-/// The VBV (D8): its size, and its fullness when the stream starts, in frames at the starting
-/// frame rate or in milliseconds. The fullness is at most the size.
+/// The VBV (D8): its size, and its fullness when the stream starts, in frames at the frame rate
+/// last given or in milliseconds. The fullness is at most the size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Vbv {
@@ -56,6 +56,19 @@ pub struct Rate {
     pub max_frame_bytes: u64,
 }
 
+/// What [`crate::session::Session::reconfigure`] changes of a session's rate: a field left `None`
+/// stays as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RateChange {
+    /// The bitrate, in bits per second.
+    pub bitrate: Option<u32>,
+    /// The frame rate, in frames per second: `frame_rate.0 / frame_rate.1`, from which the rate
+    /// control goes on following timestamps that carry time.
+    pub frame_rate: Option<(u32, u32)>,
+    /// The VBV. Its fullness at the start counts only before the first frame.
+    pub vbv: Option<Vbv>,
+}
+
 impl Rate {
     /// Every frame at quantizer index `q`, with the defaults.
     pub const fn constant_q(q: u8) -> Self {
@@ -79,19 +92,25 @@ impl Rate {
         }
     }
 
-    /// The rate control's configuration for frames of `width` by `height`, of screen content if
-    /// `screen`; `None` when a size overflows or the cap is none at all.
-    pub(crate) fn config(&self, width: usize, height: usize, screen: bool) -> Option<Config> {
-        if self.max_frame_percent == 0 || self.max_frame_bytes == 0 {
+    /// These settings with `change` made to them; `None` at a constant quantizer, for which none
+    /// of them count.
+    pub(crate) fn changed(&self, change: &RateChange) -> Option<Self> {
+        let RateMode::Cbr { bitrate } = self.mode else {
             return None;
-        }
-        let (num, den) = self.frame_rate;
-        let mode = match self.mode {
-            RateMode::ConstantQ(q) => Mode::ConstantQ(q),
-            RateMode::Cbr { bitrate } => Mode::Cbr {
-                bitrate: bitrate.into(),
-            },
         };
+        Some(Self {
+            mode: RateMode::Cbr {
+                bitrate: change.bitrate.unwrap_or(bitrate),
+            },
+            frame_rate: change.frame_rate.unwrap_or(self.frame_rate),
+            vbv: change.vbv.unwrap_or(self.vbv),
+            ..*self
+        })
+    }
+
+    /// The VBV's size and its fullness at the start, in bits; `None` when they overflow.
+    pub(crate) fn vbv_bits(&self) -> Option<(u64, u64)> {
+        let (num, den) = self.frame_rate;
         let bitrate = match self.mode {
             RateMode::ConstantQ(_) => 0,
             RateMode::Cbr { bitrate } => u64::from(bitrate),
@@ -110,6 +129,22 @@ impl Rate {
         let (size, initial) = match self.vbv {
             Vbv::Frames { size, initial } | Vbv::Millis { size, initial } => (size, initial),
         };
+        Some((bits(size)?, bits(initial)?))
+    }
+
+    /// The rate control's configuration for frames of `width` by `height`, of screen content if
+    /// `screen`; `None` when a size overflows or the cap is none at all.
+    pub(crate) fn config(&self, width: usize, height: usize, screen: bool) -> Option<Config> {
+        if self.max_frame_percent == 0 || self.max_frame_bytes == 0 {
+            return None;
+        }
+        let mode = match self.mode {
+            RateMode::ConstantQ(q) => Mode::ConstantQ(q),
+            RateMode::Cbr { bitrate } => Mode::Cbr {
+                bitrate: bitrate.into(),
+            },
+        };
+        let (vbv, vbv_initial) = self.vbv_bits()?;
         let (width_u, height_u) = (u64::try_from(width).ok()?, u64::try_from(height).ok()?);
         let raw = width_u
             .checked_mul(height_u)?
@@ -120,8 +155,8 @@ impl Rate {
             height: u32::try_from(height).ok()?,
             frame_rate: self.frame_rate,
             ticks_per_second: self.ticks_per_second,
-            vbv: bits(size)?,
-            vbv_initial: bits(initial)?,
+            vbv,
+            vbv_initial,
             q_range: self.q_range,
             screen,
             cap: (raw.checked_mul(self.max_frame_percent.into())? / 100).min(self.max_frame_bytes),
@@ -154,5 +189,41 @@ mod tests {
         ] {
             assert!(zero.config(1920, 1080, false).is_none());
         }
+    }
+
+    #[test]
+    fn a_change_keeps_what_it_does_not_name() {
+        let rate = Rate::cbr(6_000_000, (60, 1));
+        let none = RateChange::default();
+        assert_eq!(rate.changed(&none), Some(rate));
+        // A VBV of a frame stays one, at each of the rates.
+        let slower = RateChange {
+            bitrate: Some(3_000_000),
+            ..none
+        };
+        let slow = rate.changed(&slower).unwrap();
+        assert_eq!(slow, Rate::cbr(3_000_000, (60, 1)));
+        assert_eq!(slow.vbv_bits(), Some((50_000, 50_000)));
+        let rarer = RateChange {
+            frame_rate: Some((30, 1)),
+            ..none
+        };
+        let rare = slow.changed(&rarer).unwrap();
+        assert_eq!(rare, Rate::cbr(3_000_000, (30, 1)));
+        assert_eq!(rare.vbv_bits(), Some((100_000, 100_000)));
+        // One of half a second stays that.
+        let vbv = Vbv::Millis {
+            size: 500,
+            initial: 250,
+        };
+        let longer = RateChange {
+            vbv: Some(vbv),
+            ..none
+        };
+        let long = rare.changed(&longer).unwrap();
+        assert_eq!(long, Rate { vbv, ..rare });
+        let half = long.changed(&slower).and_then(|rate| rate.vbv_bits());
+        assert_eq!(half, Some((1_500_000, 750_000)));
+        assert_eq!(Rate::constant_q(100).changed(&slower), None);
     }
 }

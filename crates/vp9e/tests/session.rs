@@ -11,7 +11,8 @@
 //! frame before again, and the frames after it code as if it had never been coded. Screen content
 //! under a bitrate codes a new picture after a still one, a scene change, at the finest quantizer
 //! at which a bound on its size fits its target, the configured worst for one that fits nowhere
-//! (D156, D270), and a change to half the picture at a quantizer of its own.
+//! (D156, D270), and a change to half the picture at a quantizer of its own. A session's bitrate
+//! and frame rate change between its frames, whose sizes follow, without a key frame (D281).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -19,7 +20,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use vp9e::rate::{Rate, Vbv};
+use vp9e::rate::{Rate, RateChange, Vbv};
 use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket};
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, STATIC_SEGMENT};
 use vp9e_core::frame::write_uncompressed_header;
@@ -337,11 +338,12 @@ fn cuda_bitrate_streams_carry_their_quantizers() {
     bitrate_streams_carry_their_quantizers(CudaDevice::open(0).unwrap());
     scene_changes_take_the_quantizers_their_bounds_fit(CudaDevice::open(0).unwrap());
     a_frame_far_over_the_vbv_is_coded_again(|| CudaDevice::open(0).unwrap());
+    a_session_changes_its_rates_between_frames(|| CudaDevice::open(0).unwrap());
 }
 
-/// With the scene change and the frame coded again, in the same test: one more test with a Vulkan
-/// device of its own, running alongside the others, makes a driver refuse a device (out of host
-/// memory).
+/// With the scene change, the frame coded again and the changed rates, in the same test: one more
+/// test with a Vulkan device of its own, running alongside the others, makes a driver refuse a
+/// device (out of host memory).
 #[test]
 #[ignore = "needs a GPU"]
 fn vulkan_bitrate_streams_carry_their_quantizers() {
@@ -350,6 +352,7 @@ fn vulkan_bitrate_streams_carry_their_quantizers() {
         bitrate_streams_carry_their_quantizers(instance.open(device).unwrap());
         scene_changes_take_the_quantizers_their_bounds_fit(instance.open(device).unwrap());
         a_frame_far_over_the_vbv_is_coded_again(|| instance.open(device).unwrap());
+        a_session_changes_its_rates_between_frames(|| instance.open(device).unwrap());
     }
 }
 
@@ -740,6 +743,110 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
     );
 }
 
+/// A game's stream at a one-frame VBV, run by the bitrate streams' tests: the top of the picture
+/// changes every frame. A quarter of the bitrate, asked for while a frame is in flight, has that
+/// frame coded again within one and a half of the new VBVs, and the frames after it come out
+/// there too; twice the frame rate halves the VBV again, at that bitrate; and the first bitrate
+/// lets them grow. Only the first frame is a key frame, and each decodes to its reconstruction.
+/// The same rates again, and ones the session refuses, change nothing.
+fn a_session_changes_its_rates_between_frames<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x0072_6174_6573_2121);
+    let pictures: Vec<Source> = (0..3)
+        .map(|_| {
+            let mut picture = flat(width, height, 200);
+            let top = source(width, 160, &mut rng);
+            picture.luma[..160 * width].copy_from_slice(&top.luma);
+            picture
+        })
+        .collect();
+    let (full, quarter) = (Some(8_000_000), Some(2_000_000));
+    let change = |bitrate, frame_rate| RateChange {
+        bitrate,
+        frame_rate,
+        vbv: None,
+    };
+    // Each frame's bytes and whether it was coded again, with `changes` made after the encode of
+    // the frame each is for and before its lock.
+    let stream = |frames: usize, changes: &dyn Fn(&Session<G>, usize)| {
+        let params = SessionParams {
+            readback: true,
+            ..SessionParams::new(width, height, Rate::cbr(8_000_000, (30, 1)))
+        };
+        let session = Session::new(open(), params).unwrap();
+        let (mut out, mut recons) = (Vec::new(), Vec::new());
+        for n in 0..frames {
+            let input = Input {
+                picture: nv12(&pictures[n % 3], width),
+                timestamp: n as u64,
+                force_key: false,
+            };
+            let ticket = session.encode(&input).unwrap();
+            changes(&session, n);
+            let output = session.lock(ticket, Duration::MAX).unwrap();
+            assert_eq!(output.info().key, n == 0);
+            let back = output.readback().unwrap().unwrap();
+            recons.push(visible(back.recon, back.strides, width, height));
+            out.push((output.bytes().to_vec(), output.info().coded_again));
+        }
+        let bytes: Vec<Vec<u8>> = out.iter().map(|(bytes, _)| bytes.clone()).collect();
+        for (n, (decoded, recon)) in decode(&bytes).iter().zip(&recons).enumerate() {
+            assert!(decoded == recon, "frame {n} decodes differently");
+        }
+        out
+    };
+    let plain = stream(17, &|_, _| {});
+    let same = stream(17, &|session, _| {
+        assert_eq!(session.reconfigure(&RateChange::default()), Ok(()));
+        assert_eq!(session.reconfigure(&change(full, Some((30, 1)))), Ok(()));
+        for refused in [
+            change(Some(0), None),
+            change(quarter, Some((0, 1))),
+            RateChange {
+                vbv: Some(Vbv::Millis {
+                    size: 10,
+                    initial: 11,
+                }),
+                ..change(quarter, None)
+            },
+        ] {
+            assert_eq!(session.reconfigure(&refused), Err(Error::InvalidParams));
+        }
+    });
+    assert!(plain == same);
+    let changed = stream(54, &|session, n| {
+        let change = match n {
+            16 => change(quarter, None),
+            28 => change(None, Some((60, 1))),
+            40 => change(full, None),
+            _ => return,
+        };
+        session.reconfigure(&change).unwrap();
+    });
+    assert!(changed[..16] == plain[..16]);
+    let sizes: Vec<usize> = changed.iter().map(|(bytes, _)| bytes.len()).collect();
+    assert!(changed[16].1 && !plain[16].1, "{sizes:?}");
+    for (frames, vbv) in [
+        (16..28, 2_000_000 / 30 / 8),
+        (28..40, 2_000_000 / 60 / 8),
+        (40..54, 8_000_000 / 60 / 8),
+    ] {
+        assert!(
+            sizes[frames].iter().all(|size| 2 * size <= 3 * vbv),
+            "{sizes:?} of {vbv}"
+        );
+    }
+    let mean = |frames: std::ops::Range<usize>| {
+        let sum: usize = sizes[frames.clone()].iter().sum();
+        sum / frames.len()
+    };
+    let (quarter, eighth, half) = (mean(17..28), mean(29..40), mean(48..54));
+    assert!(
+        4 * quarter > 5 * eighth && half > 2 * eighth,
+        "{quarter} {eighth} {half}: {sizes:?}"
+    );
+}
+
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_refinement_is_pending_until_a_still_picture_settles() {
@@ -991,6 +1098,12 @@ fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
         assert_eq!(Session::new(open(), bad).err(), Some(Error::InvalidParams));
     }
     let session = Session::new(open(), params).unwrap();
+    // A constant quantizer has no bitrate to change.
+    let change = RateChange {
+        bitrate: Some(1_000_000),
+        ..RateChange::default()
+    };
+    assert_eq!(session.reconfigure(&change), Err(Error::InvalidParams));
     let luma = vec![0u8; 64 * 64];
     let uv = vec![128u8; 64 * 32];
     let short = Picture::Nv12 {

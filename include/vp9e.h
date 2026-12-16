@@ -164,7 +164,8 @@ typedef uint32_t vp9e_tuning;
 typedef uint32_t vp9e_content;
 
 /**
- * A session's parameters, fixed for its life.
+ * A session's parameters. The bitrate, the frame rate and the VBV may change while it runs
+ * (`vp9e_reconfigure`); the rest is fixed for its life.
  */
 typedef struct vp9e_session_params {
   /**
@@ -246,6 +247,32 @@ typedef struct vp9e_session_params {
    */
   void *d3d11_fence;
 } vp9e_session_params;
+
+/**
+ * What `vp9e_reconfigure` changes. Zero fields keep what the session has.
+ */
+typedef struct vp9e_rate_change {
+  /**
+   * `sizeof(vp9e_rate_change)`.
+   */
+  uint32_t size;
+  /**
+   * The bitrate, in bits per second.
+   */
+  uint32_t bitrate;
+  /**
+   * The frame rate, in frames per second: `frame_rate_num / frame_rate_den`, from which the
+   * rate control goes on following timestamps that carry time.
+   */
+  uint32_t frame_rate_num;
+  uint32_t frame_rate_den;
+  /**
+   * The VBV's size, in `vbv_unit`, which is read only with one. Changed before the first frame,
+   * the VBV starts full.
+   */
+  vp9e_vbv_unit vbv_unit;
+  uint32_t vbv_size;
+} vp9e_rate_change;
 
 /**
  * A picture format: a `VP9E_FORMAT_` value.
@@ -391,7 +418,7 @@ typedef struct vp9e_output {
 #define VP9E_RATE_CBR 2
 
 /**
- * Frames at the starting frame rate.
+ * Frames at the frame rate the session was last given.
  */
 #define VP9E_VBV_FRAMES 0
 
@@ -515,6 +542,16 @@ enum vp9e_status vp9e_session_create(const struct vp9e_session_params *params,
  * the handle nor its locked frames' bytes may be used again. A null session is ignored.
  */
 void vp9e_session_destroy(struct vp9e_session *session) VP9E_NOEXCEPT;
+
+/**
+ * Changes the session's bitrate, frame rate or VBV, whichever `*change` gives, from the next frame
+ * encoded on and without a key frame: an application calls it when its link's bandwidth changes,
+ * as often as it likes. A VBV in frames keeps its frames, at the new rates. A session at a
+ * constant quantizer has none of these to change (`VP9E_ERROR_INVALID_ARGUMENT`). A change that
+ * fails leaves the session as it was.
+ */
+enum vp9e_status vp9e_reconfigure(struct vp9e_session *session,
+                                  const struct vp9e_rate_change *change) VP9E_NOEXCEPT;
 
 /**
  * Encodes a frame: copies the picture `*params` describes, submits the frame to the GPU, and

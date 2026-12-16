@@ -2,6 +2,36 @@
 
 Working log, newest first.
 
+## 2026-12-16 - M7: a running session changes its bitrate and frame rate
+
+- `vp9e_reconfigure` (`Session::reconfigure` in Rust) changes a session's bitrate, frame rate or
+  VBV between two frames, from any thread and without a key frame. Zero fields keep what the session
+  has, and a VBV in frames keeps its frames at the new rates. An application whose link slowed down
+  had to open another session until now, and to send its key frame over the slower link.
+- After a drop from 8 to 2 Mbps with a one-frame VBV, live at 60 fps on an RTX 5060, the slowest of
+  the next ten frames takes 21 ms from its arrival to its last bit on a link that slows down with
+  it, the mean over ten desktop clips, and 27 ms over three games; with a new session it takes 150
+  and 71. PSNR-Y starts 7.7 and 2.3 dB over that of a stream at 2 Mbps throughout, and a new
+  session's 9.4 and 2.4 dB under it. From 8 to 5.6 Mbps, a congestion control's step, it takes 18
+  and 29 ms against 49 and 26, from +2.5 and +0.5 dB against -15.6 and -5.2.
+- What the buffer owes for the frames before stays owed at the new rates, as the link has still to
+  send it. libvpx forgives it when the bitrate rises by more than half or falls under half: its rule
+  made the slowest frames after the same drop 5 and 10 ms later, and coded five of the games' ten
+  twice.
+- A frame encoded before a drop and locked after it is held to the new VBV: one that comes out over
+  one and a half of it is coded again.
+- The settings a session already has change nothing, not a bit of its stream, so an application may
+  make this call at every report of its congestion control.
+- Told of a drop from 60 to 30 fps, games at 8 Mbps spend 85% of the bitrate where they spent 44%,
+  at a mean quantizer index of 162 for 185.
+- Tests: the buffer's level across a change, with a frame in flight, and the rates, VBV and factors
+  it leaves; changes refused, repeated and made before the first frame; a closed loop through five
+  changes (30 mutants, one left, which changes nothing). A session's stream through three changes
+  decodes to its reconstruction, its frames within the new VBVs (2 mutants, both caught), and a C
+  program makes the same calls. The GPU tests pass on the RTX 5060 under CUDA and under Vulkan on a
+  Radeon 780M and an Arc A380, where the C program ran, and the new session test with the compiled
+  kernels run on the CPU.
+
 ## 2026-12-15 - M6.9: a P frame far over the VBV is coded again
 
 - With a one-frame VBV, about 3% of games' P frames and 1% of desktop clips', at 4 to 16 Mbps, came

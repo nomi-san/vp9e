@@ -11,6 +11,7 @@ use vp9e_gpu::{DeviceInfo, Gpu};
 use vp9e_sys::d3d11::Com;
 use vp9e_sys::ffi::windows::d3d11::ID3D11Device;
 
+use crate::rate::RateChange;
 use crate::session::{Error, Input, InputId, RawOutput, Session, SessionParams, Ticket};
 
 /// A GPU runtime.
@@ -134,6 +135,14 @@ impl AnySession {
         match self {
             Self::Cuda(session) => session.params(),
             Self::Vulkan(session) => session.params(),
+        }
+    }
+
+    /// [`Session::reconfigure`].
+    pub fn reconfigure(&self, change: &RateChange) -> Result<(), Error> {
+        match self {
+            Self::Cuda(session) => session.reconfigure(change),
+            Self::Vulkan(session) => session.reconfigure(change),
         }
     }
 

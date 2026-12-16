@@ -171,7 +171,8 @@ pub enum Mode {
     Cbr { bitrate: u64 },
 }
 
-/// What a session's rate control works to, fixed for its life.
+/// What a session's rate control works to, fixed for its life but for what
+/// [`RateControl::reconfigure`] changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub mode: Mode,
@@ -193,6 +194,35 @@ pub struct Config {
     pub screen: bool,
     /// The largest frame, in bytes.
     pub cap: u64,
+}
+
+impl Config {
+    /// The VBV's size and its fullness at the start, in bits, once the fields they share with the
+    /// rate are in range; zeros at constant q.
+    fn buffer(&self) -> Result<(i64, i64), ConfigError> {
+        if self.frame_rate.0 == 0 || self.frame_rate.1 == 0 {
+            return Err(ConfigError("frame_rate"));
+        }
+        match self.mode {
+            Mode::ConstantQ(0) => Err(ConfigError("q")),
+            Mode::ConstantQ(_) => Ok((0, 0)),
+            Mode::Cbr { bitrate } => {
+                if bitrate == 0 || bitrate > u64::from(u32::MAX) {
+                    return Err(ConfigError("bitrate"));
+                }
+                // Far beyond any frame's bits, and room for the arithmetic on it.
+                let vbv = i64::try_from(self.vbv)
+                    .ok()
+                    .filter(|&v| v > 0 && v <= 1 << 40)
+                    .ok_or(ConfigError("vbv"))?;
+                let initial = i64::try_from(self.vbv_initial)
+                    .ok()
+                    .filter(|&v| v <= vbv)
+                    .ok_or(ConfigError("vbv_initial"))?;
+                Ok((vbv, initial))
+            }
+        }
+    }
 }
 
 /// A [`Config`] the rate control cannot work to: the field it names is out of range.
@@ -560,34 +590,13 @@ impl RateControl {
         if config.width == 0 || config.height == 0 {
             return Err(ConfigError("size"));
         }
-        if config.frame_rate.0 == 0 || config.frame_rate.1 == 0 {
-            return Err(ConfigError("frame_rate"));
-        }
         if best == 0 || best > worst {
             return Err(ConfigError("q_range"));
         }
         if config.cap == 0 {
             return Err(ConfigError("cap"));
         }
-        let (vbv, vbv_initial) = match config.mode {
-            Mode::ConstantQ(0) => return Err(ConfigError("q")),
-            Mode::ConstantQ(_) => (0, 0),
-            Mode::Cbr { bitrate } => {
-                if bitrate == 0 || bitrate > u64::from(u32::MAX) {
-                    return Err(ConfigError("bitrate"));
-                }
-                // Far beyond any frame's bits, and room for the arithmetic on it.
-                let vbv = i64::try_from(config.vbv)
-                    .ok()
-                    .filter(|&v| v > 0 && v <= 1 << 40)
-                    .ok_or(ConfigError("vbv"))?;
-                let initial = i64::try_from(config.vbv_initial)
-                    .ok()
-                    .filter(|&v| v <= vbv)
-                    .ok_or(ConfigError("vbv_initial"))?;
-                (vbv, initial)
-            }
-        };
+        let (vbv, vbv_initial) = config.buffer()?;
         let mbs = macroblocks(config.width, config.height);
         let mut rc = Self {
             config,
@@ -637,6 +646,50 @@ impl RateControl {
         let (num, den) = config.frame_rate;
         rc.set_frame_rate(f64::from(num) / f64::from(den));
         Ok(rc)
+    }
+
+    /// Changes the bitrate, the frame rate and the VBV, `vbv` bits, from the next frame planned on
+    /// (D281); `vbv_initial` counts only before the first. What the buffer owes for the frames
+    /// before, which the link has still to send, it goes on owing, where libvpx forgives it after
+    /// a large change. The averages and factors stay, and the record of the last frames' misses
+    /// is cleared. The same settings again change nothing.
+    pub fn reconfigure(
+        &mut self,
+        bitrate: u64,
+        frame_rate: (u32, u32),
+        vbv: u64,
+        vbv_initial: u64,
+    ) -> Result<(), ConfigError> {
+        let config = Config {
+            mode: Mode::Cbr { bitrate },
+            frame_rate,
+            vbv,
+            vbv_initial,
+            ..self.config
+        };
+        let (vbv, vbv_initial) = config.buffer()?;
+        if config == self.config {
+            return Ok(());
+        }
+        // The rate the timestamps gave stays until they give another.
+        let rate = if frame_rate == self.config.frame_rate {
+            self.frame_rate
+        } else {
+            f64::from(frame_rate.0) / f64::from(frame_rate.1)
+        };
+        let owed = self.maximum - self.bits_off_target;
+        self.config = config;
+        self.maximum = vbv;
+        self.starting = vbv_initial;
+        self.bits_off_target = if self.frames == 0 {
+            vbv_initial
+        } else {
+            (vbv - owed).clamp(-self.debt(), vbv)
+        };
+        self.set_frame_rate(rate);
+        self.rc_1 = 0;
+        self.rc_2 = 0;
+        Ok(())
     }
 
     /// The frame rate the bitrate is shared out by, in frames per second.
@@ -816,7 +869,8 @@ impl RateControl {
         if self.coarser_last(changed, tried.q) {
             self.finer_bits = (changed - self.bits_1) / i64::from(self.q_1 - tried.q);
         }
-        let target = (target - self.overhead).max(0);
+        // Within the VBV, which may have become smaller since the frame was planned (D281).
+        let target = (target.min(self.maximum) - self.overhead).max(0);
         let before = self.attempt.replace((tried.q, changed));
         let q = self.fitting(changed, tried.q, before, target);
         // The model's prices, at the factor that puts the changed macroblocks at the target.
@@ -3604,6 +3658,169 @@ mod tests {
         assert_eq!(owed, -4_000_000);
     }
 
+    /// `rc` at `bitrate` and `fps` frames a second against a VBV of `frames` of their frames.
+    fn change(rc: &mut RateControl, bitrate: u64, fps: u32, frames: u64) {
+        let vbv = frames * bitrate / u64::from(fps);
+        rc.reconfigure(bitrate, (fps, 1), vbv, vbv).unwrap();
+    }
+
+    #[test]
+    fn a_change_of_rate_leaves_the_buffer_owing_what_it_did() {
+        // 46,666 bits of 4 Mbps' one-frame VBV, 66,666, are still to be sent. At 16 Mbps a frame
+        // later they are 46,666 of 266,666; at 1 Mbps more than the 16,666 there are, as far as
+        // the content lets the buffer owe.
+        for (bitrate, screen, level) in [
+            (16_000_000, true, 220_000),
+            (1_000_000, true, -16_666),
+            (1_000_000, false, -30_000),
+        ] {
+            let mut rc = settled(1, 200, screen);
+            rc.bits_off_target = 20_000;
+            let factors = rc.factors;
+            change(&mut rc, bitrate, 60, 1);
+            assert_eq!(rc.buffer_level(), level, "{bitrate} {screen}");
+            assert_eq!((rc.avg_q.inter, rc.factors.inter), (200, factors.inter));
+        }
+        // So is the charge of a frame in flight, until its size is known.
+        let mut rc = settled(1, 200, true);
+        let mut steady = rc.clone();
+        let target = rc.plan(false, 0).target;
+        change(&mut rc, 8_000_000, 60, 1);
+        assert_eq!(steady.plan(false, 0).target, target);
+        for rc in [&mut rc, &mut steady] {
+            rc.update(&Coded {
+                key: false,
+                q: 200,
+                effective_mbs: 0,
+                parts: None,
+                coded_bytes: 2000,
+                sent_bytes: 2000,
+                target,
+            });
+        }
+        let (owed, before) = (
+            rc.maximum - rc.buffer_level(),
+            steady.maximum - steady.buffer_level(),
+        );
+        assert_eq!(owed, before);
+        assert_eq!(rc.maximum, 8_000_000 / 60);
+    }
+
+    #[test]
+    fn a_change_of_rate_clears_the_window_unless_nothing_changes() {
+        let mut rc = settled(1, 200, false);
+        (rc.rc_1, rc.rc_2, rc.q_1, rc.q_2) = (-1, 1, 210, 190);
+        let before = std::format!("{rc:?}");
+        change(&mut rc, 4_000_000, 60, 1);
+        assert_eq!(std::format!("{rc:?}"), before);
+        // Neither does a change that is refused.
+        for (bitrate, frame_rate, vbv, initial, field) in [
+            (0, (60, 1), 1000, 1000, "bitrate"),
+            (1 << 32, (60, 1), 1000, 1000, "bitrate"),
+            (1_000_000, (0, 1), 1000, 1000, "frame_rate"),
+            (1_000_000, (60, 1), 0, 0, "vbv"),
+            (1_000_000, (60, 1), 1000, 1001, "vbv_initial"),
+        ] {
+            assert_eq!(
+                rc.reconfigure(bitrate, frame_rate, vbv, initial),
+                Err(ConfigError(field))
+            );
+            assert_eq!(std::format!("{rc:?}"), before);
+        }
+        let window = |rc: &RateControl| match rc.clone().plan(false, 0).pick.choice {
+            Choice::Regulate { window, .. } => window,
+            Choice::Fixed(_) => panic!("a bitrate regulates"),
+        };
+        assert!(window(&rc).is_some());
+        change(&mut rc, 4_000_001, 60, 1);
+        assert_eq!(window(&rc), None);
+        // Nor does the next frame's miss make one with the miss before the change.
+        take(&mut rc, false, 230, 800);
+        assert_eq!((rc.rc_1, window(&rc)), (1, None));
+    }
+
+    #[test]
+    fn a_change_before_the_first_frame_starts_the_stream_with_it() {
+        let mut rc = RateControl::new(cbr(1920, 1080, 4_000_000, 60)).unwrap();
+        rc.reconfigure(9_000_000, (30, 1), 900_000, 500_000)
+            .unwrap();
+        let fresh = RateControl::new(Config {
+            vbv: 900_000,
+            vbv_initial: 500_000,
+            ..cbr(1920, 1080, 9_000_000, 30)
+        })
+        .unwrap();
+        assert_eq!(std::format!("{rc:?}"), std::format!("{fresh:?}"));
+    }
+
+    #[test]
+    fn a_change_of_bitrate_keeps_the_rate_the_timestamps_gave() {
+        let mut rc = RateControl::new(Config {
+            ticks_per_second: 1000,
+            ..cbr(1920, 1080, 6_000_000, 60)
+        })
+        .unwrap();
+        for i in 0..4 {
+            rc.plan(i == 0, i * 50);
+        }
+        assert_eq!(rc.frame_rate().round(), 20.0);
+        change(&mut rc, 3_000_000, 60, 1);
+        assert_eq!(rc.frame_rate().round(), 20.0);
+        assert_eq!(rc.avg_frame_bandwidth, 150_000);
+        // One of the frame rate holds until they give another.
+        change(&mut rc, 3_000_000, 30, 1);
+        assert_eq!(rc.avg_frame_bandwidth, 100_000);
+        rc.plan(false, 250);
+        assert_eq!(rc.avg_frame_bandwidth, 300_000);
+    }
+
+    #[test]
+    fn a_closed_loop_follows_its_changes() {
+        // Whole frames changing at a one-frame VBV, at bitrates and frame rates the encoder can
+        // come down and up to: after each change the stream spends the new bitrate as a stream at
+        // it does, from the tenth frame on, and the buffer is out of debt by then.
+        let mut rc = RateControl::new(cbr(1920, 1080, 20_000_000, 60)).unwrap();
+        let mut encoder = Synthetic {
+            scale: 0.5,
+            state: 3,
+        };
+        let mut code = |rc: &mut RateControl, key: bool| {
+            let plan = rc.plan(key, 0);
+            let q = pick_q(&plan.pick, rc.mbs());
+            let bytes = encoder.bytes(key, q, rc.mbs());
+            rc.update(&Coded {
+                key,
+                q,
+                effective_mbs: rc.mbs() << 8,
+                parts: None,
+                coded_bytes: bytes,
+                sent_bytes: bytes,
+                target: plan.target,
+            });
+            bytes * 8
+        };
+        code(&mut rc, true);
+        for (bitrate, fps) in [
+            (20_000_000u64, 60u32),
+            (5_000_000, 60),
+            (20_000_000, 60),
+            (14_000_000, 60),
+            (14_000_000, 30),
+            (14_000_000, 60),
+        ] {
+            change(&mut rc, bitrate, fps, 1);
+            for _ in 0..10 {
+                code(&mut rc, false);
+            }
+            let what = std::format!("{bitrate} at {fps}");
+            assert!(rc.buffer_level() >= 0, "{what}: {}", rc.buffer_level());
+            let frames = 5 * fps;
+            let bits: u64 = (0..frames).map(|_| code(&mut rc, false)).sum();
+            let spent = bits as f64 / 5.0 / bitrate as f64;
+            assert!((0.72..0.95).contains(&spent), "{what}: {spent}");
+        }
+    }
+
     #[test]
     fn a_quantizer_drops_at_most_eight_after_fresh_content() {
         // After a frame that coded fresh content, a P frame's quantizer is at most 8 below that
@@ -4233,6 +4450,24 @@ mod tests {
             fits(&mut rc, &plan, 180, |x| square(4 * GAME_VBV, 180, x));
             assert_eq!(rc.finer_bits, 0);
         }
+    }
+
+    #[test]
+    fn a_frame_planned_before_a_drop_is_coded_again_within_the_new_vbv() {
+        // Half the VBV it was planned against is twice the one a drop to a quarter leaves, though
+        // it fits the target it was charged: attempt by attempt it comes under one and a half.
+        let (mut rc, plan) = game(180);
+        change(&mut rc, 6_000_000, 60, 1);
+        let vbv = GAME_VBV / 4;
+        let at = |q: u8| square(2 * vbv, 180, q);
+        assert!(at(180) < plan.pick.target);
+        let (mut q, mut attempts) = (180, 0);
+        while let Some(again) = rc.next_attempt(plan.target, &attempt(q, 8160), &took(at(q), 0)) {
+            let next = pick_q(&again, 8160);
+            assert!(next > q && attempts < 3, "{q} to {next}");
+            (q, attempts) = (next, attempts + 1);
+        }
+        assert!(attempts > 0 && at(q) <= vbv, "{q}: {} of {vbv}", at(q));
     }
 
     #[test]

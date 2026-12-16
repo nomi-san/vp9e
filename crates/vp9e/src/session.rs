@@ -79,7 +79,7 @@ use crate::intra::{IntraCoder, IntraFrameParams};
 use crate::loopfilter::{FilterParams, FrameFilter};
 use crate::motion::{MotionOutput, MotionParams, MotionSearch};
 use crate::pick::{PickOutput, QuantizerPick, Table};
-use crate::rate::Rate;
+use crate::rate::{Rate, RateChange, RateMode};
 use crate::replace::{FrameReplace, GREY, Restore, copy, fill};
 use crate::source::{Converter, GpuPicture, Nv12Layout};
 use crate::statics::{
@@ -199,7 +199,7 @@ impl From<WriteError> for Error {
     }
 }
 
-/// What a session codes, fixed for its life.
+/// What a session codes, fixed for its life but for what [`Session::reconfigure`] changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionParams {
     /// The frame size, 1 to [`MAX_DIMENSION`] each way.
@@ -582,6 +582,8 @@ pub struct Session<G: Gpu> {
     state: Mutex<State>,
     /// Taken last, after the state and a slot, and held for nothing else.
     rate: Mutex<RateControl>,
+    /// The rate control's settings, which [`Session::reconfigure`] changes: taken before `rate`.
+    settings: Mutex<Rate>,
     /// The application's Direct3D 11 device's textures and fences, for a session made on one.
     #[cfg(windows)]
     d3d11: Option<crate::d3d11::Link<G>>,
@@ -996,6 +998,7 @@ impl<G: Gpu> Session<G> {
                 deltas: Deltas::DEFAULT,
             }),
             rate: Mutex::new(rate),
+            settings: Mutex::new(params.rate),
             #[cfg(windows)]
             d3d11: None,
         })
@@ -1045,8 +1048,27 @@ impl<G: Gpu> Session<G> {
         &self.gpu
     }
 
+    /// The parameters the session was made with.
     pub fn params(&self) -> &SessionParams {
         &self.params
+    }
+
+    /// Changes the bitrate, frame rate or VBV from the next frame encoded on, without a key frame
+    /// (D281). The VBV keeps its unit: one of a frame stays one at the new rates. Frames encoded
+    /// before keep their quantizers, but for one coded again when it is locked. At a constant
+    /// quantizer, or with a value out of range, this is [`Error::InvalidParams`] and changes
+    /// nothing.
+    pub fn reconfigure(&self, change: &RateChange) -> Result<(), Error> {
+        let mut settings = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
+        let rate = settings.changed(change).ok_or(Error::InvalidParams)?;
+        let (RateMode::Cbr { bitrate }, Some((vbv, initial))) = (rate.mode, rate.vbv_bits()) else {
+            return Err(Error::InvalidParams);
+        };
+        self.rate()
+            .reconfigure(bitrate.into(), rate.frame_rate, vbv, initial)
+            .map_err(|_| Error::InvalidParams)?;
+        *settings = rate;
+        Ok(())
     }
 
     fn rate(&self) -> MutexGuard<'_, RateControl> {

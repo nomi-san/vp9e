@@ -122,6 +122,14 @@ static vp9e_session_params session_params(vp9e_runtime runtime, uint32_t device)
     return params;
 }
 
+/* A change of nothing. */
+static vp9e_rate_change rate_change(void) {
+    vp9e_rate_change change;
+    memset(&change, 0, sizeof change);
+    change.size = (uint32_t)sizeof change;
+    return change;
+}
+
 static vp9e_output empty_output(void) {
     vp9e_output output;
     memset(&output, 0, sizeof output);
@@ -134,6 +142,7 @@ static void checks(void) {
     vp9e_caps caps;
     vp9e_session_params params = session_params(VP9E_RUNTIME_VULKAN, 1000);
     vp9e_encode_params encode = frame(0);
+    vp9e_rate_change change = rate_change();
     vp9e_output output = empty_output();
     vp9e_session *session = NULL;
     uint64_t ticket = 0;
@@ -175,6 +184,8 @@ static void checks(void) {
     CHECK(vp9e_session_create(&params, &session), VP9E_ERROR_INVALID_ARGUMENT);
 
     /* Calls without a session. */
+    CHECK(vp9e_reconfigure(NULL, &change), VP9E_ERROR_INVALID_ARGUMENT);
+    MESSAGE("vp9e_reconfigure");
     CHECK(vp9e_encode(NULL, &encode, &ticket), VP9E_ERROR_INVALID_ARGUMENT);
     MESSAGE("vp9e_encode");
     CHECK(vp9e_lock_output(NULL, 0, 0, &output), VP9E_ERROR_INVALID_ARGUMENT);
@@ -189,6 +200,7 @@ static void checks(void) {
 static void misuse(vp9e_runtime runtime, uint32_t device) {
     vp9e_session_params params = session_params(runtime, device);
     vp9e_encode_params bad;
+    vp9e_rate_change change = rate_change();
     vp9e_output output = empty_output();
     vp9e_session *session = NULL;
     uint64_t ticket = 0;
@@ -241,11 +253,40 @@ static void misuse(vp9e_runtime runtime, uint32_t device) {
     params.max_frame_percent = 50;
     params.max_q = 30;
     CHECK(vp9e_session_create(&params, &session), VP9E_OK);
+    /* Its bitrate, frame rate and VBV change together or one at a time, between frames or before
+       the first; a unit counts only with a size. */
+    CHECK(vp9e_reconfigure(session, &change), VP9E_OK);
+    change.bitrate = 2000000;
+    change.frame_rate_num = 60;
+    change.frame_rate_den = 1;
+    change.vbv_unit = VP9E_VBV_FRAMES;
+    change.vbv_size = 2;
+    CHECK(vp9e_reconfigure(session, &change), VP9E_OK);
+    bad = frame(0);
+    CHECK(vp9e_encode(session, &bad, &ticket), VP9E_OK);
+    change = rate_change();
+    change.bitrate = 500000;
+    change.vbv_unit = 2;
+    CHECK(vp9e_reconfigure(session, &change), VP9E_OK);
+    change.vbv_size = 1;
+    CHECK(vp9e_reconfigure(session, &change), VP9E_ERROR_INVALID_ARGUMENT);
+    change = rate_change();
+    change.frame_rate_num = 60;
+    CHECK(vp9e_reconfigure(session, &change), VP9E_ERROR_INVALID_ARGUMENT);
+    change = rate_change();
+    change.size = 8;
+    CHECK(vp9e_reconfigure(session, &change), VP9E_ERROR_INVALID_ARGUMENT);
+    CHECK(vp9e_reconfigure(session, NULL), VP9E_ERROR_INVALID_ARGUMENT);
     vp9e_session_destroy(session);
     session = NULL;
 
     params = session_params(runtime, device);
     CHECK(vp9e_session_create(&params, &session), VP9E_OK);
+    /* A constant quantizer has no rate to change. */
+    change = rate_change();
+    change.bitrate = 500000;
+    CHECK(vp9e_reconfigure(session, &change), VP9E_ERROR_INVALID_ARGUMENT);
+    MESSAGE("vp9e_reconfigure");
     bad = frame(1);
     bad.format = 99;
     CHECK(vp9e_encode(session, &bad, &ticket), VP9E_ERROR_INVALID_ARGUMENT);

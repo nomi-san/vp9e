@@ -15,7 +15,7 @@ use std::ffi::{c_char, c_void};
 use std::ptr::null_mut;
 use std::time::Duration;
 
-use api::rate::{DEFAULT_MIN_Q, Rate, RateMode, Vbv};
+use api::rate::{DEFAULT_MIN_Q, Rate, RateChange, RateMode, Vbv};
 use api::runtime::{AnySession, Runtime, devices};
 use api::session::{
     Content, Error, FrameInfo, Input, InputId, MAX_DIMENSION, MAX_FRAMES_IN_FLIGHT, Picture,
@@ -45,7 +45,7 @@ pub const VP9E_RATE_CBR: vp9e_rate_mode = 2;
 /// The unit of a VBV's size and fullness: a `VP9E_VBV_` value.
 pub type vp9e_vbv_unit = u32;
 
-/// Frames at the starting frame rate.
+/// Frames at the frame rate the session was last given.
 pub const VP9E_VBV_FRAMES: vp9e_vbv_unit = 0;
 
 /// Milliseconds.
@@ -142,7 +142,8 @@ pub struct vp9e_caps {
     pub device_name: [c_char; 256],
 }
 
-/// A session's parameters, fixed for its life.
+/// A session's parameters. The bitrate, the frame rate and the VBV may change while it runs
+/// (`vp9e_reconfigure`); the rest is fixed for its life.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct vp9e_session_params {
@@ -196,6 +197,24 @@ pub struct vp9e_session_params {
     /// The application's `ID3D11Fence`, or null: created shared, on the same adapter, and
     /// signalled once a texture input holds its picture (`vp9e_encode_params.wait_value`).
     pub d3d11_fence: *mut c_void,
+}
+
+/// What `vp9e_reconfigure` changes. Zero fields keep what the session has.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct vp9e_rate_change {
+    /// `sizeof(vp9e_rate_change)`.
+    pub size: u32,
+    /// The bitrate, in bits per second.
+    pub bitrate: u32,
+    /// The frame rate, in frames per second: `frame_rate_num / frame_rate_den`, from which the
+    /// rate control goes on following timestamps that carry time.
+    pub frame_rate_num: u32,
+    pub frame_rate_den: u32,
+    /// The VBV's size, in `vbv_unit`, which is read only with one. Changed before the first frame,
+    /// the VBV starts full.
+    pub vbv_unit: vp9e_vbv_unit,
+    pub vbv_size: u32,
 }
 
 /// A frame to encode: a picture of the session's size, in host memory or a registered texture.
@@ -309,6 +328,21 @@ fn runtime_of(runtime: vp9e_runtime) -> Result<Runtime, Failure> {
     }
 }
 
+/// The VBV of `size` and `initial` fullness in `unit`: full without a fullness, and one frame
+/// without a size. `None` if the unit is not a `VP9E_VBV_` value.
+fn vbv(unit: vp9e_vbv_unit, size: u32, initial: u32) -> Option<Vbv> {
+    let initial = match initial {
+        0 => size,
+        initial => initial,
+    };
+    match unit {
+        _ if size == 0 => Some(Vbv::ONE_FRAME),
+        VP9E_VBV_FRAMES => Some(Vbv::Frames { size, initial }),
+        VP9E_VBV_MILLISECONDS => Some(Vbv::Millis { size, initial }),
+        _ => None,
+    }
+}
+
 /// The session parameters `params` gives, but for the device.
 fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure> {
     let q = |value: u32, unset: u8| match value {
@@ -328,21 +362,9 @@ fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure
             ));
         }
     };
-    let size = params.vbv_size;
-    let initial = match params.vbv_initial {
-        0 => size,
-        initial => initial,
-    };
-    let vbv = match params.vbv_unit {
-        _ if size == 0 => Vbv::ONE_FRAME,
-        VP9E_VBV_FRAMES => Vbv::Frames { size, initial },
-        VP9E_VBV_MILLISECONDS => Vbv::Millis { size, initial },
-        _ => {
-            return Err(Failure::Invalid(
-                "params->vbv_unit is not a VP9E_VBV_ value",
-            ));
-        }
-    };
+    let vbv = vbv(params.vbv_unit, params.vbv_size, params.vbv_initial).ok_or(Failure::Invalid(
+        "params->vbv_unit is not a VP9E_VBV_ value",
+    ))?;
     let preset = match params.preset {
         VP9E_PRESET_P1 => Preset::P1,
         VP9E_PRESET_P2 => Preset::P2,
@@ -501,6 +523,40 @@ pub unsafe extern "C" fn vp9e_session_destroy(session: *mut vp9e_session) {
         }
     };
     guard((), std::panic::AssertUnwindSafe(destroy));
+}
+
+/// Changes the session's bitrate, frame rate or VBV, whichever `*change` gives, from the next frame
+/// encoded on and without a key frame: an application calls it when its link's bandwidth changes,
+/// as often as it likes. A VBV in frames keeps its frames, at the new rates. A session at a
+/// constant quantizer has none of these to change (`VP9E_ERROR_INVALID_ARGUMENT`). A change that
+/// fails leaves the session as it was.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp9e_reconfigure(
+    session: *mut vp9e_session,
+    change: *const vp9e_rate_change,
+) -> vp9e_status {
+    call("vp9e_reconfigure", || {
+        // SAFETY: as the caller promises.
+        let session = unsafe { session_of(session) }?;
+        // SAFETY: as the caller promises.
+        unsafe { sized(change, "change") }?;
+        // SAFETY: `sized` checked the pointer, and the caller filled the structure.
+        let change = unsafe { &*change };
+        session.reconfigure(&RateChange {
+            bitrate: (change.bitrate != 0).then_some(change.bitrate),
+            frame_rate: match (change.frame_rate_num, change.frame_rate_den) {
+                (0, 0) => None,
+                rate => Some(rate),
+            },
+            vbv: match change.vbv_size {
+                0 => None,
+                size => Some(vbv(change.vbv_unit, size, size).ok_or(Failure::Invalid(
+                    "change->vbv_unit is not a VP9E_VBV_ value",
+                ))?),
+            },
+        })?;
+        Ok(())
+    })
 }
 
 /// The picture `params` points at, each plane's slice as long as the rows of a `width` by `height`

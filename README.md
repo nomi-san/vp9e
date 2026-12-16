@@ -30,7 +30,9 @@ fits; such a stream runs up to a quarter under its bitrate. One that comes out o
 times the VBV all the same is coded again, coarser, when the application locks it, unless it has
 encoded the next one already: some 3 ms more on an RTX 5060 at 1080p, where the link would take 8 or
 more over the excess. The frames after an overshoot pay it back, up to a second's bits for games and
-video and up to the VBV's size for screen content. For screen content a P frame's quantizer comes
+video and up to the VBV's size for screen content. An application whose link slows down or speeds up
+changes a running session's bitrate, frame rate or VBV between two frames, without a key frame: what
+was still to send counts as debt at the new rates. For screen content a P frame's quantizer comes
 down at most 8 indices from the frame before's, as libvpx's does, so motion does not swing between
 frames that code everything again and frames left with nothing; and a frame that changes most of the
 picture, as a game, a pan or a scroll does, codes a rotating share of its changed superblocks at a

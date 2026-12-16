@@ -10,6 +10,7 @@ int vp9e_abi_check_c(void) {
     vp9e_status (*session_create)(const vp9e_session_params *, vp9e_session **) =
         vp9e_session_create;
     void (*session_destroy)(vp9e_session *) = vp9e_session_destroy;
+    vp9e_status (*reconfigure)(vp9e_session *, const vp9e_rate_change *) = vp9e_reconfigure;
     vp9e_status (*encode)(vp9e_session *, const vp9e_encode_params *, uint64_t *) = vp9e_encode;
     vp9e_status (*lock_output)(vp9e_session *, uint64_t, uint32_t, vp9e_output *) =
         vp9e_lock_output;
@@ -37,7 +38,8 @@ int vp9e_abi_check_c(void) {
                                  VP9E_GPU_PRIORITY_ABOVE_NORMAL + VP9E_GPU_PRIORITY_HIGH +
                                  VP9E_GPU_PRIORITY_REALTIME;
     return (int)status + (get_version != 0) + (get_last_error_message != 0) + (query_caps != 0) +
-           (session_create != 0) + (session_destroy != 0) + (encode != 0) + (lock_output != 0) +
-           (unlock_output != 0) + (register_input != 0) + (unregister_input != 0) +
+           (session_create != 0) + (session_destroy != 0) + (reconfigure != 0) + (encode != 0) +
+           (lock_output != 0) + (unlock_output != 0) + (register_input != 0) +
+           (unregister_input != 0) +
            (set_completion_event != 0) + (set_process_gpu_priority != 0) + (int)(runtime + format + flags + timeout + rate_mode + vbv_unit + preset + tuning + content + priority);
 }
