@@ -17,6 +17,7 @@ pub mod pick;
 #[cfg(windows)]
 pub mod priority;
 pub mod rate;
+pub mod recovery;
 pub mod replace;
 #[cfg(windows)]
 pub mod runtime;

@@ -186,6 +186,8 @@ static void checks(void) {
     /* Calls without a session. */
     CHECK(vp9e_reconfigure(NULL, &change), VP9E_ERROR_INVALID_ARGUMENT);
     MESSAGE("vp9e_reconfigure");
+    CHECK(vp9e_invalidate_frames(NULL, 0, 0), VP9E_ERROR_INVALID_ARGUMENT);
+    MESSAGE("vp9e_invalidate_frames");
     CHECK(vp9e_encode(NULL, &encode, &ticket), VP9E_ERROR_INVALID_ARGUMENT);
     MESSAGE("vp9e_encode");
     CHECK(vp9e_lock_output(NULL, 0, 0, &output), VP9E_ERROR_INVALID_ARGUMENT);
@@ -324,6 +326,16 @@ static void misuse(vp9e_runtime runtime, uint32_t device) {
     bad = frame(1);
     CHECK(vp9e_encode(session, &bad, &ticket), VP9E_OK);
     EXPECT(ticket == 1);
+    /* The viewer lost frame 1: frame 2 predicts from frame 0. Frames to come are not lost. */
+    CHECK(vp9e_invalidate_frames(session, 1, 2), VP9E_ERROR_UNKNOWN_TICKET);
+    MESSAGE("vp9e_invalidate_frames");
+    CHECK(vp9e_invalidate_frames(session, 1, 0), VP9E_ERROR_UNKNOWN_TICKET);
+    CHECK(vp9e_invalidate_frames(session, 1, 1), VP9E_OK);
+    bad = frame(2);
+    CHECK(vp9e_encode(session, &bad, &ticket), VP9E_OK);
+    output = empty_output();
+    CHECK(vp9e_lock_output(session, 2, VP9E_INFINITE, &output), VP9E_OK);
+    EXPECT(output.reference == 0 && (output.flags & VP9E_FRAME_KEY) == 0);
     vp9e_session_destroy(session);
 }
 
@@ -339,6 +351,7 @@ static void take(vp9e_session *session, uint64_t ticket, FILE *out) {
     EXPECT(output.ticket == ticket);
     EXPECT(output.timestamp == ticket * 1000 + 1);
     EXPECT(((output.flags & VP9E_FRAME_KEY) != 0) == (n == 0 || n == FORCED_KEY));
+    EXPECT(output.reference == ((output.flags & VP9E_FRAME_KEY) != 0 ? ticket : ticket - 1));
     /* Every key frame leaves refinement pending, and no flag is unknown or a bitrate's. */
     EXPECT((output.flags & VP9E_FRAME_KEY) == 0 ||
            (output.flags & VP9E_FRAME_REFINEMENT_PENDING) != 0);

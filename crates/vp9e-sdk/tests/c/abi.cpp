@@ -8,6 +8,8 @@ static_assert(noexcept(vp9e_query_caps(0, 0, nullptr)), "vp9e_query_caps is noex
 static_assert(noexcept(vp9e_session_create(nullptr, nullptr)), "vp9e_session_create is noexcept");
 static_assert(noexcept(vp9e_session_destroy(nullptr)), "vp9e_session_destroy is noexcept");
 static_assert(noexcept(vp9e_reconfigure(nullptr, nullptr)), "vp9e_reconfigure is noexcept");
+static_assert(noexcept(vp9e_invalidate_frames(nullptr, 0, 0)),
+              "vp9e_invalidate_frames is noexcept");
 static_assert(noexcept(vp9e_encode(nullptr, nullptr, nullptr)), "vp9e_encode is noexcept");
 static_assert(noexcept(vp9e_lock_output(nullptr, 0, 0, nullptr)), "vp9e_lock_output is noexcept");
 static_assert(noexcept(vp9e_unlock_output(nullptr, 0)), "vp9e_unlock_output is noexcept");
@@ -29,6 +31,7 @@ int vp9e_abi_check_cpp() {
         vp9e_session_create;
     void (*session_destroy)(vp9e_session *) = vp9e_session_destroy;
     vp9e_status (*reconfigure)(vp9e_session *, const vp9e_rate_change *) = vp9e_reconfigure;
+    vp9e_status (*invalidate_frames)(vp9e_session *, uint64_t, uint64_t) = vp9e_invalidate_frames;
     vp9e_status (*encode)(vp9e_session *, const vp9e_encode_params *, uint64_t *) = vp9e_encode;
     vp9e_status (*lock_output)(vp9e_session *, uint64_t, uint32_t, vp9e_output *) =
         vp9e_lock_output;
@@ -58,7 +61,8 @@ int vp9e_abi_check_cpp() {
     return static_cast<int>(status) + (get_version != nullptr) +
            (get_last_error_message != nullptr) + (query_caps != nullptr) +
            (session_create != nullptr) + (session_destroy != nullptr) +
-           (reconfigure != nullptr) + (encode != nullptr) + (lock_output != nullptr) +
+           (reconfigure != nullptr) + (invalidate_frames != nullptr) + (encode != nullptr) +
+           (lock_output != nullptr) +
            (unlock_output != nullptr) +
            (register_input != nullptr) + (unregister_input != nullptr) +
            (set_completion_event != nullptr) + (set_process_gpu_priority != nullptr) +

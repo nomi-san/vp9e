@@ -325,7 +325,7 @@ typedef struct vp9e_stage_times {
    */
   uint64_t convert_ns;
   /**
-   * The search for unchanged superblocks.
+   * The search for unchanged superblocks, and any copy of a frame kept for recovery.
    */
   uint64_t detect_ns;
   /**
@@ -359,6 +359,12 @@ typedef struct vp9e_output {
    */
   uint32_t flags;
   uint64_t ticket;
+  /**
+   * The ticket of the frame this one predicts from, which a decoder must have decoded first:
+   * the one before it, an older one after lost frames (`vp9e_invalidate_frames`), or, for a
+   * key frame, its own.
+   */
+  uint64_t reference;
   /**
    * The input's timestamp.
    */
@@ -552,6 +558,22 @@ void vp9e_session_destroy(struct vp9e_session *session) VP9E_NOEXCEPT;
  */
 enum vp9e_status vp9e_reconfigure(struct vp9e_session *session,
                                   const struct vp9e_rate_change *change) VP9E_NOEXCEPT;
+
+/**
+ * Tells the session that the viewer has none of the frames `first` to `last`, by their tickets:
+ * they were lost, or not decoded for want of one that was. The next frame then predicts from an
+ * older one that the viewer has, if the session still keeps one, and is a key frame if not: the
+ * session keeps some frames of the last 48 or more. An application that encodes only pictures
+ * that changed encodes its last one again for it.
+ *
+ * A viewer tells by a frame's `reference`, sent along with it, whether it can decode the frame.
+ * `first` is the first frame it lacks, and `last` the newest it has seen or missed. Frames already
+ * encoded still come out, and the same report again, while the frame that recovers is on its way,
+ * changes nothing. A frame not yet encoded is `VP9E_ERROR_UNKNOWN_TICKET`.
+ */
+enum vp9e_status vp9e_invalidate_frames(struct vp9e_session *session,
+                                        uint64_t first,
+                                        uint64_t last) VP9E_NOEXCEPT;
 
 /**
  * Encodes a frame: copies the picture `*params` describes, submits the frame to the GPU, and

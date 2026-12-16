@@ -248,7 +248,7 @@ pub struct vp9e_encode_params {
 pub struct vp9e_stage_times {
     /// The picture's conversion into the source.
     pub convert_ns: u64,
-    /// The search for unchanged superblocks.
+    /// The search for unchanged superblocks, and any copy of a frame kept for recovery.
     pub detect_ns: u64,
     /// The motion search.
     pub search_ns: u64,
@@ -269,6 +269,10 @@ pub struct vp9e_output {
     /// `VP9E_FRAME_` flags.
     pub flags: u32,
     pub ticket: u64,
+    /// The ticket of the frame this one predicts from, which a decoder must have decoded first:
+    /// the one before it, an older one after lost frames (`vp9e_invalidate_frames`), or, for a
+    /// key frame, its own.
+    pub reference: u64,
     /// The input's timestamp.
     pub timestamp: u64,
     /// The frame, as a decoder takes it: `length` bytes in the session's memory, which stay until
@@ -559,6 +563,30 @@ pub unsafe extern "C" fn vp9e_reconfigure(
     })
 }
 
+/// Tells the session that the viewer has none of the frames `first` to `last`, by their tickets:
+/// they were lost, or not decoded for want of one that was. The next frame then predicts from an
+/// older one that the viewer has, if the session still keeps one, and is a key frame if not: the
+/// session keeps some frames of the last 48 or more. An application that encodes only pictures
+/// that changed encodes its last one again for it.
+///
+/// A viewer tells by a frame's `reference`, sent along with it, whether it can decode the frame.
+/// `first` is the first frame it lacks, and `last` the newest it has seen or missed. Frames already
+/// encoded still come out, and the same report again, while the frame that recovers is on its way,
+/// changes nothing. A frame not yet encoded is `VP9E_ERROR_UNKNOWN_TICKET`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp9e_invalidate_frames(
+    session: *mut vp9e_session,
+    first: u64,
+    last: u64,
+) -> vp9e_status {
+    call("vp9e_invalidate_frames", || {
+        // SAFETY: as the caller promises.
+        let session = unsafe { session_of(session) }?;
+        session.invalidate(Ticket(first), Ticket(last))?;
+        Ok(())
+    })
+}
+
 /// The picture `params` points at, each plane's slice as long as the rows of a `width` by `height`
 /// picture reach at its pitch.
 ///
@@ -686,6 +714,7 @@ pub unsafe extern "C" fn vp9e_lock_output(
         let locked = session.lock_raw(Ticket(ticket), timeout)?;
         let FrameInfo {
             ticket,
+            reference,
             key,
             base_q_idx,
             replaced,
@@ -719,6 +748,7 @@ pub unsafe extern "C" fn vp9e_lock_output(
                         0
                     }),
                 ticket: ticket.0,
+                reference: reference.0,
                 timestamp,
                 data: locked.bytes.cast(),
                 length: locked.bytes.len(),

@@ -146,6 +146,14 @@ impl AnySession {
         }
     }
 
+    /// [`Session::invalidate`].
+    pub fn invalidate(&self, first: Ticket, last: Ticket) -> Result<(), Error> {
+        match self {
+            Self::Cuda(session) => session.invalidate(first, last),
+            Self::Vulkan(session) => session.invalidate(first, last),
+        }
+    }
+
     /// [`Session::encode`].
     pub fn encode(&self, input: &Input<'_>) -> Result<Ticket, Error> {
         match self {

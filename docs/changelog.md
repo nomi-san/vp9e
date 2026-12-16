@@ -2,6 +2,43 @@
 
 Working log, newest first.
 
+## 2026-12-16 - M7: a lost frame no longer takes a key frame
+
+- `vp9e_invalidate_frames` (`Session::invalidate` in Rust) tells a session which frames its viewer
+  does not have. The next frame then predicts from the newest older one that the viewer has and the
+  session kept, where an application had to ask for a key frame until now. With none left, the next
+  frame is a key frame.
+- `vp9e_output.reference` (`FrameInfo::reference`) is the ticket of the frame a frame predicts from.
+  Sent along, it tells a viewer that lost some frames which of the others it can decode.
+- The session keeps every fourth frame, seven at a time and back to 48 frames ago or more, each in a
+  reference slot of the decoder's and in a copy of its own. The copies take 46 MB at 1080p and 183
+  MB at 4K, in every session, and each 0.03 ms of its frame's time on an RTX 5060 and 0.2 on a
+  Radeon 780M and an Arc A380. Without a loss a stream stays the same but for the bits of its
+  headers that name the slots (39 of 39).
+- With a loss reported four frames later, live at 60 fps on the RTX 5060 with a one-frame VBV, means
+  over ten desktop clips and over three games: the frame that recovers takes 0.8 and 1.1 VBVs at 8
+  Mbps where a key frame takes 2.6 and 1.8, and 1.1 and 1.6 at 2 Mbps where one takes 6.0 and 2.5.
+  Its PSNR-Y at 8 Mbps is 3.0 and 1.0 dB under that of a stream that lost nothing, a key frame's
+  17.7 and 3.2.
+- The viewer's picture, which stands still from the lost frame on, for 67 ms until the report, moves
+  again after 83 and 95 ms at 8 Mbps where it took 122 and 109, and after 115 and 190 at 2 Mbps
+  where it took 366 and 212. Of the 16 frames from the recovering one on, the latest has its last
+  bit on a link of 8 Mbps 44 and 35 ms after its arrival, and 242 and 80 with a key frame.
+- With the report half a second late, the desktop clips' recovery frames take 0.9 VBVs at 8 Mbps and
+  come out 7.4 dB under, key frames 2.1 and 19.6. The games' take 1.2 for 3.9, but start 2.4 dB
+  under for 1.7, over three losses.
+- A recovery frame far over the VBV is coded again as any other P frame is: 18% of the desktop
+  clips' and 67% of the games' at 8 Mbps.
+- The session never goes back to a frame that came out over the cap on frame size, which the decoder
+  does not have, nor to one still in flight, which may yet come out so.
+- Tests: which frames are kept, and what the next one predicts from after each kind of report (33
+  mutants, one left, which changes nothing). Sessions that lose frames, with frames in flight and
+  replaced ones among them, decode to their reconstructions for a viewer that lost them and for one
+  that did not (20 mutants, all caught). Ten streams with losses decode to the same pictures in
+  libvpx, FFmpeg's decoder, NVIDIA's, and the Radeon 780M's and the Arc A380's over Direct3D 11. The
+  GPU tests pass on the RTX 5060 under CUDA and under Vulkan on the Radeon 780M and the Arc A380,
+  where the C program ran, and the sessions' with the compiled kernels run on the CPU.
+
 ## 2026-12-16 - M7: a running session changes its bitrate and frame rate
 
 - `vp9e_reconfigure` (`Session::reconfigure` in Rust) changes a session's bitrate, frame rate or

@@ -13,17 +13,18 @@
 //!
 //! The first frame, and any frame asked for, is a key frame; the others are P frames predicting
 //! from the frame before, every block decided on the GPU from its motion search, with static
-//! superblocks ([`crate::statics`]). Each frame's quantizer comes from the session's rate control
-//! ([`crate::rate`]), which learns each frame's size when the frame is locked: a stream depends
-//! on the order of the calls that make it, never on how fast the GPU is. A key frame's quantizer
-//! is chosen on the host; a P frame's on the GPU, over the macroblocks of the superblocks that
-//! changed, once the frame's change detection has found them ([`crate::pick`], D38). What the
+//! superblocks ([`crate::statics`]). After the application reports frames its viewer lost
+//! ([`Session::invalidate`]), the next one predicts from an older frame instead, which the session
+//! has kept for that ([`crate::recovery`]). Each frame's quantizer comes from the session's rate
+//! control ([`crate::rate`]), which learns each frame's size when the frame is locked: a stream
+//! depends on the order of the calls that make it, never on how fast the GPU is. A key frame's
+//! quantizer is chosen on the host; a P frame's on the GPU, over the macroblocks of the superblocks
+//! that changed, once the frame's change detection has found them ([`crate::pick`], D38). What the
 //! change leaves of the frame's target refines unchanged superblocks last coded at a coarser
 //! quantizer, coarsest first (D41, D45). For screen content a P frame that changes most of its
-//! macroblocks also refreshes a rotating share of its changed superblocks at a finer quantizer,
-//! in the refresh segment, as libvpx's cyclic refresh does (D137); the host writes that
-//! segment's quantizer delta and the segment tree's probability into the header once the frame
-//! is done.
+//! macroblocks also refreshes a rotating share of its changed superblocks at a finer quantizer, in
+//! the refresh segment, as libvpx's cyclic refresh does (D137); the host writes that segment's
+//! quantizer delta and the segment tree's probability into the header once the frame is done.
 //!
 //! A P frame that comes out over one and a half times the VBV would reach its viewer late, so
 //! [`Session::lock`] codes it again, coarser, until it does not ([`FrameInfo::coded_again`], D279):
@@ -80,6 +81,7 @@ use crate::loopfilter::{FilterParams, FrameFilter};
 use crate::motion::{MotionOutput, MotionParams, MotionSearch};
 use crate::pick::{PickOutput, QuantizerPick, Table};
 use crate::rate::{Rate, RateChange, RateMode};
+use crate::recovery::{Base, Chain, KEPT, Kept, Sent};
 use crate::replace::{FrameReplace, GREY, Restore, copy, fill};
 use crate::source::{Converter, GpuPicture, Nv12Layout};
 use crate::statics::{
@@ -141,7 +143,7 @@ pub enum Error {
     /// Every slot holds a frame not yet locked and dropped.
     Busy,
     /// The ticket is not a frame waiting to be locked or, to [`Session::unlock`], a frame locked
-    /// by [`Session::lock_raw`].
+    /// by [`Session::lock_raw`], or, to [`Session::invalidate`], a frame encoded.
     UnknownTicket,
     /// The frame was not done within the time given; it may be locked again.
     Timeout,
@@ -167,9 +169,9 @@ impl std::fmt::Display for Error {
                 f.write_str("the picture is not of the session's size, or its rows do not fit")
             }
             Self::Busy => f.write_str("every frame in flight is taken"),
-            Self::UnknownTicket => {
-                f.write_str("the ticket is not a frame waiting to be locked, or locked to unlock")
-            }
+            Self::UnknownTicket => f.write_str(
+                "no frame of that ticket is waiting to be locked, locked to unlock, or encoded",
+            ),
             Self::Timeout => f.write_str("the frame was not done in time"),
             Self::Unsupported => f.write_str("the session does not take this input"),
             Self::UnknownInput => f.write_str("no texture is registered as that input"),
@@ -313,7 +315,7 @@ pub struct Ticket(pub u64);
 pub struct StageTimes {
     /// The picture's conversion into the source.
     pub convert: u64,
-    /// The search for static superblocks.
+    /// The search for static superblocks, and any copy of a frame kept for recovery.
     pub detect: u64,
     pub search: u64,
     /// Mode decision, prediction and residual coding.
@@ -338,6 +340,9 @@ impl core::ops::AddAssign for StageTimes {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameInfo {
     pub ticket: Ticket,
+    /// The frame this one predicts from, which a decoder must have decoded first: the one before
+    /// it, an older one after lost frames ([`Session::invalidate`]), or, for a key frame, itself.
+    pub reference: Ticket,
     pub key: bool,
     pub base_q_idx: u8,
     /// The frame came out over the session's cap on frame size, or past the entropy coder's room,
@@ -548,8 +553,8 @@ struct Coders<G: Gpu> {
 struct State {
     /// The next frame's ticket.
     next: u64,
-    /// The next frame must be a key frame.
-    key: bool,
+    /// What the next frame predicts from, and the frames kept.
+    chain: Chain,
     /// The decoder's loop filter adjustments.
     deltas: Deltas,
 }
@@ -579,6 +584,9 @@ pub struct Session<G: Gpu> {
     replacements: Vec<u8>,
     /// The largest frame, in bytes.
     cap: usize,
+    /// The frames kept for recovery, as `state`'s chain places them.
+    kept: Vec<Kept<G::Buffer>>,
+    sent: Sent,
     state: Mutex<State>,
     /// Taken last, after the state and a slot, and held for nothing else.
     rate: Mutex<RateControl>,
@@ -656,20 +664,28 @@ fn p_frame_table((best, worst): (u8, u8)) -> Box<Table> {
 /// The header of a frame of `width` by `height` in `tiles` at quantizer `base_q_idx`: profile 0
 /// in BT.709 studio range, shown, coded with the default probabilities and refreshing none, loop
 /// filtered at libvpx's realtime level for the quantizer with the default adjustments; P frames
-/// predict from LAST, store themselves in its slot, and carry the static segment.
+/// predict from LAST, store themselves in its slot, and in the one of their `place` among the
+/// frames kept, and carry the static segment. A recovery frame's LAST is the slot of the frame it
+/// starts from; it is error resilient, and predicts no segment ids ([`crate::recovery`]).
 fn frame_header(
     width: usize,
     height: usize,
     tiles: TileLayout,
-    key: bool,
+    base: Base,
+    place: Option<usize>,
     base_q_idx: u8,
 ) -> FrameHeader {
+    let key = base == Base::Key;
+    let slots = match base {
+        Base::Kept(at) => [kept_slot(at); 3],
+        _ => [0, 1, 2],
+    };
     let frame_type = if key {
         FrameType::Key
     } else {
         FrameType::Inter(InterParams {
-            refresh: 1,
-            refs: [0, 1, 2].map(|slot| RefSlot {
+            refresh: 1 | place.map_or(0, |at| 1 << kept_slot(at)),
+            refs: slots.map(|slot| RefSlot {
                 slot,
                 sign_bias: false,
             }),
@@ -678,11 +694,20 @@ fn frame_header(
             interp_filter: FILTER,
         })
     };
+    let recovers = matches!(base, Base::Kept(_));
+    let mut segmentation = if key {
+        Segmentation::default()
+    } else {
+        segmentation()
+    };
+    if recovers && let Some(map) = &mut segmentation.map {
+        map.temporal = None;
+    }
     FrameHeader {
         profile: Profile::Zero,
         frame_type,
         show_frame: true,
-        error_resilient: false,
+        error_resilient: recovers,
         color: ColorConfig {
             space: ColorSpace::Bt709,
             full_range: false,
@@ -696,13 +721,14 @@ fn frame_header(
         frame_context_idx: 0,
         loop_filter: loop_filter(base_q_idx, key),
         quantization: quantization(base_q_idx),
-        segmentation: if key {
-            Segmentation::default()
-        } else {
-            segmentation()
-        },
+        segmentation,
         tiles,
     }
+}
+
+/// The decoder's reference slot of the frame kept at `at`, after LAST's.
+fn kept_slot(at: usize) -> u8 {
+    u8::try_from(at + 1).unwrap_or(u8::MAX)
 }
 
 /// The flat grey key frame a key frame over the cap is replaced by: every 16x16 block predicted
@@ -728,7 +754,7 @@ fn grey_key_frame(
         })
         .collect();
     let frame = Frame {
-        header: frame_header(width, height, tiles, true, 255),
+        header: frame_header(width, height, tiles, Base::Key, None, 255),
         tx_mode: tx_mode(true),
         probs: &FrameContext::DEFAULT,
         updates: true,
@@ -938,6 +964,9 @@ impl<G: Gpu> Session<G> {
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let statics = StaticMap::new(&gpu, width, height)?;
+        let kept = (0..KEPT)
+            .map(|_| Kept::new(&gpu, width, height))
+            .collect::<Result<Vec<_>, _>>()?;
         let grey_blocks = Decisions::new(&gpu, width, height, &grey)?;
         let restores = (0..slots.len())
             .map(|index| -> Result<_, Error> {
@@ -992,9 +1021,11 @@ impl<G: Gpu> Session<G> {
             grey_blocks,
             replacements,
             cap,
+            kept,
+            sent: Sent::default(),
             state: Mutex::new(State {
                 next: 0,
-                key: true,
+                chain: Chain::default(),
                 deltas: Deltas::DEFAULT,
             }),
             rate: Mutex::new(rate),
@@ -1075,15 +1106,11 @@ impl<G: Gpu> Session<G> {
         self.rate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The header of a frame of the session at quantizer `base_q_idx` ([`frame_header`]).
-    fn header(&self, key: bool, base_q_idx: u8) -> FrameHeader {
-        frame_header(
-            self.params.width,
-            self.params.height,
-            self.tiles,
-            key,
-            base_q_idx,
-        )
+    /// The header of a frame of the session from `base`, kept at `place`, at quantizer
+    /// `base_q_idx` ([`frame_header`]).
+    fn header(&self, base: Base, place: Option<usize>, base_q_idx: u8) -> FrameHeader {
+        let SessionParams { width, height, .. } = self.params;
+        frame_header(width, height, self.tiles, base, place, base_q_idx)
     }
 
     /// Copies `picture` into `slot`'s upload, checking that it fits.
@@ -1146,15 +1173,15 @@ impl<G: Gpu> Session<G> {
         Some((self.slots.get(index)?, prev))
     }
 
-    /// Records a P frame in the slot at `index` up to its loop filter, with the timestamps between
-    /// the stages: its change detection, its choice of quantizer by `pick`, its motion search, which
-    /// a frame coded `again` has from its first attempt, and its blocks.
+    /// Records a P frame with `header` in the slot at `index` up to its loop filter, with the
+    /// timestamps between the stages: its change detection, its choice of quantizer by `pick`, its
+    /// motion search, which a frame coded `again` has from its first attempt, and its blocks.
     fn record_inter(
         &self,
         batch: &mut G::Batch,
         index: usize,
         pick: &Pick,
-        quantization: Quantization,
+        header: &FrameHeader,
         again: bool,
     ) -> Result<(), Error> {
         let (gpu, coders) = (&self.gpu, &self.coders);
@@ -1215,10 +1242,10 @@ impl<G: Gpu> Session<G> {
             motion: Some(&slot.motion),
             statics: Some(&self.statics),
             last: &prev.out.recon,
-            prev: Some(&prev.out),
+            prev: (!header.error_resilient).then_some(&prev.out),
             tiles: self.tiles,
             tx_mode: tx_mode(false),
-            quantization,
+            quantization: header.quantization,
             picked: Some(&slot.pick.picked),
             filter: FILTER,
             allow_high_precision_mv: HIGH_PRECISION_MV,
@@ -1243,6 +1270,7 @@ impl<G: Gpu> Session<G> {
         let (gpu, coders) = (&self.gpu, &self.coders);
         let (slot, prev) = self.slot_pair(index).ok_or(Error::InvalidParams)?;
         let key = matches!(header.frame_type, FrameType::Key);
+        let alone = key || header.error_resilient;
         gpu.timestamp(batch)?;
         let seg = &header.segmentation;
         let filter = FilterParams {
@@ -1269,7 +1297,7 @@ impl<G: Gpu> Session<G> {
             header,
             tx_mode: tx_mode(key),
             blocks: &slot.out,
-            prev: (!key).then_some(&prev.out),
+            prev: (!alone).then_some(&prev.out),
             map: Some(&self.statics),
         };
         // The uncompressed header's length, which neither the quantizer nor the compressed
@@ -1280,10 +1308,12 @@ impl<G: Gpu> Session<G> {
         coders
             .entropy
             .record_within(gpu, batch, &frame, &slot.entropy, limit)?;
+        // LAST's slot may not hold what a recovery frame predicts from: it is replaced by the grey
+        // key frame too.
         let restore = self
             .restores
             .get(index)
-            .and_then(|r| r.get(usize::from(key)))
+            .and_then(|r| r.get(usize::from(alone)))
             .ok_or(Error::InvalidParams)?;
         // An inter frame whose intra blocks went wrong (never) is replaced too.
         let status = (!key).then(|| slot.out.intra_status());
@@ -1340,14 +1370,20 @@ impl<G: Gpu> Session<G> {
         // Before the rate control plans a frame that a picture it refuses would not make.
         self.upload(&input.picture, slot)?;
 
-        let key = state.key || input.force_key;
+        let base = if input.force_key {
+            Base::Key
+        } else {
+            state.chain.next()
+        };
+        let key = base == Base::Key;
+        let place = state.chain.place(state.next, key);
         // A key frame codes every macroblock, and takes the host's quantizer. A P frame's header
         // carries it too, priced over the whole frame, until the GPU rewrites it.
         let (plan, mbs) = {
             let mut rate = self.rate();
             (rate.plan(key, input.timestamp), rate.mbs())
         };
-        let header = self.header(key, pick_q(&plan.pick, mbs));
+        let header = self.header(base, place, pick_q(&plan.pick, mbs));
         if key {
             state.deltas = Deltas::DEFAULT;
         }
@@ -1373,6 +1409,17 @@ impl<G: Gpu> Session<G> {
         self.convert(&mut batch, &input.picture, texture, slot)?;
         gpu.timestamp(&mut batch)?;
         let quantization = header.quantization;
+        if !key {
+            let (_, prev) = self.slot_pair(index).ok_or(Error::InvalidParams)?;
+            let before = state.next.checked_sub(1).and_then(|t| state.chain.at(t));
+            if let Some(kept) = before.and_then(|at| self.kept.get(at)) {
+                kept.keep(gpu, &mut batch, &prev.source, &prev.out, &self.statics)?;
+            }
+            if let Base::Kept(at) = base {
+                let kept = self.kept.get(at).ok_or(Error::InvalidParams)?;
+                kept.restore(gpu, &mut batch, &prev.source, &prev.out, &self.statics)?;
+            }
+        }
         if key {
             // A key frame codes every superblock afresh. The session's first starts scene
             // detection's average, which the key frames after it keep (D156).
@@ -1393,7 +1440,7 @@ impl<G: Gpu> Session<G> {
                 .intra
                 .record(gpu, &mut batch, &slot.source, &slot.out, &params)?;
         } else {
-            self.record_inter(&mut batch, index, &plan.pick, quantization, false)?;
+            self.record_inter(&mut batch, index, &plan.pick, &header, false)?;
         }
         self.record_output(&mut batch, index, &header, &deltas)?;
         #[cfg(windows)]
@@ -1403,11 +1450,13 @@ impl<G: Gpu> Session<G> {
         let pending = gpu.submit(batch)?;
 
         let ticket = Ticket(state.next);
+        let reference = Ticket(state.chain.encoded(ticket.0, base, place));
         *slot_state = SlotState::Pending {
             ticket,
             pending,
             info: FrameInfo {
                 ticket,
+                reference,
                 key,
                 base_q_idx: quantization.base_q_idx,
                 replaced: false,
@@ -1423,9 +1472,24 @@ impl<G: Gpu> Session<G> {
             scene: false,
         };
         state.next += 1;
-        state.key = false;
         state.deltas = deltas;
         Ok(ticket)
+    }
+
+    /// Takes the frames `first` to `last` as ones the viewer does not have: lost, or not decoded
+    /// for want of one that was. The next frame then predicts from an older one that it has, if
+    /// the session still keeps one ([`crate::recovery`]), and is a key frame if not;
+    /// [`FrameInfo::reference`] says which frame that was. An application that encodes only
+    /// pictures that changed encodes its last one again for it. Frames already encoded still come
+    /// out, and those that predict from a lost one are of no use to the viewer. Where the last
+    /// frame rests on none of these, as when they are reported again, nothing changes.
+    pub fn invalidate(&self, first: Ticket, last: Ticket) -> Result<(), Error> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if first > last || last.0 >= state.next {
+            return Err(Error::UnknownTicket);
+        }
+        state.chain.invalidate(first.0, last.0, &self.sent);
+        Ok(())
     }
 
     /// Waits up to `timeout` for the frame of `ticket`, and locks it in its slot until the output
@@ -1586,7 +1650,7 @@ impl<G: Gpu> Session<G> {
         gpu.timestamp(&mut batch)?;
         self.statics.rewind(gpu, &mut batch)?;
         gpu.timestamp(&mut batch)?;
-        self.record_inter(&mut batch, index, &pick, header.quantization, true)?;
+        self.record_inter(&mut batch, index, &pick, &header, true)?;
         self.record_output(&mut batch, index, &header, &p_frame_deltas())?;
         info.coded_again = true;
         *state = SlotState::Pending {
@@ -1690,7 +1754,8 @@ impl<G: Gpu> Session<G> {
                 let tiles = slot.entropy.over()?.unwrap_or(0);
                 let (repeat, grey) = self.replacements.split_at(1.min(self.replacements.len()));
                 let coded = headers + compressed + tiles;
-                Ok((if info.key { grey } else { repeat }, coded, true))
+                let alone = info.key || header.error_resilient;
+                Ok((if alone { grey } else { repeat }, coded, true))
             }
         });
         let (bytes, coded, replaced) = match gathered {
@@ -1703,6 +1768,9 @@ impl<G: Gpu> Session<G> {
         info.replaced = replaced;
         // A replaced frame's state is the frame before's, its picture still to be coded.
         info.refinement_pending |= replaced;
+        if !replaced {
+            self.sent.add(ticket.0);
+        }
         let size = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         self.rate().update(&Coded {
             key: info.key,

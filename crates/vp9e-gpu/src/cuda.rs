@@ -65,9 +65,9 @@ struct Context {
 }
 
 /// The executable graphs a context keeps: one for each shape a session's frames take (a texture
-/// input's frames, one for each texture and frame slot), beside the one-off shapes its setup
-/// passes through.
-const GRAPHS: usize = 16;
+/// input's frames, one for each texture and frame slot, with and without the copy of a frame kept
+/// for recovery), beside the one-off shapes its setup passes through.
+const GRAPHS: usize = 32;
 
 // SAFETY: driver API calls are thread-safe, and every call makes the context current around
 // itself (`Context::run`), so the handles may be used from any thread.
@@ -1248,7 +1248,7 @@ mod tests {
             assert_eq!(graphs()[0], one);
         }
         assert_eq!(graphs().len(), 2);
-        for fills in 3..20 {
+        for fills in (3..).take(GRAPHS) {
             run(fills, fills);
         }
         assert_eq!(graphs().len(), GRAPHS);

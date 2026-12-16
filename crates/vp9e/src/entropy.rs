@@ -216,9 +216,9 @@ fn segments(seg: &Segmentation, map_prob: bool) -> entropy::Segments {
 /// whose kinds an inter frame's superblocks' bits are counted by ([`EntropyOutput::parts`]) and
 /// whose histories the coded superblocks set.
 ///
-/// An inter frame with segmentation predicts its blocks' segment ids from `prev`'s cells, which
-/// must hold the decoder's segment map: they do when every frame with segmentation updates the
-/// map and, once one has, every later frame up to the next key frame has segmentation.
+/// An inter frame whose segmentation says so predicts its blocks' segment ids from `prev`'s cells,
+/// which must hold the decoder's segment map: they do when every frame with segmentation updates
+/// the map and, once one has, every later frame up to the next key frame has segmentation.
 #[derive(Debug)]
 pub struct EntropyFrame<'a, B> {
     pub header: &'a FrameHeader,
@@ -579,7 +579,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             FrameType::Inter(p) => Some(p.allow_high_precision_mv),
         };
         let seg = &frame.header.segmentation;
-        if allow_hp.is_some() && seg.enabled && frame.prev.is_none() {
+        let predicted = seg.map.is_some_and(|map| map.temporal.is_some());
+        if allow_hp.is_some() && predicted && frame.prev.is_none() {
             return Err(Error::OutOfBounds);
         }
         // An inter frame with a static map codes its segment ids with the tree probability its

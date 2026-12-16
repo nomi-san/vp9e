@@ -21,7 +21,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use vp9e::rate::{Rate, RateChange, Vbv};
-use vp9e::session::{Content, Error, Input, Picture, Session, SessionParams, Ticket};
+use vp9e::recovery::{INTERVAL, KEPT};
+use vp9e::session::{Content, Error, FrameInfo, Input, Picture, Session, SessionParams, Ticket};
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, STATIC_SEGMENT};
 use vp9e_core::frame::write_uncompressed_header;
 use vp9e_gpu::Gpu;
@@ -282,6 +283,9 @@ fn frames_over_a_cap_are_replaced<G: Gpu>(gpu: G, percent: u32) {
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_a_replaced_frame_leaves_no_trace() {
     a_replaced_frame_leaves_no_trace(|| CudaDevice::open(0).unwrap());
+    a_viewer_recovers_from_lost_frames(|| CudaDevice::open(0).unwrap());
+    a_recovered_picture_refines_as_far(|| CudaDevice::open(0).unwrap());
+    replaced_frames_are_not_recovered_from(|| CudaDevice::open(0).unwrap());
 }
 
 #[test]
@@ -290,12 +294,26 @@ fn vulkan_a_replaced_frame_leaves_no_trace() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
         a_replaced_frame_leaves_no_trace(|| instance.open(device).unwrap());
+        a_viewer_recovers_from_lost_frames(|| instance.open(device).unwrap());
+        a_recovered_picture_refines_as_far(|| instance.open(device).unwrap());
+        replaced_frames_are_not_recovered_from(|| instance.open(device).unwrap());
     }
+}
+
+/// A P frame's bytes without the reference slots after LAST's that its header refreshes, which its
+/// ticket chooses.
+fn unkept(frame: &[u8]) -> Vec<u8> {
+    let mut bytes = frame.to_vec();
+    // refresh_frame_flags takes bits 10 to 17, the last slot's first and LAST's last.
+    bytes[1] &= 0xc0;
+    bytes[2] &= 0x7f;
+    bytes
 }
 
 /// Flat pictures, still long enough for their superblocks to turn static, then noise, which the
 /// cap replaces, then the flat picture again: the frames after the noise must code byte for byte
-/// as those of a stream that never had it, and decode as their reconstructions.
+/// as those of a stream that never had it, but for the slots they are kept in, and decode as their
+/// reconstructions.
 fn a_replaced_frame_leaves_no_trace<G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x0074_7261_6365);
@@ -324,12 +342,285 @@ fn a_replaced_frame_leaves_no_trace<G: Gpu>(open: impl Fn() -> G) {
     let reference = code(&Session::new(open(), params).unwrap(), &without);
     for n in 0..3 {
         assert_eq!(
-            replaced[12 + n].0,
-            reference[11 + n].0,
+            unkept(&replaced[12 + n].0),
+            unkept(&reference[11 + n].0),
             "{what}: frame {} after the noise",
             n + 1
         );
     }
+}
+
+/// What a viewer makes of a session's frames, as a viewer that says which it lost: it decodes each
+/// frame that reaches it whose reference it has.
+#[derive(Default)]
+struct Viewer {
+    /// The frames it has decoded, by ticket, and their bytes.
+    has: Vec<u64>,
+    bytes: Vec<Vec<u8>>,
+}
+
+impl Viewer {
+    fn take(&mut self, info: &FrameInfo, bytes: &[u8]) {
+        if info.reference == info.ticket || self.has.contains(&info.reference.0) {
+            self.has.push(info.ticket.0);
+            self.bytes.push(bytes.to_vec());
+        }
+    }
+
+    /// It shows each frame it decodes as the session reconstructed it, `recons` by ticket, but for
+    /// those replaced.
+    fn shows(&self, recons: &[Option<[Vec<u8>; 3]>], what: &str) {
+        for (n, picture) in self.has.iter().zip(decode(&self.bytes)) {
+            if let Some(recon) = &recons[*n as usize] {
+                assert!(picture == *recon, "{what}: frame {n} decodes differently");
+            }
+        }
+    }
+}
+
+/// Codes `pictures`, `frames_in_flight` at a time, each after the report of the frames `reports`
+/// says the viewer lacks, if any, for a viewer that the frames of `lost` never reach and for one
+/// that they all do; both show what they can decode as it was coded. Each frame's reference, and
+/// whether it was replaced; and the frames the first viewer decoded.
+fn code_for_viewers<G: Gpu>(
+    session: &Session<G>,
+    pictures: &[&Source],
+    lost: &[u64],
+    reports: &[(u64, u64, u64)],
+) -> (Vec<(u64, bool)>, Vec<u64>) {
+    let SessionParams {
+        width,
+        height,
+        frames_in_flight,
+        ..
+    } = *session.params();
+    let what = format!("{width}x{height} on {}", session.gpu().name());
+    let (mut viewer, mut whole) = (Viewer::default(), Viewer::default());
+    let (mut frames, mut recons) = (Vec::new(), Vec::new());
+    let mut waiting = VecDeque::new();
+    let mut take = |ticket| {
+        let output = session.lock(ticket, Duration::MAX).unwrap();
+        let info = output.info();
+        frames.push((info.reference.0, info.replaced));
+        recons.push(
+            output
+                .readback()
+                .unwrap()
+                .map(|back| visible(back.recon, back.strides, width, height)),
+        );
+        if !lost.contains(&ticket.0) {
+            viewer.take(info, output.bytes());
+        }
+        whole.take(info, output.bytes());
+    };
+    for (n, picture) in pictures.iter().enumerate() {
+        let n = n as u64;
+        if let Some(&(_, first, last)) = reports.iter().find(|r| r.0 == n) {
+            assert_eq!(session.invalidate(Ticket(first), Ticket(last)), Ok(()));
+        }
+        let input = Input {
+            picture: nv12(picture, width),
+            timestamp: n,
+            force_key: false,
+        };
+        waiting.push_back(session.encode(&input).unwrap());
+        if waiting.len() == frames_in_flight {
+            take(waiting.pop_front().unwrap());
+        }
+    }
+    waiting.into_iter().for_each(&mut take);
+    viewer.shows(&recons, &what);
+    assert_eq!(whole.has.len(), pictures.len(), "{what}");
+    whole.shows(&recons, &what);
+    // In the middle of the flat strip each frame shows the picture, near enough.
+    let flat = 240 * width + width / 2;
+    for (n, (recon, picture)) in recons.iter().zip(pictures).enumerate() {
+        if let Some([luma, ..]) = recon {
+            let (shown, there) = (luma[flat], picture.luma[flat]);
+            assert!(
+                shown.abs_diff(there) < 24,
+                "{what}: {n}: {shown} for {there}"
+            );
+        }
+    }
+    (frames, viewer.has)
+}
+
+/// Screen content under a bitrate, its top scrolling over a still middle and a flat strip below,
+/// which changes only in frames that are lost, for a viewer that loses frames, run by the replaced
+/// frames' tests. After each report the next frame predicts from the newest frame kept (D283) that
+/// the viewer has, and the viewer follows from there, the strip as it is now. A loss reported
+/// again changes nothing; that of a recovery frame, with the frames after it, goes back to the same
+/// frame again; one of every frame there was takes a key frame, which is kept too. The first
+/// recovery frame's vectors are its reference's own, so that predicting them from that frame's
+/// blocks, which an error resilient frame may not, would show.
+fn a_viewer_recovers_from_lost_frames<G: Gpu>(open: impl Fn() -> G) {
+    assert_eq!((INTERVAL, KEPT), (4, 7), "the tickets below follow them");
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x6c6f_7374);
+    let tall = source(width, height + 4 * 36, &mut rng);
+    let still = source(width, height, &mut rng);
+    let pictures: Vec<Source> = (0..36)
+        .map(|n| {
+            // Frame 13 is as far from frame 8 as each frame is from the one before.
+            let top = 4 * width * if n < 13 { n } else { n - 4 };
+            let mut luma = tall.luma[top..top + height * width].to_vec();
+            luma[160 * width..].copy_from_slice(&still.luma[160 * width..]);
+            let strip = match n {
+                0..11 => 60,
+                11..20 => 180,
+                20..28 => 100,
+                _ => 220,
+            };
+            luma[192 * width..].fill(strip);
+            Source {
+                luma,
+                uv: still.uv.clone(),
+                bgra: Vec::new(),
+            }
+        })
+        .collect();
+    let params = |frames_in_flight| SessionParams {
+        content: Content::Screen,
+        readback: true,
+        frames_in_flight,
+        ..SessionParams::new(width, height, Rate::cbr(2_000_000, (30, 1)))
+    };
+    let order: Vec<&Source> = pictures.iter().collect();
+    let lost = [10, 17, 19, 27];
+    let reports = [
+        (13, 10, 12),
+        (14, 10, 12),
+        (19, 17, 18),
+        (22, 19, 21),
+        (26, 0, 25),
+        (30, 27, 29),
+    ];
+    let session = Session::new(open(), params(2)).unwrap();
+    let (frames, shown) = code_for_viewers(&session, &order, &lost, &reports);
+    for (n, &(reference, replaced)) in frames.iter().enumerate() {
+        let n = n as u64;
+        let expected = match n {
+            0 | 26 => n,
+            13 => 8,
+            19 | 22 => 16,
+            30 => 26,
+            _ => n - 1,
+        };
+        assert!(reference == expected && !replaced, "{n}: {frames:?}");
+    }
+    let decoded: Vec<u64> = [0..10, 13..17, 22..27, 30..36]
+        .into_iter()
+        .flatten()
+        .collect();
+    assert_eq!(shown, decoded);
+    for (first, last) in [(35, 36), (9, 8)] {
+        assert_eq!(
+            session.invalidate(Ticket(first), Ticket(last)),
+            Err(Error::UnknownTicket)
+        );
+    }
+    // As many frames in flight as before the report reaches the encoder.
+    let session = Session::new(open(), params(4)).unwrap();
+    let (frames, shown) = code_for_viewers(&session, &order[..20], &[10], &[(13, 10, 12)]);
+    assert_eq!((frames[13].0, shown.len()), (8, 17), "{frames:?}");
+}
+
+/// A still picture under a bitrate, refined from a coarse key frame on, run by the replaced frames'
+/// tests: a viewer that loses frames of the refinement starts again from a coarser one, and is
+/// shown the picture as fine in the end as one that lost nothing.
+fn a_recovered_picture_refines_as_far<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x6c6f_7374_0071);
+    let still = source(width, height, &mut rng);
+    let mut rate = Rate::cbr(600_000, (30, 1));
+    rate.q_range = (80, 255);
+    let params = SessionParams {
+        content: Content::Screen,
+        readback: true,
+        ..SessionParams::new(width, height, rate)
+    };
+    // The frames until nothing is left to refine, and the last one's summed squared error.
+    let settle = |lost: bool| {
+        let session = Session::new(open(), params).unwrap();
+        for n in 0..400 {
+            if lost && n == 21 {
+                session.invalidate(Ticket(13), Ticket(20)).unwrap();
+            }
+            let input = Input {
+                picture: nv12(&still, width),
+                timestamp: n,
+                force_key: false,
+            };
+            let output = session
+                .lock(session.encode(&input).unwrap(), Duration::MAX)
+                .unwrap();
+            let info = output.info();
+            assert!(!lost || n != 21 || info.reference == Ticket(12));
+            if n > 21 && !info.refinement_pending {
+                let back = output.readback().unwrap().unwrap();
+                let [luma, ..] = visible(back.recon, back.strides, width, height);
+                let error: u64 = luma
+                    .iter()
+                    .zip(&still.luma)
+                    .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+                    .sum();
+                return (n, error);
+            }
+        }
+        panic!("{width}x{height} on {} never settles", session.gpu().name());
+    };
+    let ((sooner, whole), (later, recovered)) = (settle(false), settle(true));
+    assert!(
+        recovered * 20 < whole * 21 && later > sooner,
+        "{whole} after {sooner} frames, {recovered} after {later}"
+    );
+}
+
+/// Frames kept for recovery that the cap replaces: the decoder never stores them. The kept P frame
+/// 4 comes out replaced, so the loss of frame 7 goes back to the key frame, though the session's
+/// copy says 4. A recovery frame that is itself replaced comes out as the flat grey key frame,
+/// which the next frame predicts from, though it shows what the recovery started from; and no
+/// older frame is left: the next loss takes a key frame. With more frames in flight, the losses are
+/// reported before it is known that frame 12, a kept one, and the recovery frame 19 are replaced:
+/// the one is passed over, and nothing from before the other is taken.
+fn replaced_frames_are_not_recovered_from<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x6c6f_7374_2121);
+    let (first, second) = (flat(width, height, 60), flat(width, height, 160));
+    let hiss = noise(width, height, &mut rng);
+    let mut rate = Rate::constant_q(100);
+    rate.max_frame_percent = 3;
+    // The references of the frames after the reports, and the frames the viewer decodes.
+    let run = |frames_in_flight, noisy: [usize; 2], lost: &[u64], reports: &[(u64, u64, u64)]| {
+        let params = SessionParams {
+            readback: true,
+            frames_in_flight,
+            ..SessionParams::new(width, height, rate)
+        };
+        let session = Session::new(open(), params).unwrap();
+        let mut order = vec![&second; 22];
+        (order[0], order[noisy[1] + 1]) = (&first, &first);
+        order[noisy[0]] = &hiss;
+        order[noisy[1]] = &hiss;
+        let (frames, shown) = code_for_viewers(&session, &order, lost, reports);
+        let replaced: Vec<usize> = (0..order.len()).filter(|&n| frames[n].1).collect();
+        assert_eq!(replaced, noisy);
+        let references: Vec<u64> = reports.iter().map(|r| frames[r.0 as usize].0).collect();
+        (references, shown)
+    };
+    let (references, shown) = run(
+        2,
+        [4, 10],
+        &[7, 8, 12],
+        &[(8, 7, 7), (10, 8, 9), (13, 12, 12)],
+    );
+    assert_eq!(references, [0, 0, 13]);
+    assert!(shown.into_iter().eq((0..7).chain(10..12).chain(13..22)));
+    let reports = [(14, 13, 13), (19, 18, 18), (20, 7, 19)];
+    let (references, shown) = run(4, [12, 19], &[7, 13, 18], &reports);
+    assert_eq!(references, [8, 8, 20]);
+    assert!(shown.into_iter().eq((0..7).chain(20..22)));
 }
 
 #[test]
@@ -653,32 +944,42 @@ fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
     }
 }
 
-/// A game's stream at a one-frame VBV, run by the bitrate streams' tests: a strip of it changes
-/// every frame, until random runs fill the picture, which at the strip's quantizer take some three
-/// VBVs, then stay. The frame they come in is coded again (D279), coarser and smaller, when it is
-/// locked with no later frame encoded, by locks that only check; it keeps its first attempt when a
-/// later one is. Either way every frame decodes to its reconstruction, while the picture refines
-/// and turns static.
+/// A game's stream at a one-frame VBV, run by the bitrate streams' tests: its top scrolls and a
+/// strip below changes every frame, until random runs fill the rest of the picture, which at the
+/// quantizer so far take some three VBVs, then stay. The frame they come in is coded again (D279),
+/// coarser and smaller, when it is locked with no later frame encoded, by locks that only check;
+/// it keeps its first attempt when a later one is. A recovery frame is coded again like any other,
+/// its scroll by its reference's own vectors, which neither attempt may predict from that frame's.
+/// Either way every frame decodes to its reconstruction, while the picture refines and turns
+/// static.
 fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x0073_6563_6f6e_6421);
     let strips: Vec<Source> = (0..3).map(|_| source(width, 64, &mut rng)).collect();
-    let runs = source(width, height, &mut rng);
+    let mut runs = source(width, height, &mut rng);
+    let tall = source(width, 64 + 4 * 12, &mut rng);
+    let scroll = |picture: &mut Source, n: usize| {
+        let shown = &tall.luma[4 * n * width..][..64 * width];
+        picture.luma[..64 * width].copy_from_slice(shown);
+    };
     let pictures: Vec<Source> = (0..12)
         .map(|n| {
             let mut picture = flat(width, height, 200);
             let at = 64 * width;
             picture.luma[at..2 * at].copy_from_slice(&strips[n % 3].luma);
+            scroll(&mut picture, n);
             picture
         })
         .collect();
+    // As far from frame 8, which the recovery frame predicts from, as that is from the one before.
+    scroll(&mut runs, 9);
     let order: Vec<&Source> = pictures.iter().chain((0..14).map(|_| &runs)).collect();
     let runs_at = pictures.len();
     let rate = Rate::cbr(4_000_000, (30, 1));
     let vbv = 4_000_000 / 30 / 8;
     // Each frame's quantizer, size and whether it was coded again, with a later frame encoded
-    // before the runs' first frame is locked or not.
-    let stream = |later: bool| -> Vec<(u8, usize, bool)> {
+    // before the runs' first frame is locked or not, and that frame a recovery frame or not.
+    let stream = |later: bool, recovers: bool| -> Vec<(u8, usize, bool)> {
         let session = Session::new(
             open(),
             SessionParams {
@@ -711,6 +1012,10 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
             };
             let info = output.info();
             infos.push((info.base_q_idx, output.bytes().len(), info.coded_again));
+            if n == runs_at {
+                let from = if recovers { 8 } else { runs_at as u64 - 1 };
+                assert_eq!(info.reference, Ticket(from), "{what}");
+            }
             let back = output.readback().unwrap().unwrap();
             assert_eq!(
                 back.header.quantization.base_q_idx, info.base_q_idx,
@@ -719,6 +1024,9 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
             recons.push(visible(back.recon, back.strides, width, height));
             frames.push(output.bytes().to_vec());
             drop(output);
+            if recovers && n + 1 == runs_at {
+                session.invalidate(ticket, ticket).unwrap();
+            }
             if n + 1 < order.len() && !(later && n == runs_at) {
                 next = encode(n + 1);
             }
@@ -728,7 +1036,8 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
         }
         infos
     };
-    let (alone, kept) = (stream(false), stream(true));
+    let (alone, kept) = (stream(false, false), stream(true, false));
+    assert!(stream(false, true)[runs_at].2, "a recovery frame");
     // The same stream up to the runs, whose first attempt the one with a later frame keeps.
     assert_eq!(alone[..runs_at], kept[..runs_at]);
     let ((q, size, again), (first_q, first_size, kept_again)) = (alone[runs_at], kept[runs_at]);
