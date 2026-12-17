@@ -2,6 +2,38 @@
 
 Working log, newest first.
 
+## 2026-12-17 - M6.9: a large block without residual keeps its average colour
+
+- Games lost colour at low bitrates that libvpx keeps. At 1080p60 and 2 to 8 Mbps minecraft's chroma
+  planes came out 0.6 to 2.0 dB of PSNR under libvpx's at about the same luma, and at 2 Mbps its
+  picture was nearly grey. Every comparison so far had measured luma alone, which hid it.
+- P frames code their residuals in 4x4 and 8x8 transforms, which take fewer bits than larger ones.
+  But in those a faint tint over a whole block stays under the quantizer, up to 13 levels of 255 at
+  the coarsest, so it was never coded and went on from frame to frame.
+- A block of 32x32 or 64x64 whose residual is not worth coding now has its average U and V
+  corrected: a DC level for each in the block's largest transform, which at the coarsest quantizer
+  sees a tint from 6.5 and 3.3 levels on. A level is coded where what it adds to every sample, a
+  whole number, brings the average nearer. At fine quantizers most would add nothing, for 2 to 4%
+  more bits on a scrolling page.
+- At the same bitrates, with a one-frame VBV, Cb and Cr gain 2.6 and 3.0 dB on minecraft at 2 Mbps,
+  1.0 and 1.4 at 4 and 0.5 and 0.7 at 8, on eurotruck 0.7 and 1.5, 0.2 and 0.6, and 0.1 and 0.4, on
+  starcraft up to 0.3 and on ten desktop clips 0.3 on average. Luma moves by 0.1 dB at most on
+  average at every bitrate. minecraft's chroma is now 1.5 dB over libvpx's at 2 Mbps and level with
+  it at 4.
+- At constant quantizers the streams of three games and six desktop clips grow by about 1% at most,
+  but for 4% on starcraft at the coarsest, where a frame takes 1 KB. By BD-rate the games save 14%
+  by Cb, 17% by Cr and 14% by CIEDE2000 and lose 0.3% by PSNR-Y, and the desktop clips save 2, 3 and
+  6% and lose 0.1%.
+- Slides at 4 Mbps trade luma for it: 0.2 dB for 1.3 and 1.6 of chroma, as both share the bits that
+  refine a still picture.
+- A 1080p frame takes as long as before on an RTX 5060, within 0.1 ms.
+- Tests: the corrections of tinted pictures, textured and flat, at eight quantizers are those the
+  rule gives, and their frames are what the CPU reference codes of them and decode to their
+  reconstructions (37 mutants, two left, which nothing reaches). Six streams decode to the same
+  pictures in libvpx, FFmpeg's decoder, NVIDIA's, and the Radeon 780M's and the Arc A380's over
+  Direct3D 11. The GPU tests pass on the RTX 5060 under CUDA and under Vulkan on the Radeon 780M and
+  the Arc A380, and the inter and session tests with the compiled kernels run on the CPU.
+
 ## 2026-12-16 - M7: a lost frame no longer takes a key frame
 
 - `vp9e_invalidate_frames` (`Session::invalidate` in Rust) tells a session which frames its viewer

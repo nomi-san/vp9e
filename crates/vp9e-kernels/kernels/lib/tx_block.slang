@@ -178,6 +178,8 @@ public struct Gain
     // An estimate of its rate in 1/512 bits, libvpx's block_yrd's: four bits per unit of level,
     // one for the block, nothing if every level is zero.
     public int64_t rate;
+    // Eight times the residual's sum, as its DC coefficient gives it.
+    public int sum;
 };
 
 static groupshared int64_t g_error[32];
@@ -220,9 +222,11 @@ public Gain residual_gain(uint* source, uint stride, Quantizer q, uint x, uint y
         gain.error += g_error[i];
         total += g_units[i];
     }
+    int sum = g_block[0] * int(is32 ? 64 : size);
     GroupMemoryBarrierWithGroupSync();
     gain.error >>= is32 ? 0 : 2;
     gain.rate = total == 0 ? 0 : total * 2048 + 512;
+    gain.sum = sum;
     return gain;
 }
 
@@ -304,13 +308,16 @@ public Gain residual_gain_batch(uint* source, uint stride, Quantizer q, uint x, 
     Gain gain;
     gain.error = 0;
     gain.rate = 0;
+    gain.sum = 0;
     [ForceUnroll]
     for (uint s = 0; s < 8; s++)
     {
         gain.error += (g_error[4 * s] + g_error[4 * s + 1] + g_error[4 * s + 2] + g_error[4 * s + 3]) >> 2;
         uint slot_units = g_units8[s];
         gain.rate += slot_units == 0 ? 0 : int64_t(slot_units) * 2048 + 512;
+        gain.sum += g_block[16 * s];
     }
+    gain.sum *= 4;
     GroupMemoryBarrierWithGroupSync();
     return gain;
 }
@@ -531,6 +538,43 @@ uint token_symbols(uint thread, uint size, uint eob, uint* scan)
     uint total = g_symbols + (eob < size * size ? 1 : 0);
     GroupMemoryBarrierWithGroupSync();
     return total;
+}
+
+// What the inverse DCT_DCT of a 16x16 or 32x32 block whose only coefficient is `dc` adds to every
+// sample (8.7.2).
+public int dc_residual(int dc)
+{
+    int row = (dc * cospi_16_64 + (1 << 13)) >> 14;
+    return (((row * cospi_16_64 + (1 << 13)) >> 14) + (1 << 5)) >> 6;
+}
+
+// Codes a 16x16 or 32x32 transform block of DCT_DCT whose only level is `level`, at DC, over its
+// prediction in `recon`: the level, its word in every unit of the nonzero map, and the
+// reconstruction, `added` (dc_residual) more in every sample. The block's other levels must be
+// zero already.
+public void code_dc(uint* recon, int* levels, uint* nonzero, uint stride, uint x, uint y,
+                    uint tx_log2, int level, int added, uint t)
+{
+    uint size = 1u << tx_log2;
+    if (t == 0)
+        levels[y * stride + x] = level;
+    // "More coefficients", the token, its extra bits, the sign, and "no more coefficients".
+    uint token = token_of(uint(abs(level)));
+    uint symbols = 3 + TOKEN_LENGTH[token] + (token >= 5 ? CAT_BITS[token - 5] : 0);
+    // 4x4 units across, each a word of samples wide.
+    uint across = size / 4;
+    for (uint k = t; k < across * across; k += 32)
+        nonzero[(y / 4 + k / across) * (stride / 4) + x / 4 + k % across] =
+            1 | (symbols << SYMBOLS_SHIFT);
+    for (uint k = t; k < size * across; k += 32)
+    {
+        uint at = (y + k / across) * (stride / 4) + x / 4 + k % across;
+        uint word = recon[at];
+        uint packed = 0;
+        for (uint b = 0; b < 32; b += 8)
+            packed |= uint(clamp(int((word >> b) & 0xff) + added, 0, 255)) << b;
+        recon[at] = packed;
+    }
 }
 
 // Codes the residual of the prediction in g_pred, as predict_intra or load_prediction filled it,

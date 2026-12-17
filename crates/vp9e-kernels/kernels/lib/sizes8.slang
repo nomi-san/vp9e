@@ -1,7 +1,7 @@
 // The groupshared sizes of a kernel whose transforms go up to 8x8 (lib/sizes32 describes the
 // constants): the inter coder's CODE pass on frames that decide their blocks under
-// TX_MODE_SELECT, whose transforms are 4x4 and 8x8. About a quarter of lib/sizes32's memory, so
-// several times as many of its workgroups fit at once.
+// TX_MODE_SELECT, whose residuals take 4x4 and 8x8 transforms. About a quarter of lib/sizes32's
+// memory, so several times as many of its workgroups fit at once.
 
 module sizes8;
 

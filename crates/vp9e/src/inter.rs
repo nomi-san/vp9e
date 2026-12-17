@@ -347,7 +347,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         } else {
             wavefront(batch, &self.settle)?;
         }
-        // Frames that decide their blocks under TX_MODE_SELECT code 4x4 and 8x8 transforms only.
+        // Frames that decide their blocks under TX_MODE_SELECT code residuals in 4x4 and 8x8
+        // transforms only.
         let code = if decide && params.tx_mode == TxMode::Select {
             &self.code_8x8
         } else {

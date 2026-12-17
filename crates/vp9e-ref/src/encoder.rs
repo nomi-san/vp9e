@@ -608,7 +608,7 @@ pub fn encode_key_frame(
     let mut coder = Coder::new(source, layout, quantization, &Segmentation::default());
     for at in blocks_in_order(grid, layout) {
         let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
-        block.skip = !coder.residual(&at, &block, true);
+        block.skip = !coder.residual(&at, &block, true, None);
         fill(grid, layout, &at, block);
     }
     coder.finish()
@@ -629,7 +629,8 @@ pub fn encode_key_frame(
 ///
 /// Each block's residual is quantized at its segment's quantizer under `segmentation`
 /// ([`Quantization::of_segment`]). `prev_blocks` is the previous frame's grid where the
-/// specification's `UsePrevFrameMvs` holds.
+/// specification's `UsePrevFrameMvs` holds. A block whose cell holds levels in `tints`, empty for
+/// none, codes these at its U and V transforms' DC in place of its residual.
 #[expect(
     clippy::too_many_arguments,
     reason = "the frame's pictures, blocks and header fields"
@@ -643,11 +644,13 @@ pub fn encode_inter_frame(
     params: &InterParams,
     last: &Picture,
     prev_blocks: Option<&[BlockInfo]>,
+    tints: &[[i32; 2]],
 ) -> CodedFrame {
     let mut coder = Coder::new(source, layout, quantization, segmentation);
     let [last_ref, golden, altref] = params.refs.map(|r| r.sign_bias);
     for at in blocks_in_order(grid, layout) {
-        let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
+        let cell = at.mi_row * layout.mi_cols + at.mi_col;
+        let mut block = grid[cell];
         if let Prediction::Inter {
             reference,
             mode,
@@ -691,13 +694,38 @@ pub fn encode_inter_frame(
                 params.interp_filter,
             );
         }
-        block.skip = !coder.residual(&at, &block, !block.skip);
+        let tint = tints.get(cell).copied().filter(|&tint| tint != [0, 0]);
+        block.skip = !coder.residual(&at, &block, !block.skip, tint);
         if block.skip && block.reference() != RefFrame::Intra {
             block.tx_size = layout.tx_mode.tx_size(block.size);
         }
         fill(grid, layout, &at, block);
     }
     coder.finish()
+}
+
+/// By cell, the levels at U's and V's DC of the blocks whose average colour alone the GPU corrected,
+/// as [`encode_inter_frame`] takes them: of a frame whose blocks it decided under `TX_MODE_SELECT`,
+/// the inter blocks in larger transforms than the 8x8 ones it codes a residual in.
+pub fn tints(
+    grid: &[BlockInfo],
+    layout: &Layout,
+    levels: &[Vec<i32>; 3],
+    strides: [usize; 3],
+) -> Vec<[i32; 2]> {
+    let mut tints = std::vec![[0; 2]; grid.len()];
+    for at in blocks_in_order(grid, layout) {
+        let cell = at.mi_row * layout.mi_cols + at.mi_col;
+        let block = grid[cell];
+        if layout.tx_mode == TxMode::Select
+            && block.reference() != RefFrame::Intra
+            && !block.skip
+            && block.tx_size > TxSize::Tx8x8
+        {
+            tints[cell] = [1, 2].map(|p| levels[p][at.mi_row * 4 * strides[p] + at.mi_col * 4]);
+        }
+    }
+    tints
 }
 
 /// Stores `block` in every cell of `grid` it covers.
@@ -745,9 +773,15 @@ impl<'a> Coder<'a> {
 
     /// Codes the residual of each transform block of `block` against its prediction, or with
     /// `code` false leaves the prediction alone: an intra block's is made transform block by
-    /// transform block, as the decoder does, an inter block's is in place already. Returns whether
-    /// any level is nonzero.
-    fn residual(&mut self, at: &BlockAt, block: &BlockInfo, code: bool) -> bool {
+    /// transform block, as the decoder does, an inter block's is in place already. With `tint`,
+    /// codes its levels at U's and V's DC instead. Returns whether any level is nonzero.
+    fn residual(
+        &mut self,
+        at: &BlockAt,
+        block: &BlockInfo,
+        code: bool,
+        tint: Option<[i32; 2]>,
+    ) -> bool {
         let source = self.source;
         let mut nonzero = false;
         for tx in tx_blocks(self.layout, at.mi_row, at.mi_col, at.tile_start, block) {
@@ -790,6 +824,10 @@ impl<'a> Coder<'a> {
             let block_levels = &mut block_levels[..n * n];
             let quantizer = &self.quantizers[usize::from(block.segment_id)][tx.plane];
             quant::quantize(&coefficients[..n * n], tx.size, quantizer, block_levels);
+            if let Some([u, v]) = tint {
+                block_levels.fill(0);
+                block_levels[0] = [0, u, v][tx.plane];
+            }
             if block_levels.iter().all(|&l| l == 0) {
                 continue;
             }

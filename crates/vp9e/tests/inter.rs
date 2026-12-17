@@ -17,7 +17,7 @@ use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
 use vp9e::source::GpuPicture;
 use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, static_block};
-use vp9e_core::block::{BlockSize, TxSize};
+use vp9e_core::block::{BlockSize, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost::sad_per_bit;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
@@ -28,6 +28,7 @@ use vp9e_core::header::{
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
 use vp9e_core::probs::FrameContext;
+use vp9e_core::quant::{Quantizer, quantizer};
 use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -35,13 +36,16 @@ use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_kernels::inter_sb;
 use vp9e_ref::encoder::{
     Layout, Picture, blocks_in_order, encode_inter_frame, encode_key_frame, merge_blocks,
-    nonzero_maps, superblock_changes,
+    nonzero_maps, superblock_changes, tints,
 };
-use vp9e_ref::inter::translate;
+use vp9e_ref::fdct::forward_transform;
+use vp9e_ref::inter::{predict_inter, translate};
+use vp9e_ref::quant::quantize;
 use vp9e_ref::streams::{
     Rng, STREAM_TX_MODES, inter_header, key_header, key_tx_mode, last_only, random_gpu_inter_grid,
     random_inter_params, random_tiles, synthetic_picture, textured_picture,
 };
+use vp9e_ref::transform::reconstruct;
 
 struct Coders<G: Gpu> {
     intra: IntraCoder<G::Kernel, G::Buffer>,
@@ -95,6 +99,13 @@ enum Kind<'a, B> {
     Key(IntraFrameParams<'a, B>),
     Inter(InterFrameParams<'a, B>),
     Searched(InterFrameParams<'a, B>, &'a [u32]),
+}
+
+impl Coded {
+    /// The corrections of the average colour of the blocks the GPU decided ([`tints`]).
+    fn tints(&self, layout: &Layout) -> Vec<[i32; 2]> {
+        tints(&self.grid, layout, &self.levels, self.recon.strides)
+    }
 }
 
 /// Uploads `source`, codes it on the GPU into `out` and reads everything back. An inter frame
@@ -416,7 +427,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 let inter = random_inter_params(&mut rng);
                 // A new picture; LAST's again, where every block predicting with a zero vector is
                 // left without residual; or, for the GPU's decisions, LAST's moved by a vector,
-                // which the motion search can find exactly.
+                // which the motion search can find exactly, or tinted.
                 let source = match rng.below(3) {
                     0 => synthetic_picture(width, height, &mut rng),
                     1 if decide => {
@@ -426,6 +437,10 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                             col: component(),
                         };
                         translate(&coded.recon, mv, inter.interp_filter)
+                    }
+                    _ if decide => {
+                        let most = quantizer(&quantization, 1).dequant[0] * 3 / 16;
+                        tinted(&coded.recon, 32, most, &mut rng)
                     }
                     _ => coded.recon.clone(),
                 };
@@ -467,6 +482,11 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 } else {
                     decisions.clone()
                 };
+                let tints = if decide {
+                    gpu_coded.tints(&layout)
+                } else {
+                    Vec::new()
+                };
                 let cpu = encode_inter_frame(
                     &source,
                     &mut grid,
@@ -476,6 +496,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     &inter,
                     &coded.recon,
                     Some(&coded.grid),
+                    &tints,
                 );
                 let what = format!("{what}, inter frame {n}, decided {decide}");
                 let differing = grid.iter().zip(&gpu_coded.grid).position(|(a, b)| a != b);
@@ -777,6 +798,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
                 &inter,
                 &coded.recon,
                 Some(&coded.grid),
+                &gpu_coded.tints(&layout),
             );
             assert!(
                 grid == gpu_coded.grid
@@ -822,15 +844,17 @@ fn clear_of_the_edges(bx: usize, by: usize, mv: Mv, width: usize, height: usize)
         && inside(by * 16, mv.row, height)
 }
 
-/// A key frame of `key` in 16x16 blocks at q 100, then P frames of the pictures `sources` makes of
-/// its reconstruction, each predicting from the key frame in 16x16 blocks whose modes the GPU
-/// decides: every frame as the GPU coded it.
+/// A key frame of `key` in blocks of `size` at quantizer `base_q_idx`, then P frames of the pictures
+/// `sources` makes of its reconstruction, each predicting from the key frame in such blocks, whose
+/// modes the GPU decides: every frame as the GPU coded it.
 fn decided_frames<G: Gpu>(
     gpu: &G,
+    coders: &Coders<G>,
     key: &Picture,
-    sources: impl Fn(&Picture) -> Vec<Picture>,
+    size: BlockSize,
+    base_q_idx: u8,
+    sources: impl FnOnce(&Picture) -> Vec<Picture>,
 ) -> Vec<Coded> {
-    let coders = Coders::new(gpu);
     let (width, height) = (key.width, key.height);
     let tiles = TileLayout {
         log2_cols: 0,
@@ -838,7 +862,7 @@ fn decided_frames<G: Gpu>(
     };
     let (key_mode, tx_mode) = (vp9e::session::tx_mode(true), vp9e::session::tx_mode(false));
     let quantization = Quantization {
-        base_q_idx: 100,
+        base_q_idx,
         delta_q_y_dc: 0,
         delta_q_uv_dc: 0,
         delta_q_uv_ac: 0,
@@ -846,16 +870,16 @@ fn decided_frames<G: Gpu>(
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
     let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height).unwrap());
     let motion = MotionOutput::new(gpu, width, height).unwrap();
-    let header = key_header(width, height, tiles, quantization.base_q_idx);
+    let header = key_header(width, height, tiles, base_q_idx);
     let params = IntraFrameParams {
-        partition: &Decisions::partition(gpu, width, height, BlockSize::B16x16).unwrap(),
+        partition: &Decisions::partition(gpu, width, height, size).unwrap(),
         tx_mode: key_mode,
         tiles,
         quantization,
     };
     let first = code_on_gpu(
         gpu,
-        &coders,
+        coders,
         key,
         None,
         &header,
@@ -864,8 +888,8 @@ fn decided_frames<G: Gpu>(
         &outputs[0],
     );
     let inter: InterParams = last_only(InterpFilter::Regular, true);
-    let header = inter_header(width, height, tiles, quantization.base_q_idx, inter);
-    let blocks: Vec<BlockInfo> = partition(layout.mi_rows, layout.mi_cols, BlockSize::B16x16)
+    let header = inter_header(width, height, tiles, base_q_idx, inter);
+    let blocks: Vec<BlockInfo> = partition(layout.mi_rows, layout.mi_cols, size)
         .into_iter()
         .map(|size| BlockInfo {
             size,
@@ -899,7 +923,7 @@ fn decided_frames<G: Gpu>(
         let kind = Kind::Inter(params);
         frames.push(code_on_gpu(
             gpu,
-            &coders,
+            coders,
             &source,
             None,
             &header,
@@ -1024,7 +1048,8 @@ fn decisions_follow_the_content<G: Gpu>(gpu: &G) {
     let flat = Picture::new(width, height, 128);
     let text = two_level_picture(width, height, &mut rng);
     let counted = counted_picture(width, height, &mut rng);
-    let frames = decided_frames(gpu, &key, |recon| {
+    let size = BlockSize::B16x16;
+    let frames = decided_frames(gpu, &Coders::new(gpu), &key, size, 100, |recon| {
         let mut sources = MOVES
             .map(|mv| translate(recon, mv, InterpFilter::Regular))
             .to_vec();
@@ -1113,6 +1138,196 @@ fn decisions_follow_the_content<G: Gpu>(gpu: &G) {
 }
 
 #[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_average_colours_are_corrected() {
+    average_colours_are_corrected(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_average_colours_are_corrected() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        average_colours_are_corrected(&instance.open(device).unwrap());
+    }
+}
+
+/// `picture` with each plane of each square of `size` luma samples moved by up to `most`
+/// sixteenths of a level on average: each sample by the whole level below that or above, at random.
+fn tinted(picture: &Picture, size: usize, most: i32, rng: &mut Rng) -> Picture {
+    let mut picture = picture.clone();
+    for p in 0..3 {
+        let (stride, side) = (picture.strides[p], if p == 0 { size } else { size / 2 });
+        let moves: Vec<i32> = (0..picture.planes[p].len() / (side * side))
+            .map(|_| rng.below(2 * u64::from(most.unsigned_abs()) + 1) as i32 - most)
+            .collect();
+        for (i, sample) in picture.planes[p].iter_mut().enumerate() {
+            let square = i / stride / side * (stride / side) + i % stride / side;
+            let moved = (moves[square] + rng.below(16) as i32).div_euclid(16);
+            *sample = sample.saturating_add_signed(moved as i8);
+        }
+    }
+    picture
+}
+
+/// By cell, the levels at U's and V's DC that the inter blocks of 32x32 and 64x64 whose residual
+/// `coded` leaves out should have: what quantizer `q` leaves of the residual's sum, as the DC
+/// coefficients of the transforms the residual would take give it, where the inverse transform of
+/// that brings the average nearer.
+fn corrections(
+    coded: &Coded,
+    source: &Picture,
+    last: &Picture,
+    layout: &Layout,
+    q: &Quantizer,
+) -> Vec<[i32; 2]> {
+    let mut levels = vec![[0; 2]; coded.grid.len()];
+    let mut prediction = Picture::new(source.width, source.height, 0);
+    for at in blocks_in_order(&coded.grid, layout) {
+        let (row, col, cell) = (at.mi_row, at.mi_col, at.mi_row * layout.mi_cols + at.mi_col);
+        let block = coded.grid[cell];
+        let Prediction::Inter { mv, .. } = block.prediction else {
+            continue;
+        };
+        if !block.skip && block.tx_size <= TxSize::Tx8x8 {
+            continue;
+        }
+        let filter = InterpFilter::Regular;
+        predict_inter(
+            &mut prediction,
+            last,
+            layout,
+            row,
+            col,
+            block.size,
+            mv,
+            filter,
+        );
+        let small = colour_rule(source, layout, row, col, block.size);
+        let (n, side) = (small.width(), block.size.mi_dimensions().0 as usize * 4);
+        let (chroma, scale) = match block.size {
+            BlockSize::B64x64 => (TxSize::Tx32x32, 64),
+            BlockSize::B32x32 => (TxSize::Tx16x16, 16),
+            _ => continue,
+        };
+        levels[cell] = [1, 2].map(|p| {
+            let stride = source.strides[p];
+            // Eight times the sum: each transform's DC coefficient times its side.
+            let mut sum = 0;
+            for k in 0..(side / n).pow(2) {
+                let (x, y) = (col * 4 + k % (side / n) * n, row * 4 + k / (side / n) * n);
+                if x >= layout.mi_cols * 4 || y >= layout.mi_rows * 4 {
+                    continue;
+                }
+                let residual: Vec<i32> = (0..n * n)
+                    .map(|k| (y + k / n) * stride + x + k % n)
+                    .map(|i| i32::from(source.planes[p][i]) - i32::from(prediction.planes[p][i]))
+                    .collect();
+                let mut dct = vec![0; n * n];
+                forward_transform(&residual, n, small, TxType::DctDct, false, &mut dct);
+                sum += dct[0] * n as i32;
+            }
+            // The coefficient, 128 times the average, and what its level adds to every sample.
+            let (dc, width) = (sum / scale, chroma.width());
+            let mut level = vec![0; width * width];
+            quantize(&[dc], chroma, q, &mut level[..1]);
+            let mut grey = vec![128; width * width];
+            let [dc_q, ac_q] = q.dequant;
+            let dct = TxType::DctDct;
+            reconstruct(&level, chroma, dct, false, dc_q, ac_q, &mut grey, width).unwrap();
+            let added = i32::from(grey[0]) - 128;
+            if added != 0 && dc.abs() > 64 * added.abs() {
+                level[0]
+            } else {
+                0
+            }
+        });
+    }
+    levels
+}
+
+/// P frames of LAST with each 32x32 or 64x64 square tinted, in blocks of 32x32 and 64x64: of a
+/// textured picture, up to about where an 8x8 transform sees the tint, and of a flat one, whose
+/// residual takes 4x4 transforms, up to about where these do; at quantizers from where most levels
+/// add nothing to the samples to the coarsest, at some of which each rounding of the inverse
+/// transform moves some tints. The blocks whose residual is not coded have their [`corrections`],
+/// and the frame is what the CPU reference codes of the GPU's decisions and decodes to its
+/// reconstruction.
+fn average_colours_are_corrected<G: Gpu>(gpu: &G) {
+    let coders = Coders::new(gpu);
+    let (width, height) = (200, 136);
+    let layout = Layout::new(width, height, 0, TxMode::Select);
+    let inter = last_only(InterpFilter::Regular, true);
+    let mut rng = Rng::new(0x0074_696e_7473);
+    let textured = textured_picture(width, height, &mut rng);
+    let flat = Picture::new(width, height, 128);
+    let mut found = [0; 8];
+    for base_q_idx in [50, 75, 100, 123, 150, 199, 231, 255] {
+        let quantization = Quantization {
+            base_q_idx,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        };
+        let q = quantizer(&quantization, 1);
+        for (key, halves) in [(&textured, 3), (&flat, 5)] {
+            for size in [BlockSize::B32x32, BlockSize::B64x64] {
+                let what = format!("{size:?} at q {base_q_idx} on {}", gpu.name());
+                // In halves of the 16x16 transform's smallest step.
+                let most = halves * q.dequant[0] / 16;
+                let mut sources = Vec::new();
+                let frames = decided_frames(gpu, &coders, key, size, base_q_idx, |recon| {
+                    sources = [32, 64]
+                        .map(|square| tinted(recon, square, most, &mut rng))
+                        .to_vec();
+                    sources.clone()
+                });
+                let last = &frames[0];
+                for (source, coded) in sources.iter().zip(&frames[1..]) {
+                    let tints = coded.tints(&layout);
+                    let expected = corrections(coded, source, &last.recon, &layout, &q);
+                    assert!(tints == expected, "{what}: the corrections differ");
+                    for level in tints.iter().flatten() {
+                        found[level.unsigned_abs().min(7) as usize] += 1;
+                    }
+                    let mut grid = coded.grid.clone();
+                    let cpu = encode_inter_frame(
+                        source,
+                        &mut grid,
+                        &layout,
+                        &quantization,
+                        &Segmentation::default(),
+                        &inter,
+                        &last.recon,
+                        Some(&last.grid),
+                        &tints,
+                    );
+                    let nonzero = nonzero_maps(&layout, &grid, &cpu.levels, cpu.recon.strides, 0);
+                    assert!(
+                        grid == coded.grid
+                            && cpu.levels == coded.levels
+                            && nonzero == coded.nonzero
+                            && cpu.recon == coded.recon,
+                        "{what}: the frame differs from the CPU reference's"
+                    );
+                    let decoded = decode(&[last.bytes.clone(), coded.bytes.clone()]);
+                    for (p, plane) in decoded[1].iter().enumerate() {
+                        let same = coded.recon.visible(p) == *plane;
+                        assert!(same, "{what}: decoded plane {p} differs");
+                    }
+                }
+            }
+        }
+    }
+    // Levels by magnitude; from 5 up they have extra bits.
+    assert!(
+        found[1..=5].iter().all(|&n| n > 0),
+        "{}: {found:?} levels",
+        gpu.name()
+    );
+}
+
+#[test]
 #[ignore = "needs an NVIDIA GPU and Vulkan"]
 fn every_runtime_decides_alike() {
     let mut rng = Rng::new(0x0061_6c69_6b65);
@@ -1127,11 +1342,13 @@ fn every_runtime_decides_alike() {
             recon.clone(),
         ]
     };
-    let expected = decided_frames(&CudaDevice::open(0).unwrap(), &key, sources);
+    let cuda = CudaDevice::open(0).unwrap();
+    let size = BlockSize::B16x16;
+    let expected = decided_frames(&cuda, &Coders::new(&cuda), &key, size, 100, sources);
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
         let gpu = instance.open(device).unwrap();
-        let frames = decided_frames(&gpu, &key, sources);
+        let frames = decided_frames(&gpu, &Coders::new(&gpu), &key, size, 100, sources);
         for (n, (a, b)) in expected.iter().zip(&frames).enumerate() {
             assert!(
                 a.bytes == b.bytes,
@@ -1329,6 +1546,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 &inter,
                 &coded.recon,
                 Some(&coded.grid),
+                &gpu_coded.tints(&layout),
             );
             assert!(
                 grid == gpu_coded.grid

@@ -163,6 +163,7 @@ fn random_frame(
             &params,
             &coded.recon,
             Some(&grid),
+            &[],
         );
         prev_map = Some(map.clone());
         if header.segmentation.enabled && header.segmentation.map.is_some() {

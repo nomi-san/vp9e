@@ -93,7 +93,8 @@ use crate::statics::{
 /// block's source is mostly screen-like (few distinct values, as text and interface are), 8x8
 /// elsewhere. A P frame's residual coded in 8x8 transforms took 6-37% fewer bits for the same
 /// quality than in its blocks' largest on every kind of content measured, and screen content
-/// takes 10-20% fewer again in 4x4, where games and video lose (D107).
+/// takes 10-20% fewer again in 4x4, where games and video lose (D107). A block of 32x32 or 64x64
+/// whose residual is not worth coding takes its largest where its average colour is corrected.
 pub fn tx_mode(key: bool) -> TxMode {
     if key {
         TxMode::Allow32x32

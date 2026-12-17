@@ -12,12 +12,13 @@ end to end (colour conversion, intra coding and entropy coding), and inter frame
 is given (inter prediction with every filter, residual and entropy coding), on CUDA and on Vulkan,
 across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as the
 CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to a
-quarter of a sample, decides each block's mode and skip itself, and runs the loop filter at libvpx's
-level for the quantizer. Superblocks whose source has stopped changing are refined for a few frames,
-then skip whole, in a segment of their own, without being searched or decided: an unchanged 1080p
-frame costs about 130 bytes. An encoding session takes NV12 or BGRA pictures from host memory,
-or BGRA textures of an application's Direct3D 11 device without passing them through the host,
-through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight, and
+quarter of a sample, decides each block's mode and skip itself, corrects a large skipped block's
+average colour, which inter frames' small transforms cannot see, and runs the loop filter at
+libvpx's level for the quantizer. Superblocks whose source has stopped changing are refined for a
+few frames, then skip whole, in a segment of their own, without being searched or decided: an
+unchanged 1080p frame costs about 130 bytes. An encoding session takes NV12 or BGRA pictures from
+host memory, or BGRA textures of an application's Direct3D 11 device without passing them through
+the host, through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight, and
 `vp9e-cli capture` codes a display live through Desktop Duplication. An application that streams
 beside a game can ask Windows to schedule its GPU work ahead of the game's, which the library
 never does on its own: beside a game stand-in holding an RTX 5060 at full load, the REALTIME class

@@ -11,8 +11,9 @@
 //   their vector, each round reading the round before's vectors from a copy;
 // - CODE, every superblock in one dispatch: every inter block's prediction and residual, with
 //   `decide` its skip flag and whether intra beats it; intra blocks only labelled; on frames that
-//   decide their blocks under TX_MODE_SELECT, whose transforms are 4x4 and 8x8, a kernel of its
-//   own with lib/sizes8's smaller arrays (inter_sb_code8x8), several times as many at once;
+//   decide their blocks under TX_MODE_SELECT, whose residuals take 4x4 and 8x8 transforms, a
+//   kernel of its own with lib/sizes8's smaller arrays (inter_sb_code8x8), several times as many
+//   at once;
 // - PREPARE, a workgroup per superblock: each intra block's intra neighbours above, to the left
 //   and above left, whose final reconstruction its prediction reads, counted, and the blocks
 //   with none queued;
@@ -41,9 +42,10 @@
 // choice times sad_per_bit, among zero, the motion search's vectors of the block and of its
 // neighbours, and the previous frame's vector there, in rounds that let neighbours agree
 // (start_block, choose_block); skip, where the residual's drop in squared error is not worth its
-// estimated rate times rdmult; and, where the residual is worth coding, intra DC, V, H or TM
-// instead if one costs less (decide_intra), as libvpx's realtime mode decision does
-// (vp9_pickmode.c). Its bit costs come from the frame's probabilities.
+// estimated rate times rdmult, but for a correction of the block's average colour (code_tint);
+// and, where the residual is worth coding, intra DC, V, H or TM instead if one costs less
+// (decide_intra), as libvpx's realtime mode decision does (vp9_pickmode.c). Its bit costs come
+// from the frame's probabilities.
 //
 // With `use_statics` set, a static superblock's blocks are the largest squares the frame's edges
 // allow, as the host's partitions make them, each with the host's static cell: they skip,
@@ -1103,14 +1105,25 @@ bool decide_intra(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     return true;
 }
 
+// What worth_coding finds of a block's residual.
+struct Worth
+{
+    // Whether it is worth coding.
+    bool coding;
+    // Eight times its sum over the block in U and in V.
+    int2 tint;
+};
+
 // Whether the residual of the inter block whose prediction is in the reconstruction, over every
 // plane, is worth coding: libvpx's RDCOST of coding it against that of skipping it, each with the
 // skip flag's cost.
-bool worth_coding(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint luma_log2,
-                  uint chroma_log2, uint skip_ctx, uint t)
+Worth worth_coding(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint luma_log2,
+                   uint chroma_log2, uint skip_ctx, uint t)
 {
     int64_t error = 0;
     int64_t rate = 0;
+    Worth worth;
+    worth.tint = int2(0, 0);
     for (uint plane = 0; plane < 3; plane++)
     {
         uint shift = plane == 0 ? 0 : 1;
@@ -1147,15 +1160,48 @@ bool worth_coding(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint lu
                 }
                 error += g.error;
                 rate += g.rate;
+                if (plane == 1)
+                    worth.tint.x += g.sum;
+                if (plane == 2)
+                    worth.tint.y += g.sum;
             }
         }
     }
-    if (rate == 0)
-        return false;
     int64_t rdmult = refreshed(f, mi_row, mi_col) ? f.refresh.rdmult : f.rdmult;
     int64_t coded = ((rate + f.costs.skip[skip_ctx][0]) * rdmult + 256) >> 9;
     int64_t skipped = (int64_t(f.costs.skip[skip_ctx][1]) * rdmult + 256) >> 9;
-    return coded - skipped < (error << 7);
+    worth.coding = rate != 0 && coded - skipped < (error << 7);
+    return worth;
+}
+
+// Corrects the average colour of a block whose residual is not worth coding: a tint over a whole
+// block lies below the quantizer in every small transform, and stays from frame to frame. The
+// block takes its largest transform, with the DC level of one or both chroma planes, as `tint`
+// (Worth) gives it, and no other: for blocks of 32x32 and 64x64 under TX_MODE_SELECT, whose chroma
+// is one transform of 16x16 or 32x32. A level is coded where what it adds to every sample, a whole
+// number and at fine quantizers often none, brings the average nearer: with a chroma sample's
+// squared error counted four times, for the four pixels it colours, that is worth the level's bits
+// by worth_coding's measure, but for the smallest gains. Returns whether there is such a level.
+bool code_tint(InterFrame* f, uint mi_row, uint mi_col, uint chroma_log2, int2 tint, uint t)
+{
+    Quantizer q = quant_at(f, 1, mi_row, mi_col);
+    bool is32 = chroma_log2 == 5;
+    bool any = false;
+    [ForceUnroll]
+    for (uint plane = 1; plane < 3; plane++)
+    {
+        // The DC coefficient, 128 times the average.
+        int dc = (plane == 1 ? tint.x : tint.y) / (is32 ? 64 : 16);
+        int level = quantize(dc, is32, q, 0);
+        int added = dc_residual(dequantize(level, is32, q, 0));
+        if (added != 0 && abs(dc) > 64 * abs(added))
+        {
+            code_dc(recon_plane(f, plane), levels_plane(f, plane), nonzero_plane(f, plane),
+                    f.stride_y / 2, mi_col * 4, mi_row * 4, chroma_log2, level, added, t);
+            any = true;
+        }
+    }
+    return any;
 }
 
 // The block's cell and vector, into every cell it covers inside the frame.
@@ -1293,9 +1339,10 @@ void settle_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
 }
 
 // Codes the block (CODE pass): an inter block's prediction from LAST with its vector (with
-// `decide`, the one CHOOSE left); with `decide` the skip choice, and where the residual is worth
-// coding, whether intra beats the vector's cost (decide_intra); an inter block's residual in every
-// transform block in the residual syntax's order; then its cells. An intra block is only labelled, in every cell it covers: the INTRA pass
+// `decide`, the one CHOOSE left); with `decide` the skip choice, where it skips the correction of
+// its colour (code_tint), and where the residual is worth coding, whether intra beats the vector's
+// cost (decide_intra); an inter block's residual in every transform block in the residual syntax's
+// order; then its cells. An intra block is only labelled, in every cell it covers: the INTRA pass
 // codes it once its neighbours' reconstruction is final.
 void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
                 bool decide, uint t)
@@ -1324,12 +1371,14 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
         tx = uint2(luma, min(luma, largest.y));
     }
     // No larger than the kernel's arrays hold: the host gives the 8x8 kernel only frames that
-    // decide their blocks under TX_MODE_SELECT, whose coded transforms are 4x4 and 8x8.
+    // decide their blocks under TX_MODE_SELECT, whose residuals take 4x4 and 8x8 transforms.
     tx = min(tx, uint2(MAX_TX_LOG2, MAX_TX_LOG2));
+    bool nonzero = false;
     if (decide)
     {
-        skip = !worth_coding(f, mi_row, mi_col, mi_size, tx.x, tx.y,
-                             skip_context_known(f, mi_row, mi_col, tile_start), t);
+        Worth worth = worth_coding(f, mi_row, mi_col, mi_size, tx.x, tx.y,
+                                   skip_context_known(f, mi_row, mi_col, tile_start), t);
+        skip = !worth.coding;
         if (!skip
             && decide_intra(f, mi_row, mi_col, mi_size, tile_start,
                             f.choices[at * CHOICE_WORDS + CHOICE_COST], t))
@@ -1338,9 +1387,14 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
             write_cells(f, mi_row, mi_col, mi_size, f.grid[at], int2(0, 0), t);
             return;
         }
+        if (skip && mi_size >= 4 && f.tx_mode == TX_MODE_SELECT
+            && code_tint(f, mi_row, mi_col, largest.y, worth.tint, t))
+        {
+            nonzero = true;
+            tx = largest;
+        }
     }
 
-    bool nonzero = false;
     for (uint plane = 0; plane < 3 && !skip; plane++)
     {
         uint shift = plane == 0 ? 0 : 1;

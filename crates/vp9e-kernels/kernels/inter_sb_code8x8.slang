@@ -1,6 +1,7 @@
-// inter_sb's CODE pass (lib/inter_sb.slang) for frames whose transforms are at most 8x8: P frames
-// that decide their blocks under TX_MODE_SELECT. The same code as inter_sb_code with lib/sizes8's
-// smaller groupshared arrays, so about three times as many superblocks are coded at once.
+// inter_sb's CODE pass (lib/inter_sb.slang) for frames whose residuals take transforms of at most
+// 8x8: P frames that decide their blocks under TX_MODE_SELECT. The same code as inter_sb_code with
+// lib/sizes8's smaller groupshared arrays, so about three times as many superblocks are coded at
+// once.
 
 import inter_sb;
 import sizes8;

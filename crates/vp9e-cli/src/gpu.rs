@@ -33,7 +33,7 @@ use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{
-    Layout, Picture, encode_inter_frame, encode_key_frame, superblock_changes,
+    Layout, Picture, encode_inter_frame, encode_key_frame, superblock_changes, tints,
 };
 use vp9e_ref::loopfilter::loop_filter;
 use vp9e_ref::streams::{
@@ -500,6 +500,7 @@ impl Checker {
                     &inter,
                     &prev.recon,
                     Some(&prev.grid),
+                    &tints(&coded.grid, &layout, &coded.levels, coded.recon.strides),
                 );
                 // Every P frame updates the segment map, the key frame clears it.
                 let map: Vec<u8> = prev.grid.iter().map(|b| b.segment_id).collect();
@@ -660,6 +661,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 &inter,
                 &prev.recon,
                 Some(&prev.grid),
+                &[],
             );
             cpu_filter(&mut cpu.recon, &grid, &layout, &filter);
             if grid != coded.grid || cpu.levels != coded.levels || cpu.recon != coded.recon {
