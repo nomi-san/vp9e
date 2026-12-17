@@ -72,11 +72,15 @@
 //!   straight line to that frame's bits at its quantizer. A picture coded finer than its reference
 //!   codes the error its reference kept too, and coded as coarse as the reference, next to nothing;
 //!   priced by the model, more than half of them came out at under half of their target. Later
-//!   attempts follow the line through the last two. What an index finer than the last frame costs
-//!   then limits how much finer the frames after it go: the correction factor learns from the
-//!   attempt that stood, and alone would send the next frame back to the quantizer that failed.
-//!   Each finer frame measures the cost again. libvpx codes a frame again only for a scene change,
-//!   at the configured worst.
+//!   attempts follow the line through the last two. Where the last frame was coarser than the
+//!   attempt that failed, what an index took between that attempt and the one that stood then
+//!   limits how much finer the frames after it go, even where a full buffer lowers the highest
+//!   quantizer further (D288): the correction factor learns from the attempt that stood, and alone
+//!   would send the next frame back to the quantizer that failed. Each finer frame measures that
+//!   cost again, and each frame that does not halves it. Taken from the last frame's bits, which
+//!   hold none of what is new in this one, and kept until a finer frame, it came out higher than
+//!   any target and let none follow: a scroll stayed at one quantizer for seconds, at 8 to 32% of
+//!   its bitrate. libvpx codes a frame again only for a scene change, at the configured worst.
 //! - For screen content, a P frame's quantizer index is at most 8 below the last frame's when that
 //!   frame coded fresh content (D102): `vp9_cyclic_refresh_limit_q`, which libvpx's `adjust_q_cbr`
 //!   applies to screen content with cyclic refresh, there after every frame. On motion, a frame
@@ -565,7 +569,7 @@ pub struct RateControl {
     last_fresh: bool,
     /// The bits the last frame with fresh content spent on it, at `q_1`; the most there are for a
     /// key frame, whose bits say nothing of a P frame's. And what each index finer than the last
-    /// frame's costs, in bits, 0 until an attempt fails for it (D279).
+    /// frame's costs, in bits, 0 until an attempt fails for it (D279, D288).
     bits_1: i64,
     finer_bits: i64,
     /// The last attempt at the frame to be updated next that was not let stand (D279): its
@@ -758,13 +762,16 @@ impl RateControl {
                 } else {
                     best
                 };
-                // As many indices finer than the last frame as the target pays for (D279).
-                let best = if !key && self.last_fresh && self.finer_bits > 0 {
+                // As many indices finer than the last frame as the target pays for, to the nearest
+                // (D279), whatever the active worst (D288).
+                let (best, worst) = if !key && self.last_fresh && self.finer_bits > 0 {
                     let room = (target - self.overhead).saturating_sub(self.bits_1).max(0);
-                    let indices = u8::try_from(room / self.finer_bits).unwrap_or(u8::MAX);
-                    best.max(self.q_1.saturating_sub(indices)).min(worst)
+                    let indices = (room + self.finer_bits / 2) / self.finer_bits;
+                    let indices = u8::try_from(indices).unwrap_or(u8::MAX);
+                    let finest = self.q_1.saturating_sub(indices);
+                    (best.max(finest), worst.max(finest))
                 } else {
-                    best
+                    (best, worst)
                 };
                 let window = (i32::from(self.rc_1) * i32::from(self.rc_2) == -1
                     && self.q_1 != self.q_2)
@@ -866,9 +873,6 @@ impl RateControl {
         {
             return None;
         }
-        if self.coarser_last(changed, tried.q) {
-            self.finer_bits = (changed - self.bits_1) / i64::from(self.q_1 - tried.q);
-        }
         // Within the VBV, which may have become smaller since the frame was planned (D281).
         let target = (target.min(self.maximum) - self.overhead).max(0);
         let before = self.attempt.replace((tried.q, changed));
@@ -960,7 +964,8 @@ impl RateControl {
     /// [`few_changed`] macroblocks counts as none.
     pub fn update(&mut self, coded: &Coded) {
         let bits = |bytes: u64| i64::try_from(bytes.saturating_mul(8)).unwrap_or(i64::MAX);
-        self.attempt = None;
+        let failed = self.attempt.take();
+        let failed = failed.filter(|&(q, bits)| self.coarser_last(bits, q));
         if let Mode::Cbr { .. } = self.config.mode {
             // update_buffer_level_postencode, with the floor libvpx keeps for screen content and
             // a second's bits for games and video.
@@ -991,9 +996,15 @@ impl RateControl {
         let correction = self.update_factor(coded.key, coded.q, coded.effective_mbs, fresh_bits);
         if coded.key {
             self.finer_bits = 0;
+        } else if let Some((q, bits)) = failed
+            && q < coded.q
+        {
+            self.finer_bits = (bits - fresh_bits) / i64::from(coded.q - q);
         } else if self.finer_bits > 0 && coded.q < self.q_1 {
             let took = (fresh_bits - self.bits_1) / i64::from(self.q_1 - coded.q);
             self.finer_bits = (self.finer_bits + took.max(0)) / 2;
+        } else {
+            self.finer_bits /= 2;
         }
         self.q_2 = self.q_1;
         self.q_1 = coded.q;
@@ -4407,7 +4418,9 @@ mod tests {
             for q in [180, 200, 230] {
                 for times in [2, 3, 8] {
                     let (mut rc, plan) = game(last);
-                    fits(&mut rc, &plan, q, |x| square(times * GAME_VBV, q, x));
+                    let at = |x| square(times * GAME_VBV, q, x);
+                    let next = fits(&mut rc, &plan, q, at);
+                    take(&mut rc, false, next, at(next));
                     assert_eq!(rc.finer_bits, 0);
                 }
             }
@@ -4447,7 +4460,9 @@ mod tests {
             rc.overhead = 4000;
             rc.bits_off_target = GAME_VBV;
             let plan = rc.plan(false, 0);
-            fits(&mut rc, &plan, 180, |x| square(4 * GAME_VBV, 180, x));
+            let at = |x| square(4 * GAME_VBV, 180, x);
+            let next = fits(&mut rc, &plan, 180, at);
+            take(&mut rc, false, next, at(next));
             assert_eq!(rc.finer_bits, 0);
         }
     }
@@ -4519,12 +4534,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_failed_attempt_slows_the_frames_after_it() {
-        let bounds = |rc: &RateControl| match rc.clone().plan(false, 0).pick.choice {
+    /// The finest and the coarsest quantizer the next P frame may take.
+    fn bounds(rc: &RateControl) -> (u8, u8) {
+        match rc.clone().plan(false, 0).pick.choice {
             Choice::Regulate { best, worst, .. } => (best, worst),
             Choice::Fixed(_) => panic!("a bitrate regulates"),
-        };
+        }
+    }
+
+    /// An attempt at the next frame at `q` that takes `bits` bits and does not stand.
+    fn fail(rc: &mut RateControl, q: u8, bits: i64) {
+        let again = rc.next_attempt(GAME_VBV, &attempt(q, 8160), &took(bits, 0));
+        assert!(again.is_some(), "{q}: {bits}");
+    }
+
+    #[test]
+    fn a_failed_attempt_slows_the_frames_after_it() {
         let best = |rc: &RateControl| bounds(rc).0;
         // What the next frame could take had no attempt failed.
         let free = |rc: &RateControl| {
@@ -4534,64 +4559,117 @@ mod tests {
                 ..rc.clone()
             })
         };
-        // After frames at 220 of half a VBV, one at 150 takes four: 1/70 of the difference an
-        // index. Coded again at 210 it takes 10,000 bits more than they did, 1,000 an index; the
-        // cost is the mean of the two.
+        // After frames at 220 of half a VBV, one at 150 takes four, at 170, coded again, two, and
+        // at 210, where it stands, half a VBV and 10,000 bits: 1/40 of the difference between the
+        // last two an index.
         let half = GAME_VBV / 2;
+        let bits = half + 10_000;
         let failed = || {
             let (mut rc, _) = game(200);
             for _ in 0..10 {
                 take(&mut rc, false, 220, half);
             }
             assert_eq!(best(&rc), free(&rc));
-            let parts = took(4 * GAME_VBV, 0);
-            rc.next_attempt(GAME_VBV, &attempt(150, 8160), &parts)
-                .unwrap();
-            let failed = (4 * GAME_VBV - half) / 70;
-            assert_eq!(rc.finer_bits, failed);
-            take(&mut rc, false, 210, half + 10_000);
-            assert_eq!(rc.finer_bits, (failed + 1000) / 2);
+            fail(&mut rc, 150, 4 * GAME_VBV);
+            fail(&mut rc, 170, 2 * GAME_VBV);
+            take(&mut rc, false, 210, bits);
+            assert_eq!(rc.finer_bits, (2 * GAME_VBV - bits) / 40);
             rc
         };
         // The next frame goes as many indices finer as its target pays for past the last one's
-        // bits; one over its target lets no finer one follow.
+        // bits, to the nearest; one over its target lets no finer one follow.
         let mut rc = failed();
-        let target = rc.clone().plan(false, 0).pick.target;
-        let indices = (target - half - 10_000) / rc.finer_bits;
-        assert!(indices > 2 && 210 - indices > i64::from(free(&rc)));
-        assert_eq!(i64::from(best(&rc)), 210 - indices);
+        let room = rc.clone().plan(false, 0).pick.target - bits;
+        for (cost, indices) in [(room / 5, 5), (room * 2 / 9, 5), (room * 2 / 9 + 10, 4)] {
+            rc.finer_bits = cost;
+            assert_eq!(best(&rc), 210 - indices, "{cost}");
+        }
+        let mut rc = failed();
         take(&mut rc, false, 206, 2 * GAME_VBV);
         assert!(best(&rc) == 206 && free(&rc) < 206);
-        // Finer frames that take no more wear the cost down, however slowly they start, and one
-        // that takes less halves it.
-        let mut rc = failed();
-        let mut q = 210;
-        let mut frames = 0;
-        while best(&rc) > free(&rc) {
-            q = best(&rc).min(q - 1);
-            take(&mut rc, false, q, half + 10_000);
-            frames += 1;
+        // A finer frame measures the cost again, the mean of the two; one that takes less, and one
+        // that is no finer, halve it.
+        let cost = failed().finer_bits;
+        for (q, more, expected) in [
+            (205, 5000, (cost + 1000) / 2),
+            (209, -bits / 2, cost / 2),
+            (210, bits, cost / 2),
+            (215, bits, cost / 2),
+        ] {
+            let mut rc = failed();
+            take(&mut rc, false, q, bits + more);
+            assert_eq!(rc.finer_bits, expected, "{q}");
         }
-        assert!((1..8).contains(&frames), "{frames}");
+        // A finer frame whose attempt only refined too much stands at its quantizer and measures
+        // the cost too.
         let mut rc = failed();
-        let cost = rc.finer_bits;
-        take(&mut rc, false, 209, half / 2);
-        assert_eq!(rc.finer_bits, cost / 2);
-        // A full buffer's highest quantizer stays above the bound.
+        let parts = took(bits + 1, 2 * GAME_VBV);
+        let again = rc.next_attempt(GAME_VBV, &attempt(205, 8160), &parts);
+        assert_eq!(pick_q(&again.unwrap(), 8160), 205);
+        take(&mut rc, false, 205, bits + 5000);
+        assert_eq!(rc.finer_bits, (cost + 1000) / 2);
+        // So frames that take no more soon go as fine as they would have.
+        let mut rc = failed();
+        assert!(best(&rc) > free(&rc));
+        for _ in 0..8 {
+            let q = best(&rc);
+            take(&mut rc, false, q, bits);
+        }
+        assert_eq!(best(&rc), free(&rc));
+        // The active worst that a full buffer lowers gives way to the limit: where an index costs
+        // over half a VBV, one index finer than the last frame.
         let (mut rc, _) = game(220);
-        let parts = took(40 * GAME_VBV, 0);
-        rc.next_attempt(GAME_VBV, &attempt(150, 8160), &parts)
-            .unwrap();
+        take(&mut rc, false, 220, half);
+        fail(&mut rc, 150, 40 * GAME_VBV);
         take(&mut rc, false, 219, half);
-        let (best_q, worst_q) = bounds(&rc);
-        assert!(best_q == worst_q && worst_q < 210, "{best_q} {worst_q}");
-        // A key frame and a scene change end it.
+        assert_eq!(bounds(&rc), (218, 218));
+        rc.finer_bits = 0;
+        assert!(bounds(&rc).1 < 210, "{:?}", bounds(&rc));
+        // It holds neither a frame after one that only refined nor a key frame, and a key frame and
+        // a scene change end it.
+        let mut rc = failed();
+        let key = |rc: &RateControl| rc.clone().plan(true, 0).pick.choice;
+        let mut unlimited = rc.clone();
+        unlimited.finer_bits = 0;
+        assert_eq!(key(&rc), key(&unlimited));
+        code_frame(&mut rc, false, 0, Some(210));
+        assert!(rc.finer_bits > 0 && best(&rc) == free(&rc));
         let mut rc = failed();
         take(&mut rc, true, 210, half);
         assert_eq!(best(&rc), free(&rc));
         let mut rc = failed();
         rc.scene_changed(0, 210);
         assert_eq!(best(&rc), free(&rc));
+    }
+
+    #[test]
+    fn a_quantizer_does_not_freeze_after_new_content() {
+        // A scroll at a low bitrate: a frame with new lines takes 3.28 VBVs at 8 indices finer than
+        // the last one, which took 0.34, and still 2.25 at one index finer, for the lines and not
+        // for the index. It stands at 1.21, coarser than the last one. The frames after it, without
+        // new lines, go finer again.
+        let vbv = |hundredths: i64| GAME_VBV * hundredths / 100;
+        let mut rc = game(200).0;
+        take(&mut rc, false, 161, vbv(34));
+        fail(&mut rc, 153, vbv(328));
+        fail(&mut rc, 160, vbv(225));
+        take(&mut rc, false, 170, vbv(121));
+        let mut q = 170;
+        for _ in 0..4 {
+            q = bounds(&rc).0;
+            take(&mut rc, false, q, vbv(30));
+        }
+        assert!(q < 150, "{q}");
+        // Nor where an index did cost more than any target leaves.
+        let mut rc = game(200).0;
+        take(&mut rc, false, 170, vbv(10));
+        fail(&mut rc, 169, vbv(500));
+        take(&mut rc, false, 170, vbv(10));
+        assert_eq!(bounds(&rc).0, 170);
+        for _ in 0..4 {
+            take(&mut rc, false, 170, vbv(10));
+        }
+        assert!(bounds(&rc).0 < 170);
     }
 
     #[test]

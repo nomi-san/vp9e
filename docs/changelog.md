@@ -2,6 +2,37 @@
 
 Working log, newest first.
 
+## 2026-12-17 - M6.9: a frame coded again no longer holds the quantizer
+
+- After a P frame far over the VBV was coded again, the quantizer could stop where it was for
+  seconds. A scrolling page at 2 to 4 Mbps did so in 22 of 63 streams of 5 s, in three of them for
+  the last 3.7 s. It then took 8 to 32% of its bitrate while its picture stayed coarse. A video in a
+  desktop did so for half a second in 5 of 21 streams at 2 Mbps. None of the 84 does now.
+- What an index finer costs limits how much finer the frames after such a frame go. It came from the
+  size of the attempt that failed and that of the last frame, which holds nothing of what was new in
+  the picture, so it could come out higher than any target. And only a finer frame measured it
+  again, which it then never let come.
+- It now comes from two sizes of the same picture, the failed attempt's and that of the one that
+  stood, and every frame that does not measure it halves it.
+- The limit now also holds where a full buffer lowers the highest quantizer. That sent a game's next
+  frame back to the quantizer that had just failed, for up to 28 frames in a row each coded twice,
+  now 3 at most.
+- In 260 streams of 13 clips at 2 to 16 Mbps with a one-frame VBV, 1,859 of 78,260 frames are coded
+  again for 2,357 before, and 89 right after another one for 927. The scrolling page gains 0.7 and
+  1.3 dB of PSNR-Y at 2 and 4 Mbps, where it spends 13 and 9% more, and codes 4 and 2 more of 301
+  frames again at 3 and 4 Mbps. The ten desktop clips gain 0.15 and 0.18 dB on average at 2 and 4
+  Mbps, and up to 0.04 above.
+- starcraft coded 14 to 20% of its frames again at 2 to 8 Mbps and now codes 10 to 11%. It loses 0.3
+  dB at 2 Mbps and 0.1 to 0.2 above for 2 to 6% fewer bits (BD-rate +1.0% by PSNR-Y, +0.3% by SSIM,
+  +0.1% by VMAF), and its frames arrive 1 to 2 ms earlier at the median, from capture to the last
+  bit on a link of the bitrate. The other two games stay within 0.03 dB.
+- Streams at constant quantizers, with a one-second VBV or with a frame encoded ahead are the same
+  byte for byte (78 of 78), and a 1080p frame takes as long as before on an RTX 5060.
+- Tests: the sequence of frames that stopped the quantizer no longer does, and the limit is the one
+  the rule gives after every kind of frame (24 mutants, all caught). The GPU tests pass on the
+  RTX 5060 under CUDA and under Vulkan on the Radeon 780M and the Arc A380, and the inter and
+  session tests with the compiled kernels run on the CPU.
+
 ## 2026-12-17 - M6.9: a large block without residual keeps its average colour
 
 - Games lost colour at low bitrates that libvpx keeps. At 1080p60 and 2 to 8 Mbps minecraft's chroma
