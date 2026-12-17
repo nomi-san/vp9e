@@ -5,57 +5,66 @@ desktop and game streaming.
 
 ## Status
 
-Pre-alpha. The bitstream writer and a CPU reference encoder produce key frames and inter frames
-(every inter mode, motion vectors, residual, the loop filter) that rusty_vp9, FFmpeg's VP9 decoder,
-libvpx and the hardware decoders of all three vendors decode bit-exactly. The GPU codes key frames
-end to end (colour conversion, intra coding and entropy coding), and inter frames for decisions it
-is given (inter prediction with every filter, residual and entropy coding), on CUDA and on Vulkan,
-across NVIDIA, AMD and Intel GPUs. Every runtime and device produces the same bytes, the same as the
-CPU reference given the same decisions. The GPU searches each 16x16 block's motion vector to a
-quarter of a sample, decides each block's mode and skip itself, corrects a large skipped block's
-average colour, which inter frames' small transforms cannot see, and runs the loop filter at
-libvpx's level for the quantizer. Superblocks whose source has stopped changing are refined for a
-few frames, then skip whole, in a segment of their own, without being searched or decided: an
-unchanged 1080p frame costs about 130 bytes. An encoding session takes NV12 or BGRA pictures from
-host memory, or BGRA textures of an application's Direct3D 11 device without passing them through
-the host, through the Rust API or the C ABI in `include/vp9e.h`, with several frames in flight, and
-`vp9e-cli capture` codes a display live through Desktop Duplication. An application that streams
-beside a game can ask Windows to schedule its GPU work ahead of the game's, which the library
-never does on its own: beside a game stand-in holding an RTX 5060 at full load, the REALTIME class
-kept a session's latency near its idle latency; `docs/gpu-priority.md` gives the defaults and what
-each choice cost a real game on NVIDIA and AMD. Sessions code at a constant
-quantizer or a constant bitrate, by libvpx's one-pass CBR, and no frame comes out larger than
-hardware decoders take. With a VBV of one frame, as low-latency streaming wants, a P frame aims
-near three quarters of a frame's share, as libvpx's do, so that one larger than predicted still
-fits; such a stream runs up to a quarter under its bitrate. One that comes out over one and a half
-times the VBV all the same is coded again, coarser, when the application locks it, unless it has
-encoded the next one already: some 3 ms more on an RTX 5060 at 1080p, where the link would take 8 or
-more over the excess. The frames after an overshoot pay it back, up to a second's bits for games and
-video and up to the VBV's size for screen content. An application whose link slows down or speeds up
-changes a running session's bitrate, frame rate or VBV between two frames, without a key frame: what
-was still to send counts as debt at the new rates. One whose viewer loses a frame reports it, and
-the next frame predicts from an older one that the viewer has and the session kept: a key frame
-would be 3 to 6 times as large, for games 1.6 times. For screen content a P frame's quantizer comes
-down at most 8 indices from the frame before's, as libvpx's does, so motion does not swing between
-frames that code everything again and frames left with nothing; and a frame that changes most of the
-picture, as a game, a pan or a scroll does, codes a rotating share of its changed superblocks at a
-finer quantizer, in a segment of their own, as libvpx's cyclic refresh does, so that motion spends
-its bitrate on content that then stays sharp. A new picture after a still one, a slide change, would
-come out several times a frame's share at the quantizer its bitrate gives; it is measured on the GPU
-before it is coded and takes the finest quantizer at which a bound on its size fits its budget, or
-the session's coarsest where none does, as libvpx's encoder codes every one, and the rate control
-resets. A change to part of the screen keeps the quantizer its bitrate gives. Under a bitrate, each
-frame's budget refines the superblocks that stopped changing at a coarse quantizer, the coarsest
-first, down to the session's minimum quantizer (40 by default): a frame's changes leave refinement
-what it would cost, up to three quarters of the budget. A frame that changes under 1% of the
-picture, as a blinking cursor does, refines as a still frame does and leaves the rate control's
-averages as they are, so that the next change is not held at the fine quantizer refinement reached.
-Each superblock is priced from its own last coding, and no lower than libvpx's model of the error
-refining it codes, so that detail a coarse coding dropped, as text's, is not priced as if it cost
-nothing. So a slide shown after a change sharpens instead of staying as coarse as the frame that
-brought it, and a still desktop around a playing video sharpens while it plays; each frame says
-whether refinement is pending, so a capture that codes only changed frames, as `vp9e-cli capture`
-does, codes its last one again until it is done.
+Pre-alpha. This works today:
+
+### Encoding
+
+- The GPU codes key frames and inter frames from end to end: colour conversion, motion search,
+  block decisions, residual, loop filter and entropy coding.
+- It runs on CUDA (NVIDIA) and on Vulkan (NVIDIA, AMD, Intel). Every GPU produces the same bytes.
+- A CPU reference encoder, given the same decisions, produces those bytes too. The tests compare
+  the two.
+- The streams decode bit-exactly in libvpx, FFmpeg, rusty_vp9 and the hardware decoders of NVIDIA,
+  AMD and Intel.
+
+### Picture
+
+- Motion vectors are searched for every 16x16 block, to a quarter of a sample.
+- Parts of the picture that stop changing are refined for a few frames, then skipped. An unchanged
+  1080p frame takes about 130 bytes.
+- So a new slide sharpens after it appears, and a still desktop sharpens around a playing video.
+- A large block that is skipped still has its average colour corrected, so that a faint tint does
+  not stay in the picture.
+
+### Input and output
+
+- Pictures come from host memory (NV12 or BGRA) or from Direct3D 11 textures (BGRA), which never
+  pass through the host.
+- There is a Rust API and a C ABI, in `include/vp9e.h`. Several frames can be in flight.
+- `vp9e-cli capture` codes a display live, through Desktop Duplication.
+- Each frame says whether refinement is still pending. A capture that codes only changed frames
+  can then code the last one again until it is done.
+
+### Rate control
+
+- Constant quantizer, or constant bitrate with libvpx's one-pass CBR.
+- No frame is larger than hardware decoders take.
+- For low latency, use a VBV of one frame. P frames then aim near three quarters of a frame's
+  share, so that one larger than predicted still fits. Such a stream runs up to a quarter under
+  its bitrate.
+- A P frame over one and a half times the VBV is coded again, coarser, unless the next one is
+  encoded already. It takes some 3 ms at 1080p on an RTX 5060, and saves the link 8 ms or more.
+- In screen content, when most of the picture moves, a rotating share of it is coded finer, as
+  libvpx's cyclic refresh does.
+- In screen content, a slide change is measured on the GPU first, then coded as finely as its
+  budget allows.
+- All the rules, and where they differ from libvpx's, are at the top of
+  [rate.rs](crates/vp9e-core/src/rate.rs).
+
+### On an unsteady network
+
+- The bitrate, the frame rate and the VBV can change between two frames, without a key frame.
+- A lost frame needs no key frame: the application reports it, and the next frame predicts from an
+  older one that the viewer has. A key frame would be 3 to 6 times as large, for games 1.6 times.
+
+### Beside a game
+
+- An application can ask Windows to schedule its GPU work ahead of the game's. The library never
+  does so on its own.
+- With a stand-in for a game holding an RTX 5060 at full load, the REALTIME class kept the latency
+  near its idle level.
+- [docs/gpu-priority.md](docs/gpu-priority.md) gives the defaults, and what each choice cost a real
+  game on NVIDIA and AMD.
 
 ## Requirements
 
