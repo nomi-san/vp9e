@@ -1,12 +1,12 @@
 //! GPU motion search on pictures moved by known vectors: every block clear of the frame's edges
 //! must find its vector exactly, beyond the search's reach where the previous frame's blocks moved
 //! near it or where a pane jumps straight up, down or across, and every runtime must find the same
-//! vectors.
+//! vectors. A fast preset's shallower search finds what lies in its reach, at its precision.
 
 #![cfg(windows)]
 
 use vp9e::frame::{FrameOutput, cell_words};
-use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
+use vp9e::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::{BlockSize, TxSize};
 use vp9e_core::header::InterpFilter;
@@ -138,6 +138,7 @@ fn known_vectors_are_found<G: Gpu>(gpu: &G) {
             let params = MotionParams {
                 filter,
                 allow_high_precision_mv: true,
+                depth: SearchDepth::FULL,
             };
             let found = search(gpu, &searcher, &source, &last, &params, None);
             let mut checked = 0;
@@ -207,6 +208,7 @@ fn screen_like_blocks_keep_whole_vectors<G: Gpu>(gpu: &G) {
     let params = MotionParams {
         filter: InterpFilter::Regular,
         allow_high_precision_mv: true,
+        depth: SearchDepth::FULL,
     };
     let found = search(gpu, &searcher, &source, &last, &params, None);
     let mut checked = 0;
@@ -243,7 +245,7 @@ fn vulkan_motion_beyond_the_reach_follows_the_previous_frame() {
 /// A textured picture moved 100 samples across and 60 up, beyond the search's reach of +-64
 /// samples around zero and off the straight moves a superblock's jump takes: every block clear of
 /// the edges finds the vector where the previous frame's blocks moved near it (7 and 5 samples
-/// off), and none without them.
+/// off), and none without them, or with a fast preset's search, which leaves the windows out.
 fn motion_beyond_the_reach_follows_the_previous_frame<G: Gpu>(gpu: &G) {
     let searcher = MotionSearch::new(gpu).unwrap();
     let mut rng = Rng::new(0x0066_6172);
@@ -272,14 +274,24 @@ fn motion_beyond_the_reach_follows_the_previous_frame<G: Gpu>(gpu: &G) {
     let params = MotionParams {
         filter: InterpFilter::Regular,
         allow_high_precision_mv: true,
+        depth: SearchDepth::FULL,
     };
     let with = search(gpu, &searcher, &source, &last, &params, Some(&prev));
     let without = search(gpu, &searcher, &source, &last, &params, None);
+    let shallow = MotionParams {
+        depth: SearchDepth {
+            windows: false,
+            ..SearchDepth::FULL
+        },
+        ..params
+    };
+    let windowless = search(gpu, &searcher, &source, &last, &shallow, Some(&prev));
     let mut checked = 0;
-    for (i, (&found, &alone)) in with.iter().zip(&without).enumerate() {
+    for (i, ((&found, &alone), &fast)) in with.iter().zip(&without).zip(&windowless).enumerate() {
         let (bx, by) = (i % width.div_ceil(16), i / width.div_ceil(16));
         let what = format!("block ({bx}, {by}) on {}", gpu.name());
         assert_ne!(alone, mv, "{what} without the previous frame");
+        assert_ne!(fast, mv, "{what} without the windows");
         if clear_of_the_edges(bx, by, mv, width, height) {
             checked += 1;
             assert_eq!(found, mv, "{what}");
@@ -305,8 +317,9 @@ fn vulkan_a_pane_jump_is_found_in_its_frame() {
 
 /// A textured picture whose pane, four superblocks across and two down, shows LAST's content from
 /// 100 samples higher, the rest unchanged: with no previous frame, every block of the pane a block
-/// in from its edges finds the jump, beyond the search's reach around zero. (Blocks on the edges
-/// search at a quarter of the size with a window reaching past the pane.)
+/// in from its edges finds the jump, beyond the search's reach around zero, and none does with the
+/// windows left out. (Blocks on the edges search at a quarter of the size with a window reaching
+/// past the pane.)
 fn a_pane_jump_is_found_in_its_frame<G: Gpu>(gpu: &G) {
     let searcher = MotionSearch::new(gpu).unwrap();
     let mut rng = Rng::new(0x6a75_6d70);
@@ -324,11 +337,26 @@ fn a_pane_jump_is_found_in_its_frame<G: Gpu>(gpu: &G) {
     let params = MotionParams {
         filter: InterpFilter::Regular,
         allow_high_precision_mv: true,
+        depth: SearchDepth::FULL,
     };
     let found = search(gpu, &searcher, &source, &last, &params, None);
+    let shallow = MotionParams {
+        depth: SearchDepth {
+            windows: false,
+            ..SearchDepth::FULL
+        },
+        ..params
+    };
+    let windowless = search(gpu, &searcher, &source, &last, &shallow, None);
     let mut checked = 0;
-    for (i, &got) in found.iter().enumerate() {
+    for (i, (&got, &fast)) in found.iter().zip(&windowless).enumerate() {
         let (bx, by) = (i % width.div_ceil(16), i / width.div_ceil(16));
+        assert_ne!(
+            fast,
+            mv,
+            "block ({bx}, {by}) on {} without the windows",
+            gpu.name()
+        );
         if (left + 16..right - 16).contains(&(bx * 16))
             && (top + 16..bottom - 16).contains(&(by * 16))
         {
@@ -337,6 +365,98 @@ fn a_pane_jump_is_found_in_its_frame<G: Gpu>(gpu: &G) {
         }
     }
     assert_eq!(checked, 14 * 6);
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_shallow_searches_find_what_they_reach() {
+    shallow_searches_find_what_they_reach(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_shallow_searches_find_what_they_reach() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        shallow_searches_find_what_they_reach(&instance.open(device).unwrap());
+    }
+}
+
+/// The fast presets' searches (D292), on the known vectors: one of whole samples within +-32, one
+/// of half samples, both without the half-size refinement or the windows, and one without the
+/// half-size refinement alone. No vector is finer than the search refines; every vector within
+/// its reach is found exactly where the search's precision holds it, else within that precision;
+/// and none beyond its reach is found.
+fn shallow_searches_find_what_they_reach<G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu).unwrap();
+    let mut rng = Rng::new(0x7368_616c);
+    let (width, height) = (352, 288);
+    let last = textured_picture(width, height, &mut rng);
+    let fast = SearchDepth {
+        half_size: false,
+        ..SearchDepth::FULL
+    };
+    // Each search, its finest step and its reach, in eighths of a sample.
+    let searches = [
+        (
+            SearchDepth {
+                reach: 8,
+                finest: 8,
+                windows: false,
+                ..fast
+            },
+            8,
+            32 * 8,
+        ),
+        (
+            SearchDepth {
+                finest: 4,
+                windows: false,
+                ..fast
+            },
+            4,
+            64 * 8,
+        ),
+        (fast, 1, 64 * 8),
+    ];
+    for (depth, step, reach) in searches {
+        let params = MotionParams {
+            filter: InterpFilter::Regular,
+            allow_high_precision_mv: true,
+            depth,
+        };
+        for mv in VECTORS {
+            let source = translate(&last, mv, InterpFilter::Regular);
+            let found = search(gpu, &searcher, &source, &last, &params, None);
+            let within = mv.row.abs().max(mv.col.abs()) <= reach;
+            let exact = mv.row % step == 0 && mv.col % step == 0;
+            let mut checked = 0;
+            for (i, &got) in found.iter().enumerate() {
+                let (bx, by) = (i % width.div_ceil(16), i / width.div_ceil(16));
+                let what = format!("block ({bx}, {by}), {mv:?}, {depth:?} on {}", gpu.name());
+                assert!(
+                    got.row % step == 0 && got.col % step == 0,
+                    "{what}: {got:?}"
+                );
+                if !clear_of_the_edges(bx, by, mv, width, height) {
+                    continue;
+                }
+                checked += 1;
+                if !within {
+                    assert_ne!(got, mv, "{what}");
+                } else if exact {
+                    assert_eq!(got, mv, "{what}");
+                } else {
+                    let near = |a: i16, b: i16| (a - b).abs() < step;
+                    assert!(
+                        near(got.row, mv.row) && near(got.col, mv.col),
+                        "{what}: {got:?}"
+                    );
+                }
+            }
+            assert!(checked > 100, "{mv:?}, {depth:?}: {checked} blocks checked");
+        }
+    }
 }
 
 #[test]
@@ -354,6 +474,7 @@ fn every_runtime_finds_the_same_vectors() {
     let params = MotionParams {
         filter: InterpFilter::Smooth,
         allow_high_precision_mv: true,
+        depth: SearchDepth::FULL,
     };
     // The previous frame's blocks: intra, or moved anywhere within 200 samples.
     let prev: Vec<BlockInfo> = (0..width.div_ceil(8) * height.div_ceil(8))

@@ -2,6 +2,34 @@
 
 Working log, newest first.
 
+## 2026-12-18 - M6.9: presets P1 to P4 trade the search for speed
+
+- The presets changed nothing until now. P1 to P3 now search vectors less deeply than P4, the
+  default; P5 to P7 code as P4 does for now. All of them are settings of the same kernels.
+- Times are a 1080p P frame's, from the picture in to the bitstream out, at the median of eight
+  configurations, on an RTX 5060, a Radeon 780M and an Arc A380; bits are the BD-rate by PSNR-Y at
+  constant quantizers on three games and ten desktop clips.
+- P4 lets the blocks choose their vectors in six rounds instead of four: 0.6% fewer bits on games
+  and 0.2% on desktop clips, for 0.04 to 0.16 ms.
+- P3 leaves out the half-size refinement: 0.02, 0.11 and 0.32 ms faster on the three GPUs, for
+  0.3% more bits on games and 0.7% on desktop clips.
+- P2 also refines to half samples only: 0.17, 0.46 and 1.02 ms faster (0.93 to 0.96 times the
+  time), for 0.8% more bits on games; a pan by fractions of a sample takes 4.2 times its bits.
+  Without the windows beyond the search's reach it would save 0.05 to 0.21 ms more, and a window
+  switch would take a quarter more bits.
+- P1 searches whole samples within +-32 samples, without those windows: 0.60, 1.90 and 2.55 ms
+  faster (0.80 to 0.84 times the time), for 20% more bits on games; a fast page scroll takes 3.1
+  times its bits, a pan by fractions of a sample 8.5 times, a window switch 1.3 times.
+- The search's reach is a parameter of its kernel, compiled for 16 and 8: divided by the reach at
+  run time, the default search ran 1 to 2% slower on the 780M and the A380. With four rounds, P4
+  codes the streams of before byte for byte (52 of 52: 13 clips at two quantizers, at 4 Mbps and
+  with a frame encoded ahead), and as fast on all three GPUs.
+- Tests: a search without the windows finds neither motion beyond its reach nor a pane's jump; the
+  presets' searches find what lies in their reach at their precision, and nothing finer; each
+  preset's stream decodes as coded with vectors as fine as its search, and P5 to P7 code P4's
+  bytes. The GPU tests pass on the RTX 5060 under CUDA and under Vulkan on the Radeon 780M and the
+  Arc A380, and the motion, inter and session tests run on the CPU with the compiled kernels.
+
 ## 2026-12-18 - M6.9: a stream past its bitrate at the coarsest quantizer keeps up
 
 - At 1080p60 and 2 Mbps a fast game took more than its bitrate even at the coarsest quantizer.

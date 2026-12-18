@@ -149,7 +149,8 @@ typedef uint32_t vp9e_rate_mode;
 typedef uint32_t vp9e_vbv_unit;
 
 /**
- * Speed against quality, NVENC's way: a `VP9E_PRESET_` value. Presets change nothing yet.
+ * Speed against quality, NVENC's way: a `VP9E_PRESET_` value. P1 to P3 search motion less deeply
+ * than P4, the default, for speed; P5 to P7 code as P4 does for now.
  */
 typedef uint32_t vp9e_preset;
 

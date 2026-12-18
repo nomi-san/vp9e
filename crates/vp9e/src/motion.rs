@@ -2,7 +2,8 @@
 //! then a search per 16x16 block from a quarter of the size down to an eighth of a sample, or to
 //! a whole sample where the block's source is screen-like. Each block also searches around its
 //! vector in the previous frame, and around its superblock's jump straight up, down, left or right,
-//! where those lie beyond the search's reach around zero.
+//! where those lie beyond the search's reach around zero. A fast preset searches less
+//! ([`SearchDepth`]).
 
 use vp9e_core::header::InterpFilter;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
@@ -23,6 +24,33 @@ pub struct MotionParams {
     pub filter: InterpFilter,
     /// Refine to eighths of a sample; otherwise to quarters.
     pub allow_high_precision_mv: bool,
+    pub depth: SearchDepth,
+}
+
+/// How much of the search runs: what the presets trade for speed (D292).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchDepth {
+    /// The quarter-size search's reach around zero, in quarter-size samples: 16 (+-64 samples
+    /// at full size) or 8.
+    pub reach: u32,
+    /// The finest step the fractional refinements take, in eighths of a sample: 1 as far as
+    /// `allow_high_precision_mv` lets them, 4 half samples, 8 none.
+    pub finest: u32,
+    /// Refine at half size before the full-size refinement.
+    pub half_size: bool,
+    /// Search around each block's vector in the previous frame and around its superblock's jump,
+    /// where those lie beyond the reach.
+    pub windows: bool,
+}
+
+impl SearchDepth {
+    /// All of the search.
+    pub const FULL: Self = Self {
+        reach: 16,
+        finest: 1,
+        half_size: true,
+        windows: true,
+    };
 }
 
 /// A level of the pyramid: its samples per row (a multiple of 4) and visible size.
@@ -111,7 +139,7 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
     /// `out`; with `statics`, of the blocks of the superblocks that are not static, the others
     /// getting the zero vector; with `prev`, the previous frame's coded blocks, each block also
     /// around its vector there; and each block around its superblock's jump, where that lies
-    /// beyond the search's reach.
+    /// beyond the search's reach; all as deep as `params.depth`, whose reach must be 16 or 8.
     ///
     /// The host writes the search's parameters into `out`'s staging memory now, so no earlier
     /// recording into the same `out` may still be in flight.
@@ -135,6 +163,7 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
             || (out.width, out.height) != (width, height)
             || statics.is_some_and(|s| (s.width, s.height) != (width, height))
             || prev.is_some_and(|p| (p.recon.width, p.recon.height) != (width, height))
+            || !matches!(params.depth.reach, 8 | 16)
         {
             return Err(Error::OutOfBounds);
         }
@@ -182,7 +211,9 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
             use_statics: u32::from(statics.is_some()),
             pad: 0,
         };
-        gpu.dispatch(batch, &self.jumps, [word(sb_cols * sb_rows)?, 1, 1], &jumps)?;
+        if params.depth.windows {
+            gpu.dispatch(batch, &self.jumps, [word(sb_cols * sb_rows)?, 1, 1], &jumps)?;
+        }
         let (blocks_wide, blocks_high) = (width.div_ceil(16), height.div_ceil(16));
         let frame = motion_search::Frame {
             source0: source.planes[0].address(),
@@ -214,6 +245,10 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
             use_statics: u32::from(statics.is_some()),
             use_prev: u32::from(prev.is_some()),
             mi_cols: word(width.div_ceil(8))?,
+            reach: params.depth.reach,
+            finest: params.depth.finest,
+            half_size: u32::from(params.depth.half_size),
+            windows: u32::from(params.depth.windows),
         };
         let bytes = param_bytes(&frame);
         out.staging.write(0, bytes)?;

@@ -63,6 +63,10 @@ pub struct InterFrameParams<'a, B> {
     /// With `motion`: the 16x16 blocks of `decisions` to merge into 32x32 and 64x64 blocks where
     /// one of their search vectors predicts them about as well as their own ([`Merge`]).
     pub merge: Option<Merge>,
+    /// With `motion`: the rounds in which decided blocks choose their vectors, each round half of
+    /// them, so that each chooses at least once in two rounds, and a vector a block takes reaches
+    /// the blocks beside it the next round.
+    pub choice_rounds: u32,
 }
 
 /// What a merge must save for the kernel to make it. A changed superblock's quadrant of four
@@ -78,10 +82,6 @@ pub struct Merge {
     pub bits32: u32,
     pub bits64: u32,
 }
-
-/// The rounds in which decided blocks choose their vectors, each round half of them: each
-/// chooses at least once, and a vector a block takes reaches the blocks beside it the next round.
-const CHOICE_ROUNDS: u32 = 4;
 
 /// The workgroups that code the intra blocks in one dispatch: at least as many as a 1080p frame's
 /// 8x8 intra blocks can ever have ready at once (240, an anti-diagonal in each of four tiles), and
@@ -340,7 +340,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
                 gpu.dispatch(batch, &self.partition, superblocks, &pass(0))?;
             }
             gpu.dispatch(batch, &self.candidates, superblocks, &pass(0))?;
-            for round in 0..CHOICE_ROUNDS {
+            for round in 0..params.choice_rounds {
                 gpu.copy(batch, &out.mvs, 0, &out.round_mvs, 0, cells)?;
                 gpu.dispatch(batch, &self.choose, superblocks, &pass(round))?;
             }

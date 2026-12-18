@@ -14,7 +14,7 @@ use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, SymbolRoom};
 use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams, Merge};
 use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
-use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
+use vp9e::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use vp9e::source::GpuPicture;
 use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, static_block};
 use vp9e_core::block::{BlockSize, TxSize, TxType};
@@ -184,6 +184,7 @@ fn code_on_gpu<G: Gpu>(
                 let search = MotionParams {
                     filter: params.filter,
                     allow_high_precision_mv: params.allow_high_precision_mv,
+                    depth: SearchDepth::FULL,
                 };
                 coders
                     .motion
@@ -465,6 +466,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     filter: inter.interp_filter,
                     allow_high_precision_mv: inter.allow_high_precision_mv,
                     merge: None,
+                    choice_rounds: 4,
                 };
                 let gpu_coded = code_on_gpu(
                     gpu,
@@ -752,6 +754,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
                 merge: Some(merge),
+                choice_rounds: 4,
             };
             let gpu_coded = code_on_gpu(
                 gpu,
@@ -919,6 +922,7 @@ fn decided_frames<G: Gpu>(
             filter: inter.interp_filter,
             allow_high_precision_mv: inter.allow_high_precision_mv,
             merge: None,
+            choice_rounds: 4,
         };
         let kind = Kind::Inter(params);
         frames.push(code_on_gpu(
@@ -1502,6 +1506,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
                 merge: None,
+                choice_rounds: 4,
             };
             let gpu_coded = code_on_gpu(
                 gpu,

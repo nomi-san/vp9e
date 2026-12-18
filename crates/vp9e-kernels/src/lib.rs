@@ -717,12 +717,22 @@ pub mod motion_search {
         pub use_prev: u32,
         /// 8x8 cells across.
         pub mi_cols: u32,
+        /// The quarter-size search's reach around zero, in quarter-size samples: 16 or 8.
+        pub reach: u32,
+        /// The finest step the fractional refinements take, in eighths of a sample: 1 as far as
+        /// `allow_hp` lets them, 4 half samples, 8 none.
+        pub finest: u32,
+        /// Whether the half-size refinement runs.
+        pub half_size: u32,
+        /// Whether each block also searches around its vector in the previous frame and its
+        /// superblock's jump, where those lie beyond the reach.
+        pub windows: u32,
     }
 
-    // SAFETY: repr(C), thirteen 8-byte addresses then sixteen 4-byte words, no padding, the order
+    // SAFETY: repr(C), thirteen 8-byte addresses then twenty 4-byte words, no padding, the order
     // of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 168);
+    const _: () = assert!(size_of::<Frame>() == 184);
 }
 
 /// `kernels/motion_jumps.slang`: each changed superblock's move straight up, down, left or right

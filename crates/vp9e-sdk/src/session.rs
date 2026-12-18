@@ -51,7 +51,8 @@ pub const VP9E_VBV_FRAMES: vp9e_vbv_unit = 0;
 /// Milliseconds.
 pub const VP9E_VBV_MILLISECONDS: vp9e_vbv_unit = 1;
 
-/// Speed against quality, NVENC's way: a `VP9E_PRESET_` value. Presets change nothing yet.
+/// Speed against quality, NVENC's way: a `VP9E_PRESET_` value. P1 to P3 search motion less deeply
+/// than P4, the default, for speed; P5 to P7 code as P4 does for now.
 pub type vp9e_preset = u32;
 
 /// The default preset, P4.

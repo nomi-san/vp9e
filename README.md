@@ -20,6 +20,12 @@ Pre-alpha. This works today:
 ### Picture
 
 - Motion vectors are searched for every 16x16 block, to a quarter of a sample.
+- Presets P1 to P7 trade that search for speed, as hardware encoders' presets do. P4 is the
+  default, and P5 to P7 code as it does for now. P3 leaves out one refinement: up to 2% faster on
+  slower GPUs, for under 1% more bits. P2 also stops at half samples: 4 to 7% faster, for under 1%
+  more bits on games, but a pan by fractions of a sample takes four times its bits. P1 searches
+  whole samples within 32 of them: 16 to 20% faster, for a fifth more bits on games, and a fast
+  scroll takes three times its bits.
 - Parts of the picture that stop changing are refined for a few frames, then skipped. An unchanged
   1080p frame takes about 130 bytes.
 - So a new slide sharpens after it appears, and a still desktop sharpens around a playing video.

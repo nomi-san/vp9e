@@ -7,6 +7,8 @@
 // - half-, quarter- and, with high precision allowed, eighth-sample refinements with the frame's
 //   interpolation filter, unless the full-size vector predicts the block exactly or the block's
 //   source is screen-like.
+// A fast preset searches less (D292): a smaller reach at quarter size, no windows beyond it, no
+// half-size refinement, rings down to half samples or none.
 // The cost is the sum of absolute differences. Ties go to the shorter vector, then to the earlier
 // candidate, and sums are integers, so every runtime finds the same vector. With `use_statics`, the
 // blocks of static superblocks are not searched: they get the zero vector and a cost of 0.
@@ -60,6 +62,13 @@ struct SearchFrame
     uint use_statics;
     uint use_prev;
     uint mi_cols;
+    // The preset's depth: the quarter-size search's reach around zero, 16 or 8; the finest step
+    // the rings take, in eighths of a sample (1 as far as allow_hp lets them, 4 halves, 8 none);
+    // whether the half-size refinement runs; whether the windows beyond the reach are searched.
+    uint reach;
+    uint finest;
+    uint half_size;
+    uint windows;
 };
 
 struct SearchParams
@@ -156,11 +165,12 @@ int2 jump_vector(SearchFrame* f, uint bx, uint by)
 
 // The least of `best` and the keys of every vector within +-4 of `centre` at a quarter of the
 // size, candidates `first` to `first` + 80, their lengths held to 63, where `centre` lies beyond
-// +-12, so the window reaches past the one around zero. The block's source at that size is at
-// WINDOW in g_samples, as the quarter-size search leaves it; (wx, wy) is its first sample.
-uint around(SearchFrame* f, int2 centre, uint first, int wx, int wy, uint best, uint t)
+// `reach` less 4, so the window reaches past the one around zero. The block's source at that
+// size is at WINDOW in g_samples, as the quarter-size search leaves it; (wx, wy) is its first
+// sample.
+uint around(SearchFrame* f, int2 centre, int reach, uint first, int wx, int wy, uint best, uint t)
 {
-    if (max(abs(centre.x), abs(centre.y)) <= 12)
+    if (max(abs(centre.x), abs(centre.y)) <= reach - 4)
         return best;
     GroupMemoryBarrierWithGroupSync();
     for (uint k = t; k < 16 * 16; k += 64)
@@ -179,6 +189,59 @@ uint around(SearchFrame* f, int2 centre, uint first, int wx, int wy, uint best, 
         best = min(best, (sad << 17) | (length << 11) | (first + i));
     }
     return best;
+}
+
+// The block's vector at a quarter of the size, as (column, row): every vector within +-R (16, or
+// 8 for a fast preset), an 8x8 window around the block's 4x4, its samples and those of LAST that
+// the vectors reach read once, where they lie in the window of +-16. Where the block's vector in
+// the previous frame lies beyond that reach, every vector within +-4 of it too: sustained fast
+// motion, a scroll or a camera turn, goes on near where it was (D266). And so around its
+// superblock's jump, unless that is the same: a pane that jumps in a single frame (D267). Their
+// candidates follow the window's in the keys; a fast preset leaves both out. The reach is a
+// generic parameter so that the index arithmetic divides by constants: divided by the reach at
+// run time, it cost the Radeon 780M and the Arc A380 1-2% of a frame (D294).
+int2 quarter_search<let R : int>(SearchFrame* f, uint bx, uint by, uint t)
+{
+    const uint n = uint(2 * R + 1);
+    const uint side = uint(8 + 2 * R);
+    const uint skip = uint(16 - R);
+    int wx = int(bx) * 4 - 2;
+    int wy = int(by) * 4 - 2;
+    for (uint k = t; k < side * side; k += 64)
+    {
+        uint at_k = skip == 0 ? k : (skip + k / side) * REACH + skip + k % side;
+        g_samples[at_k] = at(f.last2, f.stride2, wx - R + int(k % side), wy - R + int(k / side),
+                             f.width2, f.height2);
+    }
+    g_samples[WINDOW + t] = at(f.source2, f.stride2, wx + int(t % 8), wy + int(t / 8), f.width2,
+                               f.height2);
+    GroupMemoryBarrierWithGroupSync();
+    uint best = 0xffffffffu;
+    for (uint i = t; i < n * n; i += 64)
+    {
+        int dx = int(i % n) - R;
+        int dy = int(i / n) - R;
+        // The vector's sample of LAST for the window's first.
+        uint first = uint(16 + dy) * REACH + uint(16 + dx);
+        uint sad = 0;
+        [ForceUnroll]
+        for (uint k = 0; k < 64; k++)
+            sad += uint(abs(g_samples[WINDOW + k] - g_samples[first + (k / 8) * REACH + k % 8]));
+        uint length = uint(abs(dx) + abs(dy));
+        best = min(best, (sad << 17) | (length << 11) | i);
+    }
+    int2 prev = f.windows != 0 ? previous_vector(f, bx, by) : int2(0, 0);
+    int2 jump = f.windows != 0 ? jump_vector(f, bx, by) : int2(0, 0);
+    best = around(f, prev, R, n * n, wx, wy, best, t);
+    if (jump.x != prev.x || jump.y != prev.y)
+        best = around(f, jump, R, n * n + 81, wx, wy, best, t);
+    uint found = least(best, t) & 0x7ff;
+    int2 v = int2(int(found % n) - R, int(found / n) - R);
+    if (found >= n * n + 81)
+        v = jump + int2(int((found - n * n - 81) % 9) - 4, int((found - n * n - 81) / 9) - 4);
+    else if (found >= n * n)
+        v = prev + int2(int((found - n * n) % 9) - 4, int((found - n * n) / 9) - 4);
+    return v;
 }
 
 // The most distinct luma values the source of an 8x8 cell holds where it is screen-like, as the
@@ -242,69 +305,46 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         return;
     }
 
-    // Quarter size: every vector within +-16, an 8x8 window around the block's 4x4, its samples
-    // and those of LAST that the vectors reach read once.
-    int wx = int(bx) * 4 - 2;
-    int wy = int(by) * 4 - 2;
-    for (uint k = t; k < WINDOW; k += 64)
-        g_samples[k] = at(f.last2, f.stride2, wx - 16 + int(k % REACH), wy - 16 + int(k / REACH),
-                          f.width2, f.height2);
-    g_samples[WINDOW + t] = at(f.source2, f.stride2, wx + int(t % 8), wy + int(t / 8), f.width2,
-                               f.height2);
-    GroupMemoryBarrierWithGroupSync();
-    uint best = 0xffffffffu;
-    for (uint i = t; i < 33 * 33; i += 64)
-    {
-        int dx = int(i % 33) - 16;
-        int dy = int(i / 33) - 16;
-        // The vector's sample of LAST for the window's first.
-        uint first = (i / 33) * REACH + i % 33;
-        uint sad = 0;
-        [ForceUnroll]
-        for (uint k = 0; k < 64; k++)
-            sad += uint(abs(g_samples[WINDOW + k] - g_samples[first + (k / 8) * REACH + k % 8]));
-        uint length = uint(abs(dx) + abs(dy));
-        best = min(best, (sad << 17) | (length << 11) | i);
-    }
-    // Where the block's vector in the previous frame lies beyond that reach, every vector within
-    // +-4 of it too: sustained fast motion, a scroll or a camera turn, goes on near where it was
-    // (D266). And so around its superblock's jump, unless that is the same: a pane that jumps in
-    // a single frame (D267). Their candidates follow the window's 1089 in the keys.
-    int2 prev = previous_vector(f, bx, by);
-    int2 jump = jump_vector(f, bx, by);
-    best = around(f, prev, 33 * 33, wx, wy, best, t);
-    if (jump.x != prev.x || jump.y != prev.y)
-        best = around(f, jump, 33 * 33 + 81, wx, wy, best, t);
-    uint found = least(best, t) & 0x7ff;
-    int2 v = int2(int(found % 33) - 16, int(found / 33) - 16);
-    if (found >= 33 * 33 + 81)
-        v = jump + int2(int((found - 33 * 33 - 81) % 9) - 4, int((found - 33 * 33 - 81) / 9) - 4);
-    else if (found >= 33 * 33)
-        v = prev + int2(int((found - 33 * 33) % 9) - 4, int((found - 33 * 33) / 9) - 4);
+    // Quarter size, over +-16 or a fast preset's +-8. Every thread reads the same reach, so the
+    // barriers stay in uniform control flow.
+    int2 v;
+    if (f.reach == 8)
+        v = quarter_search<8>(f, bx, by, t);
+    else
+        v = quarter_search<16>(f, bx, by, t);
+    uint best;
+    uint found;
 
-    // Half size: +-2 around it, the block's 8x8, one sample a thread.
+    // Half size: +-2 around it, the block's 8x8, one sample a thread. A fast preset leaves it
+    // out, and refines at full size around the quarter-size vector. Every thread reads the same
+    // flag, so the barriers stay in uniform control flow.
     int2 center = v * 2;
-    clear_sads(t);
+    if (f.half_size != 0)
     {
-        int x = int(bx) * 8 + int(t % 8);
-        int y = int(by) * 8 + int(t / 8);
-        int s = at(f.source1, f.stride1, x, y, f.width1, f.height1);
+        clear_sads(t);
+        {
+            int x = int(bx) * 8 + int(t % 8);
+            int y = int(by) * 8 + int(t / 8);
+            int s = at(f.source1, f.stride1, x, y, f.width1, f.height1);
+            for (uint c = 0; c < 25; c++)
+            {
+                int2 d = center + int2(int(c % 5) - 2, int(c / 5) - 2);
+                InterlockedAdd(g_sad[c], uint(abs(s - at(f.last1, f.stride1, x + d.x, y + d.y, f.width1, f.height1))));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        best = 0xffffffffu;
         for (uint c = 0; c < 25; c++)
         {
-            int2 d = center + int2(int(c % 5) - 2, int(c / 5) - 2);
-            InterlockedAdd(g_sad[c], uint(abs(s - at(f.last1, f.stride1, x + d.x, y + d.y, f.width1, f.height1))));
+            uint length = uint(abs(int(c % 5) - 2) + abs(int(c / 5) - 2));
+            best = min(best, (g_sad[c] << 8) | (length << 5) | c);
         }
+        found = best & 0x1f;
+        v = center + int2(int(found % 5) - 2, int(found / 5) - 2);
+        GroupMemoryBarrierWithGroupSync();
     }
-    GroupMemoryBarrierWithGroupSync();
-    best = 0xffffffffu;
-    for (uint c = 0; c < 25; c++)
-    {
-        uint length = uint(abs(int(c % 5) - 2) + abs(int(c / 5) - 2));
-        best = min(best, (g_sad[c] << 8) | (length << 5) | c);
-    }
-    found = best & 0x1f;
-    v = center + int2(int(found % 5) - 2, int(found / 5) - 2);
-    GroupMemoryBarrierWithGroupSync();
+    else
+        v = center;
 
     // Full size: +-2 around it, and zero; the block's 16x16, four samples a thread. The samples of
     // LAST that the candidates reach come into groupshared memory first, each read once from global
@@ -366,14 +406,16 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
     // left out, in order. The block's source samples, four a thread, are read once for every ring.
     int2 mv = v * 8;
     // A block its whole vector predicts exactly keeps it: a ring moves the vector only to a lower
-    // cost, and none is lower than 0. Every thread holds the same cost, so all of them return.
-    if (cost == 0)
+    // cost, and none is lower than 0. So does every block where the preset keeps whole samples.
+    // Every thread holds the same cost and flag, so all of them return.
+    int finest = int(f.finest);
+    if (cost == 0 || finest > 4)
     {
         if (t == 0)
         {
             uint block = by * f.blocks_wide + bx;
             f.vectors[block] = (uint(mv.y) & 0xffffu) | (uint(mv.x) << 16);
-            f.costs[block] = 0;
+            f.costs[block] = cost;
         }
         return;
     }
@@ -399,7 +441,7 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         }
         return;
     }
-    for (int step = 4; step >= 1; step /= 2)
+    for (int step = 4; step >= finest; step /= 2)
     {
         if (step == 1 && f.allow_hp == 0)
             break;

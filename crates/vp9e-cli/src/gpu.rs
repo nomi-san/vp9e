@@ -648,6 +648,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
                 merge: None,
+                choice_rounds: 4,
             };
             let kind = Kind::Inter(params);
             let coded = self.code(&source, &header, tx_mode, &kind, &filter, out)?;

@@ -78,7 +78,7 @@ use crate::intra::kernel_quantizer;
 use crate::intra::partition;
 use crate::intra::{IntraCoder, IntraFrameParams};
 use crate::loopfilter::{FilterParams, FrameFilter};
-use crate::motion::{MotionOutput, MotionParams, MotionSearch};
+use crate::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use crate::pick::{PickOutput, QuantizerPick, Table};
 use crate::rate::{Rate, RateChange, RateMode};
 use crate::recovery::{Base, Chain, KEPT, Kept, Sent};
@@ -237,7 +237,11 @@ impl SessionParams {
     }
 }
 
-/// Speed against quality, NVENC's way: P1 the fastest to P7 the best (D8). It changes nothing yet.
+/// Speed against quality, NVENC's way: P1 the fastest to P7 the best (D8, D292, D295). P1 to P3
+/// search vectors less deeply than P4, the default: P3 leaves out the half-size refinement, P2
+/// also refines to half samples only, and P1 keeps whole samples within +-32 samples and searches
+/// no windows beyond. P4 lets the blocks choose their vectors in six rounds, not four. P5 to P7
+/// code as P4 does for now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Preset {
@@ -249,6 +253,31 @@ pub enum Preset {
     P5,
     P6,
     P7,
+}
+
+impl Preset {
+    /// How deep the preset's motion search goes, and in how many rounds its blocks choose their
+    /// vectors.
+    pub(crate) fn search(self) -> (SearchDepth, u32) {
+        let fast = SearchDepth {
+            half_size: false,
+            ..SearchDepth::FULL
+        };
+        match self {
+            Self::P1 => (
+                SearchDepth {
+                    reach: 8,
+                    finest: 8,
+                    windows: false,
+                    ..fast
+                },
+                4,
+            ),
+            Self::P2 => (SearchDepth { finest: 4, ..fast }, 4),
+            Self::P3 => (fast, 4),
+            Self::P4 | Self::P5 | Self::P6 | Self::P7 => (SearchDepth::FULL, 6),
+        }
+    }
 }
 
 /// The latency a session is tuned for, NVENC's tuning (D8). It changes nothing yet.
@@ -1221,10 +1250,12 @@ impl<G: Gpu> Session<G> {
             .pick
             .record(gpu, batch, &self.statics, pick, mi, &slot.pick)?;
         gpu.timestamp(batch)?;
+        let (depth, choice_rounds) = self.params.preset.search();
         if !again {
             let search = MotionParams {
                 filter: FILTER,
                 allow_high_precision_mv: HIGH_PRECISION_MV,
+                depth,
             };
             coders.motion.record(
                 gpu,
@@ -1251,6 +1282,7 @@ impl<G: Gpu> Session<G> {
             filter: FILTER,
             allow_high_precision_mv: HIGH_PRECISION_MV,
             merge: Some(MERGE),
+            choice_rounds,
         };
         coders
             .inter

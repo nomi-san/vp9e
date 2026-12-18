@@ -13,7 +13,7 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use vp9e::frame::{FrameOutput, cell_words};
-use vp9e::motion::{MotionOutput, MotionParams, MotionSearch};
+use vp9e::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use vp9e::source::GpuPicture;
 use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap};
 use vp9e_core::block::{BlockSize, TxSize};
@@ -237,6 +237,7 @@ fn find<G: Gpu>(
     let params = MotionParams {
         filter: InterpFilter::Regular,
         allow_high_precision_mv: true,
+        depth: SearchDepth::FULL,
     };
     for (out, map) in outputs.iter().zip([Some(&statics), None]) {
         search

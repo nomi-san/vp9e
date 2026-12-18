@@ -13,7 +13,8 @@
 //! at which a bound on its size fits its target, the configured worst for one that fits nowhere
 //! (D156, D270), and a change to half the picture at a quantizer of its own. A session's bitrate
 //! and frame rate change between its frames, whose sizes follow, without a key frame (D281). A
-//! stream that passes its bitrate at the coarsest quantizer keeps up all the same (D290).
+//! stream that passes its bitrate at the coarsest quantizer keeps up all the same (D290). Each
+//! preset codes vectors as fine as its search goes (D292).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -21,15 +22,22 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use vp9e::frame::block_info;
 use vp9e::rate::{Rate, RateChange, Vbv};
 use vp9e::recovery::{INTERVAL, KEPT};
-use vp9e::session::{Content, Error, FrameInfo, Input, Picture, Session, SessionParams, Ticket};
+use vp9e::session::{
+    Content, Error, FrameInfo, Input, Picture, Preset, Session, SessionParams, Ticket,
+};
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, STATIC_SEGMENT};
+use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::write_uncompressed_header;
+use vp9e_core::header::InterpFilter;
+use vp9e_core::modes::{BlockInfo, Mv, Prediction};
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
-use vp9e_ref::streams::Rng;
+use vp9e_ref::inter::translate;
+use vp9e_ref::streams::{Rng, textured_picture};
 
 /// A test picture in both input formats: NV12 planes and BGRA pixels.
 struct Source {
@@ -1435,6 +1443,116 @@ fn sessions_code_streams<G: Gpu>(open: impl Fn() -> G) {
             Some(Error::UnknownTicket),
             "{what}"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_presets_code_what_they_search() {
+    presets_code_what_they_search(|| CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_presets_code_what_they_search() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        presets_code_what_they_search(|| instance.open(device).unwrap());
+    }
+}
+
+/// A textured picture panning a quarter of a sample down and three across a frame, at every
+/// preset (D292): each stream decodes as coded; the finest step of P1's vectors is a whole
+/// sample, of P2's a half and of P3's and P4's a quarter; and P5 to P7 code P4's stream byte for
+/// byte.
+fn presets_code_what_they_search<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height): (usize, usize) = (352, 288);
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let base = textured_picture(width, height, &mut Rng::new(0x7072_6573_6574));
+    let sources: Vec<Source> = (0..6)
+        .map(|n| {
+            let mv = Mv {
+                row: 2 * n,
+                col: 6 * n,
+            };
+            let moved = translate(&base, mv, InterpFilter::Regular);
+            let row = |p: usize, y: usize, w: usize| &moved.planes[p][y * moved.strides[p]..][..w];
+            Source {
+                luma: (0..height)
+                    .flat_map(|y| row(0, y, width).to_vec())
+                    .collect(),
+                uv: (0..ch)
+                    .flat_map(|y| row(1, y, cw).iter().zip(row(2, y, cw)))
+                    .flat_map(|(&u, &v)| [u, v])
+                    .collect(),
+                bgra: Vec::new(),
+            }
+        })
+        .collect();
+    // The finest step a vector component takes, in eighths of a sample.
+    let step = |c: i16| [8, 4, 2].into_iter().find(|&s| c % s == 0).unwrap_or(1);
+    let mut p4 = Vec::new();
+    for preset in [
+        Preset::P1,
+        Preset::P2,
+        Preset::P3,
+        Preset::P4,
+        Preset::P5,
+        Preset::P6,
+        Preset::P7,
+    ] {
+        let session = Session::new(
+            open(),
+            SessionParams {
+                preset,
+                readback: true,
+                ..SessionParams::new(width, height, Rate::constant_q(100))
+            },
+        )
+        .unwrap();
+        let what = format!("{preset:?} on {}", session.gpu().name());
+        let (mut frames, mut finest) = (Vec::new(), 8);
+        for (n, source) in sources.iter().enumerate() {
+            let input = Input {
+                picture: nv12(source, width),
+                timestamp: n as u64,
+                force_key: false,
+            };
+            let ticket = session.encode(&input).unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
+            let back = output.readback().unwrap().unwrap();
+            let (cells, mvs) = (back.cells.as_chunks::<4>().0, back.mvs.as_chunks::<4>().0);
+            for (&cell, &mv) in cells.iter().zip(mvs) {
+                // The transform mode does not change what a cell's vector reads.
+                let block = block_info(
+                    u32::from_le_bytes(cell),
+                    u32::from_le_bytes(mv),
+                    TxMode::Select,
+                );
+                if let Some(BlockInfo {
+                    prediction: Prediction::Inter { mv, .. },
+                    ..
+                }) = block
+                {
+                    finest = finest.min(step(mv.row)).min(step(mv.col));
+                }
+            }
+            let recon = visible(back.recon, back.strides, width, height);
+            frames.push((output.bytes().to_vec(), false, Some(recon)));
+        }
+        decodes_as_coded(&frames, &what);
+        let expected = match preset {
+            Preset::P1 => 8,
+            Preset::P2 => 4,
+            _ => 2,
+        };
+        assert_eq!(finest, expected, "{what}: the finest step of its vectors");
+        let bytes: Vec<Vec<u8>> = frames.into_iter().map(|f| f.0).collect();
+        match preset {
+            Preset::P4 => p4 = bytes,
+            Preset::P5 | Preset::P6 | Preset::P7 => assert!(bytes == p4, "{what}: not P4's stream"),
+            _ => {}
+        }
     }
 }
 
