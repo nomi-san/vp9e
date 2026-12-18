@@ -2,6 +2,50 @@
 
 Working log, newest first.
 
+## 2026-12-18 - M6.9: a stream past its bitrate at the coarsest quantizer keeps up
+
+- At 1080p60 and 2 Mbps a fast game took more than its bitrate even at the coarsest quantizer.
+  minecraft's P frames came to 1.17 times their share at q 255, so each waited longer for the link
+  than the last: 0.9 s after five seconds, and more for as long as the motion lasted. libvpx does
+  the same where it drops no frames (0.56 s there).
+- Once a frame has taken the coarsest quantizer, a bit now weighs more in the next frame's
+  decisions there the further the link is behind. Each sixteenth of a frame's share still to send
+  past the VBV, less half a share, adds a quarter of libvpx's weight in the choice of vectors,
+  modes and merges, and each past the eleventh a sixteenth of its weight in whether a block keeps
+  its residual, up to six shares. Blocks merge and share their vectors first, then keep less of
+  their residual, down to a fifth of their bits, and the delay settles where the frames match the
+  bitrate.
+- What the link still has to send is counted apart from the buffer's level, which forgives screen
+  content its debt.
+- A frame that takes the coarsest quantizer once, after one far over its target, is coded as
+  before: made sparser, it left the next one more to code, and the sizes swung further.
+- At 1080p60 with a one-frame VBV on an RTX 5060, each bitrate also 1.5% either side, delay from
+  capture to the last bit on a link of the bitrate: minecraft at 2 Mbps waits 38 ms at the median
+  instead of 438, and 54 ms instead of 880 at the 99th percentile, for 0.37 dB of PSNR-Y and 1
+  VMAF point; its chroma gains 0.16 dB.
+- The three games at 1 Mbps: 1,477 to 45 ms at the median for 0.94 dB and 4.4 VMAF points; at 0.5
+  Mbps 4.7 s to 68 ms for 2.2 dB and 11 points. At 3 and 4 Mbps they stay within 0.01 dB, 9 of 18
+  streams the same byte for byte.
+- Coded as screen content, the games keep up from 1.5 Mbps: minecraft at 2 Mbps waits 48 ms instead
+  of 910, for 1.1 dB. Below that it still falls behind, though it ends 0.6 s behind at 1 Mbps
+  instead of 8.2 s.
+- The ten desktop clips at 1 Mbps: 117 to 52 ms at the median and 356 to 285 at the 99th percentile
+  for 0.16 dB, an animated desktop 553 to 28 ms for 0.9 dB; at 2 Mbps the 99th percentile 138 to
+  116 ms for 0.08 dB; at 8 Mbps as before.
+- Encoded a frame ahead, the games at 2 Mbps: 159 to 36 ms at the median for 0.18 dB; at 4 to 16
+  Mbps and on the desktop clips within 0.06 dB on average. A stream whose weights changed only a
+  frame or two, mostly the first after the key frame, then takes another path: 61 such streams
+  moved by -1.8 to +0.6 dB and lost 0.03 to 0.06 dB on average.
+- Streams at constant quantizers and with a one-second VBV are the same byte for byte (65 of 65),
+  and a 1080p frame takes as long to encode as before on an RTX 5060 (4.07 against 4.03 ms at the
+  median over nine paced streams).
+- Tests: the weights at each distance behind, after a frame at the coarsest quantizer only; the
+  link's queue; a closed loop past its bitrate that settles; a frame coded again keeps its weights
+  (22 host and 9 kernel mutants, all caught). A session past its bitrate keeps up at q 255 under
+  both content hints and decodes to its reconstruction. The GPU tests pass on the RTX 5060 under
+  CUDA and under Vulkan on the Radeon 780M and the Arc A380, and the session and pick tests with
+  the compiled kernels run on the CPU.
+
 ## 2026-12-17 - M6.9: a frame coded again no longer holds the quantizer
 
 - After a P frame far over the VBV was coded again, the quantizer could stop where it was for

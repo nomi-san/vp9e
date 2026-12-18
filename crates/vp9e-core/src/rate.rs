@@ -81,6 +81,16 @@
 //!   hold none of what is new in this one, and kept until a finer frame, it came out higher than
 //!   any target and let none follow: a scroll stayed at one quantizer for seconds, at 8 to 32% of
 //!   its bitrate. libvpx codes a frame again only for a scene change, at the configured worst.
+//! - Where the coarsest quantizer still takes more than the bitrate, a stream fell further behind
+//!   with every frame, as libvpx's do where it drops none: a fast game at 1080p60 and 2 Mbps by
+//!   0.9 s within its first five. So once a frame has taken that quantizer, the further the link is
+//!   behind, past the VBV, the more a bit weighs there in the next one's decisions against the
+//!   error it saves (D290, [`Weights`]): its blocks merge and share their vectors, then keep less
+//!   of their residual, down to a fifth of their bits, and the delay settles where they match the
+//!   bitrate. What the link still has to send is counted apart from the buffer, which forgives
+//!   screen content its debt. A frame that takes the coarsest quantizer for once, after one far
+//!   over its target, stays as it was: made sparser, it left the next one more to code, and the
+//!   sizes swung further.
 //! - For screen content, a P frame's quantizer index is at most 8 below the last frame's when that
 //!   frame coded fresh content (D102): `vp9_cyclic_refresh_limit_q`, which libvpx's `adjust_q_cbr`
 //!   applies to screen content with cyclic refresh, there after every frame. On motion, a frame
@@ -117,6 +127,7 @@
 use core::f64::consts::{LN_2, LN_10};
 use core::fmt;
 
+use crate::cost;
 use crate::tables::quant::AC_QLOOKUP;
 
 /// libvpx's floor under a frame's estimated size (`FRAME_OVERHEAD_BITS`).
@@ -164,6 +175,16 @@ const SCENE_START_FRAMES: u64 = 2;
 /// VBVs. Up to about one and a quarter, the link takes no longer over what is past the VBV than
 /// the GPU takes over the attempt.
 const AGAIN_HALVES: i64 = 3;
+/// How much more a bit weighs in a P frame at the coarsest quantizer when the link is behind
+/// (D290). Each sixteenth of a frame's share it is behind, up to [`MOST_BEHIND`] of them, adds
+/// [`SAD_STEP`] sixteenths of libvpx's `sad_per_bit` there, and each past the first [`SAD_ALONE`]
+/// also [`ERROR_STEP`] sixteenths of its `rdmult`. Of 64 pairs of weights tried at quantizer 255
+/// on two games, those near these lines lost the least quality for the bits they saved. With
+/// steps twice as large or more, frames of half their share and of twice it took turns.
+const SAD_STEP: u32 = 4;
+const ERROR_STEP: u32 = 1;
+const SAD_ALONE: u32 = 11;
+const MOST_BEHIND: u32 = 96;
 
 /// How a session's frames get their quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +301,14 @@ pub enum Scene {
     Detect,
 }
 
+/// What a bit weighs in a P frame's decisions: against a sum of absolute differences
+/// ([`cost::sad_per_bit`]) and against squared error ([`cost::rdmult`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Weights {
+    pub sad_per_bit: u32,
+    pub rdmult: u32,
+}
+
 /// What choosing a frame's quantizer takes besides the macroblocks the frame codes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Pick {
@@ -301,6 +330,9 @@ pub struct Pick {
     pub refresh_cells: u32,
     pub refresh_q: [u8; 256],
     pub scene: Scene,
+    /// The weights of a P frame under a bitrate at the coarsest quantizer it may take, heavier the
+    /// further the link is behind (D290). At every other quantizer they are libvpx's.
+    pub coarsest: Weights,
 }
 
 impl Pick {
@@ -551,6 +583,8 @@ pub struct RateControl {
     starting: i64,
     /// The buffer's level (libvpx's `bits_off_target`), less the targets of frames in flight.
     bits_off_target: i64,
+    /// What the link had still to send, in bits, when the last frame updated came out (D290).
+    queue: i64,
     avg_q: PerKind<u8>,
     factors: PerKind<f64>,
     /// libvpx keeps one flag for the first update of every kind (its `rf_level` is 0 in one pass).
@@ -615,6 +649,7 @@ impl RateControl {
             maximum: vbv,
             starting: vbv_initial,
             bits_off_target: vbv_initial,
+            queue: 0,
             avg_q: PerKind {
                 key: worst,
                 inter: worst,
@@ -812,6 +847,7 @@ impl RateControl {
                 refresh_cells,
                 refresh_q: self.refresh_q,
                 scene,
+                coarsest: self.coarsest(),
             },
         }
     }
@@ -899,6 +935,7 @@ impl RateControl {
             refresh_cells: self.refresh_cells(),
             refresh_q: self.refresh_q,
             scene: Scene::Off,
+            coarsest: self.coarsest(),
         })
     }
 
@@ -969,8 +1006,10 @@ impl RateControl {
         if let Mode::Cbr { .. } = self.config.mode {
             // update_buffer_level_postencode, with the floor libvpx keeps for screen content and
             // a second's bits for games and video.
-            self.bits_off_target = (self.bits_off_target + coded.target - bits(coded.sent_bytes))
-                .clamp(-self.debt(), self.maximum);
+            let sent = bits(coded.sent_bytes);
+            self.bits_off_target =
+                (self.bits_off_target + coded.target - sent).clamp(-self.debt(), self.maximum);
+            self.queue = (self.queue - self.avg_frame_bandwidth).max(0) + sent;
         }
         let fresh_bits = match coded.parts {
             None => bits(coded.coded_bytes),
@@ -1057,6 +1096,25 @@ impl RateControl {
                 u32::try_from(percent * cells / 100).unwrap_or(u32::MAX)
             }
             _ => 0,
+        }
+    }
+
+    /// The next frame's weights at the coarsest quantizer (D290): libvpx's, and where the last
+    /// frame took that quantizer, more for each sixteenth of a frame's share that the link still
+    /// has to send when the frame comes, past the VBV less half a share.
+    fn coarsest(&self) -> Weights {
+        let worst = self.config.q_range.1;
+        let share = self.avg_frame_bandwidth;
+        let waiting = (self.queue - share).max(0);
+        let behind = if self.q_1 == worst {
+            (waiting - self.maximum + share / 2) * 16 / share.max(1)
+        } else {
+            0
+        };
+        let behind = u32::try_from(behind.clamp(0, MOST_BEHIND.into())).unwrap_or(0);
+        Weights {
+            sad_per_bit: cost::sad_per_bit(worst) * (16 + SAD_STEP * behind) / 16,
+            rdmult: cost::rdmult(worst) * (16 + ERROR_STEP * behind.saturating_sub(SAD_ALONE)) / 16,
         }
     }
 
@@ -2554,6 +2612,7 @@ mod tests {
             refresh_cells: 0,
             refresh_q: [0; 256],
             scene: Scene::Off,
+            coarsest: Weights::default(),
         };
         // 1000 macroblocks. libvpx takes the first q whose bits per macroblock meet the target,
         // or the one before it when that one misses by less: 69_900 a macroblock is met first at
@@ -2635,6 +2694,7 @@ mod tests {
             refresh_cells: 0,
             refresh_q: [0; 256],
             scene: Scene::Off,
+            coarsest: Weights::default(),
         };
         let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
         // After fresh content, the step's bits over the bits at the last quantizer; after a
@@ -2691,6 +2751,7 @@ mod tests {
             refresh_cells: 0,
             refresh_q: [0; 256],
             scene: Scene::Off,
+            coarsest: Weights::default(),
         };
         assert!(few_changed(16, 1616) && !few_changed(16, 1600) && !few_changed(0, 1616));
         let mut superblocks = vec![superblock(Change::Settled, 200, 4080, 0); 101];
@@ -2808,6 +2869,7 @@ mod tests {
             refresh_cells: 0,
             refresh_q: [0; 256],
             scene: Scene::Off,
+            coarsest: Weights::default(),
         };
         let superblocks = [
             superblock(Change::Changed, 30, 0, 0),
@@ -2966,6 +3028,7 @@ mod tests {
             refresh_cells: 0,
             refresh_q: [0; 256],
             scene: Scene::Off,
+            coarsest: Weights::default(),
         };
         let changed = superblock(Change::Changed, 30, 0, 0);
         let at_floor = superblock(Change::Settled, 1, 4080, 0);
@@ -3080,6 +3143,7 @@ mod tests {
             refresh_cells: 0,
             refresh_q: [0; 256],
             scene: Scene::Off,
+            coarsest: Weights::default(),
         };
         let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
         let small = superblock(Change::Settled, 253, 1080, 255);
@@ -3903,6 +3967,7 @@ mod tests {
             refresh_cells: quota * 64,
             refresh_q: core::array::from_fn(|i| u8::try_from(i).unwrap().saturating_sub(30)),
             scene: Scene::Off,
+            coarsest: Weights::default(),
         };
         (pick, vec![superblock(Change::Changed, last, 0, 0); count])
     }
@@ -4199,6 +4264,7 @@ mod tests {
             refresh_cells: 0,
             refresh_q: [0; 256],
             scene: Scene::Detect,
+            coarsest: Weights::default(),
         };
         let superblocks = [superblock(Change::Changed, 100, 0, 0); 4];
         let mut coded = [false; 4];
@@ -4672,6 +4738,144 @@ mod tests {
         assert!(bounds(&rc).0 < 170);
     }
 
+    /// libvpx's weights at quantizer `q` for a link `behind` sixteenths of a share behind.
+    fn weighed(q: u8, behind: u32) -> Weights {
+        let error = behind.saturating_sub(11);
+        Weights {
+            sad_per_bit: cost::sad_per_bit(q) * (16 + 4 * behind) / 16,
+            rdmult: cost::rdmult(q) * (16 + error) / 16,
+        }
+    }
+
+    #[test]
+    fn a_bit_weighs_more_the_further_the_link_is_behind() {
+        // A one-frame VBV's share is 400,000 bits. After a frame at the coarsest quantizer, a link
+        // that has sent all but half a share of the frames before by the next one keeps libvpx's
+        // weights, games' and screens' alike; each sixteenth of a share more adds its step, up to
+        // six shares. After a finer frame, they stay libvpx's however far behind the link is.
+        assert_eq!(weighed(255, 0).sad_per_bit, 21);
+        assert_eq!(weighed(255, 12).sad_per_bit, 84);
+        assert_eq!(weighed(255, 11).rdmult, cost::rdmult(255));
+        assert_eq!(weighed(255, 27).rdmult, 2 * cost::rdmult(255));
+        for screen in [false, true] {
+            let mut rc = RateControl::new(Config {
+                screen,
+                ..cbr(1920, 1080, 24_000_000, 60)
+            })
+            .unwrap();
+            rc.q_1 = 255;
+            for waiting in [-1_000_000, 0, 1000, 200_000, 224_999] {
+                rc.queue = GAME_VBV + waiting;
+                assert_eq!(rc.plan(false, 0).pick.coarsest, weighed(255, 0));
+            }
+            for behind in 1..=96 {
+                rc.queue = GAME_VBV + 200_000 + 25_000 * i64::from(behind);
+                assert_eq!(rc.plan(false, 0).pick.coarsest, weighed(255, behind));
+                rc.queue -= 1;
+                assert_eq!(rc.plan(false, 0).pick.coarsest, weighed(255, behind - 1));
+            }
+            rc.queue = 1 << 40;
+            assert_eq!(rc.plan(false, 0).pick.coarsest, weighed(255, 96));
+            rc.q_1 = 254;
+            assert_eq!(rc.plan(false, 0).pick.coarsest, weighed(255, 0));
+        }
+        // A larger VBV lets the link fall further behind first; the weights are those of the
+        // coarsest quantizer a session may take; a bitrate halved doubles what a queue is worth;
+        // and at a constant quantizer nothing is behind.
+        let mut rc = RateControl::new(Config {
+            vbv: 3 * 400_000,
+            q_range: (4, 200),
+            ..cbr(1920, 1080, 24_000_000, 60)
+        })
+        .unwrap();
+        rc.q_1 = 200;
+        rc.queue = 4 * GAME_VBV - 175_001;
+        assert_eq!(rc.coarsest(), weighed(200, 0));
+        rc.queue += 1;
+        assert_eq!(rc.coarsest(), weighed(200, 1));
+        let mut rc = RateControl::new(cbr(1920, 1080, 24_000_000, 60)).unwrap();
+        rc.q_1 = 255;
+        rc.queue = GAME_VBV + 200_000;
+        assert_eq!(rc.coarsest(), weighed(255, 0));
+        rc.reconfigure(12_000_000, (60, 1), 200_000, 200_000)
+            .unwrap();
+        assert_eq!(rc.coarsest(), weighed(255, 24));
+        let mut rc = RateControl::new(Config {
+            mode: Mode::ConstantQ(255),
+            ..cbr(1920, 1080, 24_000_000, 60)
+        })
+        .unwrap();
+        take(&mut rc, true, 255, 1 << 30);
+        assert_eq!(rc.plan(false, 0).pick.coarsest, weighed(255, 0));
+    }
+
+    #[test]
+    fn the_link_sends_a_share_a_frame() {
+        // A key frame of five shares, then frames of half a share: the link sends one a frame, also
+        // of what screen content's buffer forgives, and has nothing left over for later ones.
+        let mut rc = RateControl::new(cbr(1920, 1080, 24_000_000, 60)).unwrap();
+        let halves = |rc: &mut RateControl| {
+            take(rc, false, 200, GAME_VBV / 2);
+            rc.queue * 2 / GAME_VBV
+        };
+        take(&mut rc, true, 200, 5 * GAME_VBV);
+        assert_eq!(rc.queue, 5 * GAME_VBV);
+        let queue: [i64; 11] = core::array::from_fn(|_| halves(&mut rc));
+        assert_eq!(queue, [9, 8, 7, 6, 5, 4, 3, 2, 1, 1, 1]);
+        // A frame replaced over the cap counts as it was sent.
+        let target = rc.plan(false, 0).target;
+        rc.update(&Coded {
+            key: false,
+            q: 200,
+            effective_mbs: 8160 << 8,
+            parts: None,
+            coded_bytes: 10_000_000,
+            sent_bytes: 1000,
+            target,
+        });
+        assert_eq!(rc.queue, 8000);
+    }
+
+    #[test]
+    fn a_stream_past_its_bitrate_at_the_coarsest_quantizer_keeps_up() {
+        // Minecraft's P frames at 1080p60 and quantizer 255 take 38,833 bits; each sixteenth of a
+        // share behind took about a 32nd off them. At 2, 1 and 0.6 Mbps the link would fall behind
+        // by a sixth of a share a frame, 1.3 and 2.9. With the weights, what it has left to send
+        // when a frame comes settles under 1, 2.5 and 3.5 shares, and every frame takes one.
+        for screen in [false, true] {
+            for (kbps, most) in [(2000, 16), (1000, 40), (600, 56)] {
+                let mut rc = RateControl::new(Config {
+                    screen,
+                    ..cbr(1920, 1080, kbps * 1000, 60)
+                })
+                .unwrap();
+                let share = rc.avg_frame_bandwidth;
+                take(&mut rc, true, 255, 70_000);
+                for frame in 0..600 {
+                    let weights = rc.plan(false, 0).pick.coarsest;
+                    let behind = (0..=96).find(|&b| weighed(255, b) == weights).unwrap();
+                    let bits = (0..behind).fold(38_833, |bits, _| bits * 31 / 32);
+                    take(&mut rc, false, 255, bits);
+                    if frame >= 300 {
+                        let waiting = (rc.queue - share) * 16 / share;
+                        assert!(waiting < most, "{kbps} {frame}: {waiting}");
+                        assert!((bits - share).abs() * 16 < share, "{kbps} {frame}: {bits}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_coded_again_keeps_its_weights() {
+        let (mut rc, plan) = game(255);
+        rc.queue = 2 * GAME_VBV;
+        let weights = rc.plan(false, 0).pick.coarsest;
+        assert_eq!(weights, weighed(255, 8));
+        let again = rc.next_attempt(plan.target, &attempt(180, 8160), &took(4 * GAME_VBV, 0));
+        assert_eq!(again.unwrap().coarsest, weights);
+    }
+
     #[test]
     fn the_residual_model_is_libvpxs() {
         // vp9_model_rd_from_var_lapndz by hand: a squared error of 4096 over 2^12 samples at step
@@ -4720,6 +4924,7 @@ mod tests {
             refresh_cells: 0,
             refresh_q: [0; 256],
             scene: Scene::Off,
+            coarsest: Weights::default(),
         };
         let tiny = Superblock {
             sse: [3_000_000, 200_000, 200_000],

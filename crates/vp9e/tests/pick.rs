@@ -17,7 +17,8 @@
 //! residual errors, none, small or up to a superblock's most, so that the residual model prices
 //! some refinements (D163). Frames that change a few superblocks, under 1% of their macroblocks,
 //! are planned as frames with nothing changed, their targets paying the change at the
-//! refinement's quantizer or not, so that the quantizer rises until it does (D169).
+//! refinement's quantizer or not, so that the quantizer rises until it does (D169). At the range's
+//! coarsest quantizer, and there alone, a bit weighs what the pick says, random here (D290).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -26,8 +27,8 @@ use vp9e::estimate::{BINS, bound_weights};
 use vp9e::pick::{PickOutput, QuantizerPick, Table};
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_TREE_PROB, StaticMap};
 use vp9e_core::rate::{
-    Change, Choice, History, Pick, Scene, Superblock, Window, change_q, detect_scene, few_changed,
-    pick_frame, pick_q, refinement_cost, refinement_q,
+    Change, Choice, History, Pick, Scene, Superblock, Weights, Window, change_q, detect_scene,
+    few_changed, pick_frame, pick_q, refinement_cost, refinement_q,
 };
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -155,6 +156,7 @@ fn random_pick(rng: &mut Rng) -> Pick {
         refresh_q: [0; 256],
         // The round's (picks_as_the_host_does).
         scene: Scene::Off,
+        coarsest: Weights::default(),
     }
 }
 
@@ -591,6 +593,8 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x7069_636b_5f71);
     // Scene detection's inputs draw from their own sequence.
     let mut scene_rng = Rng::new(0x0073_6365_6e65);
+    // And the weights at the coarsest quantizer.
+    let mut weight_rng = Rng::new(0x7765_6967_6874);
     let table = random_table(&mut rng);
     let kernel = QuantizerPick::new(gpu, &table).unwrap();
     let out = PickOutput::new(gpu).unwrap();
@@ -608,7 +612,7 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         (sum >> 8) as i64
     };
     let mut modelled = 0;
-    let (mut few, mut raised) = (0, 0);
+    let (mut few, mut raised, mut weighed) = (0, 0, 0);
     for round in 0..215 {
         let (width, height) = match round % 3 {
             0 => (1920, 1080),
@@ -624,6 +628,10 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
         let mut superblocks = random_superblocks(width, height, &mut rng);
         let mut pick = random_pick(&mut rng);
+        pick.coarsest = Weights {
+            sad_per_bit: word(&mut weight_rng),
+            rdmult: word(&mut weight_rng),
+        };
         match round % 5 {
             _ if few_round => few_changes(&mut pick, &mut superblocks, &mut rng),
             3 => {
@@ -872,9 +880,17 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         }
 
         let picked = read_back(gpu, &out.picked, 2 * size_of::<Picked>());
+        let mut entry = table.picked[usize::from(q)];
+        if let Choice::Regulate { range, .. } = pick.choice
+            && q == range.1
+        {
+            weighed += 1;
+            entry.sad_per_bit = pick.coarsest.sad_per_bit;
+            entry.rdmult = pick.coarsest.rdmult;
+        }
         assert_eq!(
             picked[..size_of::<Picked>()],
-            *param_bytes(&table.picked[usize::from(q)]),
+            *param_bytes(&entry),
             "{what}: the table entry"
         );
         assert_eq!(
@@ -887,7 +903,7 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
     // some, refinement's demand moved the quantizer, and in some superblocks would only settle.
     // Some refreshed moved content, now and then every candidate. Some found a scene change, some
     // of them coded finer than the worst, and some of those changed across the frame did not. Some changed a few superblocks, and in some
-    // of those the change's fit raised the quantizer.
+    // of those the change's fit raised the quantizer. Some came out at the range's coarsest.
     assert!(
         partial > 10
             && whole > 10
@@ -902,11 +918,12 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             && quiet > 3
             && modelled > 20
             && few > 5
-            && raised > 1,
+            && raised > 1
+            && weighed > 10,
         "{}: {partial} partial, {whole} whole, {none} none, {done} done, {reserved} reserved, \
          {held} held, {refreshes} refreshes, {wraps} wraps, {scenes} scenes, {finer} finer, \
          {quiet} quiet, \
-         {modelled} modelled, {few} few, {raised} raised",
+         {modelled} modelled, {few} few, {raised} raised, {weighed} at the coarsest",
         gpu.name()
     );
 }

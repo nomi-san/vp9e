@@ -42,7 +42,9 @@
 //
 // The kernel then copies what depends on the quantizer from the session's table for the frame's
 // coding and filter kernels, and that of the refresh quantizer after it, marks the superblocks the
-// frame leaves static and those it refreshes, and sets the last quantizer of those it codes.
+// frame leaves static and those it refreshes, and sets the last quantizer of those it codes. At
+// the range's coarsest quantizer a bit weighs what the host says instead, more the further the
+// link is behind (D290, vp9e_core::rate::Weights).
 //
 // One 256-thread workgroup. Each thread takes a contiguous run of superblocks, so raster order is
 // the order of the threads, then of each run; every sum is of integers, the same in any order.
@@ -92,7 +94,7 @@ struct PickFrame
     uint window;
     uint window_low;
     uint window_high;
-    // The quantizers a bitrate may choose.
+    // The quantizers a bitrate may choose; 0, which no frame takes, at a constant quantizer.
     uint range_low;
     uint range_high;
     // Nonzero: the target is at the largest a frame may have, and the quantizer may pass `worst`.
@@ -132,6 +134,9 @@ struct PickFrame
     // (vp9e::estimate::bound_weights).
     uint* histogram;
     uint* bounds;
+    // What a bit weighs at range_high, in place of the table's words (D290).
+    uint coarsest_sad_per_bit;
+    uint coarsest_rdmult;
 };
 
 struct PickParams
@@ -140,7 +145,10 @@ struct PickParams
 };
 
 static const uint PICKED_WORDS = 80;
-// The word of a table entry that holds its refresh quantizer (Picked::refresh_q).
+// The words of a table entry that hold what a bit weighs there (Picked::sad_per_bit and rdmult),
+// and its refresh quantizer (Picked::refresh_q).
+static const uint SAD_WORD = 12;
+static const uint RDMULT_WORD = 13;
 static const uint REFRESH_WORD = 14;
 // The segment tree's probability that a block's id is 0 or 1 rather than 2 or 3, in a frame that
 // refreshes and in one that does not: vp9e's statics::REFRESH_TREE_PROB and PLAIN_TREE_PROB.
@@ -834,7 +842,15 @@ void rate_pick(uint3 local: SV_GroupThreadID, uniform PickParams p)
     GroupMemoryBarrierWithGroupSync();
     if (t < PICKED_WORDS)
     {
-        f.picked[t] = f.table[g_q * PICKED_WORDS + t];
+        uint word = f.table[g_q * PICKED_WORDS + t];
+        if (g_q == f.range_high)
+        {
+            if (t == SAD_WORD)
+                word = f.coarsest_sad_per_bit;
+            if (t == RDMULT_WORD)
+                word = f.coarsest_rdmult;
+        }
+        f.picked[t] = word;
         f.picked[PICKED_WORDS + t] = f.table[g_rq * PICKED_WORDS + t];
     }
 }

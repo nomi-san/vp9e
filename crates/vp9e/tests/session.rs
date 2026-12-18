@@ -12,7 +12,8 @@
 //! under a bitrate codes a new picture after a still one, a scene change, at the finest quantizer
 //! at which a bound on its size fits its target, the configured worst for one that fits nowhere
 //! (D156, D270), and a change to half the picture at a quantizer of its own. A session's bitrate
-//! and frame rate change between its frames, whose sizes follow, without a key frame (D281).
+//! and frame rate change between its frames, whose sizes follow, without a key frame (D281). A
+//! stream that passes its bitrate at the coarsest quantizer keeps up all the same (D290).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -630,11 +631,12 @@ fn cuda_bitrate_streams_carry_their_quantizers() {
     scene_changes_take_the_quantizers_their_bounds_fit(CudaDevice::open(0).unwrap());
     a_frame_far_over_the_vbv_is_coded_again(|| CudaDevice::open(0).unwrap());
     a_session_changes_its_rates_between_frames(|| CudaDevice::open(0).unwrap());
+    a_stream_past_its_bitrate_keeps_up(|| CudaDevice::open(0).unwrap());
 }
 
-/// With the scene change, the frame coded again and the changed rates, in the same test: one more
-/// test with a Vulkan device of its own, running alongside the others, makes a driver refuse a
-/// device (out of host memory).
+/// With the scene change, the frame coded again, the changed rates and the stream past its
+/// bitrate, in the same test: one more test with a Vulkan device of its own, running alongside the
+/// others, makes a driver refuse a device (out of host memory).
 #[test]
 #[ignore = "needs a GPU"]
 fn vulkan_bitrate_streams_carry_their_quantizers() {
@@ -644,6 +646,7 @@ fn vulkan_bitrate_streams_carry_their_quantizers() {
         scene_changes_take_the_quantizers_their_bounds_fit(instance.open(device).unwrap());
         a_frame_far_over_the_vbv_is_coded_again(|| instance.open(device).unwrap());
         a_session_changes_its_rates_between_frames(|| instance.open(device).unwrap());
+        a_stream_past_its_bitrate_keeps_up(|| instance.open(device).unwrap());
     }
 }
 
@@ -1050,6 +1053,98 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
         q == 255 || 2 * size <= 3 * vbv,
         "the last attempt, at {q}, takes {size} bytes of {vbv}"
     );
+}
+
+/// A smooth picture of `width` by `height` whose 16x16 blocks each show a place of `texture`, of
+/// twice the size both ways, up to 8 samples from their own: no two frames' blocks move alike.
+fn turbulence(texture: &[u8], width: usize, height: usize, rng: &mut Rng) -> Source {
+    let mut picture = flat(width, height, 128);
+    for (row, col) in (0..height / 16).flat_map(|r| (0..width / 16).map(move |c| (r, c))) {
+        let (dy, dx) = (rng.below(17) as usize, rng.below(17) as usize);
+        for y in 0..16 {
+            let from = (height / 2 + row * 16 + y + dy) * 2 * width + width / 2 + col * 16 + dx;
+            let to = (row * 16 + y) * width + col * 16;
+            picture.luma[to..to + 16].copy_from_slice(&texture[from..from + 16]);
+        }
+    }
+    picture
+}
+
+/// Run by the bitrate streams' tests: at quantizer 255 a picture whose blocks all move apart takes
+/// nearly twice the bitrate of a one-frame VBV, and the link would fall behind by most of a frame
+/// with each. A bit weighs more the further it is behind (D290), for games and screens alike:
+/// frames at the same quantizer come out smaller, until the link falls no further behind, and each
+/// still decodes to its reconstruction.
+fn a_stream_past_its_bitrate_keeps_up<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x6265_6869_6e64);
+    // Random levels 12 samples apart, and straight lines between them.
+    let (cols, rows) = (2 * width / 12 + 2, 2 * height / 12 + 2);
+    let levels: Vec<usize> = (0..cols * rows).map(|_| rng.below(256) as usize).collect();
+    let texture: Vec<u8> = (0..4 * width * height)
+        .map(|i| {
+            let (y, x) = (i / (2 * width), i % (2 * width));
+            let (r, fy, c, fx) = (y / 12, y % 12, x / 12, x % 12);
+            let at = |r: usize, c: usize| levels[r * cols + c];
+            let line = |r: usize| at(r, c) * (12 - fx) + at(r, c + 1) * fx;
+            ((line(r) * (12 - fy) + line(r + 1) * fy) / 144) as u8
+        })
+        .collect();
+    let pictures: Vec<Source> = (0..24)
+        .map(|_| turbulence(&texture, width, height, &mut rng))
+        .collect();
+    let stream = |rate: Rate, content: Content| -> Vec<(u8, usize)> {
+        let session = Session::new(
+            open(),
+            SessionParams {
+                content,
+                readback: true,
+                ..SessionParams::new(width, height, rate)
+            },
+        )
+        .unwrap();
+        let (mut frames, mut recons, mut infos) = (Vec::new(), Vec::new(), Vec::new());
+        for (n, source) in pictures.iter().enumerate() {
+            let input = Input {
+                picture: nv12(source, width),
+                timestamp: n as u64,
+                force_key: false,
+            };
+            let ticket = session.encode(&input).unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
+            infos.push((output.info().base_q_idx, output.bytes().len()));
+            let back = output.readback().unwrap().unwrap();
+            recons.push(visible(back.recon, back.strides, width, height));
+            frames.push(output.bytes().to_vec());
+        }
+        for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+            let what = session.gpu().name();
+            assert!(decoded == recon, "frame {n} on {what} decodes differently");
+        }
+        infos
+    };
+    let size = |frames: &[(u8, usize)]| frames.iter().map(|f| f.1).sum::<usize>() / frames.len();
+    let free = size(&stream(Rate::constant_q(255), Content::Default)[1..]);
+    let share = free * 5 / 9;
+    for content in [Content::Default, Content::Screen] {
+        let frames = stream(Rate::cbr((share * 8 * 60) as u32, (60, 1)), content);
+        // What the link has still to send when each frame has come, in thousandths of a share.
+        let mut queue = 0usize;
+        let behind: Vec<usize> = frames
+            .iter()
+            .map(|&(_, bytes)| {
+                queue = queue.saturating_sub(share) + bytes;
+                queue * 1000 / share
+            })
+            .collect();
+        let what = format!("{content:?}, shares of {share}: {frames:?}, {behind:?}");
+        assert!(frames.iter().all(|f| f.0 == 255), "{what}");
+        // Some 19 shares at the sizes they would have had; here under 6, and no more at the end
+        // than ten frames before.
+        assert!(behind.iter().all(|&b| b < 6000), "{what}");
+        assert!(behind[23].abs_diff(behind[13]) < 500, "{what}");
+        assert!(2 * free > 3 * size(&frames[14..]), "{free}, {what}");
+    }
 }
 
 /// A game's stream at a one-frame VBV, run by the bitrate streams' tests: the top of the picture

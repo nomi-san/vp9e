@@ -1385,13 +1385,17 @@ pub mod rate_pick {
         /// histogram, which the kernel zeroes once it has read them; and a [`Bounds`].
         pub histogram: u64,
         pub bounds: u64,
+        /// [`Picked::sad_per_bit`] and [`Picked::rdmult`] at `range_high` under a bitrate, in place
+        /// of the table's (D290).
+        pub coarsest_sad_per_bit: u32,
+        pub coarsest_rdmult: u32,
     }
 
     // SAFETY: repr(C), nine 8-byte addresses, two 8-byte integers, sixteen 4-byte words, an
-    // 8-byte address, two 4-byte words and seven 8-byte addresses, no padding, the order of the
-    // Slang struct.
+    // 8-byte address, two 4-byte words, seven 8-byte addresses and two 4-byte words, no padding,
+    // the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 224);
+    const _: () = assert!(size_of::<Frame>() == 232);
 
     /// A scene change's bound on its size at each quantizer index (D270): for each, the bits each
     /// bin of the histogram's coefficients may take, scaled by 2^8.

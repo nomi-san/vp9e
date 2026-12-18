@@ -44,6 +44,9 @@ Pre-alpha. This works today:
   its bitrate.
 - A P frame over one and a half times the VBV is coded again, coarser, unless the next one is
   encoded already. It takes some 3 ms at 1080p on an RTX 5060, and saves the link 8 ms or more.
+- A fast game at 2 Mbps takes more than its bitrate even at the coarsest quantizer. The further
+  such a stream falls behind, the more it saves on motion, then on detail, so that its delay stays
+  within a few frames instead of growing.
 - In screen content, when most of the picture moves, a rotating share of it is coded finer, as
   libvpx's cyclic refresh does.
 - In screen content, a slide change is measured on the GPU first, then coded as finely as its

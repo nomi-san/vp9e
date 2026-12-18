@@ -5,6 +5,8 @@
 //! refreshes (D137); the static, refreshed and last quantizers of the superblocks into the
 //! [`StaticMap`], with where the next frame's refresh starts and the segment tree's probability
 //! its frame codes with. The host reads the choice back with the frame, and writes its header.
+//! At the coarsest quantizer a bitrate may take, what a bit weighs comes with the pick instead of
+//! from the table: more, the further the link is behind (D290, [`vp9e_core::rate::Weights`]).
 //!
 //! Under a bitrate the kernel first runs scene detection on change detection's sums (D156,
 //! [`vp9e_core::rate::detect_scene`]), moving its running average in the [`StaticMap`], and picks
@@ -199,6 +201,8 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
             residual: self.residual.address(),
             histogram: statics.histogram.address(),
             bounds: self.bounds.address(),
+            coarsest_sad_per_bit: pick.coarsest.sad_per_bit,
+            coarsest_rdmult: pick.coarsest.rdmult,
         };
         let mut bits = [0u8; 256 * 4];
         for (to, from) in bits
