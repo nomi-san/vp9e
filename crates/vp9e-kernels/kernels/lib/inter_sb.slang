@@ -744,6 +744,33 @@ bool source_unchanged(InterFrame* f, uint mi_row, uint mi_col)
     return f.use_statics != 0 && (f.statics[(mi_row / 8) * f.sb_cols + mi_col / 8] & 2) != 0;
 }
 
+// The rounding of an inter block's AC levels at coarse quantizers, in 128ths of the step
+// (vp9e_core::quant::INTER_AC_ROUND and INTER_ROUND_STEPS): libvpx's 42 up to the AC step of
+// quantizer index 40, INTER_AC_ROUND, a wider dead zone, from that of index 100, falling linearly
+// between.
+static const int INTER_AC_ROUND = 14;
+static const int INTER_ROUND_FINE = 47;
+static const int INTER_ROUND_COARSE = 112;
+
+// The quantizer of `plane` of an inter block at 8x8 cell (mi_row, mi_col) whose luma transforms are
+// of size `luma_log2`, as vp9e_core::quant::inter_quantizer gives it: AC rounds down further with
+// the step, but where they are 4x4, as blocks of few colours take them, and in a superblock whose
+// source is unchanged, whose refinement codes small corrections.
+Quantizer inter_quant(InterFrame* f, uint plane, uint mi_row, uint mi_col, uint luma_log2)
+{
+    Quantizer q = quant_at(f, plane, mi_row, mi_col);
+    int step = q.dequant[1];
+    if (luma_log2 > 2 && step > INTER_ROUND_FINE && !source_unchanged(f, mi_row, mi_col))
+    {
+        int factor = step >= INTER_ROUND_COARSE
+                         ? INTER_AC_ROUND
+                         : 42 - (42 - INTER_AC_ROUND) * (step - INTER_ROUND_FINE)
+                                    / (INTER_ROUND_COARSE - INTER_ROUND_FINE);
+        q.round[1] = (factor * step) >> 7;
+    }
+    return q;
+}
+
 // The block's neighbours for the costs of a choice made side by side: every inter neighbour
 // predicts from LAST with a vector (NEARESTMV stands in for any inter mode).
 Neighbours stand_in_neighbours(uint mi_row, uint mi_col, uint tile_start)
@@ -1143,7 +1170,7 @@ Worth worth_coding(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint l
                 uint y = ((mi_row * 8) >> shift) + ty;
                 if (x >= limit_x || y >= limit_y)
                     continue;
-                Quantizer q = quant_at(f, plane, mi_row, mi_col);
+                Quantizer q = inter_quant(f, plane, mi_row, mi_col, luma_log2);
                 Gain g;
                 if (quad)
                 {
@@ -1417,7 +1444,7 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
                 uint y = base_y + ty;
                 if (x >= limit_x || y >= limit_y)
                     continue;
-                Quantizer q = quant_at(f, plane, mi_row, mi_col);
+                Quantizer q = inter_quant(f, plane, mi_row, mi_col, tx.x);
                 bool any;
                 if (quad)
                 {

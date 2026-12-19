@@ -499,6 +499,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                     &coded.recon,
                     Some(&coded.grid),
                     &tints,
+                    &[],
                 );
                 let what = format!("{what}, inter frame {n}, decided {decide}");
                 let differing = grid.iter().zip(&gpu_coded.grid).position(|(a, b)| a != b);
@@ -802,6 +803,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
                 &coded.recon,
                 Some(&coded.grid),
                 &gpu_coded.tints(&layout),
+                &[],
             );
             assert!(
                 grid == gpu_coded.grid
@@ -1040,7 +1042,8 @@ fn colour_rule(
 /// - the key frame's reconstruction moved by each of [`MOVES`]: every block clear of the edges
 ///   predicts with the vector, exactly, and is skipped;
 /// - a flat grey picture, which LAST's texture predicts badly and intra well: intra blocks;
-/// - another textured picture: coded as well as the key frame was;
+/// - another textured picture: coded nearly as well as the key frame was, within 3 dB, inter blocks
+///   rounding their levels down further than intra ones;
 /// - and of the last two and a text-like picture, every block that codes its transform size
 ///   takes 4x4 where its source holds few values (flat grey, text) and 8x8 elsewhere; of a
 ///   picture of cells around the rule's bound, the size the colour rule gives.
@@ -1101,7 +1104,7 @@ fn decisions_follow_the_content<G: Gpu>(gpu: &G) {
         psnr_y(&frames[5].recon, &fresh),
     );
     assert!(
-        fresh_psnr > key_psnr - 1.0,
+        fresh_psnr > key_psnr - 3.0,
         "{what}: new texture at {fresh_psnr:.2} dB, the key frame at {key_psnr:.2} dB"
     );
     for (frame, expected) in [(4, TxSize::Tx4x4), (5, TxSize::Tx8x8), (6, TxSize::Tx4x4)] {
@@ -1305,6 +1308,7 @@ fn average_colours_are_corrected<G: Gpu>(gpu: &G) {
                         &last.recon,
                         Some(&last.grid),
                         &tints,
+                        &[],
                     );
                     let nonzero = nonzero_maps(&layout, &grid, &cpu.levels, cpu.recon.strides, 0);
                     assert!(
@@ -1520,11 +1524,10 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
             );
             let what = format!("{what}, frame {n}");
             // Without a quantizer choice, the settled superblocks are the static ones.
-            let found: Vec<bool> =
-                superblock_changes(&next, &source, &coded.grid, &mut ages, SETTLE_FRAMES)
-                    .into_iter()
-                    .map(|c| c == Change::Settled)
-                    .collect();
+            let changes = superblock_changes(&next, &source, &coded.grid, &mut ages, SETTLE_FRAMES);
+            let found: Vec<bool> = changes.iter().map(|&c| c == Change::Settled).collect();
+            // Whose source is unchanged keep libvpx's rounding (vp9e_core::quant::inter_quantizer).
+            let unchanged: Vec<bool> = changes.iter().map(|&c| c != Change::Changed).collect();
             fixed_superblocks += found.iter().filter(|&&f| f).count();
             let sb_cols = layout.mi_cols.div_ceil(8);
             for (i, block) in gpu_coded.grid.iter().enumerate() {
@@ -1552,6 +1555,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
                 &coded.recon,
                 Some(&coded.grid),
                 &gpu_coded.tints(&layout),
+                &unchanged,
             );
             assert!(
                 grid == gpu_coded.grid

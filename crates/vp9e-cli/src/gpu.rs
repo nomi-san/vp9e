@@ -501,6 +501,10 @@ impl Checker {
                     &prev.recon,
                     Some(&prev.grid),
                     &tints(&coded.grid, &layout, &coded.levels, coded.recon.strides),
+                    &changes
+                        .iter()
+                        .map(|&c| c != Change::Changed)
+                        .collect::<Vec<_>>(),
                 );
                 // Every P frame updates the segment map, the key frame clears it.
                 let map: Vec<u8> = prev.grid.iter().map(|b| b.segment_id).collect();
@@ -662,6 +666,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
                 &inter,
                 &prev.recon,
                 Some(&prev.grid),
+                &[],
                 &[],
             );
             cpu_filter(&mut cpu.recon, &grid, &layout, &filter);

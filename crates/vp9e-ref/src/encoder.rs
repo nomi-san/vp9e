@@ -608,7 +608,7 @@ pub fn encode_key_frame(
     let mut coder = Coder::new(source, layout, quantization, &Segmentation::default());
     for at in blocks_in_order(grid, layout) {
         let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
-        block.skip = !coder.residual(&at, &block, true, None);
+        block.skip = !coder.residual(&at, &block, true, None, false);
         fill(grid, layout, &at, block);
     }
     coder.finish()
@@ -630,7 +630,9 @@ pub fn encode_key_frame(
 /// Each block's residual is quantized at its segment's quantizer under `segmentation`
 /// ([`Quantization::of_segment`]). `prev_blocks` is the previous frame's grid where the
 /// specification's `UsePrevFrameMvs` holds. A block whose cell holds levels in `tints`, empty for
-/// none, codes these at its U and V transforms' DC in place of its residual.
+/// none, codes these at its U and V transforms' DC in place of its residual. `unchanged`, by
+/// superblock in raster order, empty where every one changed, tells those whose source is the
+/// previous frame's, whose inter blocks keep libvpx's rounding ([`quant::inter_quantizer`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "the frame's pictures, blocks and header fields"
@@ -645,9 +647,11 @@ pub fn encode_inter_frame(
     last: &Picture,
     prev_blocks: Option<&[BlockInfo]>,
     tints: &[[i32; 2]],
+    unchanged: &[bool],
 ) -> CodedFrame {
     let mut coder = Coder::new(source, layout, quantization, segmentation);
     let [last_ref, golden, altref] = params.refs.map(|r| r.sign_bias);
+    let sb_cols = layout.mi_cols.div_ceil(8);
     for at in blocks_in_order(grid, layout) {
         let cell = at.mi_row * layout.mi_cols + at.mi_col;
         let mut block = grid[cell];
@@ -695,7 +699,10 @@ pub fn encode_inter_frame(
             );
         }
         let tint = tints.get(cell).copied().filter(|&tint| tint != [0, 0]);
-        block.skip = !coder.residual(&at, &block, !block.skip, tint);
+        let still = unchanged
+            .get(at.mi_row / 8 * sb_cols + at.mi_col / 8)
+            .is_some_and(|&u| u);
+        block.skip = !coder.residual(&at, &block, !block.skip, tint, still);
         if block.skip && block.reference() != RefFrame::Intra {
             block.tx_size = layout.tx_mode.tx_size(block.size);
         }
@@ -774,13 +781,15 @@ impl<'a> Coder<'a> {
     /// Codes the residual of each transform block of `block` against its prediction, or with
     /// `code` false leaves the prediction alone: an intra block's is made transform block by
     /// transform block, as the decoder does, an inter block's is in place already. With `tint`,
-    /// codes its levels at U's and V's DC instead. Returns whether any level is nonzero.
+    /// codes its levels at U's and V's DC instead. `unchanged`: the block's superblock's source is
+    /// the previous frame's. Returns whether any level is nonzero.
     fn residual(
         &mut self,
         at: &BlockAt,
         block: &BlockInfo,
         code: bool,
         tint: Option<[i32; 2]>,
+        unchanged: bool,
     ) -> bool {
         let source = self.source;
         let mut nonzero = false;
@@ -822,7 +831,13 @@ impl<'a> Coder<'a> {
             );
             let mut block_levels = [0i32; 32 * 32];
             let block_levels = &mut block_levels[..n * n];
-            let quantizer = &self.quantizers[usize::from(block.segment_id)][tx.plane];
+            let segment = self.quantizers[usize::from(block.segment_id)][tx.plane];
+            let quantizer = &match block.prediction {
+                Prediction::Inter { .. } => {
+                    quant::inter_quantizer(segment, block.tx_size, unchanged)
+                }
+                Prediction::Intra { .. } => segment,
+            };
             quant::quantize(&coefficients[..n * n], tx.size, quantizer, block_levels);
             if let Some([u, v]) = tint {
                 block_levels.fill(0);

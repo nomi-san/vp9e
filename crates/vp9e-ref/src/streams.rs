@@ -890,6 +890,7 @@ pub fn append_inter_frames(
                 last,
                 Some(&prev),
                 &[],
+                &[],
             );
             filter_frame(&mut coded.recon, &grid, &layout, &header, &mut state.deltas);
             let frame = write(&Frame {

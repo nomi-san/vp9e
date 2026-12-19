@@ -2,6 +2,34 @@
 
 Working log, newest first.
 
+## 2026-12-19 - M6.9: inter blocks round more small coefficients to zero
+
+- P frames' inter blocks quantize their AC coefficients with a wider dead zone at coarse
+  quantizers: from quantizer index 100 a level of 1 starts at 0.89 of the step, not at libvpx's
+  0.67 (a rounding of 14/128 for 42/128), falling linearly to libvpx's at index 40. Blocks coded
+  in 4x4 luma transforms (text and interface) and the blocks of superblocks whose source is
+  unchanged, which refinement codes again with small corrections, keep libvpx's rounding. Key
+  frames and intra blocks are unchanged, and so is the time.
+- Bits are the BD-rate against before by PSNR-Y on three games and ten desktop clips at 1080p.
+  At constant quantizers: games -5.2% (CIEDE2000 -10.8%, VMAF -3.1%), desktop clips +0.1%
+  (CIEDE2000 -1.4%). At constant bitrates of 2 to 16 Mbps with a VBV of one frame: games -3.4%
+  (Cb -9.7%, Cr -8.7%, CIEDE2000 -8.8%, VMAF -0.1%), desktop clips +0.3% (CIEDE2000 -0.7%, VMAF
+  +0.5%).
+- Tried first: roundings of 21 and 28 gained less. On every block, text and graphics took 1 to 5%
+  more bits. With text and interface's chroma rounded down too, desktop chroma lost 5% at constant
+  bitrates. Without the fall to libvpx's rounding, desktop content, which those bitrates code at
+  the finest quantizer rate control allows, lost 1.5 to 2 dB of chroma. With refinement rounded
+  down too, a still screen sharpened 0.4 to 0.6 dB more slowly. Letting blocks of 16x16 and larger
+  take their largest transform where it priced lower gained nothing and cost up to 0.8 ms.
+- A pan by fractions of a sample, whose stream rate control already sends under its bitrate, goes
+  further under: 1.7 instead of 2.3 Mbps of 4.
+- Tests: the CPU reference quantizes inter blocks alike, told which superblocks' sources are
+  unchanged; a unit test pins the rounding, its fall and the blocks that keep libvpx's; new
+  texture in a P frame may now come within 3 dB of the key frame at the same quantizer (was 1 dB).
+  Of 13 kernel mutants the tests catch 12; the survivor prices the skip choice at libvpx's
+  rounding, which changes decisions the reference takes from the GPU. The GPU tests pass on the
+  RTX 5060 under CUDA and under Vulkan on the Radeon 780M and the Arc A380.
+
 ## 2026-12-18 - M6.9: presets P1 to P4 trade the search for speed
 
 - The presets changed nothing until now. P1 to P3 now search vectors less deeply than P4, the

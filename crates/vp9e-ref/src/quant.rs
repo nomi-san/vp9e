@@ -3,7 +3,7 @@
 //! `THIRD_PARTY_NOTICES`). Its parameters come from `vp9e_core::quant`.
 
 use vp9e_core::block::TxSize;
-pub use vp9e_core::quant::{Quantizer, quantizer};
+pub use vp9e_core::quant::{Quantizer, inter_quantizer, quantizer};
 
 /// Quantizes the `n0 * n0` coefficients of a transform block (raster order) into levels.
 ///

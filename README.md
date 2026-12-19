@@ -26,6 +26,10 @@ Pre-alpha. This works today:
   more bits on games, but a pan by fractions of a sample takes four times its bits. P1 searches
   whole samples within 32 of them: 16 to 20% faster, for a fifth more bits on games, and a fast
   scroll takes three times its bits.
+- Inter blocks round small coefficients to zero more readily than libvpx's realtime quantizer, the
+  more so the coarser the quantizer: games take 3 to 5% fewer bits for the same quality, with 9%
+  better colour. Text and interface, and parts of the picture being refined, keep libvpx's
+  rounding.
 - Parts of the picture that stop changing are refined for a few frames, then skipped. An unchanged
   1080p frame takes about 130 bytes.
 - So a new slide sharpens after it appears, and a still desktop sharpens around a playing video.
