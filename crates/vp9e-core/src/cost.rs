@@ -55,16 +55,23 @@ pub fn sad_per_bit(base_q_idx: u8) -> u32 {
     (418 * q + 96_428) / 40_000
 }
 
-/// The loop filter level for a frame at `base_q_idx`, libvpx's realtime rule
-/// (`vp9_pick_filter_level`, `LPF_PICK_FROM_Q`): a linear fit of the level its search found to the
-/// AC step, 4 lower on key frames.
+/// The loop filter level for a frame at `base_q_idx`: libvpx's realtime rule
+/// (`vp9_pick_filter_level`, `LPF_PICK_FROM_Q`), a linear fit of the level its search found to the
+/// AC step, 4 lower on key frames, and three quarters of it on P frames (D307; libvpx's realtime
+/// mode with cyclic refresh takes five eighths). Moving text stays sharper under the lighter
+/// filter and predicts the next frame better: at constant bitrates desktop content took 3.7% fewer
+/// bits for the same quality, panning and scrolling text 17%, games 0.5%; stronger levels lost.
 pub fn filter_level(base_q_idx: u8, key_frame: bool) -> u8 {
     let step = AC_QLOOKUP
         .get(usize::from(base_q_idx))
         .copied()
         .unwrap_or(0);
     let guess = (i32::from(step) * 20723 + 1_015_158 + (1 << 17)) >> 18;
-    let guess = if key_frame { guess - 4 } else { guess };
+    let guess = if key_frame {
+        guess - 4
+    } else {
+        (3 * guess) >> 2
+    };
     u8::try_from(guess.clamp(0, 63)).unwrap_or(0)
 }
 
@@ -141,11 +148,13 @@ mod tests {
     }
 
     #[test]
-    fn filter_levels_are_libvpxs() {
-        // libvpx's realtime stream at q 100 carried 9 on its key frame and 13 on P frames.
+    fn filter_levels_follow_libvpxs_fit() {
+        // libvpx's realtime stream at q 100 carried 9 on its key frame and 13 on P frames, of which
+        // P frames here take three quarters.
         assert_eq!(filter_level(100, true), 9);
-        assert_eq!(filter_level(100, false), 13);
+        assert_eq!(filter_level(100, false), 9);
         assert_eq!(filter_level(0, true), 0);
+        assert_eq!(filter_level(0, false), 3);
         assert_eq!(filter_level(255, false), 63);
     }
 

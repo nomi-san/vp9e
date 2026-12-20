@@ -2,6 +2,22 @@
 
 Working log, newest first.
 
+## 2026-12-20 - M6.9: P frames filter block edges more lightly
+
+- P frames' loop filter level is three quarters of libvpx's realtime rule, a linear fit of the
+  level to the quantizer's step; key frames keep the rule. libvpx itself takes five eighths of it
+  in its realtime mode with cyclic refresh.
+- Bits are the BD-rate against before by PSNR-Y on three games and ten desktop clips at 1080p. At
+  constant bitrates of 2 to 16 Mbps with a VBV of one frame: desktop clips -3.7% (CIEDE2000 -4.8%,
+  VMAF -3.9%), panning and scrolling text -17%, games -0.5% (VMAF -1.2%); one game's luma took
+  1.6% more. At constant quantizers: desktop clips -1.5% (CIEDE2000 -3.7%), games +0.4%. Moving
+  text stays sharper under the lighter filter and predicts the next frame better.
+- Tried as well, at constant bitrates: five eighths gained a little more on scrolling (-21%) but
+  lost 3% on a game and on a video in a desktop; stronger levels lost everywhere, a quarter more
+  1.2% on games and 7% on desktop clips, half again 2.8% and 15%.
+- The time is unchanged. Tests: the unit test pins the new levels; the GPU tests pass on the
+  RTX 5060 under CUDA and under Vulkan on the Radeon 780M and the Arc A380.
+
 ## 2026-12-19 - M6.9: inter blocks round more small coefficients to zero
 
 - P frames' inter blocks quantize their AC coefficients with a wider dead zone at coarse

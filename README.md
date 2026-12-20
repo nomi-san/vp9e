@@ -30,6 +30,9 @@ Pre-alpha. This works today:
   more so the coarser the quantizer: games take 3 to 5% fewer bits for the same quality, with 9%
   better colour. Text and interface, and parts of the picture being refined, keep libvpx's
   rounding.
+- P frames filter block edges more lightly than libvpx's realtime rule, at three quarters of its
+  level: moving text stays sharp, and desktop content takes about 4% fewer bits for the same
+  quality, panning and scrolling text 17%.
 - Parts of the picture that stop changing are refined for a few frames, then skipped. An unchanged
   1080p frame takes about 130 bytes.
 - So a new slide sharpens after it appears, and a still desktop sharpens around a playing video.
