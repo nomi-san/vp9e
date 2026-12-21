@@ -2,6 +2,16 @@
 
 Working log, newest first.
 
+## 2026-12-21 - M6.10: BGRA pictures in host memory convert in 40% less time
+
+- The BGRA conversion reads each pixel once for luma and chroma both, where it read each twice. A
+  picture in host memory is read across the bus, so on an RTX 5060 a 1080p picture converts in
+  0.32 ms instead of 0.56, and a 720p one in 0.15 ms instead of 0.25. Read from device memory, as
+  pictures scaled down are, the two take about the same time, so Direct3D 11 textures, which are
+  copied into device memory first, should gain little. The output is unchanged.
+- Tests: the GPU tests pass on the RTX 5060 under CUDA and under Vulkan on the Radeon 780M and
+  the Arc A380.
+
 ## 2026-12-21 - M7: sessions scale larger pictures down on the GPU
 
 - A session can take pictures larger than the frames it codes: `SessionParams::input_size` in

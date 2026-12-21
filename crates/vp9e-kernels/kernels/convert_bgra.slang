@@ -6,7 +6,8 @@
 // sample averages the four pixels it covers.
 //
 // One thread makes 8x2 luma samples and the 4 chroma samples under them, so every store is a whole
-// 32-bit word: two luma words per row, one word in each chroma plane.
+// 32-bit word: two luma words per row, one word in each chroma plane. It reads its 8x2 pixels once,
+// and a chroma sample that no clamp moves takes four of them.
 
 import color;
 
@@ -44,26 +45,44 @@ void convert_bgra(uint3 id: SV_DispatchThreadID, uniform ConvertBgraParams p)
     if (group * 2 >= p.y_stride || chroma_row * 2 >= p.rows)
         return;
 
+    // The thread's 8x2 pixels, row by row.
+    int3 pixels[16];
+    [ForceUnroll]
+    for (uint k = 0; k < 16; k++)
+        pixels[k] = rgb(p, group * 8 + k % 8, chroma_row * 2 + k / 8);
+    [ForceUnroll]
     for (uint dy = 0; dy < 2; dy++)
     {
         uint y = chroma_row * 2 + dy;
+        [ForceUnroll]
         for (uint w = 0; w < 2; w++)
         {
             uint word = 0;
+            [ForceUnroll]
             for (uint i = 0; i < 4; i++)
-                word |= luma(rgb(p, group * 8 + w * 4 + i, y)) << (i * 8);
+                word |= luma(pixels[dy * 8 + w * 4 + i]) << (i * 8);
             p.y[y * p.y_stride + group * 2 + w] = word;
         }
     }
 
     uint last_x = (p.width + 1) / 2 - 1;
-    uint cy = min(chroma_row, (p.height + 1) / 2 - 1) * 2;
+    uint last_y = (p.height + 1) / 2 - 1;
+    uint cy = min(chroma_row, last_y) * 2;
     uint u = 0;
     uint v = 0;
+    [ForceUnroll]
     for (uint i = 0; i < 4; i++)
     {
-        uint cx = min(group * 4 + i, last_x) * 2;
-        int3 sum = rgb(p, cx, cy) + rgb(p, cx + 1, cy) + rgb(p, cx, cy + 1) + rgb(p, cx + 1, cy + 1);
+        int3 sum;
+        if (group * 4 + i <= last_x && chroma_row <= last_y)
+        {
+            sum = pixels[2 * i] + pixels[2 * i + 1] + pixels[8 + 2 * i] + pixels[9 + 2 * i];
+        }
+        else
+        {
+            uint cx = min(group * 4 + i, last_x) * 2;
+            sum = rgb(p, cx, cy) + rgb(p, cx + 1, cy) + rgb(p, cx, cy + 1) + rgb(p, cx + 1, cy + 1);
+        }
         u |= chroma_u(sum) << (i * 8);
         v |= chroma_v(sum) << (i * 8);
     }
