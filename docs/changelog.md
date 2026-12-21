@@ -2,6 +2,48 @@
 
 Working log, newest first.
 
+## 2026-12-21 - M6.11: the bool coder's runs merge once they reach the same range
+
+- The parallel bool coder ran each chunk of a tile's symbols from all 128 ranges the coder can
+  start it in, a thread each, to the chunk's end: run twice, that pass took about half of a key
+  frame's entropy time and a fifth to a half of a game P frame's. Runs that reach the same range
+  step alike from there on, their positions a constant apart, and most meet early: in 1080p games
+  and desktops a chunk's 128 runs hold 17 to 29 ranges after 16 symbols, 9 to 14 after 64 and 5 or
+  6 at its end.
+- entropy_spec now merges a chunk's runs after 8 words and again after 32, the lowest run claiming
+  each range, and steps only the runs that remain; a thread left without one skips the steps. Each
+  start range's spec word is its run's end, moved by the offsets its merges recorded: the same
+  words as before, so the same bytes.
+- Two layouts, chosen by the GPU's vendor (`Gpu::vendor`, from its PCI vendor ID): four chunks a
+  workgroup on AMD's GPUs (entropy_spec4), which keeps four chunks' runs stepping where one chunk
+  leaves three of a workgroup's four waves idle once its runs merge; one chunk a workgroup on the
+  others, as Intel's compiler runs the four-chunk kernel 8 lanes wide instead of 32 and NVIDIA's
+  Vulkan driver runs it slower too.
+- Entropy stage before -> after, ms, the mean of the clips' p50s (16 frames each, idle):
+
+  | GPU | P frames, q 100 | P frames, q 40 | Key frames, q 100 | Key frames, q 40 |
+  |---|---|---|---|---|
+  | RTX 5060, CUDA | 0.56 -> 0.51 | 0.89 -> 0.74 | 1.63 -> 1.27 | 2.57 -> 2.04 |
+  | RTX 5060, Vulkan | 0.64 -> 0.55 | 1.04 -> 0.79 | 2.16 -> 1.50 | 3.20 -> 2.14 |
+  | RX 9060 XT | 1.00 -> 0.85 | 1.85 -> 1.42 | 3.23 -> 2.29 | 4.98 -> 3.47 |
+  | Radeon iGPU | 10.6 -> 7.2 | 25.2 -> 15.7 | 56.9 -> 34.2 | 93.4 -> 55.4 |
+  | Radeon 780M | 3.54 -> 3.05 | 5.58 -> 4.64 | 11.74 -> 8.64 | 18.48 -> 13.36 |
+  | Arc A380 | 2.29 -> 2.14 | 3.50 -> 3.13 | 4.89 -> 4.24 | 7.57 -> 6.48 |
+
+  The first four on minecraft, eurotruck, debugging, desk-anim, scroll4 and pan6, the last two on
+  seven of AOM's test clips (minecraft, eurotruck, starcraft, wikipedia, slides, debugging and
+  spreadsheet). Desktop P frames that change little have few chunks and gain under 0.1 ms.
+- Tried first: four chunks a workgroup and four runs a thread on every GPU. AMD's gained as they do
+  now, the RTX 5060's about half as much under Vulkan, and the Arc A380's nothing, its compiler
+  running that kernel 8 lanes wide; requiring 16 or 32 lanes made it spill.
+- Tests: a new GPU test runs both layouts on every device, whatever its vendor, against each start
+  range's run from the CPU coder's update: chunks of 1 to 128 words, runs that merge early, late or
+  never past 64 ranges, slot codes and padding halves. The GPU tests pass on the RTX 5060 under
+  CUDA and Vulkan, the RX 9060 XT and the Radeon iGPU, but for the C program's Direct3D 11 test,
+  which found no GPU on its default adapter before this change too, and on a Radeon 780M and an
+  Arc A380 under Vulkan. The streams of the clips above are byte for byte the previous build's on
+  all six.
+
 ## 2026-12-21 - M8.1: the decoder checks read 10-bit pictures
 
 - `vp9e-play` checks 10-bit streams: a decoder's yuv420p10le and P010 pictures checksum as their

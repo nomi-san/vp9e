@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use ash::vk;
 use vp9e_kernels::{Kernel, KernelParams, param_bytes};
 
-use crate::{DeviceInfo, Error, Gpu, GpuBuffer, Memory, TextureFormat, fits, texture_rows};
+use crate::{DeviceInfo, Error, Gpu, GpuBuffer, Memory, TextureFormat, Vendor, fits, texture_rows};
 
 impl From<vk::Result> for Error {
     fn from(result: vk::Result) -> Self {
@@ -169,6 +169,7 @@ struct Device {
     occupancy: Option<SetOccupancyPriority>,
     priority: vk::QueueGlobalPriorityKHR,
     name: String,
+    vendor: Vendor,
     /// Commands that batches handed back once their work was done, for the next ones.
     free: Mutex<Vec<Commands>>,
     /// The Win32 interop commands, if the device has both extensions.
@@ -216,6 +217,7 @@ impl Device {
             .device_name_as_c_str()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let vendor = Vendor::from_pci(properties.vendor_id);
         if properties.api_version < vk::API_VERSION_1_3 {
             return Err(Error::NoDevice);
         }
@@ -407,6 +409,7 @@ impl Device {
             occupancy,
             priority: priority.unwrap_or(vk::QueueGlobalPriorityKHR::MEDIUM),
             name,
+            vendor,
             free: Mutex::new(Vec::new()),
             win32,
             lanes_32,
@@ -905,6 +908,10 @@ impl Gpu for VulkanDevice {
 
     fn name(&self) -> &str {
         &self.device.name
+    }
+
+    fn vendor(&self) -> Vendor {
+        self.device.vendor
     }
 
     /// Device memory is device-local, out of the host's reach where the GPU has memory of its

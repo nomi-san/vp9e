@@ -32,6 +32,28 @@ pub struct DeviceInfo {
     pub luid: Option<[u8; 8]>,
 }
 
+/// The maker of a device's GPU, by its PCI vendor ID: kernels whose fastest layout differs
+/// between architectures choose by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Vendor {
+    Amd,
+    Intel,
+    Nvidia,
+    Other,
+}
+
+impl Vendor {
+    pub const fn from_pci(id: u32) -> Self {
+        match id {
+            0x1002 => Self::Amd,
+            0x8086 => Self::Intel,
+            0x10de => Self::Nvidia,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// The format of a texture another API shares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextureFormat {
@@ -69,6 +91,8 @@ pub trait Gpu {
 
     /// The device's name, as its driver reports it.
     fn name(&self) -> &str;
+
+    fn vendor(&self) -> Vendor;
 
     /// Allocates `bytes` (at least 4) of `memory`.
     fn alloc(&self, bytes: usize, memory: Memory) -> Result<Self::Buffer, Error>;

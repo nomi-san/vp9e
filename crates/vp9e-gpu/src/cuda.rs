@@ -39,7 +39,7 @@ use vp9e_sys::cuda::extra::{
 use vp9e_sys::cuda::{Api, Cuda, CudaError, check};
 use vp9e_sys::ffi::windows::cuda::*;
 
-use crate::{DeviceInfo, Error, Gpu, GpuBuffer, Memory, TextureFormat, fits, texture_rows};
+use crate::{DeviceInfo, Error, Gpu, GpuBuffer, Memory, TextureFormat, Vendor, fits, texture_rows};
 
 impl From<CudaError> for Error {
     fn from(error: CudaError) -> Self {
@@ -752,6 +752,10 @@ impl Gpu for CudaDevice {
 
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn vendor(&self) -> Vendor {
+        Vendor::Nvidia
     }
 
     fn alloc(&self, bytes: usize, memory: Memory) -> Result<CudaBuffer, Error> {

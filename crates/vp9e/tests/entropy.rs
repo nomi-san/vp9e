@@ -19,6 +19,7 @@ use vp9e::entropy::{
 };
 use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::statics::StaticMap;
+use vp9e_core::bool_coder::BoolWriter;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
 use vp9e_core::header::{FrameHeader, TileLayout};
@@ -797,6 +798,196 @@ fn tile_bytes_take_their_carries<G: Gpu>(gpu: &G) {
             assert!(
                 &got == want,
                 "round {round} tile {t} on {}: the bytes",
+                gpu.name()
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_specs_are_the_runs_from_every_start_range() {
+    specs_are_the_runs_from_every_start_range(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_specs_are_the_runs_from_every_start_range() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        specs_are_the_runs_from_every_start_range(&instance.open(device).unwrap());
+    }
+}
+
+/// The words of the bool coder's layouts that entropy_spec reads (lib/coder), and lib/entropy's
+/// first slot code: a symbol coded with a slot's probability carries `SLOT_CODE + slot`.
+const TILE_FIRST_WORD: usize = 0;
+const TILE_WORD_COUNT: usize = 1;
+const TILE_FIRST_CHUNK: usize = 2;
+const TILE_CHUNKS: usize = 3;
+const LAYOUT_CHUNKS: usize = 3;
+const SLOT_CODE: u32 = 256;
+
+/// The bool coder's run from `range` through `symbols`, each `(prob << 1) | bit`, as
+/// `BoolWriter::write` updates its interval: the start range's spec word, the bits the run moves
+/// the position by and the range it ends with, `(bits << 8) | range`.
+fn run(mut range: u32, symbols: &[u32]) -> u32 {
+    let mut bits = 0;
+    for &symbol in symbols {
+        let split = 1 + (((range - 1) * (symbol >> 1)) >> 8);
+        let next = if symbol & 1 != 0 {
+            range - split
+        } else {
+            split
+        };
+        let shift = next.leading_zeros() - 24;
+        range = next << shift;
+        bits += shift;
+    }
+    (bits << 8) | range
+}
+
+fn read_words<B: GpuBuffer>(buffer: &B, count: usize) -> Vec<u32> {
+    let mut bytes = vec![0; 4 * count];
+    buffer.read(0, &mut bytes).unwrap();
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect()
+}
+
+/// entropy_spec in both its layouts, whatever the device's vendor, against each start range's
+/// run: tiles of random lengths, empty ones among them, in chunks shorter and longer than the
+/// pass's merge points (8 and 32 words); symbols whose runs merge soon, late (likely symbols) or
+/// never past 64 ranges (equiprobable ones), and symbols that carry a slot's code, which the
+/// symbol words come back with looked up; high halves of 0 that pad a run; and fewer workgroups
+/// than chunks, which take them in turns. The run from 128 is also BoolWriter's position.
+fn specs_are_the_runs_from_every_start_range<G: Gpu>(gpu: &G) {
+    let kernels = [
+        (gpu.load(&entropy_spec::KERNEL).unwrap(), "entropy_spec"),
+        (gpu.load(&entropy_spec::KERNEL4).unwrap(), "entropy_spec4"),
+    ];
+    let mut rng = Rng::new(0x7370_6563);
+    let tiles = 8;
+    let probs: Vec<u32> = (0..64).map(|_| 1 + rng.below(255) as u32).collect();
+    let prob_table = host_words(gpu, &probs);
+    for round in 0..36 {
+        let chunk_words = [128, 1, 7, 8, 9, 31, 32, 33, 100][round % 9];
+        // A symbol as written, (code << 1) | bit, and as coded, its slot's code looked up; its bit
+        // as likely as its probability says, so that runs merge as coded ones do.
+        let symbol = |rng: &mut Rng| -> (u32, u32) {
+            let (code, prob) = match round % 4 {
+                0 => {
+                    let prob = 1 + rng.below(255) as u32;
+                    (prob, prob)
+                }
+                1 => (128, 128),
+                2 => {
+                    let prob = 250 + rng.below(6) as u32;
+                    (prob, prob)
+                }
+                _ => {
+                    let slot = rng.below(probs.len() as u64) as usize;
+                    (SLOT_CODE + slot as u32, probs[slot])
+                }
+            };
+            let bit = u32::from(rng.below(256) as u32 >= prob);
+            ((code << 1) | bit, (prob << 1) | bit)
+        };
+        let mut words = Vec::new();
+        let mut coded = Vec::new();
+        let mut layout = vec![0u32; TILE_WORDS * tiles];
+        let mut chunks = 0;
+        for t in 0..tiles {
+            let count = if rng.below(6) == 0 {
+                0
+            } else {
+                rng.below(700) as usize
+            };
+            let at = TILE_WORDS * t;
+            layout[at + TILE_FIRST_WORD] = words.len() as u32;
+            layout[at + TILE_WORD_COUNT] = count as u32;
+            layout[at + TILE_FIRST_CHUNK] = chunks;
+            layout[at + TILE_CHUNKS] = count.div_ceil(chunk_words) as u32;
+            chunks += count.div_ceil(chunk_words) as u32;
+            for _ in 0..count {
+                let (low, low_coded) = symbol(&mut rng);
+                let (high, high_coded) = if rng.below(8) == 0 {
+                    (0, 0)
+                } else {
+                    symbol(&mut rng)
+                };
+                words.push(low | (high << 16));
+                coded.push(low_coded | (high_coded << 16));
+            }
+        }
+        let mut expected = Vec::new();
+        for t in 0..tiles {
+            let first = layout[TILE_WORDS * t + TILE_FIRST_WORD] as usize;
+            let count = layout[TILE_WORDS * t + TILE_WORD_COUNT] as usize;
+            for chunk in coded[first..first + count].chunks(chunk_words) {
+                let symbols: Vec<u32> = chunk
+                    .iter()
+                    .flat_map(|&w| [w & 0xffff, w >> 16])
+                    .filter(|&s| s != 0)
+                    .collect();
+                expected.extend((128..256).map(|range| run(range, &symbols)));
+                let mut buf = [0; 512];
+                let mut writer = BoolWriter::new(&mut buf);
+                for &s in &symbols {
+                    writer.write(s & 1 != 0, (s >> 1) as u8);
+                }
+                assert_eq!(writer.position(), u64::from(run(128, &symbols) >> 8));
+            }
+        }
+        let mut frame_layout = [0u32; 7];
+        frame_layout[1] = 1;
+        frame_layout[LAYOUT_CHUNKS] = chunks;
+        let (frame_layout, tile_layout) =
+            (host_words(gpu, &frame_layout), host_words(gpu, &layout));
+        for (kernel, name) in &kernels {
+            let symbols = host_words(gpu, &words);
+            let spec = host_words(gpu, &vec![u32::MAX; 128 * chunks as usize]);
+            let frame = entropy::Frame {
+                probs: prob_table.address(),
+                symbols: symbols.address(),
+                layout: frame_layout.address(),
+                tile_layout: tile_layout.address(),
+                spec: spec.address(),
+                tile_cols_log2: 3,
+                chunk_words: chunk_words as u32,
+                ..Default::default()
+            };
+            let params = gpu
+                .alloc(size_of::<entropy::Frame>(), Memory::Host)
+                .unwrap();
+            params.write(0, param_bytes(&frame)).unwrap();
+            let stride = entropy_spec::Params {
+                frame: params.address(),
+                stride: 3,
+                pad: 0,
+            };
+            let mut batch = gpu.batch().unwrap();
+            gpu.dispatch(&mut batch, kernel, [3, 1, 1], &stride)
+                .unwrap();
+            gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+            let got = read_words(&spec, expected.len());
+            if let Some(i) = (0..expected.len()).find(|&i| got[i] != expected[i]) {
+                panic!(
+                    "round {round} ({chunk_words}-word chunks) on {}, {name}: chunk {} from range \
+                     {}: {:#x}, not {:#x}",
+                    gpu.name(),
+                    i / 128,
+                    128 + i % 128,
+                    got[i],
+                    expected[i]
+                );
+            }
+            assert!(
+                read_words(&symbols, words.len()) == coded,
+                "round {round} on {}, {name}: the symbol words",
                 gpu.name()
             );
         }

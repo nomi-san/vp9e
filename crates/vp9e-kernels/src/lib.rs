@@ -1112,12 +1112,21 @@ pub mod entropy_tokens {
     pub const KERNEL: Kernel = kernel!("entropy_tokens", group = [64, 1, 1]);
 }
 
-/// `kernels/entropy_spec.slang`: the parallel bool coder's chunks, a workgroup each, run from
-/// every start range.
+/// `kernels/entropy_spec.slang` and `kernels/entropy_spec4.slang`: the parallel bool coder's
+/// chunks, run from every start range, their runs merged once they reach the same range
+/// (`kernels/lib/spec.slangh`). The two lay the chunks out differently and write the same specs.
 pub mod entropy_spec {
     use super::{CStr, Kernel, KernelParams};
 
+    /// One chunk a workgroup: the faster layout on NVIDIA's and Intel's GPUs.
     pub const KERNEL: Kernel = kernel!("entropy_spec", group = [128, 1, 1]);
+
+    /// Four chunks a workgroup: the faster layout on AMD's GPUs.
+    pub const KERNEL4: Kernel = kernel!("entropy_spec4", group = [128, 1, 1]);
+
+    /// The chunks a workgroup of [`KERNEL`] and of [`KERNEL4`] takes at a time.
+    pub const KERNEL_CHUNKS: u32 = 1;
+    pub const KERNEL4_CHUNKS: u32 = 4;
 
     /// `SpecParams`, and the parameters of the bool coder's other kernels that take their work in
     /// turns: `GroupParams`, `ContributeParams` and `OutputParams`.

@@ -1,0 +1,238 @@
+// The parallel bool coder's chunks (lib/coder), the body of entropy_spec and entropy_spec4, which
+// #include it after defining SPEC_CHUNKS, the chunks a workgroup of 128 threads takes at a time:
+// not a module, and not compiled on its own. AMD's GPUs keep the most runs stepping with four
+// chunks a workgroup (entropy_spec4); NVIDIA's and Intel's with one (entropy_spec), as Intel's
+// compiler runs four 8 lanes wide.
+//
+// Each chunk is run from every start range: the range and the bits each run ends with. Runs that
+// reach the same range step alike from there on, their positions a constant apart: after
+// MERGE_FIRST words, and again after MERGE_SECOND, a chunk's runs merge into one for each range
+// they hold, the lowest run claiming it, and only those step on; a thread left without one skips
+// the steps. Each start range follows the run it merged into, and its spec word is that run's end,
+// moved by the offsets its merges recorded. Reading the chunk's words, it looks each symbol's slot
+// code up in the frame's table (lib/entropy), and writes the words back so, for
+// entropy_contribute.
+
+import entropy;
+import coder;
+
+struct SpecParams
+{
+    EntropyFrame* frame;
+    // The workgroups dispatched, which take the frame's chunks CHUNKS at a time, in turn.
+    uint groups;
+    uint pad;
+};
+
+// Chunks a workgroup (vp9e_kernels::entropy_spec::KERNEL_CHUNKS and KERNEL4_CHUNKS), threads a
+// chunk, and the runs a thread holds at most.
+static const uint CHUNKS = SPEC_CHUNKS;
+static const uint LANES = 128 / CHUNKS;
+static const uint PER_LANE = RANGES / LANES;
+// Symbol words after which a chunk's runs merge: about 16 and 64 symbols.
+static const uint MERGE_FIRST = 8;
+static const uint MERGE_SECOND = 32;
+static const uint NONE = 0xffffffffu;
+
+// Per chunk, RANGES words each: its symbol words; per range, the run that claims it, the claiming
+// run's (position << 8) | range, and the merged run it becomes; per merged run its start, and at
+// the end per run its end; and per run, the merged run it becomes and its position's offset from
+// that run's start, (offset << 8) | run. And per chunk, its merged runs.
+groupshared uint g_words[CHUNKS * RANGES];
+groupshared uint g_owner[CHUNKS * RANGES];
+groupshared uint g_lead[CHUNKS * RANGES];
+groupshared uint g_index[CHUNKS * RANGES];
+groupshared uint g_runs[CHUNKS * RANGES];
+groupshared uint g_map[CHUNKS * RANGES];
+groupshared uint g_total[CHUNKS];
+
+// A symbol, (code << 1) | bit, as the coder codes it: a slot's code replaced by its probability.
+uint looked_up(EntropyFrame* f, uint symbol)
+{
+    uint code = symbol >> 1;
+    return code >= SLOT_CODE ? (f.probs[code - SLOT_CODE] << 1) | (symbol & 1) : symbol;
+}
+
+// The runs a thread holds of `runs`: run s is thread s % LANES's (s / LANES)th.
+uint held(uint runs, uint lane)
+{
+    return runs > lane ? (runs - lane + LANES - 1) / LANES : 0;
+}
+
+// The thread's `mine` runs through the chunk's words `from` to `to`; `at` is the chunk's first
+// word of groupshared memory. A thread without runs does nothing, so neither does a subgroup.
+void step(uint at, uint from, uint to, uint mine, inout uint range[PER_LANE],
+          inout uint position[PER_LANE])
+{
+    if (mine == 0)
+        return;
+    for (uint i = from; i < to; i++)
+    {
+        uint pair = g_words[at + i];
+        [unroll]
+        for (uint k = 0; k < PER_LANE; k++)
+        {
+            if (k < mine)
+            {
+                advance(range[k], position[k], pair & 0xffff);
+                // Only a high half can be a 0 that pads a run.
+                if ((pair >> 16) != 0)
+                    advance(range[k], position[k], pair >> 16);
+            }
+        }
+    }
+}
+
+// Merges chunk `q`'s `runs` runs into one per range they hold, and returns how many remain; the
+// thread then holds its merged runs. Each of the thread's start ranges, which follows run slot[k]
+// at offset[k], follows its run's merged run. Which merged run a range becomes does not change
+// the specs, only where it is held. Every thread of the workgroup calls it, a chunk that is not
+// `active` too.
+uint merge(uint q, uint lane, bool active, uint runs, inout uint range[PER_LANE],
+           inout uint position[PER_LANE], inout uint slot[PER_LANE], inout int offset[PER_LANE])
+{
+    uint at = q * RANGES;
+    uint mine = active ? held(runs, lane) : 0;
+    [unroll]
+    for (uint k = 0; k < PER_LANE; k++)
+        g_owner[at + lane + k * LANES] = NONE;
+    if (lane == 0)
+        g_total[q] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint k = 0; k < PER_LANE; k++)
+    {
+        if (k < mine)
+            InterlockedMin(g_owner[at + range[k] - RANGES], lane + k * LANES);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // The claiming runs give their states and take their merged runs.
+    [unroll]
+    for (uint k = 0; k < PER_LANE; k++)
+    {
+        uint e = range[k] - RANGES;
+        if (k < mine && g_owner[at + e] == lane + k * LANES)
+        {
+            uint state = (position[k] << 8) | range[k];
+            uint merged;
+            InterlockedAdd(g_total[q], 1, merged);
+            g_lead[at + e] = state;
+            g_index[at + e] = merged;
+            g_runs[at + merged] = state;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // Each run's merged run, and its position's offset from that run's start.
+    [unroll]
+    for (uint k = 0; k < PER_LANE; k++)
+    {
+        if (k < mine)
+        {
+            uint e = range[k] - RANGES;
+            int off = int(position[k]) - int(g_lead[at + e] >> 8);
+            g_map[at + lane + k * LANES] = (uint(off) << 8) | g_index[at + e];
+        }
+    }
+    uint total = g_total[q];
+    GroupMemoryBarrierWithGroupSync();
+    // The start ranges follow their runs into the merged ones, which the thread takes up.
+    if (active)
+    {
+        [unroll]
+        for (uint k = 0; k < PER_LANE; k++)
+        {
+            uint m = g_map[at + slot[k]];
+            offset[k] += int(m) >> 8;
+            slot[k] = m & 0xff;
+        }
+        uint now = held(total, lane);
+        [unroll]
+        for (uint k = 0; k < PER_LANE; k++)
+        {
+            if (k < now)
+            {
+                uint w = g_runs[at + lane + k * LANES];
+                range[k] = w & 0xff;
+                position[k] = w >> 8;
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    return total;
+}
+
+// The kernel's work, for the includer's entry point.
+void spec_run(uint3 group, uint3 thread, SpecParams params)
+{
+    EntropyFrame* f = params.frame;
+    if (f.layout[1] == 0)
+        return;
+    uint q = thread.x / LANES;
+    uint lane = thread.x % LANES;
+    uint at = q * RANGES;
+    uint chunks = f.layout[LAYOUT_CHUNKS];
+    for (uint base = group.x * CHUNKS; base < chunks; base += params.groups * CHUNKS)
+    {
+        uint chunk = base + q;
+        bool active = chunk < chunks;
+        uint2 words = uint2(0, 0);
+        if (active)
+            words = chunk_words(f, tile_holding(f, TILE_FIRST_CHUNK, chunk), chunk);
+        uint n = words.y - words.x;
+        // Once the last chunks' words are read, these ones'.
+        GroupMemoryBarrierWithGroupSync();
+        [unroll]
+        for (uint k = 0; k < PER_LANE; k++)
+        {
+            uint i = lane + k * LANES;
+            if (i < n)
+            {
+                uint pair = f.symbols[words.x + i];
+                uint coded = looked_up(f, pair & 0xffff) | (looked_up(f, pair >> 16) << 16);
+                g_words[at + i] = coded;
+                if (coded != pair)
+                    f.symbols[words.x + i] = coded;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint range[PER_LANE];
+        uint position[PER_LANE];
+        uint slot[PER_LANE];
+        int offset[PER_LANE];
+        [unroll]
+        for (uint k = 0; k < PER_LANE; k++)
+        {
+            range[k] = RANGES + lane + k * LANES;
+            position[k] = 0;
+            slot[k] = lane + k * LANES;
+            offset[k] = 0;
+        }
+        uint first = min(MERGE_FIRST, n);
+        uint second = min(MERGE_SECOND, n);
+        uint runs = active ? RANGES : 0;
+        step(at, 0, first, held(runs, lane), range, position);
+        runs = merge(q, lane, active, runs, range, position, slot, offset);
+        step(at, first, second, held(runs, lane), range, position);
+        runs = merge(q, lane, active, runs, range, position, slot, offset);
+        step(at, second, n, held(runs, lane), range, position);
+        // Each run's end; each start range's, its run's moved by its offsets.
+        uint mine = held(runs, lane);
+        [unroll]
+        for (uint k = 0; k < PER_LANE; k++)
+        {
+            if (k < mine)
+                g_runs[at + lane + k * LANES] = (position[k] << 8) | range[k];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (active)
+        {
+            [unroll]
+            for (uint k = 0; k < PER_LANE; k++)
+            {
+                uint w = g_runs[at + slot[k]];
+                uint end = uint(int(w >> 8) + offset[k]);
+                f.spec[chunk * RANGES + lane + k * LANES] = (end << 8) | (w & 0xff);
+            }
+        }
+    }
+}

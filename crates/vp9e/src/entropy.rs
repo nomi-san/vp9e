@@ -22,7 +22,7 @@ use vp9e_core::header::{FrameHeader, FrameType, SegmentFeatures, Segmentation};
 use vp9e_core::probs::{FrameContext, Table, slot};
 use vp9e_core::tables::{mode, scan, token};
 use vp9e_core::updates::{MAP_TABLE, UPDATE_BITS};
-use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
+use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory, Vendor};
 use vp9e_kernels::{
     entropy, entropy_choose, entropy_contribute, entropy_count, entropy_group, entropy_header,
     entropy_modes, entropy_output, entropy_scan, entropy_spec, entropy_tokens, entropy_walk,
@@ -484,7 +484,9 @@ pub struct EntropyCoder<K, B> {
     count: K,
     choose: K,
     header: K,
+    /// entropy_spec in the device's layout, and the chunks its workgroups take at a time.
     spec: K,
+    spec_chunks: u32,
     group: K,
     walk: K,
     contribute: K,
@@ -507,6 +509,12 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         let staging = gpu.alloc(tables.len() + defaults.len(), Memory::Host)?;
         staging.write(0, tables)?;
         staging.write(tables.len(), &defaults)?;
+        // AMD's GPUs keep more of the spec pass's runs stepping with four chunks a workgroup;
+        // Intel's compiler runs that layout 8 lanes wide, and NVIDIA's Vulkan driver slower too.
+        let (spec, spec_chunks) = match gpu.vendor() {
+            Vendor::Amd => (&entropy_spec::KERNEL4, entropy_spec::KERNEL4_CHUNKS),
+            _ => (&entropy_spec::KERNEL, entropy_spec::KERNEL_CHUNKS),
+        };
         let coder = Self {
             modes: gpu.load(&entropy_modes::KERNEL)?,
             scan: gpu.load(&entropy_scan::KERNEL)?,
@@ -514,7 +522,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             count: gpu.load(&entropy_count::KERNEL)?,
             choose: gpu.load(&entropy_choose::KERNEL)?,
             header: gpu.load(&entropy_header::KERNEL)?,
-            spec: gpu.load(&entropy_spec::KERNEL)?,
+            spec: gpu.load(spec)?,
+            spec_chunks,
             group: gpu.load(&entropy_group::KERNEL)?,
             walk: gpu.load(&entropy_walk::KERNEL)?,
             contribute: gpu.load(&entropy_contribute::KERNEL)?,
@@ -710,7 +719,7 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             stride,
             pad: 0,
         };
-        let spec = turns(out.chunks, 1)?;
+        let spec = turns(out.chunks, self.spec_chunks)?;
         gpu.dispatch(batch, &self.spec, [spec, 1, 1], &stride(spec))?;
         let group = turns(out.groups, 1)?;
         gpu.dispatch(batch, &self.group, [group, 1, 1], &stride(group))?;

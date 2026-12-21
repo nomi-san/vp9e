@@ -1,18 +1,19 @@
-// The entropy coder's parallel bool coder, shared by entropy_spec, entropy_group, entropy_walk,
-// entropy_contribute and entropy_output: libvpx's bool encoder (lib/entropy's BoolWriter) run over
-// a tile's symbols side by side, into the same bytes.
+// The entropy coder's parallel bool coder, shared by entropy_spec, entropy_spec4, entropy_group,
+// entropy_walk, entropy_contribute and entropy_output: libvpx's bool encoder (lib/entropy's
+// BoolWriter) run over a tile's symbols side by side, into the same bytes.
 //
 // After each symbol the encoder's range is 128 to 255, and its position, the bits it has shifted
 // out, moves by a count that depends only on the range before and the symbol. So a tile's symbol
 // words, from its marker bit on (range 128, position 0), are cut into chunks of `chunk_words`
-// words, and each chunk is run once from every start range (entropy_spec); groups of
-// `group_chunks` chunks compose their chunks' runs (entropy_group), and a thread per tile follows
-// its groups from the real start (entropy_walk), to the end of the stop symbols, which gives the
-// tile's length. Each chunk then finds its own start and runs again, each symbol coded 1 adding
-// its split into the tile's digits, a 32-bit word per byte, at the bits its position says
-// (entropy_contribute); every byte then takes the carries of the digits after it
-// (entropy_output). A run through a chunk moves the position by at most 7 bits a symbol; a byte's
-// digit stays below 2^17, as the splits added at one position sum below the range.
+// words, and each chunk is run once from every start range (entropy_spec, entropy_spec4: the runs
+// merge once they reach the same range, lib/spec.slangh); groups of `group_chunks` chunks compose
+// their chunks' runs (entropy_group), and a thread per tile follows its groups from the real start
+// (entropy_walk), to the end of the stop symbols, which gives the tile's length. Each chunk then
+// finds its own start and runs again, each symbol coded 1 adding its split into the tile's digits,
+// a 32-bit word per byte, at the bits its position says (entropy_contribute); every byte then takes
+// the carries of the digits after it (entropy_output). A run through a chunk moves the position by
+// at most 7 bits a symbol; a byte's digit stays below 2^17, as the splits added at one position sum
+// below the range.
 
 import entropy;
 
