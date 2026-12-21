@@ -204,10 +204,21 @@ impl core::fmt::Display for Refusal {
 /// How a decoded picture's chroma is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Chroma {
-    /// U and V in planes of their own (`yuv420p`).
+    /// U and V in planes of their own (`yuv420p`, `yuv420p10le`).
     Planar,
-    /// U and V interleaved in one plane (`nv12`), as hardware decoders hand pictures back.
+    /// U and V interleaved in one plane (`nv12`, `p010le`), as hardware decoders hand pictures
+    /// back.
     Interleaved,
+}
+
+/// How a decoded picture's samples are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Samples {
+    /// A byte each, at 8 bits.
+    Bytes,
+    /// A little-endian 16-bit word each, at 10 bits: the value `shift` bits up, 0 in
+    /// `yuv420p10le`, 6 in `p010le`.
+    Words { shift: u32 },
 }
 
 /// The loaded pair. Its entry points are called directly, each call `unsafe` at its site.
@@ -236,9 +247,11 @@ pub(crate) struct Lavc {
     buffer_unref: BufferUnref,
     transfer_data: TransferData,
     strerror: StrError,
-    /// The numbers of `yuv420p` and `nv12`.
+    /// The numbers of `yuv420p`, `nv12`, `yuv420p10le` and `p010le`.
     yuv420p: c_int,
     nv12: c_int,
+    yuv420p10: c_int,
+    p010: c_int,
     /// FFmpeg's major, and libavcodec's `(major, minor, micro)`.
     pub(crate) major: u32,
     pub(crate) version: (u32, u32, u32),
@@ -340,6 +353,10 @@ impl Lavc {
             yuv420p: unsafe { get_pix_fmt(c"yuv420p".as_ptr()) },
             // SAFETY: as above.
             nv12: unsafe { get_pix_fmt(c"nv12".as_ptr()) },
+            // SAFETY: as above.
+            yuv420p10: unsafe { get_pix_fmt(c"yuv420p10le".as_ptr()) },
+            // SAFETY: as above.
+            p010: unsafe { get_pix_fmt(c"p010le".as_ptr()) },
             major,
             version: (
                 codec_version >> 16,
@@ -778,7 +795,8 @@ impl<'a> Decoder<'a> {
             let format = (*self.frame).format;
             let Some(hardware) = self.hardware else {
                 let latency = start.elapsed();
-                let md5 = checksum(&*self.frame, self.chroma(format)?)?;
+                let (chroma, samples) = self.layout(format)?;
+                let md5 = checksum(&*self.frame, chroma, samples)?;
                 return Ok(Decoded { md5, latency });
             };
             if format != hardware {
@@ -796,8 +814,8 @@ impl<'a> Decoder<'a> {
             }
             let latency = start.elapsed();
             let result = self
-                .chroma((*self.download).format)
-                .and_then(|chroma| checksum(&*self.download, chroma));
+                .layout((*self.download).format)
+                .and_then(|(chroma, samples)| checksum(&*self.download, chroma, samples));
             (lavc.frame_unref)(self.download);
             Ok(Decoded {
                 md5: result?,
@@ -806,57 +824,100 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    fn chroma(&self, format: c_int) -> Result<Chroma, String> {
-        if format == self.lavc.yuv420p {
-            Ok(Chroma::Planar)
-        } else if format == self.lavc.nv12 {
-            Ok(Chroma::Interleaved)
+    fn layout(&self, format: c_int) -> Result<(Chroma, Samples), String> {
+        let lavc = self.lavc;
+        if format == lavc.yuv420p {
+            Ok((Chroma::Planar, Samples::Bytes))
+        } else if format == lavc.nv12 {
+            Ok((Chroma::Interleaved, Samples::Bytes))
+        } else if format == lavc.yuv420p10 {
+            Ok((Chroma::Planar, Samples::Words { shift: 0 }))
+        } else if format == lavc.p010 {
+            Ok((Chroma::Interleaved, Samples::Words { shift: 6 }))
         } else {
             Err(format!(
-                "pictures come out as {}, not 8-bit 4:2:0",
-                self.lavc.format_name(format)
+                "pictures come out as {}, not 4:2:0 at 8 or 10 bits",
+                lavc.format_name(format)
             ))
+        }
+    }
+
+    /// The chroma of a picture shown live, which takes 8-bit samples only.
+    fn chroma(&self, format: c_int) -> Result<Chroma, String> {
+        match self.layout(format)? {
+            (chroma, Samples::Bytes) => Ok(chroma),
+            (_, Samples::Words { .. }) => Err(format!(
+                "pictures come out as {}: only 8-bit pictures are shown",
+                self.lavc.format_name(format)
+            )),
         }
     }
 }
 
 /// The MD5 of a picture's visible Y, U and V samples, one plane after another: the checksum the
-/// encoder's tools write beside a stream.
+/// encoder's tools write beside a stream. A 10-bit sample counts as its value in a little-endian
+/// 16-bit word, as in `yuv420p10le`.
 ///
 /// # Safety
 ///
 /// `frame`'s planes hold `height` rows of at least `width` luma samples and the matching
 /// chroma, `linesize` bytes apart, as a decoded 4:2:0 picture's do.
-pub(crate) unsafe fn checksum(frame: &Frame, chroma: Chroma) -> Result<[u8; 16], String> {
+pub(crate) unsafe fn checksum(
+    frame: &Frame,
+    chroma: Chroma,
+    samples: Samples,
+) -> Result<[u8; 16], String> {
     let size = |v: c_int| usize::try_from(v).map_err(|_| "a negative size".to_owned());
     let (width, height) = (size(frame.width)?, size(frame.height)?);
     let (chroma_width, chroma_height) = (width.div_ceil(2), height.div_ceil(2));
+    let bytes = match samples {
+        Samples::Bytes => 1,
+        Samples::Words { .. } => 2,
+    };
     let row = |plane: usize, row: usize, len: usize| -> Result<&[u8], String> {
         let stride = size(frame.linesize[plane])?;
         // SAFETY: the caller's contract; rows are in bounds and the stride positive.
         Ok(unsafe { core::slice::from_raw_parts(frame.data[plane].add(row * stride), len) })
     };
+    // `count` samples of a row, `step` apart from the `first`, as the checksum covers them.
+    let mut line = Vec::new();
+    let mut add = |md5: &mut Md5, row: &[u8], count: usize, first: usize, step: usize| {
+        line.clear();
+        for sample in row
+            .chunks_exact(bytes)
+            .skip(first)
+            .step_by(step)
+            .take(count)
+        {
+            match samples {
+                Samples::Bytes => line.push(sample[0]),
+                Samples::Words { shift } => {
+                    line.extend(
+                        (u16::from_le_bytes([sample[0], sample[1]]) >> shift).to_le_bytes(),
+                    );
+                }
+            }
+        }
+        md5.update(&line);
+    };
     let mut md5 = Md5::new();
     for y in 0..height {
-        md5.update(row(0, y, width)?);
+        add(&mut md5, row(0, y, width * bytes)?, width, 0, 1);
     }
     match chroma {
         Chroma::Planar => {
             for plane in 1..3 {
                 for y in 0..chroma_height {
-                    md5.update(row(plane, y, chroma_width)?);
+                    let row = row(plane, y, chroma_width * bytes)?;
+                    add(&mut md5, row, chroma_width, 0, 1);
                 }
             }
         }
         Chroma::Interleaved => {
-            let mut samples = vec![0; chroma_width];
             for phase in 0..2 {
                 for y in 0..chroma_height {
-                    let pairs = row(1, y, 2 * chroma_width)?;
-                    for (sample, pair) in samples.iter_mut().zip(pairs.as_chunks::<2>().0) {
-                        *sample = pair[phase];
-                    }
-                    md5.update(&samples);
+                    let row = row(1, y, 2 * chroma_width * bytes)?;
+                    add(&mut md5, row, chroma_width, phase, 2);
                 }
             }
         }
@@ -960,16 +1021,66 @@ mod tests {
         let frame = view(5, 3, &mut planar, &[8, 4, 4]);
         // SAFETY: the planes hold the rows the view describes.
         assert_eq!(
-            unsafe { checksum(&frame, Chroma::Planar) }.unwrap(),
+            unsafe { checksum(&frame, Chroma::Planar, Samples::Bytes) }.unwrap(),
             expected
         );
         let mut nv12 = [luma, interleaved];
         let frame = view(5, 3, &mut nv12, &[8, 8]);
         // SAFETY: as above.
         assert_eq!(
-            unsafe { checksum(&frame, Chroma::Interleaved) }.unwrap(),
+            unsafe { checksum(&frame, Chroma::Interleaved, Samples::Bytes) }.unwrap(),
             expected
         );
+    }
+
+    #[test]
+    fn ten_bit_pictures_checksum_their_values_as_words() {
+        // 3x3: chroma 2x2; yuv420p10le holds the values in the low bits, P010 six bits up, each
+        // with padding past its rows.
+        let (w, h, cw, ch) = (3u16, 3u16, 2u16, 2u16);
+        let value = |plane: u16, x: u16, y: u16| 1023 - plane * 300 - (y * 7 + x);
+        let words = |values: &[u16]| {
+            values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let mut expected = Vec::new();
+        let mut low = [Vec::new(), Vec::new(), Vec::new()];
+        let (mut p010_luma, mut p010_uv) = (Vec::new(), Vec::new());
+        for y in 0..h {
+            let row: Vec<u16> = (0..w).map(|x| value(0, x, y)).collect();
+            expected.extend(words(&row));
+            low[0].extend(words(&[row.clone(), vec![0xffff]].concat()));
+            p010_luma.extend(words(
+                &[row.iter().map(|v| v << 6).collect(), vec![0x3f]].concat(),
+            ));
+        }
+        for plane in 1..3u16 {
+            for y in 0..ch {
+                let row: Vec<u16> = (0..cw).map(|x| value(plane, x, y)).collect();
+                expected.extend(words(&row));
+                low[usize::from(plane)].extend(words(&[row, vec![0xffff]].concat()));
+            }
+        }
+        for y in 0..ch {
+            let pairs: Vec<u16> = (0..cw)
+                .flat_map(|x| [value(1, x, y) << 6, value(2, x, y) << 6])
+                .collect();
+            p010_uv.extend(words(&[pairs, vec![0x3f, 0x3f]].concat()));
+        }
+        let expected = md5(&expected);
+
+        let frame = view(3, 3, &mut low, &[8, 6, 6]);
+        // SAFETY: the planes hold the rows the view describes.
+        let planar = unsafe { checksum(&frame, Chroma::Planar, Samples::Words { shift: 0 }) };
+        assert_eq!(planar.unwrap(), expected);
+        let mut p010 = [p010_luma, p010_uv];
+        let frame = view(3, 3, &mut p010, &[8, 12]);
+        // SAFETY: as above.
+        let interleaved =
+            unsafe { checksum(&frame, Chroma::Interleaved, Samples::Words { shift: 6 }) };
+        assert_eq!(interleaved.unwrap(), expected);
     }
 
     #[test]

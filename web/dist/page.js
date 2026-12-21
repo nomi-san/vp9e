@@ -124,22 +124,25 @@ async function picture(frame) {
   const buffer = new Uint8Array(frame.allocationSize());
   const layout = await frame.copyTo(buffer);
   const plane = (p) => layout[p];
-  switch (frame.format) {
+  const format = frame.format;
+  switch (format) {
     case "I420":
+    case "I420P10":
     case "NV12": {
+      const bytes = format === "I420P10" ? 2 : 1;
       const cw = w + 1 >> 1;
       const ch = h + 1 >> 1;
-      const out = new Uint8Array(w * h + 2 * cw * ch);
+      const out = new Uint8Array((w * h + 2 * cw * ch) * bytes);
       const copy = (p, rows, width, at) => {
         const { offset, stride } = plane(p);
         for (let y = 0; y < rows; y++) {
           out.set(buffer.subarray(offset + y * stride, offset + y * stride + width), at + y * width);
         }
       };
-      copy(0, h, w, 0);
-      if (frame.format === "I420") {
-        copy(1, ch, cw, w * h);
-        copy(2, ch, cw, w * h + cw * ch);
+      copy(0, h, w * bytes, 0);
+      if (format !== "NV12") {
+        copy(1, ch, cw * bytes, w * h * bytes);
+        copy(2, ch, cw * bytes, (w * h + cw * ch) * bytes);
       } else {
         const { offset, stride } = plane(1);
         const u = w * h;
@@ -158,7 +161,7 @@ async function picture(frame) {
     case "BGRA":
     case "RGBX":
     case "RGBA": {
-      const [b, g, r] = frame.format.startsWith("B") ? [0, 1, 2] : [2, 1, 0];
+      const [b, g, r] = format.startsWith("B") ? [0, 1, 2] : [2, 1, 0];
       const { offset, stride } = plane(0);
       const out = new Uint8Array(w * h * 3);
       for (let y = 0; y < h; y++) {
@@ -173,7 +176,7 @@ async function picture(frame) {
       return { kind: "bgr", bytes: out };
     }
     default:
-      throw new Error(`decoder output in format ${frame.format}`);
+      throw new Error(`decoder output in format ${format}`);
   }
 }
 
@@ -213,7 +216,10 @@ function lines(result) {
   return out.join("\n");
 }
 function isKey(frame) {
-  return frame.length > 1 && (frame[0] & 252) === 128;
+  const b = frame[0] ?? 0;
+  const profile = b >> 5 & 1 | b >> 3 & 2;
+  const at = profile === 3 ? 1 : 2;
+  return frame.length > 1 && b >> 6 === 2 && (b >> at & 3) === 0;
 }
 async function decode(stream, frames) {
   const result = {
@@ -257,7 +263,7 @@ async function decode(stream, frames) {
   const started = performance.now();
   try {
     decoder.configure({
-      codec: "vp09.00.10.08",
+      codec: stream.bitDepth > 8 ? `vp09.02.10.${stream.bitDepth}` : "vp09.00.10.08",
       codedWidth: stream.width,
       codedHeight: stream.height,
       optimizeForLatency: true,

@@ -89,6 +89,7 @@ struct Stream {
     name: String,
     width: usize,
     height: usize,
+    bit_depth: u32,
     frames: Vec<Vec<u8>>,
     yuv: Vec<[u8; 16]>,
     rgb: Vec<[u8; 16]>,
@@ -154,7 +155,7 @@ fn load(path: &Path) -> Result<Stream, String> {
     let listed = std::fs::read_to_string(path.with_extension("md5")).ok();
     let listed: Option<Vec<&str>> = listed.as_deref().map(|s| s.split_whitespace().collect());
     let mut decoder = rusty_vp9::Vp9Decoder::new();
-    let (mut width, mut height) = (0, 0);
+    let (mut width, mut height, mut bit_depth) = (0, 0, 8);
     let (mut yuv, mut rgb) = (Vec::new(), Vec::new());
     for (i, data) in frames.iter().enumerate() {
         decoder
@@ -163,13 +164,15 @@ fn load(path: &Path) -> Result<Stream, String> {
         let frame = decoder
             .next_frame()
             .map_err(|e| fail(format!("frame {i}: {e}")))?;
-        (width, height) = (frame.width as usize, frame.height as usize);
+        (width, height, bit_depth) = (frame.width as usize, frame.height as usize, frame.bit_depth);
         let chroma = (width.div_ceil(2), height.div_ceil(2));
+        // Above 8 bits rusty_vp9 gives each sample as a little-endian 16-bit word.
+        let bytes = if bit_depth > 8 { 2 } else { 1 };
         let mut samples = Vec::new();
         for (p, (pw, ph)) in [(width, height), chroma, chroma].into_iter().enumerate() {
             let (plane, stride) = (&frame.planes[p], frame.strides[p]);
             for row in 0..ph {
-                samples.extend(&plane[row * stride..row * stride + pw]);
+                samples.extend(&plane[row * stride..row * stride + pw * bytes]);
             }
         }
         let digest = md5(&samples);
@@ -182,7 +185,9 @@ fn load(path: &Path) -> Result<Stream, String> {
             )));
         }
         yuv.push(digest);
-        rgb.push(md5(&bgr709(&samples, width, height)));
+        if bit_depth == 8 {
+            rgb.push(md5(&bgr709(&samples, width, height)));
+        }
     }
     let name = path.file_stem().map_or_else(
         || path.display().to_string(),
@@ -192,6 +197,7 @@ fn load(path: &Path) -> Result<Stream, String> {
         name,
         width,
         height,
+        bit_depth,
         frames,
         yuv,
         rgb,
@@ -252,10 +258,11 @@ fn converse(browser: Browser, server: &Server, streams: &[Stream]) -> Result<boo
         socket
             .send_text(&format!(
                 "{{\"type\":\"stream\",\"index\":{index},\"name\":\"{}\",\"width\":{},\
-                 \"height\":{},\"frames\":{}}}",
+                 \"height\":{},\"bitDepth\":{},\"frames\":{}}}",
                 stream.name.escape_default(),
                 stream.width,
                 stream.height,
+                stream.bit_depth,
                 stream.frames.len()
             ))
             .map_err(io)?;

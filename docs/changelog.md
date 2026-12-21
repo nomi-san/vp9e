@@ -2,6 +2,19 @@
 
 Working log, newest first.
 
+## 2026-12-21 - M8.1: the decoder checks read 10-bit pictures
+
+- `vp9e-play` checks 10-bit streams: a decoder's yuv420p10le and P010 pictures checksum as their
+  samples' values in little-endian 16-bit words, the layout of FFmpeg's yuv420p10le and of
+  rusty_vp9. Live viewing stays 8-bit.
+- The browser check knows VP9 profile 2: it sends a profile-2 key frame as a key frame,
+  configures the decoder for the stream's bit depth and hashes 10-bit frames (I420P10), and
+  rusty_vp9's references take two bytes a sample above 8 bits.
+- A profile-2 stream from libvpx checks bit-exact in FFmpeg's decoders, rusty_vp9, NVDEC and
+  D3D11VA on an RTX 5060, D3D11VA on a Radeon 780M and an Arc A380, the A380's QSV, and Chrome
+  159. Firefox 160's WebCodecs refuses profile 2 ("The given encoding is not supported"), checked
+  headless. 8-bit streams check as before.
+
 ## 2026-12-21 - M6.10: BGRA pictures in host memory convert in 40% less time
 
 - The BGRA conversion reads each pixel once for luma and chroma both, where it read each twice. A

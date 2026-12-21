@@ -12,6 +12,7 @@ interface Stream {
   name: string
   width: number
   height: number
+  bitDepth: number
   frames: number
 }
 
@@ -60,9 +61,13 @@ function lines(result: Result): string {
   return out.join('\n')
 }
 
-// A VP9 profile 0 key frame: frame_marker 2, profile 0, show_existing_frame 0, frame_type 0.
+// A VP9 key frame: frame_marker 2, the profile's two bits (low bit first, then a reserved zero
+// in profile 3), show_existing_frame 0, frame_type 0.
 function isKey(frame: Uint8Array): boolean {
-  return frame.length > 1 && (frame[0]! & 0xfc) === 0x80
+  const b = frame[0] ?? 0
+  const profile = ((b >> 5) & 1) | ((b >> 3) & 2)
+  const at = profile === 3 ? 1 : 2
+  return frame.length > 1 && b >> 6 === 2 && ((b >> at) & 3) === 0
 }
 
 async function decode(stream: Stream, frames: Uint8Array[]): Promise<Result> {
@@ -113,7 +118,7 @@ async function decode(stream: Stream, frames: Uint8Array[]): Promise<Result> {
   const started = performance.now()
   try {
     decoder.configure({
-      codec: 'vp09.00.10.08',
+      codec: stream.bitDepth > 8 ? `vp09.02.10.${stream.bitDepth}` : 'vp09.00.10.08',
       codedWidth: stream.width,
       codedHeight: stream.height,
       optimizeForLatency: true,
