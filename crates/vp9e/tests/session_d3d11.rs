@@ -5,7 +5,9 @@
 //! the frame waits for on the GPU, and sets the completion event it is given; a lock that only checks, made once the
 //! event is set, finds the frame done. What a session does not take is refused: an NV12 texture,
 //! textures of another size or not shareable, inputs not registered or no longer, a wait in a
-//! session without the application's fence, textures in a session not made on a D3D11 device.
+//! session without the application's fence, textures in a session not made on a D3D11 device. A
+//! session that scales larger pictures down takes textures of their size, and codes them as it
+//! codes the same pictures from host memory (D315).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -332,6 +334,66 @@ fn sessions_take_d3d11_textures<G: Gpu>(open: impl Fn() -> G, luid: [u8; 8]) {
             "{name}: frame {n} at {} in {} bytes",
             info.base_q_idx,
             output.bytes().len()
+        );
+    }
+
+    // A session that scales larger pictures down takes textures of their size, not the frame's,
+    // and codes them as it codes the same pictures from host memory.
+    let input_size = (width + 101, height + 53);
+    let scaling_params = SessionParams {
+        input_size: Some(input_size),
+        ..params
+    };
+    // SAFETY: as above, with the application's fence.
+    let scaling = unsafe {
+        Session::with_d3d11(
+            open(),
+            scaling_params,
+            device.as_ptr().cast(),
+            fence.as_ptr().cast(),
+        )
+    }
+    .unwrap();
+    // SAFETY: the textures are on the session's adapter.
+    let frame_sized = unsafe { scaling.register_input(textures[2].as_ptr().cast()) };
+    assert_eq!(frame_sized.err(), Some(Error::InvalidInput), "{name}");
+    let large = device
+        .create_texture(&texture_desc(input_size.0, input_size.1, false, true), None)
+        .unwrap();
+    // SAFETY: as above.
+    let id = unsafe { scaling.register_input(large.as_ptr().cast()) }.unwrap();
+    let host = Session::new(open(), scaling_params).unwrap();
+    for n in 0..3u64 {
+        let pixels = picture(input_size.0, input_size.1, n as usize);
+        let wait = 200 + n;
+        let input = Input {
+            picture: Picture::Texture { input: id, wait },
+            timestamp: n,
+            force_key: false,
+        };
+        let ticket = scaling.encode(&input).unwrap();
+        context
+            .update_texture(&large, &pixels, 4 * input_size.0 as u32)
+            .unwrap();
+        context.signal(&fence, wait).unwrap();
+        context.flush().unwrap();
+        let from_texture = scaling
+            .lock(ticket, Duration::MAX)
+            .unwrap()
+            .bytes()
+            .to_vec();
+        let input = Input {
+            picture: Picture::Bgra {
+                pixels: &pixels,
+                pitch: 4 * input_size.0,
+            },
+            ..input
+        };
+        let ticket = host.encode(&input).unwrap();
+        let output = host.lock(ticket, Duration::MAX).unwrap();
+        assert!(
+            output.bytes() == from_texture.as_slice(),
+            "{name}: scaled frame {n} differs"
         );
     }
 }

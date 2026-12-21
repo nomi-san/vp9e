@@ -184,6 +184,14 @@ typedef struct vp9e_session_params {
   uint32_t width;
   uint32_t height;
   /**
+   * The size of the pictures `vp9e_encode` takes, where larger than the frame size, up to the
+   * device's `max_width` and `max_height`: each is scaled down to the frame size on the GPU
+   * before it is converted, by area averaging (each pixel the mean of the input's over the
+   * area it covers; NV12's luma and chroma planes apart). Zero is the frame's width or height.
+   */
+  uint32_t input_width;
+  uint32_t input_height;
+  /**
    * How frames get their quantizer.
    */
   vp9e_rate_mode rate_mode;
@@ -303,9 +311,9 @@ typedef struct vp9e_encode_params {
    */
   uint32_t input;
   /**
-   * The picture's planes, as its format lays them out, and the bytes from the start of each
-   * row of a plane to the next. The last row of a plane need only be as long as its samples.
-   * The planes are read during the call only.
+   * The picture's planes, as its format lays them out, at the session's input size, and the
+   * bytes from the start of each row of a plane to the next. The last row of a plane need only
+   * be as long as its samples. The planes are read during the call only.
    */
   const uint8_t *planes[2];
   size_t pitches[2];
@@ -602,9 +610,10 @@ enum vp9e_status vp9e_lock_output(struct vp9e_session *session,
 
 /**
  * Registers the `ID3D11Texture2D` `texture` as an input and writes its number to `*input`: a
- * BGRA8 texture of the session's size, created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, on
- * the session's adapter, from any Direct3D 11 device. Other formats are `VP9E_ERROR_UNSUPPORTED`,
- * and so is a session not made on a Direct3D 11 device.
+ * BGRA8 texture of the session's input size, created with
+ * `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, on the session's adapter, from any Direct3D 11 device.
+ * Other formats are `VP9E_ERROR_UNSUPPORTED`, and so is a session not made on a Direct3D 11
+ * device.
  */
 enum vp9e_status vp9e_register_input(struct vp9e_session *session,
                                      void *texture,

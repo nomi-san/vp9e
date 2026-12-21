@@ -1,7 +1,7 @@
 //! The source picture on the GPU, and its conversion from the input formats.
 
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{convert_bgra, convert_nv12};
+use vp9e_kernels::{convert_bgra, convert_nv12, scale_down};
 
 /// The encoder's source picture on the GPU: planar 4:2:0, 8 bits per sample, each plane padded
 /// to 64 luma samples by repeating its last visible column and row. Plane `p` holds
@@ -59,11 +59,54 @@ pub struct Nv12Layout {
     pub uv_pitch: usize,
 }
 
-/// The conversion kernels, loaded.
+/// The NV12 layout of a picture packed: rows padded to whole words, chroma after luma.
+pub fn nv12_layout(width: usize, height: usize) -> Nv12Layout {
+    let luma_pitch = width.next_multiple_of(4);
+    Nv12Layout {
+        luma_offset: 0,
+        luma_pitch,
+        uv_offset: luma_pitch * height,
+        uv_pitch: (2 * width.div_ceil(2)).next_multiple_of(4),
+    }
+}
+
+/// The bytes of a picture packed in either format: BGRA8 rows of 4 bytes a pixel, or NV12 as
+/// [`nv12_layout`] lays it out.
+pub fn packed_bytes(width: usize, height: usize) -> usize {
+    let layout = nv12_layout(width, height);
+    (4 * width * height).max(layout.uv_offset + layout.uv_pitch * height.div_ceil(2))
+}
+
+/// The conversion kernels, loaded, for pictures of one size.
 #[derive(Debug)]
-pub struct Converter<K> {
+pub struct Converter<K, B> {
     bgra: K,
     nv12: K,
+    scale: K,
+    /// The pictures' size.
+    input: (usize, usize),
+    /// Where a picture larger than the frame is scaled down to the frame size before it is
+    /// converted, packed. Frames convert one after another, so one serves every frame in flight.
+    scaled: Option<B>,
+}
+
+/// A plane in a buffer: `size` samples, rows `pitch` bytes apart from `offset`.
+struct Plane<'a, B> {
+    buffer: &'a B,
+    offset: usize,
+    pitch: usize,
+    size: (usize, usize),
+}
+
+impl<'a, B> Plane<'a, B> {
+    fn new(buffer: &'a B, offset: usize, pitch: usize, size: (usize, usize)) -> Self {
+        Self {
+            buffer,
+            offset,
+            pitch,
+            size,
+        }
+    }
 }
 
 fn word(value: usize) -> Result<u32, Error> {
@@ -92,25 +135,52 @@ fn check_plane<B: GpuBuffer>(
     Ok(())
 }
 
-impl<K> Converter<K> {
-    pub fn new<G: Gpu<Kernel = K>>(gpu: &G) -> Result<Self, Error> {
+impl<K, B: GpuBuffer> Converter<K, B> {
+    /// Loads the kernels, for pictures of `input` size converted into frames of `frame` size, no
+    /// larger either way.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(
+        gpu: &G,
+        frame: (usize, usize),
+        input: (usize, usize),
+    ) -> Result<Self, Error> {
+        if input.0 < frame.0 || input.1 < frame.1 {
+            return Err(Error::OutOfBounds);
+        }
+        let scaled = if input == frame {
+            None
+        } else {
+            Some(gpu.alloc(packed_bytes(frame.0, frame.1), Memory::Device)?)
+        };
         Ok(Self {
             bgra: gpu.load(&convert_bgra::KERNEL)?,
             nv12: gpu.load(&convert_nv12::KERNEL)?,
+            scale: gpu.load(&scale_down::KERNEL)?,
+            input,
+            scaled,
         })
     }
 
-    /// Records the conversion of a BGRA8 picture of `picture`'s size, rows `pitch` bytes apart
-    /// in `input`, into `picture`.
-    pub fn bgra<G: Gpu<Kernel = K>>(
+    /// Records the conversion of a BGRA8 picture, rows `pitch` bytes apart in `input`, into
+    /// `picture`, of the frame size: a larger picture is first scaled down to it.
+    pub fn bgra<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
         batch: &mut G::Batch,
-        input: &G::Buffer,
+        input: &B,
         pitch: usize,
-        picture: &GpuPicture<G::Buffer>,
+        picture: &GpuPicture<B>,
     ) -> Result<(), Error> {
-        check_plane(input, 0, pitch, picture.height, picture.width * 4)?;
+        let (width, height) = self.input;
+        check_plane(input, 0, pitch, height, width * 4)?;
+        let (input, pitch) = match &self.scaled {
+            Some(scaled) => {
+                let size = (picture.width, picture.height);
+                let to = Plane::new(scaled, 0, 4 * size.0, size);
+                self.scale(gpu, batch, 4, &Plane::new(input, 0, pitch, self.input), &to)?;
+                (scaled, to.pitch)
+            }
+            None => (input, pitch),
+        };
         let strides = picture.strides();
         let params = convert_bgra::Params {
             bgra: input.address(),
@@ -127,24 +197,20 @@ impl<K> Converter<K> {
         gpu.dispatch(batch, &self.bgra, picture.groups(), &params)
     }
 
-    /// Records the conversion of an NV12 picture of `picture`'s size, laid out in `input` as
-    /// `layout` says, into `picture`.
-    pub fn nv12<G: Gpu<Kernel = K>>(
+    /// Records the conversion of an NV12 picture, laid out in `input` as `layout` says, into
+    /// `picture`, of the frame size: a larger picture is first scaled down to it, luma and chroma
+    /// planes apart.
+    pub fn nv12<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
         batch: &mut G::Batch,
-        input: &G::Buffer,
+        input: &B,
         layout: Nv12Layout,
-        picture: &GpuPicture<G::Buffer>,
+        picture: &GpuPicture<B>,
     ) -> Result<(), Error> {
-        let chroma = (picture.width.div_ceil(2), picture.height.div_ceil(2));
-        check_plane(
-            input,
-            layout.luma_offset,
-            layout.luma_pitch,
-            picture.height,
-            picture.width,
-        )?;
+        let (width, height) = self.input;
+        let chroma = (width.div_ceil(2), height.div_ceil(2));
+        check_plane(input, layout.luma_offset, layout.luma_pitch, height, width)?;
         check_plane(
             input,
             layout.uv_offset,
@@ -152,6 +218,21 @@ impl<K> Converter<K> {
             chroma.1,
             chroma.0 * 2,
         )?;
+        let (input, layout) = match &self.scaled {
+            Some(scaled) => {
+                let size = (picture.width, picture.height);
+                let to = nv12_layout(size.0, size.1);
+                let luma = Plane::new(input, layout.luma_offset, layout.luma_pitch, self.input);
+                let to_luma = Plane::new(scaled, to.luma_offset, to.luma_pitch, size);
+                self.scale(gpu, batch, 1, &luma, &to_luma)?;
+                let uv = Plane::new(input, layout.uv_offset, layout.uv_pitch, chroma);
+                let half = (size.0.div_ceil(2), size.1.div_ceil(2));
+                let to_uv = Plane::new(scaled, to.uv_offset, to.uv_pitch, half);
+                self.scale(gpu, batch, 2, &uv, &to_uv)?;
+                (scaled, to)
+            }
+            None => (input, layout),
+        };
         let strides = picture.strides();
         let base = input.address();
         let params = convert_nv12::Params {
@@ -171,6 +252,34 @@ impl<K> Converter<K> {
         };
         gpu.dispatch(batch, &self.nv12, picture.groups(), &params)
     }
+
+    /// Records the scaling of `from`, a plane of `channels` bytes a sample that the caller has
+    /// checked, down to `to`'s size in `to`, by area averaging (vp9e-ref's `color::scale_down`).
+    fn scale<G: Gpu<Kernel = K, Buffer = B>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+        channels: usize,
+        from: &Plane<'_, B>,
+        to: &Plane<'_, B>,
+    ) -> Result<(), Error> {
+        let words = (to.size.0 * channels).div_ceil(4);
+        check_plane(to.buffer, to.offset, to.pitch, to.size.1, words * 4)?;
+        let params = scale_down::Params {
+            input: from.buffer.address() + from.offset as u64,
+            output: to.buffer.address() + to.offset as u64,
+            in_width: word(from.size.0)?,
+            in_height: word(from.size.1)?,
+            in_pitch: word(from.pitch / 4)?,
+            width: word(to.size.0)?,
+            height: word(to.size.1)?,
+            out_pitch: word(to.pitch / 4)?,
+            channels: word(channels)?,
+            pad: 0,
+        };
+        let groups = [word(words.div_ceil(32))?, word(to.size.1.div_ceil(2))?, 1];
+        gpu.dispatch(batch, &self.scale, groups, &params)
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -178,7 +287,7 @@ mod tests {
     use super::*;
     use vp9e_gpu::cuda::CudaDevice;
     use vp9e_gpu::vulkan::VulkanInstance;
-    use vp9e_ref::color::{bgra_to_picture, nv12_to_picture};
+    use vp9e_ref::color::{bgra_to_picture, nv12_to_picture, scale_down};
     use vp9e_ref::encoder::Picture;
     use vp9e_ref::streams::Rng;
 
@@ -191,6 +300,19 @@ mod tests {
         (130, 70),
         (1366, 768),
         (1920, 1080),
+    ];
+
+    /// Inputs scaled down: from, to. By halves and thirds, by uneven ratios, along one axis, by
+    /// a sample, to a single pixel, and between odd sizes.
+    const SCALED: [((usize, usize), (usize, usize)); 8] = [
+        ((1920, 1080), (1280, 720)),
+        ((640, 360), (320, 180)),
+        ((1366, 768), (1280, 720)),
+        ((130, 70), (64, 64)),
+        ((17, 9), (17, 8)),
+        ((1000, 600), (999, 599)),
+        ((3, 1), (1, 1)),
+        ((65, 33), (17, 9)),
     ];
 
     /// Random pixels in mostly flat runs, so that chroma blocks mix both alike and unlike pixels.
@@ -253,42 +375,47 @@ mod tests {
     }
 
     fn conversions_match_the_reference<G: Gpu>(gpu: &G) {
-        let converter = Converter::new(gpu).unwrap();
         let mut rng = Rng::new(0x636f_6c6f);
-        for (width, height) in SIZES {
-            let pitch = width * 4 + 4 * rng.below(4) as usize;
-            let bgra = random_bytes(pitch * height, &mut rng);
-            let got = convert(gpu, &bgra, width, height, |gpu, batch, input, picture| {
-                converter.bgra(gpu, batch, input, pitch, picture)
+        let cases = SIZES.iter().map(|&size| (size, size)).chain(SCALED);
+        for (input, (width, height)) in cases {
+            let converter = Converter::new(gpu, (width, height), input).unwrap();
+            let (in_width, in_height) = input;
+            let pitch = in_width * 4 + 4 * rng.below(4) as usize;
+            let bgra = random_bytes(pitch * in_height, &mut rng);
+            let got = convert(gpu, &bgra, width, height, |gpu, batch, buffer, picture| {
+                converter.bgra(gpu, batch, buffer, pitch, picture)
             });
+            let scaled = scale_down(&bgra, pitch, 4, input, (width, height));
             assert!(
-                got == bgra_to_picture(&bgra, width, height, pitch),
-                "BGRA {width}x{height} on {}",
+                got == bgra_to_picture(&scaled, width, height, 4 * width),
+                "BGRA {in_width}x{in_height} to {width}x{height} on {}",
                 gpu.name()
             );
 
-            let luma_pitch = width.next_multiple_of(4) + 4 * rng.below(3) as usize;
-            let uv_pitch = (2 * width.div_ceil(2)).next_multiple_of(4) + 4 * rng.below(3) as usize;
-            let uv_offset = (luma_pitch * height).next_multiple_of(4);
-            let nv12 = random_bytes(uv_offset + uv_pitch * height.div_ceil(2), &mut rng);
+            let luma_pitch = in_width.next_multiple_of(4) + 4 * rng.below(3) as usize;
+            let uv_pitch =
+                (2 * in_width.div_ceil(2)).next_multiple_of(4) + 4 * rng.below(3) as usize;
+            let uv_offset = (luma_pitch * in_height).next_multiple_of(4);
+            let nv12 = random_bytes(uv_offset + uv_pitch * in_height.div_ceil(2), &mut rng);
             let layout = Nv12Layout {
                 luma_offset: 0,
                 luma_pitch,
                 uv_offset,
                 uv_pitch,
             };
-            let got = convert(gpu, &nv12, width, height, |gpu, batch, input, picture| {
-                converter.nv12(gpu, batch, input, layout, picture)
+            let got = convert(gpu, &nv12, width, height, |gpu, batch, buffer, picture| {
+                converter.nv12(gpu, batch, buffer, layout, picture)
             });
-            let expected = nv12_to_picture(
-                &nv12,
-                luma_pitch,
-                &nv12[uv_offset..],
-                uv_pitch,
-                width,
-                height,
+            let chroma = (width.div_ceil(2), height.div_ceil(2));
+            let in_chroma = (in_width.div_ceil(2), in_height.div_ceil(2));
+            let luma = scale_down(&nv12, luma_pitch, 1, input, (width, height));
+            let uv = scale_down(&nv12[uv_offset..], uv_pitch, 2, in_chroma, chroma);
+            let expected = nv12_to_picture(&luma, width, &uv, 2 * chroma.0, width, height);
+            assert!(
+                got == expected,
+                "NV12 {in_width}x{in_height} to {width}x{height} on {}",
+                gpu.name()
             );
-            assert!(got == expected, "NV12 {width}x{height} on {}", gpu.name());
         }
     }
 }

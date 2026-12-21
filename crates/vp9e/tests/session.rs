@@ -14,7 +14,8 @@
 //! (D156, D270), and a change to half the picture at a quantizer of its own. A session's bitrate
 //! and frame rate change between its frames, whose sizes follow, without a key frame (D281). A
 //! stream that passes its bitrate at the coarsest quantizer keeps up all the same (D290). Each
-//! preset codes vectors as fine as its search goes (D292).
+//! preset codes vectors as fine as its search goes (D292). Pictures larger than the frames are
+//! scaled down to them as vp9e-ref scales them (D315).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -36,6 +37,7 @@ use vp9e_core::modes::{BlockInfo, Mv, Prediction};
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
+use vp9e_ref::color::scale_down;
 use vp9e_ref::inter::translate;
 use vp9e_ref::streams::{Rng, textured_picture};
 
@@ -1616,6 +1618,14 @@ fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
             ..params
         },
         SessionParams { width: 0, ..params },
+        SessionParams {
+            input_size: Some((63, 64)),
+            ..params
+        },
+        SessionParams {
+            input_size: Some((64, 63)),
+            ..params
+        },
     ] {
         assert_eq!(Session::new(open(), bad).err(), Some(Error::InvalidParams));
     }
@@ -1772,4 +1782,76 @@ fn locks_give_up_in_time<G: Gpu>(gpu: G) {
             force_key: true,
         })
         .unwrap();
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_larger_pictures_are_scaled_down() {
+    larger_pictures_are_scaled_down(|| CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_larger_pictures_are_scaled_down() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        larger_pictures_are_scaled_down(|| instance.open(device).unwrap());
+    }
+}
+
+/// `source`, of size `from`, scaled down `to` by vp9e-ref: each of its planes apart, NV12's chroma
+/// at half the size each way, rounded up.
+fn scaled(source: &Source, from: (usize, usize), to: (usize, usize)) -> Source {
+    let chroma = |(w, h): (usize, usize)| (w.div_ceil(2), h.div_ceil(2));
+    Source {
+        luma: scale_down(&source.luma, from.0, 1, from, to),
+        uv: scale_down(&source.uv, 2 * chroma(from).0, 2, chroma(from), chroma(to)),
+        bgra: scale_down(&source.bgra, 4 * from.0, 4, from, to),
+    }
+}
+
+/// A session given pictures larger than its frames codes them as a session of the frame size codes
+/// the same pictures scaled down by vp9e-ref, byte for byte, NV12 and BGRA alike: by a half and by
+/// uneven ratios between odd sizes.
+fn larger_pictures_are_scaled_down<G: Gpu>(open: impl Fn() -> G) {
+    let mut rng = Rng::new(0x7363_616c);
+    for (input, (width, height)) in [((240, 136), (160, 90)), ((97, 65), (64, 48))] {
+        let rate = Rate::constant_q(120);
+        let frame = SessionParams::new(width, height, rate);
+        let larger = Session::new(
+            open(),
+            SessionParams {
+                input_size: Some(input),
+                ..frame
+            },
+        )
+        .unwrap();
+        let plain = Session::new(open(), frame).unwrap();
+        for n in 0..4 {
+            let source = source(input.0, input.1, &mut rng);
+            let small = scaled(&source, input, (width, height));
+            let [scaling, reference] = [(&larger, &source, input.0), (&plain, &small, width)].map(
+                |(session, source, picture_width)| {
+                    let input = Input {
+                        picture: picture(source, picture_width, n),
+                        timestamp: n as u64,
+                        force_key: false,
+                    };
+                    let ticket = session.encode(&input).unwrap();
+                    session
+                        .lock(ticket, Duration::MAX)
+                        .unwrap()
+                        .bytes()
+                        .to_vec()
+                },
+            );
+            assert!(
+                scaling == reference,
+                "{}x{} to {width}x{height}, frame {n} on {}",
+                input.0,
+                input.1,
+                larger.gpu().name()
+            );
+        }
+    }
 }

@@ -2,6 +2,30 @@
 
 Working log, newest first.
 
+## 2026-12-21 - M7: sessions scale larger pictures down on the GPU
+
+- A session can take pictures larger than the frames it codes: `SessionParams::input_size` in
+  Rust, `input_width` and `input_height` in the C ABI, where zero is the frame's size. NV12 and
+  BGRA pictures in host memory and registered Direct3D 11 textures come at that size, and each is
+  scaled down to the frame size on the GPU before its colour conversion, by area averaging: each
+  sample is the mean of the input over the area it covers, rounded along each input row first,
+  then down the column of row means; NV12's luma and chroma planes scale apart. The CPU
+  reference, `color::scale_down`, scales the same way, so the tests still compare bytes.
+- An application that codes a fast game at a low bitrate at 720p can thus keep capturing at
+  1080p. A change of size still takes a new session, which starts with a key frame.
+- A kernel of its own scales into a frame-sized buffer, one thread per output word, and the
+  colour conversion runs on that buffer unchanged; sessions that do not scale run as before. On
+  an RTX 5060, 1080p pictures coded at 720p take 0.16 ms to scale and convert in NV12 and
+  0.36 ms in BGRA, against 0.15 and 0.57 ms to convert them at 1080p; the frame's GPU time falls
+  from 4.5 to 2.9 ms.
+- Tried first: scaling inside the conversion kernels. NV12 pictures that were not scaled took 10%
+  longer, BGRA was fast only at 91 registers and six times the code, and scaling took 0.37 ms
+  (NV12) and 0.66 ms (BGRA).
+- Tests: the conversion test also checks eight scalings, by halves and thirds, by uneven ratios,
+  along one axis, by one sample, to a single pixel and between odd sizes; sessions given larger
+  NV12, BGRA and texture pictures code the bytes of sessions given the scaled pictures. The GPU
+  tests pass on the RTX 5060 under CUDA and under Vulkan on the Radeon 780M and the Arc A380.
+
 ## 2026-12-20 - M6.9: P frames filter block edges more lightly
 
 - P frames' loop filter level is three quarters of libvpx's realtime rule, a linear fit of the

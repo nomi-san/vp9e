@@ -83,7 +83,7 @@ use crate::pick::{PickOutput, QuantizerPick, Table};
 use crate::rate::{Rate, RateChange, RateMode};
 use crate::recovery::{Base, Chain, KEPT, Kept, Sent};
 use crate::replace::{FrameReplace, GREY, Restore, copy, fill};
-use crate::source::{Converter, GpuPicture, Nv12Layout};
+use crate::source::{Converter, GpuPicture, nv12_layout, packed_bytes};
 use crate::statics::{
     ChangeDetector, PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, StaticMap, segmentation,
 };
@@ -208,6 +208,12 @@ pub struct SessionParams {
     /// The frame size, 1 to [`MAX_DIMENSION`] each way.
     pub width: usize,
     pub height: usize,
+    /// The size of the pictures [`Session::encode`] takes, where larger than the frame size, up
+    /// to [`MAX_DIMENSION`] each way: each is scaled down to the frame size on the GPU before it
+    /// is converted, by area averaging (each pixel the mean of the input's over the area it
+    /// covers; NV12's luma and chroma planes apart; vp9e-ref's `color::scale_down`). `None` takes
+    /// pictures of the frame size.
+    pub input_size: Option<(usize, usize)>,
     /// How frames get their quantizer; lossless coding is not supported.
     pub rate: Rate,
     pub preset: Preset,
@@ -227,6 +233,7 @@ impl SessionParams {
         Self {
             width,
             height,
+            input_size: None,
             rate,
             preset: Preset::default(),
             tuning: Tuning::default(),
@@ -234,6 +241,11 @@ impl SessionParams {
             frames_in_flight: 2,
             readback: false,
         }
+    }
+
+    /// The size of the pictures [`Session::encode`] takes: [`Self::input_size`], or the frame size.
+    pub fn input(&self) -> (usize, usize) {
+        self.input_size.unwrap_or((self.width, self.height))
     }
 }
 
@@ -299,7 +311,7 @@ pub enum Content {
     Screen,
 }
 
-/// A picture in host memory, of the session's size.
+/// A picture of the session's input size ([`SessionParams::input`]).
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum Picture<'a> {
@@ -567,7 +579,7 @@ impl<G: Gpu> Slot<G> {
 
 /// The kernels and their tables.
 struct Coders<G: Gpu> {
-    converter: Converter<G::Kernel>,
+    converter: Converter<G::Kernel, G::Buffer>,
     intra: IntraCoder<G::Kernel, G::Buffer>,
     inter: InterCoder<G::Kernel, G::Buffer>,
     motion: MotionSearch<G::Kernel, G::Buffer>,
@@ -800,17 +812,6 @@ fn grey_key_frame(
     Ok((blocks, bytes))
 }
 
-/// The NV12 layout of a picture's upload: rows padded to whole words.
-fn nv12_layout(width: usize, height: usize) -> Nv12Layout {
-    let luma_pitch = width.next_multiple_of(4);
-    Nv12Layout {
-        luma_offset: 0,
-        luma_pitch,
-        uv_offset: luma_pitch * height,
-        uv_pitch: (2 * width.div_ceil(2)).next_multiple_of(4),
-    }
-}
-
 /// The room a tile's coded bytes get: twice its share of the raw picture, by the largest tile's; at
 /// the highest quality, frames reach 1.4 times the raw size.
 fn tile_capacity(width: usize, height: usize, tiles: TileLayout) -> usize {
@@ -883,8 +884,11 @@ impl<G: Gpu> Session<G> {
             readback,
             ..
         } = params;
+        let (input_width, input_height) = params.input();
         if !(1..=MAX_DIMENSION).contains(&width)
             || !(1..=MAX_DIMENSION).contains(&height)
+            || !(width..=MAX_DIMENSION).contains(&input_width)
+            || !(height..=MAX_DIMENSION).contains(&input_height)
             || !(2..=MAX_FRAMES_IN_FLIGHT).contains(&frames_in_flight)
         {
             return Err(Error::InvalidParams);
@@ -937,7 +941,7 @@ impl<G: Gpu> Session<G> {
         let blocks = Decisions::new(&gpu, width, height, &blocks)?;
         let key_blocks = Decisions::partition(&gpu, width, height, BlockSize::B16x16)?;
         let coders = Coders {
-            converter: Converter::new(&gpu)?,
+            converter: Converter::new(&gpu, (width, height), (input_width, input_height))?,
             intra: IntraCoder::new(&gpu)?,
             inter: InterCoder::new(&gpu)?,
             motion: MotionSearch::new(&gpu)?,
@@ -948,9 +952,7 @@ impl<G: Gpu> Session<G> {
             pick: QuantizerPick::new(&gpu, &p_frame_table(q_range))?,
             replace: FrameReplace::new(&gpu)?,
         };
-        let layout = nv12_layout(width, height);
-        let upload_bytes =
-            (4 * width * height).max(layout.uv_offset + layout.uv_pitch * height.div_ceil(2));
+        let upload_bytes = packed_bytes(input_width, input_height);
         let tile_count = 1 << (tiles.log2_cols + tiles.log2_rows);
         let capacity = tile_capacity(width, height, tiles);
         let slots = (0..frames_in_flight)
@@ -976,7 +978,7 @@ impl<G: Gpu> Session<G> {
                     None
                 };
                 let texture_upload = if textures {
-                    Some(gpu.alloc(4 * width * height, Memory::Device)?)
+                    Some(gpu.alloc(4 * input_width * input_height, Memory::Device)?)
                 } else {
                     None
                 };
@@ -1066,9 +1068,9 @@ impl<G: Gpu> Session<G> {
     }
 
     /// Registers `texture` as an input ([`Picture::Texture`]): a BGRA8 texture of the session's
-    /// size, created shareable by NT handle, on the session's adapter. Other formats are
-    /// [`Error::Unsupported`], and so is any texture in a session not made on a Direct3D 11
-    /// device.
+    /// input size ([`SessionParams::input`]), created shareable by NT handle, on the session's
+    /// adapter. Other formats are [`Error::Unsupported`], and so is any texture in a session not
+    /// made on a Direct3D 11 device.
     ///
     /// # Safety
     ///
@@ -1076,7 +1078,7 @@ impl<G: Gpu> Session<G> {
     #[cfg(windows)]
     pub unsafe fn register_input(&self, texture: *mut c_void) -> Result<InputId, Error> {
         let link = self.d3d11.as_ref().ok_or(Error::Unsupported)?;
-        let (width, height) = (self.params.width, self.params.height);
+        let (width, height) = self.params.input();
         // SAFETY: as the caller promises.
         unsafe { link.register(&self.gpu, texture, width, height) }
     }
@@ -1145,7 +1147,7 @@ impl<G: Gpu> Session<G> {
 
     /// Copies `picture` into `slot`'s upload, checking that it fits.
     fn upload(&self, picture: &Picture<'_>, slot: &Slot<G>) -> Result<(), Error> {
-        let (width, height) = (self.params.width, self.params.height);
+        let (width, height) = self.params.input();
         let to = &slot.upload;
         match *picture {
             Picture::Nv12 {
@@ -1176,7 +1178,7 @@ impl<G: Gpu> Session<G> {
         texture: Option<&G::Texture>,
         slot: &Slot<G>,
     ) -> Result<(), Error> {
-        let (width, height) = (self.params.width, self.params.height);
+        let (width, height) = self.params.input();
         let (gpu, converter) = (&self.gpu, &self.coders.converter);
         match picture {
             Picture::Nv12 { .. } => {

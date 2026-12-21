@@ -156,6 +156,12 @@ pub struct vp9e_session_params {
     /// The frame size, from 1 to the device's `max_width` and `max_height`.
     pub width: u32,
     pub height: u32,
+    /// The size of the pictures `vp9e_encode` takes, where larger than the frame size, up to the
+    /// device's `max_width` and `max_height`: each is scaled down to the frame size on the GPU
+    /// before it is converted, by area averaging (each pixel the mean of the input's over the
+    /// area it covers; NV12's luma and chroma planes apart). Zero is the frame's width or height.
+    pub input_width: u32,
+    pub input_height: u32,
     /// How frames get their quantizer.
     pub rate_mode: vp9e_rate_mode,
     /// `VP9E_RATE_CONSTANT_Q`: every frame's quantizer index, 1 to 255.
@@ -232,9 +238,9 @@ pub struct vp9e_encode_params {
     pub format: vp9e_format,
     /// `VP9E_FORMAT_D3D11_TEXTURE`: the registered input.
     pub input: u32,
-    /// The picture's planes, as its format lays them out, and the bytes from the start of each
-    /// row of a plane to the next. The last row of a plane need only be as long as its samples.
-    /// The planes are read during the call only.
+    /// The picture's planes, as its format lays them out, at the session's input size, and the
+    /// bytes from the start of each row of a plane to the next. The last row of a plane need only
+    /// be as long as its samples. The planes are read during the call only.
     pub planes: [*const u8; 2],
     pub pitches: [usize; 2],
     /// `VP9E_FORMAT_D3D11_TEXTURE`: the value of the session's `d3d11_fence` to wait for, on the
@@ -423,12 +429,22 @@ fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure
             bytes => bytes,
         },
     };
+    let (width, height) = (index(params.width), index(params.height));
+    let input = |value: u32, frame: usize| match value {
+        0 => frame,
+        value => index(value),
+    };
+    let input_size = (
+        input(params.input_width, width),
+        input(params.input_height, height),
+    );
     Ok(SessionParams {
         preset,
         tuning,
         content,
         frames_in_flight: index(params.frames_in_flight),
-        ..SessionParams::new(index(params.width), index(params.height), rate)
+        input_size: (input_size != (width, height)).then_some(input_size),
+        ..SessionParams::new(width, height, rate)
     })
 }
 
@@ -674,7 +690,7 @@ pub unsafe extern "C" fn vp9e_encode(
         if params.flags & !VP9E_ENCODE_FORCE_KEY != 0 {
             return Err(Failure::Invalid("params->flags holds an unknown flag"));
         }
-        let &SessionParams { width, height, .. } = session.params();
+        let (width, height) = session.params().input();
         // SAFETY: as the caller promises.
         let picture = unsafe { picture(params, width, height) }?;
         let encoded = session.encode(&Input {
@@ -769,9 +785,10 @@ pub unsafe extern "C" fn vp9e_lock_output(
 }
 
 /// Registers the `ID3D11Texture2D` `texture` as an input and writes its number to `*input`: a
-/// BGRA8 texture of the session's size, created with `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, on
-/// the session's adapter, from any Direct3D 11 device. Other formats are `VP9E_ERROR_UNSUPPORTED`,
-/// and so is a session not made on a Direct3D 11 device.
+/// BGRA8 texture of the session's input size, created with
+/// `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, on the session's adapter, from any Direct3D 11 device.
+/// Other formats are `VP9E_ERROR_UNSUPPORTED`, and so is a session not made on a Direct3D 11
+/// device.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vp9e_register_input(
     session: *mut vp9e_session,

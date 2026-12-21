@@ -142,6 +142,37 @@ pub mod convert_nv12 {
     const _: () = assert!(size_of::<Params>() == 72);
 }
 
+/// `kernels/scale_down.slang`: a plane of 1, 2 or 4 interleaved bytes a sample scaled down by area
+/// averaging, as vp9e-ref's `color::scale_down` scales it. One thread per output word.
+pub mod scale_down {
+    use super::{CStr, Kernel, KernelParams};
+
+    pub const KERNEL: Kernel = kernel!("scale_down", group = [32, 2, 1]);
+
+    /// `ScaleDownParams`. Pitches count 32-bit words, sizes samples.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub input: u64,
+        pub output: u64,
+        pub in_width: u32,
+        pub in_height: u32,
+        pub in_pitch: u32,
+        pub width: u32,
+        pub height: u32,
+        pub out_pitch: u32,
+        /// Bytes per sample: 1, 2 or 4.
+        pub channels: u32,
+        /// Keeps the size a multiple of 8 without implicit padding.
+        pub pad: u32,
+    }
+
+    // SAFETY: repr(C), two 8-byte addresses then eight 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 48);
+}
+
 /// `kernels/test_transform.slang`: the transform module on one block per workgroup, forward from
 /// residuals or back from levels with `reconstruct_levels`, for property tests against vp9e-ref.
 pub mod test_transform {

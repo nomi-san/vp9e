@@ -5,6 +5,8 @@
 //! The arithmetic is integer fixed point, so that every backend agrees bit for bit. Each chroma
 //! sample averages the four pixels it covers (libyuv's box filter, chroma centred between them);
 //! where the frame has an odd size, the last pixel is counted twice.
+//!
+//! A picture larger than the frame is first scaled down to it by area averaging ([`scale_down`]).
 
 use crate::encoder::Picture;
 
@@ -29,6 +31,55 @@ pub fn chroma(weights: &[i32; 3], r: i32, g: i32, b: i32) -> u8 {
 #[expect(clippy::cast_sign_loss, reason = "clamped to 0..=255")]
 fn clamp_u8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
+}
+
+/// Scales a plane of `channels` interleaved channels down from `width` by `height` samples, rows
+/// `pitch` bytes apart, to `to_width` by `to_height`, no larger either way, by area averaging: each
+/// output sample is the mean of the input over the area it covers, rounded along each input row
+/// first, then down the column of row means. Along an axis scaled from `n` samples to `m`, output
+/// sample `i` covers `[i n, (i + 1) n)` in units of `1 / m` of an input sample, so input sample
+/// `j` weighs the overlap of `[j m, (j + 1) m)` with that span; the weights sum to `n`. `n` and
+/// `m` are divided by their greatest common divisor first, as the GPU's kernel does to stay within
+/// 32 bits; the means are the same. Returns the plane, rows `to_width * channels` bytes apart.
+pub fn scale_down(
+    plane: &[u8],
+    pitch: usize,
+    channels: usize,
+    (width, height): (usize, usize),
+    (to_width, to_height): (usize, usize),
+) -> Vec<u8> {
+    // An axis from `n` samples to `m`, reduced.
+    let axis = |n: usize, m: usize| {
+        let (mut a, mut b) = (n, m);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        (n / a, m / a)
+    };
+    // Each output sample's input samples along an axis and their weights.
+    let weights = |i: usize, (n, m): (usize, usize)| {
+        let (start, end) = (i * n, (i + 1) * n);
+        (start / m..=(end - 1) / m).map(move |j| (j, end.min((j + 1) * m) - start.max(j * m)))
+    };
+    let mean = |sum: usize, total: usize| (sum + total / 2) / total;
+    let (sx, sy) = (axis(width, to_width), axis(height, to_height));
+    let mut out = vec![0u8; to_width * to_height * channels];
+    for y in 0..to_height {
+        for x in 0..to_width {
+            for c in 0..channels {
+                let mut sum = 0;
+                for (row, wy) in weights(y, sy) {
+                    let line: usize = weights(x, sx)
+                        .map(|(col, wx)| wx * usize::from(plane[row * pitch + col * channels + c]))
+                        .sum();
+                    sum += wy * mean(line, sx.0);
+                }
+                out[(y * to_width + x) * channels + c] =
+                    u8::try_from(mean(sum, sy.0)).unwrap_or(u8::MAX);
+            }
+        }
+    }
+    out
 }
 
 /// Converts a `width` by `height` BGRA8 picture, rows `pitch` bytes apart.
@@ -128,6 +179,31 @@ mod tests {
             let s = 4 * gray;
             assert_eq!((chroma(&U, s, s, s), chroma(&V, s, s, s)), (128, 128));
         }
+    }
+
+    #[test]
+    fn scaling_down_averages_the_area_each_sample_covers() {
+        // The same size copies; half the size averages squares of four.
+        let plane = [10u8, 20, 30, 40, 50, 60, 70, 80];
+        assert_eq!(scale_down(&plane, 4, 1, (4, 2), (4, 2)), plane);
+        assert_eq!(
+            scale_down(&plane, 4, 1, (4, 2), (2, 1)),
+            [(10 + 20 + 50 + 60) / 4, (30 + 40 + 70 + 80) / 4]
+        );
+        // Three samples to two: the middle one is shared half and half, (0 + 0.5 x 90) / 1.5 = 30.
+        assert_eq!(scale_down(&[0, 90, 0], 3, 1, (3, 1), (2, 1)), [30, 30]);
+        // Channels average apart; the mean rounds to the nearest, half up.
+        assert_eq!(
+            scale_down(&[1, 200, 2, 201], 4, 2, (2, 1), (1, 1)),
+            [2, 201]
+        );
+        // A flat picture stays flat at any size.
+        let flat = [77u8; 7 * 5];
+        assert!(
+            scale_down(&flat, 7, 1, (7, 5), (3, 2))
+                .iter()
+                .all(|&v| v == 77)
+        );
     }
 
     #[test]
