@@ -5,7 +5,8 @@
 //! before it, which stays on the GPU, as in the encoder. The GPU's decisions must follow known
 //! motion, and be the same on every runtime. Where the search finds one vector for 16x16 blocks,
 //! they must merge as the CPU reference merges them. Superblocks whose source has not changed must
-//! be coded as static blocks.
+//! be coded as static blocks. All of it at 8 bits and at 10, the same picture decided much the same way
+//! at both.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -41,6 +42,7 @@ use vp9e_ref::encoder::{
 use vp9e_ref::fdct::forward_transform;
 use vp9e_ref::inter::{predict_inter, translate};
 use vp9e_ref::quant::quantize;
+use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{
     Rng, STREAM_TX_MODES, inter_header, key_header, key_tx_mode, last_only, random_gpu_inter_grid,
     random_inter_params, random_tiles, synthetic_picture, textured_picture,
@@ -56,20 +58,20 @@ struct Coders<G: Gpu> {
 }
 
 impl<G: Gpu> Coders<G> {
-    fn new(gpu: &G) -> Self {
+    fn new(gpu: &G, profile: Profile) -> Self {
         Self {
-            intra: IntraCoder::new(gpu, Profile::Zero).unwrap(),
-            inter: InterCoder::new(gpu).unwrap(),
-            motion: MotionSearch::new(gpu).unwrap(),
-            changes: ChangeDetector::new(gpu).unwrap(),
-            entropy: EntropyCoder::new(gpu, Profile::Zero).unwrap(),
+            intra: IntraCoder::new(gpu, profile).unwrap(),
+            inter: InterCoder::new(gpu, profile).unwrap(),
+            motion: MotionSearch::new(gpu, profile).unwrap(),
+            changes: ChangeDetector::new(gpu, profile).unwrap(),
+            entropy: EntropyCoder::new(gpu, profile).unwrap(),
         }
     }
 }
 
 /// A coded frame, read back from the GPU.
-struct Coded {
-    recon: Picture,
+struct Coded<S> {
+    recon: Picture<S>,
     levels: [Vec<i32>; 3],
     nonzero: [Vec<u32>; 3],
     grid: Vec<BlockInfo>,
@@ -101,10 +103,18 @@ enum Kind<'a, B> {
     Searched(InterFrameParams<'a, B>, &'a [u32]),
 }
 
-impl Coded {
+impl<S: Sample> Coded<S> {
     /// The corrections of the average colour of the blocks the GPU decided ([`tints`]).
     fn tints(&self, layout: &Layout) -> Vec<[i32; 2]> {
         tints(&self.grid, layout, &self.levels, self.recon.strides)
+    }
+}
+
+/// `header` at the samples' bit depth.
+fn of_depth<S: Sample>(header: &FrameHeader) -> FrameHeader {
+    FrameHeader {
+        profile: S::PROFILE,
+        ..*header
     }
 }
 
@@ -114,32 +124,38 @@ impl Coded {
     clippy::too_many_arguments,
     reason = "the frame's pictures, header, coding and output"
 )]
-fn code_on_gpu<G: Gpu>(
+fn code_on_gpu<S: Sample, G: Gpu>(
     gpu: &G,
     coders: &Coders<G>,
-    source: &Picture,
-    prev_source: Option<&Picture>,
+    source: &Picture<S>,
+    prev_source: Option<&Picture<S>>,
     header: &FrameHeader,
     tx_mode: TxMode,
     kind: &Kind<'_, G::Buffer>,
     out: &FrameOutput<G::Buffer>,
-) -> Coded {
+) -> Coded<S> {
+    let header = &of_depth::<S>(header);
     let (width, height) = (source.width, source.height);
-    let gpu_source = GpuPicture::new(gpu, width, height, Profile::Zero).unwrap();
+    let gpu_source = GpuPicture::new(gpu, width, height, S::PROFILE).unwrap();
     let tiles = 1 << (header.tiles.log2_cols + header.tiles.log2_rows);
-    // Any tile fits in the frame's size at 16 bytes a pixel, and its symbols at 16 a pixel; those
-    // of the smallest frames, coded past their edges, take more a pixel.
+    // Any tile fits in the frame's size at 16 bytes a pixel, and its symbols at 40 a pixel: noise in
+    // 32x32 transforms takes up to 36 at the finest quantizers at 10 bits, 25 at 8. Those of the
+    // smallest frames, coded past their edges, take more a pixel.
     let capacity = 4096 + 16 * width * height;
-    let room = SymbolRoom::new((16 * width * height).max(1 << 20));
+    let room = SymbolRoom::new((40 * width * height).max(1 << 20));
     let entropy_out = EntropyOutput::with_room(gpu, width, height, tiles, capacity, room).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
-    let prev_gpu = GpuPicture::new(gpu, width, height, Profile::Zero).unwrap();
-    for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
-        let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
-        host.write(0, plane).unwrap();
-        gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
+    let upload = |batch: &mut G::Batch, keep: &mut Vec<G::Buffer>, plane: &[S], dst: &G::Buffer| {
+        let bytes: Vec<u8> = plane.iter().flat_map(|s| s.bytes()).collect();
+        let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
+        host.write(0, &bytes).unwrap();
+        gpu.copy(batch, &host, 0, dst, 0, bytes.len()).unwrap();
         keep.push(host);
+    };
+    let prev_gpu = GpuPicture::new(gpu, width, height, S::PROFILE).unwrap();
+    for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
+        upload(&mut batch, &mut keep, plane, dst);
     }
     let prev = match kind {
         Kind::Key(params) => {
@@ -154,10 +170,7 @@ fn code_on_gpu<G: Gpu>(
                 let prev = prev_source.expect("the previous frame's source");
                 let prev_frame = params.prev.expect("the previous frame's blocks");
                 for (plane, dst) in prev.planes.iter().zip(&prev_gpu.planes) {
-                    let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
-                    host.write(0, plane).unwrap();
-                    gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
-                    keep.push(host);
+                    upload(&mut batch, &mut keep, plane, dst);
                 }
                 // No quantizer choice reads the residual's errors here: any floor.
                 coders
@@ -238,9 +251,9 @@ fn code_on_gpu<G: Gpu>(
         assert_eq!(status, Some(0), "the intra blocks' status");
     }
 
-    let mut picture = Picture::new(width, height, 0);
+    let mut picture = Picture::new(width, height, S::default());
     for (plane, host) in picture.planes.iter_mut().zip(&recon) {
-        host.read(0, plane).unwrap();
+        *plane = S::read(&bytes_of::<G>(host));
     }
     let compressed = u16::try_from(entropy_out.compressed_length().unwrap()).unwrap();
     let mut bytes = vec![0; 1024];
@@ -268,10 +281,10 @@ fn code_on_gpu<G: Gpu>(
 
 /// The bytes the CPU writer makes of a coded frame, with `prev_segment_ids` the decoder's segment
 /// map before it.
-fn cpu_bytes(
+fn cpu_bytes<S: Sample>(
     header: FrameHeader,
     tx_mode: TxMode,
-    coded: &Coded,
+    coded: &Coded<S>,
     prev: Option<&[BlockInfo]>,
     prev_segment_ids: Option<&[u8]>,
 ) -> Vec<u8> {
@@ -282,7 +295,7 @@ fn cpu_bytes(
     let (width, height) = (coded.recon.width, coded.recon.height);
     let mut out = vec![0; (1 << 16) + 16 * width * height];
     let len = Frame {
-        header,
+        header: of_depth::<S>(&header),
         tx_mode,
         probs: &FrameContext::DEFAULT,
         updates: true,
@@ -298,7 +311,7 @@ fn cpu_bytes(
 }
 
 /// Decodes a stream with rusty_vp9 and returns each frame's visible planes.
-fn decode(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {
+fn decode<S: Sample>(frames: &[Vec<u8>]) -> Vec<[Vec<S>; 3]> {
     let mut decoder = rusty_vp9::Vp9Decoder::new();
     frames
         .iter()
@@ -313,7 +326,7 @@ fn decode(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {
                 (0..ph)
                     .flat_map(|row| {
                         let start = row * frame.strides[p];
-                        frame.planes[p][start..start + pw].iter().copied()
+                        S::read(&frame.planes[p][start..start + pw * size_of::<S>()])
                     })
                     .collect()
             })
@@ -341,7 +354,9 @@ const SIZES: [(usize, usize); 11] = [
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_inter_frames_match_the_reference_encoder() {
-    inter_frames_match_the_reference_encoder(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    inter_frames_match_the_reference_encoder::<u8, _>(&gpu);
+    inter_frames_match_the_reference_encoder::<u16, _>(&gpu);
 }
 
 #[test]
@@ -349,12 +364,14 @@ fn cuda_inter_frames_match_the_reference_encoder() {
 fn vulkan_inter_frames_match_the_reference_encoder() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        inter_frames_match_the_reference_encoder(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        inter_frames_match_the_reference_encoder::<u8, _>(&gpu);
+        inter_frames_match_the_reference_encoder::<u16, _>(&gpu);
     }
 }
 
-fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
-    let coders = Coders::new(gpu);
+fn inter_frames_match_the_reference_encoder<S: Sample, G: Gpu>(gpu: &G) {
+    let coders = Coders::new(gpu, S::PROFILE);
     let mut rng = Rng::new(0x0069_6e74_6572);
     for (width, height) in SIZES {
         for tx_mode in STREAM_TX_MODES {
@@ -380,12 +397,11 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 "{width}x{height} {tx_mode:?} q {base_q_idx} {tiles:?} on {}",
                 gpu.name()
             );
-            let outputs =
-                [0, 1].map(|_| FrameOutput::new(gpu, width, height, Profile::Zero).unwrap());
+            let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, S::PROFILE).unwrap());
             let motion = MotionOutput::new(gpu, width, height).unwrap();
 
             // The key frame, which the GPU's intra coder decides.
-            let source = synthetic_picture(width, height, &mut rng);
+            let source: Picture<S> = synthetic_picture(width, height, &mut rng);
             let header = key_header(width, height, tiles, base_q_idx);
             let block = rng.pick(&[
                 BlockSize::B8x8,
@@ -441,7 +457,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                         translate(&coded.recon, mv, inter.interp_filter)
                     }
                     _ if decide => {
-                        let most = quantizer(&quantization, 1, Profile::Zero).dequant[0] * 3 / 16;
+                        let most = quantizer(&quantization, 1, S::PROFILE).dequant[0] * 3 / 16;
                         tinted(&coded.recon, 32, most, &mut rng)
                     }
                     _ => coded.recon.clone(),
@@ -519,7 +535,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                             &cpu.levels,
                             cpu.recon.strides,
                             0,
-                            Profile::Zero
+                            S::PROFILE
                         ),
                     "{what}: nonzero maps differ"
                 );
@@ -596,7 +612,9 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_merged_blocks_follow_the_search() {
-    merged_blocks_follow_the_search(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    merged_blocks_follow_the_search::<u8, _>(&gpu);
+    merged_blocks_follow_the_search::<u16, _>(&gpu);
 }
 
 #[test]
@@ -604,7 +622,9 @@ fn cuda_merged_blocks_follow_the_search() {
 fn vulkan_merged_blocks_follow_the_search() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        merged_blocks_follow_the_search(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        merged_blocks_follow_the_search::<u8, _>(&gpu);
+        merged_blocks_follow_the_search::<u16, _>(&gpu);
     }
 }
 
@@ -655,8 +675,8 @@ fn made_up_vectors(layout: &Layout, rng: &mut Rng) -> Vec<Mv> {
 /// decisions, byte for byte, decoding to the reconstructions. Besides [`SIZES`], a frame of 27 by
 /// 11 8x8 cells, whose last quadrants end in a column and a row of 8x8 blocks, as 1080p's last row
 /// of superblocks does.
-fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
-    let coders = Coders::new(gpu);
+fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
+    let coders = Coders::new(gpu, S::PROFILE);
     let mut rng = Rng::new(0x006d_6572_6765);
     let mut merged = [0; 2];
     for (i, (width, height)) in SIZES.into_iter().chain([(210, 84)]).enumerate() {
@@ -670,16 +690,16 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
             delta_q_uv_dc: 0,
             delta_q_uv_ac: 0,
         };
-        let per_bit = sad_per_bit(base_q_idx);
+        let per_bit = sad_per_bit(base_q_idx, S::PROFILE);
         let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
         let what = format!(
             "{width}x{height} {tx_mode:?} q {base_q_idx} {tiles:?} on {}",
             gpu.name()
         );
-        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, Profile::Zero).unwrap());
+        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, S::PROFILE).unwrap());
         let motion = MotionOutput::new(gpu, width, height).unwrap();
-        let source = if flat {
-            Picture::new(width, height, 128)
+        let source: Picture<S> = if flat {
+            Picture::new(width, height, grey())
         } else {
             synthetic_picture(width, height, &mut rng)
         };
@@ -858,16 +878,17 @@ fn clear_of_the_edges(bx: usize, by: usize, mv: Mv, width: usize, height: usize)
 }
 
 /// A key frame of `key` in blocks of `size` at quantizer `base_q_idx`, then P frames of the pictures
-/// `sources` makes of its reconstruction, each predicting from the key frame in such blocks, whose
-/// modes the GPU decides: every frame as the GPU coded it.
-fn decided_frames<G: Gpu>(
+/// `sources` makes of its reconstruction, each predicting from the key frame in such blocks, which
+/// the GPU merges by `merge` and whose modes it decides: every frame as the GPU coded it.
+fn decided_frames<S: Sample, G: Gpu>(
     gpu: &G,
     coders: &Coders<G>,
-    key: &Picture,
+    key: &Picture<S>,
     size: BlockSize,
     base_q_idx: u8,
-    sources: impl FnOnce(&Picture) -> Vec<Picture>,
-) -> Vec<Coded> {
+    merge: Option<Merge>,
+    sources: impl FnOnce(&Picture<S>) -> Vec<Picture<S>>,
+) -> Vec<Coded<S>> {
     let (width, height) = (key.width, key.height);
     let tiles = TileLayout {
         log2_cols: 0,
@@ -881,7 +902,7 @@ fn decided_frames<G: Gpu>(
         delta_q_uv_ac: 0,
     };
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
-    let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, Profile::Zero).unwrap());
+    let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, S::PROFILE).unwrap());
     let motion = MotionOutput::new(gpu, width, height).unwrap();
     let header = key_header(width, height, tiles, base_q_idx);
     let params = IntraFrameParams {
@@ -931,7 +952,7 @@ fn decided_frames<G: Gpu>(
             picked: None,
             filter: inter.interp_filter,
             allow_high_precision_mv: inter.allow_high_precision_mv,
-            merge: None,
+            merge,
             choice_rounds: 4,
         };
         let kind = Kind::Inter(params);
@@ -953,20 +974,23 @@ fn decided_frames<G: Gpu>(
 const MOVES: [Mv; 3] = [Mv { row: 24, col: -40 }, Mv { row: 6, col: -2 }, Mv::ZERO];
 
 /// The peak signal-to-noise ratio of `coded`'s luma against `source`'s, in dB.
-fn psnr_y(coded: &Picture, source: &Picture) -> f64 {
+fn psnr_y<S: Sample>(coded: &Picture<S>, source: &Picture<S>) -> f64 {
     let (a, b) = (coded.visible(0), source.visible(0));
     let error: u64 = a
         .iter()
         .zip(&b)
-        .map(|(&x, &y)| u64::from(x.abs_diff(y)).pow(2))
+        .map(|(x, y)| u64::from(x.value().abs_diff(y.value())).pow(2))
         .sum();
-    10.0 * (255.0f64.powi(2) * a.len() as f64 / error.max(1) as f64).log10()
+    let peak = f64::from((1 << S::BIT_DEPTH) - 1);
+    10.0 * (peak.powi(2) * a.len() as f64 / error.max(1) as f64).log10()
 }
 
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_decisions_follow_the_content() {
-    decisions_follow_the_content(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    decisions_follow_the_content::<u8, _>(&gpu);
+    decisions_follow_the_content::<u16, _>(&gpu);
 }
 
 #[test]
@@ -974,13 +998,21 @@ fn cuda_decisions_follow_the_content() {
 fn vulkan_decisions_follow_the_content() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        decisions_follow_the_content(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        decisions_follow_the_content::<u8, _>(&gpu);
+        decisions_follow_the_content::<u16, _>(&gpu);
     }
 }
 
+/// The middle of the samples' range.
+fn grey<S: Sample>() -> S {
+    S::clip(1 << (S::BIT_DEPTH - 1))
+}
+
 /// Text-like luma: each 2x2 square dark or light at random, and flat chroma.
-fn two_level_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
-    let mut picture = Picture::new(width, height, 128);
+fn two_level_picture<S: Sample>(width: usize, height: usize, rng: &mut Rng) -> Picture<S> {
+    let scale = S::BIT_DEPTH - 8;
+    let mut picture = Picture::new(width, height, grey());
     let stride = picture.strides[0];
     let (w, h) = picture.plane_size(0);
     let squares: Vec<bool> = (0..w.div_ceil(2) * h.div_ceil(2))
@@ -988,28 +1020,28 @@ fn two_level_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
         .collect();
     for y in 0..h {
         for x in 0..w {
-            picture.planes[0][y * stride + x] = if squares[(y / 2) * w.div_ceil(2) + x / 2] {
-                30
-            } else {
-                220
-            };
+            let dark = squares[(y / 2) * w.div_ceil(2) + x / 2];
+            picture.planes[0][y * stride + x] = S::clip(if dark { 30 } else { 220 } << scale);
         }
     }
     picture
 }
 
 /// Luma whose 8x8 cells each hold 1 to 64 distinct values, many near the colour rule's bound of 8,
-/// and flat chroma. `width` and `height` are multiples of 8.
-fn counted_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
-    let mut picture = Picture::new(width, height, 128);
+/// and flat chroma; at 10 bits the values' two low bits are random, which the rule leaves out.
+/// `width` and `height` are multiples of 8.
+fn counted_picture<S: Sample>(width: usize, height: usize, rng: &mut Rng) -> Picture<S> {
+    let scale = S::BIT_DEPTH - 8;
+    let mut picture = Picture::new(width, height, grey());
     let stride = picture.strides[0];
     for cy in 0..height / 8 {
         for cx in 0..width / 8 {
             let values = rng.pick(&[1usize, 4, 7, 8, 9, 10, 16, 64]);
             let base = rng.below(67) as usize;
             for i in 0..64 {
+                let value = ((base + 3 * (i % values)) << scale) as i64;
                 picture.planes[0][(cy * 8 + i / 8) * stride + cx * 8 + i % 8] =
-                    (base + 3 * (i % values)) as u8;
+                    S::clip(value + rng.below(1 << scale) as i64);
             }
         }
     }
@@ -1017,9 +1049,10 @@ fn counted_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
 }
 
 /// The coding kernels' colour rule, for a block that codes its transform size: 4x4 where most of
-/// its 8x8 cells inside the frame hold at most 8 distinct luma values in `source`, else 8x8.
-fn colour_rule(
-    source: &Picture,
+/// its 8x8 cells inside the frame hold at most 8 distinct luma values in `source`, by their eight
+/// high bits, else 8x8.
+fn colour_rule<S: Sample>(
+    source: &Picture<S>,
     layout: &Layout,
     mi_row: usize,
     mi_col: usize,
@@ -1031,9 +1064,9 @@ fn colour_rule(
         for c in mi_col..(mi_col + w as usize).min(layout.mi_cols) {
             let mut seen = [false; 256];
             for k in 0..64 {
-                seen[usize::from(
-                    source.planes[0][(r * 8 + k / 8) * source.strides[0] + c * 8 + k % 8],
-                )] = true;
+                let at = (r * 8 + k / 8) * source.strides[0] + c * 8 + k % 8;
+                let high = source.planes[0][at].value() >> (S::BIT_DEPTH - 8);
+                seen[usize::try_from(high).unwrap()] = true;
             }
             cells += 1;
             screen += usize::from(seen.iter().filter(|&&s| s).count() <= 8);
@@ -1055,22 +1088,30 @@ fn colour_rule(
 /// - and of the last two and a text-like picture, every block that codes its transform size
 ///   takes 4x4 where its source holds few values (flat grey, text) and 8x8 elsewhere; of a
 ///   picture of cells around the rule's bound, the size the colour rule gives.
-fn decisions_follow_the_content<G: Gpu>(gpu: &G) {
+fn decisions_follow_the_content<S: Sample, G: Gpu>(gpu: &G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x006b_6e6f_776e);
-    let key = textured_picture(width, height, &mut rng);
+    let key: Picture<S> = textured_picture(width, height, &mut rng);
     let fresh = textured_picture(width, height, &mut rng);
-    let flat = Picture::new(width, height, 128);
+    let flat = Picture::new(width, height, grey());
     let text = two_level_picture(width, height, &mut rng);
     let counted = counted_picture(width, height, &mut rng);
     let size = BlockSize::B16x16;
-    let frames = decided_frames(gpu, &Coders::new(gpu), &key, size, 100, |recon| {
-        let mut sources = MOVES
-            .map(|mv| translate(recon, mv, InterpFilter::Regular))
-            .to_vec();
-        sources.extend([flat.clone(), fresh.clone(), text.clone(), counted.clone()]);
-        sources
-    });
+    let frames = decided_frames(
+        gpu,
+        &Coders::new(gpu, S::PROFILE),
+        &key,
+        size,
+        100,
+        None,
+        |recon| {
+            let mut sources = MOVES
+                .map(|mv| translate(recon, mv, InterpFilter::Regular))
+                .to_vec();
+            sources.extend([flat.clone(), fresh.clone(), text.clone(), counted.clone()]);
+            sources
+        },
+    );
     let what = gpu.name();
     let mi_cols = width.div_ceil(8);
     for (frame, mv) in frames[1..].iter().zip(MOVES) {
@@ -1154,8 +1195,107 @@ fn decisions_follow_the_content<G: Gpu>(gpu: &G) {
 
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
+fn cuda_both_depths_decide_alike() {
+    both_depths_decide_alike(&CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_both_depths_decide_alike() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        both_depths_decide_alike(&instance.open(device).unwrap());
+    }
+}
+
+/// `last` with each 32x32 block moved by a vector of its own near a common one, under noise that
+/// grows from none on the left: somewhere every choice of a vector, a merge, a residual or a skip
+/// is a close call.
+fn close_calls(last: &Picture, rng: &mut Rng) -> Picture {
+    let layout = Layout::new(last.width, last.height, 0, TxMode::Select);
+    let mut out = last.clone();
+    for mi_row in (0..layout.mi_rows).step_by(4) {
+        for mi_col in (0..layout.mi_cols).step_by(4) {
+            let mut near = |v: i16| v + 2 * (rng.below(5) as i16 - 2);
+            let mv = Mv {
+                row: near(12),
+                col: near(-20),
+            };
+            let (size, filter) = (BlockSize::B32x32, InterpFilter::Regular);
+            predict_inter(&mut out, last, &layout, mi_row, mi_col, size, mv, filter);
+        }
+    }
+    for p in 0..3 {
+        let stride = out.strides[p];
+        for (i, sample) in out.planes[p].iter_mut().enumerate() {
+            let most = (24 * (i % stride) / stride) as u64;
+            let moved = i64::from(*sample) + rng.below(2 * most + 1) as i64 - most as i64;
+            *sample = u8::clip(moved);
+        }
+    }
+    out
+}
+
+/// The same P frame in 8-bit samples and in 10-bit ones, each four times the other's, at quantizers
+/// whose steps are too: the GPU must merge and skip its blocks much alike and code it to about the
+/// same size. A cost weighed on the wrong scale at one depth fails no other test, as its frames
+/// decode exactly, only larger or worse than they could be. A sad_per_bit four times too large or too
+/// small leaves blocks of the same size in 40% of the cells at quantizer 220, the right one in 80%;
+/// an rdmult four times too large halves the frame.
+fn both_depths_decide_alike<G: Gpu>(gpu: &G) {
+    let mut rng = Rng::new(0x0061_6c69_6b65_3130);
+    let (width, height) = (352, 288);
+    let key: Picture = textured_picture(width, height, &mut rng);
+    let source = close_calls(&key, &mut rng);
+    let ten = |p: &Picture| Picture::<u16> {
+        width,
+        height,
+        planes: p
+            .planes
+            .each_ref()
+            .map(|plane| plane.iter().map(|&s| 4 * u16::from(s)).collect()),
+        strides: p.strides,
+    };
+    let coders8 = Coders::new(gpu, Profile::Zero);
+    let coders10 = Coders::new(gpu, Profile::Two);
+    let merge = Some(Merge {
+        bits32: 48,
+        bits64: 32,
+    });
+    let size = BlockSize::B16x16;
+    // The least percentages of the cells whose blocks have the same size and the same skip flag.
+    for (q, same_size, same_skip) in [(100, 90, 95), (220, 60, 70)] {
+        let a = decided_frames(gpu, &coders8, &key, size, q, merge, |_| {
+            vec![source.clone()]
+        });
+        let b = decided_frames(gpu, &coders10, &ten(&key), size, q, merge, |_| {
+            vec![ten(&source)]
+        });
+        let (a, b) = (&a[1], &b[1]);
+        let percent = |same: fn(&BlockInfo, &BlockInfo) -> bool| {
+            let alike = a.grid.iter().zip(&b.grid).filter(|(a, b)| same(a, b));
+            100 * alike.count() / a.grid.len()
+        };
+        let (sizes, skips) = (
+            percent(|a, b| a.size == b.size),
+            percent(|a, b| a.skip == b.skip),
+        );
+        let (eight, ten) = (a.bytes.len(), b.bytes.len());
+        let what = format!(
+            "q {q} on {}: sizes {sizes}%, skips {skips}%, {eight} and {ten} bytes",
+            gpu.name()
+        );
+        assert!(sizes >= same_size && skips >= same_skip, "{what}");
+        assert!(10 * eight.abs_diff(ten) <= eight, "{what}");
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
 fn cuda_average_colours_are_corrected() {
-    average_colours_are_corrected(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    average_colours_are_corrected::<u8, _>(&gpu);
+    average_colours_are_corrected::<u16, _>(&gpu);
 }
 
 #[test]
@@ -1163,13 +1303,15 @@ fn cuda_average_colours_are_corrected() {
 fn vulkan_average_colours_are_corrected() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        average_colours_are_corrected(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        average_colours_are_corrected::<u8, _>(&gpu);
+        average_colours_are_corrected::<u16, _>(&gpu);
     }
 }
 
 /// `picture` with each plane of each square of `size` luma samples moved by up to `most`
 /// sixteenths of a level on average: each sample by the whole level below that or above, at random.
-fn tinted(picture: &Picture, size: usize, most: i32, rng: &mut Rng) -> Picture {
+fn tinted<S: Sample>(picture: &Picture<S>, size: usize, most: i32, rng: &mut Rng) -> Picture<S> {
     let mut picture = picture.clone();
     for p in 0..3 {
         let (stride, side) = (picture.strides[p], if p == 0 { size } else { size / 2 });
@@ -1179,7 +1321,7 @@ fn tinted(picture: &Picture, size: usize, most: i32, rng: &mut Rng) -> Picture {
         for (i, sample) in picture.planes[p].iter_mut().enumerate() {
             let square = i / stride / side * (stride / side) + i % stride / side;
             let moved = (moves[square] + rng.below(16) as i32).div_euclid(16);
-            *sample = sample.saturating_add_signed(moved as i8);
+            *sample = S::clip(i64::from(sample.value() + moved));
         }
     }
     picture
@@ -1189,15 +1331,15 @@ fn tinted(picture: &Picture, size: usize, most: i32, rng: &mut Rng) -> Picture {
 /// `coded` leaves out should have: what quantizer `q` leaves of the residual's sum, as the DC
 /// coefficients of the transforms the residual would take give it, where the inverse transform of
 /// that brings the average nearer.
-fn corrections(
-    coded: &Coded,
-    source: &Picture,
-    last: &Picture,
+fn corrections<S: Sample>(
+    coded: &Coded<S>,
+    source: &Picture<S>,
+    last: &Picture<S>,
     layout: &Layout,
     q: &Quantizer,
 ) -> Vec<[i32; 2]> {
     let mut levels = vec![[0; 2]; coded.grid.len()];
-    let mut prediction = Picture::new(source.width, source.height, 0);
+    let mut prediction = Picture::new(source.width, source.height, S::default());
     for at in blocks_in_order(&coded.grid, layout) {
         let (row, col, cell) = (at.mi_row, at.mi_col, at.mi_row * layout.mi_cols + at.mi_col);
         let block = coded.grid[cell];
@@ -1236,7 +1378,7 @@ fn corrections(
                 }
                 let residual: Vec<i32> = (0..n * n)
                     .map(|k| (y + k / n) * stride + x + k % n)
-                    .map(|i| i32::from(source.planes[p][i]) - i32::from(prediction.planes[p][i]))
+                    .map(|i| source.planes[p][i].value() - prediction.planes[p][i].value())
                     .collect();
                 let mut dct = vec![0; n * n];
                 forward_transform(&residual, n, small, TxType::DctDct, false, &mut dct);
@@ -1245,12 +1387,12 @@ fn corrections(
             // The coefficient, 128 times the average, and what its level adds to every sample.
             let (dc, width) = (sum / scale, chroma.width());
             let mut level = vec![0; width * width];
-            quantize(&[dc], chroma, q, Profile::Zero, &mut level[..1]);
-            let mut grey = vec![128u8; width * width];
+            quantize(&[dc], chroma, q, S::PROFILE, &mut level[..1]);
+            let mut flat = vec![grey::<S>(); width * width];
             let [dc_q, ac_q] = q.dequant;
             let dct = TxType::DctDct;
-            reconstruct(&level, chroma, dct, false, dc_q, ac_q, &mut grey, width).unwrap();
-            let added = i32::from(grey[0]) - 128;
+            reconstruct(&level, chroma, dct, false, dc_q, ac_q, &mut flat, width).unwrap();
+            let added = flat[0].value() - grey::<S>().value();
             if added != 0 && dc.abs() > 64 * added.abs() {
                 level[0]
             } else {
@@ -1268,14 +1410,14 @@ fn corrections(
 /// transform moves some tints. The blocks whose residual is not coded have their [`corrections`],
 /// and the frame is what the CPU reference codes of the GPU's decisions and decodes to its
 /// reconstruction.
-fn average_colours_are_corrected<G: Gpu>(gpu: &G) {
-    let coders = Coders::new(gpu);
+fn average_colours_are_corrected<S: Sample, G: Gpu>(gpu: &G) {
+    let coders = Coders::new(gpu, S::PROFILE);
     let (width, height) = (200, 136);
     let layout = Layout::new(width, height, 0, TxMode::Select);
     let inter = last_only(InterpFilter::Regular, true);
     let mut rng = Rng::new(0x0074_696e_7473);
-    let textured = textured_picture(width, height, &mut rng);
-    let flat = Picture::new(width, height, 128);
+    let textured: Picture<S> = textured_picture(width, height, &mut rng);
+    let flat = Picture::new(width, height, grey());
     let mut found = [0; 8];
     for base_q_idx in [50, 75, 100, 123, 150, 199, 231, 255] {
         let quantization = Quantization {
@@ -1284,14 +1426,14 @@ fn average_colours_are_corrected<G: Gpu>(gpu: &G) {
             delta_q_uv_dc: 0,
             delta_q_uv_ac: 0,
         };
-        let q = quantizer(&quantization, 1, Profile::Zero);
+        let q = quantizer(&quantization, 1, S::PROFILE);
         for (key, halves) in [(&textured, 3), (&flat, 5)] {
             for size in [BlockSize::B32x32, BlockSize::B64x64] {
                 let what = format!("{size:?} at q {base_q_idx} on {}", gpu.name());
                 // In halves of the 16x16 transform's smallest step.
                 let most = halves * q.dequant[0] / 16;
                 let mut sources = Vec::new();
-                let frames = decided_frames(gpu, &coders, key, size, base_q_idx, |recon| {
+                let frames = decided_frames(gpu, &coders, key, size, base_q_idx, None, |recon| {
                     sources = [32, 64]
                         .map(|square| tinted(recon, square, most, &mut rng))
                         .to_vec();
@@ -1324,7 +1466,7 @@ fn average_colours_are_corrected<G: Gpu>(gpu: &G) {
                         &cpu.levels,
                         cpu.recon.strides,
                         0,
-                        Profile::Zero,
+                        S::PROFILE,
                     );
                     assert!(
                         grid == coded.grid
@@ -1353,12 +1495,17 @@ fn average_colours_are_corrected<G: Gpu>(gpu: &G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU and Vulkan"]
 fn every_runtime_decides_alike() {
+    runtimes_decide_alike::<u8>();
+    runtimes_decide_alike::<u16>();
+}
+
+fn runtimes_decide_alike<S: Sample>() {
     let mut rng = Rng::new(0x0061_6c69_6b65);
     let (width, height) = (640, 360);
     // Gradients, two-level patterns and noise, which leave many blocks with ties.
-    let key = synthetic_picture(width, height, &mut rng);
+    let key: Picture<S> = synthetic_picture(width, height, &mut rng);
     let fresh = synthetic_picture(width, height, &mut rng);
-    let sources = |recon: &Picture| {
+    let sources = |recon: &Picture<S>| {
         vec![
             translate(recon, Mv { row: 13, col: -21 }, InterpFilter::Regular),
             fresh.clone(),
@@ -1367,11 +1514,27 @@ fn every_runtime_decides_alike() {
     };
     let cuda = CudaDevice::open(0).unwrap();
     let size = BlockSize::B16x16;
-    let expected = decided_frames(&cuda, &Coders::new(&cuda), &key, size, 100, sources);
+    let expected = decided_frames(
+        &cuda,
+        &Coders::new(&cuda, S::PROFILE),
+        &key,
+        size,
+        100,
+        None,
+        sources,
+    );
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
         let gpu = instance.open(device).unwrap();
-        let frames = decided_frames(&gpu, &Coders::new(&gpu), &key, size, 100, sources);
+        let frames = decided_frames(
+            &gpu,
+            &Coders::new(&gpu, S::PROFILE),
+            &key,
+            size,
+            100,
+            None,
+            sources,
+        );
         for (n, (a, b)) in expected.iter().zip(&frames).enumerate() {
             assert!(
                 a.bytes == b.bytes,
@@ -1385,7 +1548,9 @@ fn every_runtime_decides_alike() {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_static_superblocks_are_coded_static() {
-    static_superblocks_are_coded_static(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    static_superblocks_are_coded_static::<u8, _>(&gpu);
+    static_superblocks_are_coded_static::<u16, _>(&gpu);
 }
 
 #[test]
@@ -1393,12 +1558,14 @@ fn cuda_static_superblocks_are_coded_static() {
 fn vulkan_static_superblocks_are_coded_static() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        static_superblocks_are_coded_static(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        static_superblocks_are_coded_static::<u8, _>(&gpu);
+        static_superblocks_are_coded_static::<u16, _>(&gpu);
     }
 }
 
 /// `prev` with about half its superblocks taken from `fresh`, a picture of the same size.
-fn mixed(prev: &Picture, fresh: &Picture, rng: &mut Rng) -> Picture {
+fn mixed<S: Sample>(prev: &Picture<S>, fresh: &Picture<S>, rng: &mut Rng) -> Picture<S> {
     let sb_cols = prev.width.div_ceil(64);
     let taken: Vec<bool> = (0..sb_cols * prev.height.div_ceil(64))
         .map(|_| rng.below(2) == 0)
@@ -1423,8 +1590,8 @@ fn mixed(prev: &Picture, fresh: &Picture, rng: &mut Rng) -> Picture {
 /// static blocks, the largest squares the edges allow; the others, the GPU's decisions in segment
 /// 0. Every frame must be the CPU reference's, written as the CPU writer writes it against the
 /// previous segment map, and decode to its reconstruction. Some superblocks must turn static.
-fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
-    let coders = Coders::new(gpu);
+fn static_superblocks_are_coded_static<S: Sample, G: Gpu>(gpu: &G) {
+    let coders = Coders::new(gpu, S::PROFILE);
     let mut rng = Rng::new(0x0073_7461_7469_6373);
     let (key_mode, tx_mode) = (vp9e::session::tx_mode(true), vp9e::session::tx_mode(false));
     let quantization = Quantization {
@@ -1450,7 +1617,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
         };
         let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
         let what = format!("{width}x{height} {tiles:?} on {}", gpu.name());
-        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, Profile::Zero).unwrap());
+        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, S::PROFILE).unwrap());
         let motion = MotionOutput::new(gpu, width, height).unwrap();
         let statics = StaticMap::new(gpu, width, height).unwrap();
         // The key frame restarts the superblocks' counts of unchanged frames.
@@ -1467,7 +1634,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
             tiles,
             quantization,
         };
-        let mut source = synthetic_picture(width, height, &mut rng);
+        let mut source: Picture<S> = synthetic_picture(width, height, &mut rng);
         let mut coded = code_on_gpu(
             gpu,
             &coders,

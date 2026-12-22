@@ -108,9 +108,9 @@ impl<S: Sample> Picture<S> {
 /// and then settled where the previous frame's `prev_grid` skipped all its blocks or its source
 /// has been unchanged for `settle_frames` frames in a row. `ages` holds each superblock's count of
 /// unchanged frames, up to `settle_frames`, and is updated.
-pub fn superblock_changes(
-    source: &Picture,
-    prev: &Picture,
+pub fn superblock_changes<S: Sample>(
+    source: &Picture<S>,
+    prev: &Picture<S>,
     prev_grid: &[BlockInfo],
     ages: &mut [u32],
     settle_frames: u32,
@@ -160,9 +160,9 @@ pub fn superblock_changes(
 }
 
 /// Each 64x64 superblock's sum of absolute differences between its visible luma samples and
-/// `prev`'s, a picture of the same size, in raster order: what change detection gives scene
-/// detection (D156).
-pub fn superblock_sads(source: &Picture, prev: &Picture) -> Vec<u32> {
+/// `prev`'s, a picture of the same size, in raster order, rounded up to the scale of 8-bit samples:
+/// what change detection gives scene detection (D156).
+pub fn superblock_sads<S: Sample>(source: &Picture<S>, prev: &Picture<S>) -> Vec<u32> {
     let sb_cols = source.width.div_ceil(64);
     let mut sads = vec![0u32; sb_cols * source.height.div_ceil(64)];
     let stride = source.strides[0];
@@ -172,16 +172,20 @@ pub fn superblock_sads(source: &Picture, prev: &Picture) -> Vec<u32> {
                 source.planes[0][y * stride + x],
                 prev.planes[0][y * stride + x],
             );
-            sads[y / 64 * sb_cols + x / 64] += u32::from(a.abs_diff(b));
+            sads[y / 64 * sb_cols + x / 64] += a.value().abs_diff(b.value());
         }
     }
-    sads
+    let scale = 1 << (S::BIT_DEPTH - 8);
+    sads.into_iter().map(|sad| sad.div_ceil(scale)).collect()
 }
 
 /// Each 64x64 superblock's summed squared error between `source` and `recon`, pictures of the
 /// same size, over its visible samples, of luma and of each chroma plane, in raster order: what
 /// refining it codes, as the GPU prices it (D163).
-pub fn superblock_residual_sse(source: &Picture, recon: &Picture) -> Vec<[u32; 3]> {
+pub fn superblock_residual_sse<S: Sample>(
+    source: &Picture<S>,
+    recon: &Picture<S>,
+) -> Vec<[u32; 3]> {
     let sb_cols = source.width.div_ceil(64);
     let mut sse = vec![[0u32; 3]; sb_cols * source.height.div_ceil(64)];
     for (p, span) in [(0, 64), (1, 32), (2, 32)] {
@@ -189,9 +193,10 @@ pub fn superblock_residual_sse(source: &Picture, recon: &Picture) -> Vec<[u32; 3
         let stride = source.strides[p];
         for y in 0..h {
             for x in 0..w {
-                let d = u32::from(
-                    source.planes[p][y * stride + x].abs_diff(recon.planes[p][y * stride + x]),
-                );
+                let at = y * stride + x;
+                let d = source.planes[p][at]
+                    .value()
+                    .abs_diff(recon.planes[p][at].value());
                 sse[y / span * sb_cols + x / span][p] += d * d;
             }
         }
@@ -215,11 +220,11 @@ pub fn superblock_residual_sse(source: &Picture, recon: &Picture) -> Vec<[u32; 3
     clippy::too_many_arguments,
     reason = "the frame, its pictures and the rule's terms"
 )]
-pub fn merge_blocks(
+pub fn merge_blocks<S: Sample>(
     grid: &mut [BlockInfo],
     layout: &Layout,
-    source: &Picture,
-    last: &Picture,
+    source: &Picture<S>,
+    last: &Picture<S>,
     vectors: &[Mv],
     filter: InterpFilter,
     penalty32: u32,
@@ -319,10 +324,10 @@ pub fn merge_blocks(
     clippy::too_many_arguments,
     reason = "the pictures, the block and its prediction"
 )]
-fn quarter_sads(
-    source: &Picture,
-    last: &Picture,
-    scratch: &mut Picture,
+fn quarter_sads<S: Sample>(
+    source: &Picture<S>,
+    last: &Picture<S>,
+    scratch: &mut Picture<S>,
     layout: &Layout,
     mi_row: usize,
     mi_col: usize,
@@ -344,8 +349,9 @@ fn quarter_sads(
     for y in 0..32 {
         for x in 0..32 {
             let at = (mi_row * 8 + y) * stride + mi_col * 8 + x;
-            sums[y / 16 * 2 + x / 16] +=
-                u32::from(source.planes[0][at].abs_diff(scratch.planes[0][at]));
+            sums[y / 16 * 2 + x / 16] += source.planes[0][at]
+                .value()
+                .abs_diff(scratch.planes[0][at].value());
         }
     }
     sums

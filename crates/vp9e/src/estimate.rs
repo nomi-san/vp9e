@@ -12,6 +12,7 @@
 //! at or under it, the typical ones at 70 to 100% of it, the others well under (D269). The
 //! functions here are the kernel's on the CPU, for tests.
 
+use vp9e_core::header::Profile;
 use vp9e_core::rate::{ESTIMATE_BINS, Scene};
 use vp9e_core::tables::quant::AC_QLOOKUP;
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
@@ -19,15 +20,15 @@ use vp9e_kernels::rate_pick::Bounds;
 use vp9e_kernels::scene_estimate;
 
 use crate::intra::word;
-use crate::source::GpuPicture;
+use crate::source::{GpuPicture, check_profile, kernel_of};
 use crate::statics::StaticMap;
 
 /// The histogram's bins.
 pub const BINS: usize = ESTIMATE_BINS;
 const _: () = assert!(scene_estimate::BINS == BINS);
 
-/// A coefficient magnitude's bin: itself below 4, then four bins an octave; 51 holds the largest
-/// an 8x8 block of 8-bit samples gives, 64 x 255.
+/// A coefficient magnitude's bin, on the scale of 8-bit samples: itself below 4, then four bins an
+/// octave; 51 holds the largest an 8x8 block gives, 64 x 255 or, at 10 bits, a quarter of 64 x 1023.
 pub fn bin(v: u32) -> usize {
     if v < 4 {
         return v as usize;
@@ -110,12 +111,16 @@ fn hadamard8(mut x: [i32; 64]) -> [i32; 64] {
     x
 }
 
-/// Adds an 8x8 block, its source and LAST in raster order, to `histogram` as the kernel does.
-pub fn add_block(histogram: &mut [u32; BINS], source: &[u8; 64], last: &[u8; 64]) {
-    let inter = hadamard8(core::array::from_fn(|k| {
-        i32::from(source[k]) - i32::from(last[k])
-    }));
-    let mut intra = hadamard8(source.map(i32::from));
+/// Adds an 8x8 block of a frame of `profile`, its source and LAST in raster order, to `histogram` as
+/// the kernel does.
+pub fn add_block(
+    histogram: &mut [u32; BINS],
+    source: &[i32; 64],
+    last: &[i32; 64],
+    profile: Profile,
+) {
+    let inter = hadamard8(core::array::from_fn(|k| source[k] - last[k]));
+    let mut intra = hadamard8(*source);
     intra[0] = 0;
     let sum = |x: &[i32; 64]| x.iter().map(|c| c.unsigned_abs()).sum::<u32>();
     let chosen = if sum(&inter) < sum(&intra) {
@@ -123,8 +128,10 @@ pub fn add_block(histogram: &mut [u32; BINS], source: &[u8; 64], last: &[u8; 64]
     } else {
         intra
     };
+    // On the scale of 8-bit samples.
+    let scale = 1 << (profile.bit_depth() - 8);
     for c in chosen {
-        let v = c.unsigned_abs();
+        let v = (c.unsigned_abs() + scale / 2) / scale;
         if v != 0 {
             histogram[bin(v)] += 1;
         }
@@ -132,14 +139,15 @@ pub fn add_block(histogram: &mut [u32; BINS], source: &[u8; 64], last: &[u8; 64]
 }
 
 /// Each superblock's histogram, in raster order, as the kernel leaves them on a scene change:
-/// `source` and `last` a frame's planes, `strides` samples to their rows, of `width` by `height`
-/// luma samples; an empty histogram where `unchanged`.
-pub fn superblock_histograms(
-    source: [&[u8]; 3],
-    last: [&[u8]; 3],
+/// `source` and `last` a frame's planes of `profile`'s samples, `strides` to their rows, of `width` by
+/// `height` luma samples; an empty histogram where `unchanged`.
+pub fn superblock_histograms<S: Copy + Into<i32>>(
+    source: [&[S]; 3],
+    last: [&[S]; 3],
     strides: [usize; 3],
     (width, height): (usize, usize),
     unchanged: &[bool],
+    profile: Profile,
 ) -> Vec<[u32; BINS]> {
     let sb_cols = width.div_ceil(64);
     let sizes = [
@@ -161,26 +169,31 @@ pub fn superblock_histograms(
                 if x0 + 8 > w || y0 + 8 > h {
                     continue;
                 }
-                let at = |plane: &[u8], k: usize| plane[(y0 + k / 8) * strides[p] + x0 + k % 8];
+                let at =
+                    |plane: &[S], k: usize| plane[(y0 + k / 8) * strides[p] + x0 + k % 8].into();
                 let s = core::array::from_fn(|k| at(source[p], k));
                 let l = core::array::from_fn(|k| at(last[p], k));
-                add_block(histogram, &s, &l);
+                add_block(histogram, &s, &l, profile);
             }
         }
     }
     out
 }
 
-/// The kernel, loaded.
+/// The kernel, loaded, for frames of one bit depth.
 #[derive(Debug)]
 pub struct SceneEstimate<K> {
     kernel: K,
+    profile: Profile,
 }
 
 impl<K> SceneEstimate<K> {
-    pub fn new<G: Gpu<Kernel = K>>(gpu: &G) -> Result<Self, Error> {
+    /// Loads the kernel for frames of `profile`.
+    pub fn new<G: Gpu<Kernel = K>>(gpu: &G, profile: Profile) -> Result<Self, Error> {
+        let kernel = kernel_of(profile, scene_estimate::KERNEL, scene_estimate::KERNEL_10);
         Ok(Self {
-            kernel: gpu.load(&scene_estimate::KERNEL)?,
+            kernel: gpu.load(&kernel)?,
+            profile,
         })
     }
 
@@ -197,6 +210,8 @@ impl<K> SceneEstimate<K> {
         statics: &StaticMap<G::Buffer>,
         scene: Scene,
     ) -> Result<(), Error> {
+        check_profile(source, self.profile)?;
+        check_profile(last, self.profile)?;
         let (width, height) = (source.width, source.height);
         if (last.width, last.height) != (width, height)
             || (statics.width, statics.height) != (width, height)
@@ -261,6 +276,7 @@ mod tests {
             [8, 8, 9, 11, 12]
         );
         assert_eq!(bin(64 * 255), BINS - 1);
+        assert_eq!(bin((64 * 1023 + 2) / 4), BINS - 1);
         for b in 4..BINS {
             assert_eq!(bin(center(b) as u32), b, "bin {b}");
         }
@@ -289,17 +305,22 @@ mod tests {
     #[test]
     fn a_block_takes_the_cheaper_transform() {
         // Unmoved: the difference is zero, nothing to code.
-        let flat = [100u8; 64];
-        let textured: [u8; 64] = core::array::from_fn(|k| (k * 37 % 251) as u8);
+        let flat = [100; 64];
+        let textured: [i32; 64] = core::array::from_fn(|k| (k * 37 % 251) as i32);
         let mut histogram = [0; BINS];
-        add_block(&mut histogram, &textured, &textured);
+        add_block(&mut histogram, &textured, &textured, Profile::Zero);
         assert_eq!(histogram, [0; BINS]);
         // Flat after texture: afresh, no AC coefficient.
-        add_block(&mut histogram, &flat, &textured);
+        add_block(&mut histogram, &flat, &textured, Profile::Zero);
         assert_eq!(histogram, [0; BINS]);
         // Texture after flat: afresh, 63 AC coefficients at most, no DC.
-        add_block(&mut histogram, &textured, &flat);
+        add_block(&mut histogram, &textured, &flat, Profile::Zero);
         let coded: u32 = histogram.iter().sum();
         assert!(coded > 0 && coded <= 63, "{coded}");
+        // The same picture in 10-bit samples: the same histogram.
+        let [flat, textured] = [flat, textured].map(|block| block.map(|s| 4 * s));
+        let mut ten = [0; BINS];
+        add_block(&mut ten, &textured, &flat, Profile::Two);
+        assert_eq!(ten, histogram);
     }
 }

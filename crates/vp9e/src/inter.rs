@@ -24,7 +24,7 @@ use vp9e_kernels::{KernelParams, inter_sb, intra_sb, mvref, param_bytes, rate_pi
 use crate::frame::{Decisions, FrameOutput, scans};
 use crate::intra::{kernel_quantizer, word};
 use crate::motion::MotionOutput;
-use crate::source::GpuPicture;
+use crate::source::{GpuPicture, check_profile, kernel_of};
 use crate::statics::{StaticMap, static_cell};
 
 /// What one inter frame is coded from and with.
@@ -133,8 +133,8 @@ pub(crate) fn upload<G: Gpu, T: KernelParams>(gpu: &G, tables: &T) -> Result<G::
     Ok(buffer)
 }
 
-/// The inter coding kernels, one for each pass, loaded, and the tables they read, in device
-/// memory.
+/// The inter coding kernels, one for each pass, loaded, for frames of one bit depth, and the tables
+/// they read, in device memory.
 #[derive(Debug)]
 pub struct InterCoder<K, B> {
     settle: K,
@@ -152,28 +152,31 @@ pub struct InterCoder<K, B> {
     /// [`crate::entropy::EntropyCoder`]).
     costs: B,
     scans: B,
+    profile: Profile,
 }
 
 impl<K, B: GpuBuffer> InterCoder<K, B> {
-    /// Loads the kernels and uploads their tables, waiting for the upload.
-    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
+    /// Loads the kernels for frames of `profile` and uploads their tables, waiting for the upload.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G, profile: Profile) -> Result<Self, Error> {
+        let load = |eight, ten| gpu.load(&kernel_of(profile, eight, ten));
         let filters = inter_sb::Filters {
             taps: SUBPEL_FILTERS.map(|filter| filter.map(|phase| phase.map(i32::from))),
         };
         Ok(Self {
             settle: gpu.load(&inter_sb::SETTLE)?,
-            candidates: gpu.load(&inter_sb::CANDIDATES)?,
+            candidates: load(inter_sb::CANDIDATES, inter_sb::CANDIDATES_10)?,
             choose: gpu.load(&inter_sb::CHOOSE)?,
-            partition: gpu.load(&inter_sb::PARTITION)?,
-            code: gpu.load(&inter_sb::CODE)?,
-            code_8x8: gpu.load(&inter_sb::CODE_8X8)?,
+            partition: load(inter_sb::PARTITION, inter_sb::PARTITION_10)?,
+            code: load(inter_sb::CODE, inter_sb::CODE_10)?,
+            code_8x8: load(inter_sb::CODE_8X8, inter_sb::CODE_8X8_10)?,
             prepare: gpu.load(&inter_sb::PREPARE)?,
-            intra: gpu.load(&inter_sb::INTRA)?,
+            intra: load(inter_sb::INTRA, inter_sb::INTRA_10)?,
             relabel: gpu.load(&inter_sb::RELABEL)?,
             mvref: upload(gpu, &mvref_tables())?,
             filters: upload(gpu, &filters)?,
             costs: upload(gpu, &mode_costs(&FrameContext::DEFAULT))?,
             scans: upload(gpu, &scans())?,
+            profile,
         })
     }
 
@@ -190,6 +193,9 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         params: &InterFrameParams<'_, B>,
         out: &FrameOutput<B>,
     ) -> Result<(), Error> {
+        for picture in [source, params.last, &out.recon] {
+            check_profile(picture, self.profile)?;
+        }
         let (width, height) = (source.width, source.height);
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
         let (sb_rows, sb_cols) = (mi_rows.div_ceil(8), mi_cols.div_ceil(8));
@@ -255,14 +261,14 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             allow_hp: u32::from(params.allow_high_precision_mv),
             use_prev: u32::from(params.prev.is_some()),
             decide: u32::from(params.motion.is_some()),
-            sad_per_bit: cost::sad_per_bit(params.quantization.base_q_idx),
-            rdmult: cost::rdmult(params.quantization.base_q_idx),
+            sad_per_bit: cost::sad_per_bit(params.quantization.base_q_idx, self.profile),
+            rdmult: cost::rdmult(params.quantization.base_q_idx, self.profile),
             use_statics: u32::from(params.statics.is_some()),
             static_cell: static_cell(),
             merge32: merge.bits32.min(1 << 16),
             merge64: merge.bits64.min(1 << 16),
-            quant_y: kernel_quantizer(quantizer(&params.quantization, 0, Profile::Zero)),
-            quant_uv: kernel_quantizer(quantizer(&params.quantization, 1, Profile::Zero)),
+            quant_y: kernel_quantizer(quantizer(&params.quantization, 0, self.profile)),
+            quant_uv: kernel_quantizer(quantizer(&params.quantization, 1, self.profile)),
             refresh: match params.picked {
                 Some(picked) => {
                     picked.address() + u64::try_from(size_of::<rate_pick::Picked>()).unwrap_or(0)

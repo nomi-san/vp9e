@@ -33,7 +33,9 @@ fi
 
 mkdir -p "$out"
 
-ten_bit=(entropy_tokens intra_sb loop_filter test_transform)
+ten_bit=(downsample entropy_tokens inter_sb_candidates inter_sb_code inter_sb_code8x8 inter_sb_intra
+    inter_sb_partition intra_sb loop_filter motion_search residual_sse scene_estimate static_sb
+    test_transform)
 
 # compile NAME OUTPUT [MODULE...]: kernels/NAME.slang to OUTPUT.spv and OUTPUT.ptx, the modules
 # linked in.

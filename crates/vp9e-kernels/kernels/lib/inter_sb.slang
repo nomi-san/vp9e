@@ -55,6 +55,7 @@
 // TX_MODE_SELECT the luma transform size in bits 5-6. The kernel writes back every cell a block
 // covers, with its skip flag and transform size, and its vector, zero for intra blocks.
 
+import depth;
 import transform;
 import tx_block;
 import mvref;
@@ -96,7 +97,7 @@ struct RefreshRow
 
 struct InterFrame
 {
-    // The source, the reconstruction and LAST's picture: one 8-bit plane each.
+    // The source, the reconstruction and LAST's picture, one plane each (lib/depth).
     uint* source_y;
     uint* source_u;
     uint* source_v;
@@ -249,7 +250,7 @@ int clamp_component(int v, uint mi, uint count, uint extent, uint s)
 // Round2(sum, 7), clipped to a sample.
 int filtered(int sum)
 {
-    return clamp((sum + 64) >> 7, 0, 255);
+    return clamp((sum + 64) >> 7, 0, LARGEST);
 }
 
 // Where a block's prediction from LAST with a vector reads, in one plane (8.5.2.3 for a reference
@@ -350,18 +351,18 @@ void predict_inter(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, int2 m
         uint stride = f.stride_y >> s;
         uint* recon = recon_plane(f, plane);
         InterSource src = inter_source(f, plane, mi_row, mi_col, mi_size, mv);
-        // Each thread makes four samples, a word.
+        // Each thread makes a word of samples.
         if (src.whole)
         {
-            uint words = size / 4;
+            uint words = size / WORD_SAMPLES;
             for (uint k = t; k < size * words; k += 32)
             {
                 uint r = k / words;
-                uint c = (k % words) * 4;
+                uint c = (k % words) * WORD_SAMPLES;
                 uint packed = 0;
-                for (uint i = 0; i < 4; i++)
-                    packed |= uint(whole_sample(f, src, c + i, r)) << (i * 8);
-                recon[(y + r) * (stride / 4) + (x + c) / 4] = packed;
+                for (uint i = 0; i < WORD_SAMPLES; i++)
+                    packed |= uint(whole_sample(f, src, c + i, r)) << (i * SAMPLE_BITS);
+                recon[(y + r) * (stride / WORD_SAMPLES) + (x + c) / WORD_SAMPLES] = packed;
             }
             continue;
         }
@@ -372,15 +373,16 @@ void predict_inter(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, int2 m
             for (uint tx = 0; tx < size; tx += width)
             {
                 horizontal_pass(f, src, tx, ty, width, height, t);
-                uint words = width / 4;
+                uint words = width / WORD_SAMPLES;
                 for (uint k = t; k < height * words; k += 32)
                 {
                     uint r = k / words;
-                    uint c = (k % words) * 4;
+                    uint c = (k % words) * WORD_SAMPLES;
                     uint packed = 0;
-                    for (uint i = 0; i < 4; i++)
-                        packed |= uint(vertical_pass(f, src, c + i, r, width)) << (i * 8);
-                    recon[(y + ty + r) * (stride / 4) + (x + tx + c) / 4] = packed;
+                    for (uint i = 0; i < WORD_SAMPLES; i++)
+                        packed |= uint(vertical_pass(f, src, c + i, r, width)) << (i * SAMPLE_BITS);
+                    recon[(y + ty + r) * (stride / WORD_SAMPLES) + (x + tx + c) / WORD_SAMPLES] =
+                        packed;
                 }
                 // The next tile's horizontal pass rewrites g_block.
                 GroupMemoryBarrierWithGroupSync();
@@ -403,9 +405,10 @@ void clear_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint t)
         uint y = (mi_row * 8) >> s;
         uint stride = f.stride_y >> s;
         uint* recon = recon_plane(f, plane);
-        uint words = size / 4;
+        uint words = size / WORD_SAMPLES;
         for (uint k = t; k < size * words; k += 32)
-            recon[(y + k / words) * (stride / 4) + (x + (k % words) * 4) / 4] = 0;
+            recon[(y + k / words) * (stride / WORD_SAMPLES)
+                  + (x + (k % words) * WORD_SAMPLES) / WORD_SAMPLES] = 0;
     }
     AllMemoryBarrierWithGroupSync();
 }
@@ -746,11 +749,11 @@ bool source_unchanged(InterFrame* f, uint mi_row, uint mi_col)
 
 // The rounding of an inter block's AC levels at coarse quantizers, in 128ths of the step
 // (vp9e_core::quant::INTER_AC_ROUND and INTER_ROUND_STEPS): libvpx's 42 up to the AC step of
-// quantizer index 40, INTER_AC_ROUND, a wider dead zone, from that of index 100, falling linearly
-// between.
+// quantizer index 40 at 8 bits, INTER_AC_ROUND, a wider dead zone, from that of index 100, falling
+// linearly between; at 10 bits, those steps on its samples' scale.
 static const int INTER_AC_ROUND = 14;
-static const int INTER_ROUND_FINE = 47;
-static const int INTER_ROUND_COARSE = 112;
+static const int INTER_ROUND_FINE = 47 << DEPTH_SHIFT;
+static const int INTER_ROUND_COARSE = 112 << DEPTH_SHIFT;
 
 // The quantizer of `plane` of an inter block at 8x8 cell (mi_row, mi_col) whose luma transforms are
 // of size `luma_log2`, as vp9e_core::quant::inter_quantizer gives it: AC rounds down further with
@@ -1259,9 +1262,9 @@ uint2 tx_sizes(InterFrame* f, uint mi_size)
 // The transform mode whose blocks each code their size (lib/entropy).
 static const uint TX_MODE_SELECT = 4;
 
-// The most distinct luma values the source of an 8x8 cell holds where it is screen-like: text and
-// interface drawn on flat backgrounds, which code better in 4x4 transforms, where natural images
-// and video hold many more.
+// The most distinct luma values, by their eight high bits, the source of an 8x8 cell holds where it
+// is screen-like: text and interface drawn on flat backgrounds, which code better in 4x4
+// transforms, where natural images and video hold many more.
 static const uint SCREEN_VALUES = 8;
 
 static groupshared uint g_values[8 * 8];
@@ -1288,7 +1291,7 @@ bool screen_like(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint t)
             {
                 uint x = (mi_col + i % cols) * 8 + k % 8;
                 uint y = (mi_row + i / cols) * 8 + (k / 8) % 8;
-                uint v = uint(sample(f.source_y, f.stride_y, x, y));
+                uint v = uint(sample(f.source_y, f.stride_y, x, y)) >> DEPTH_SHIFT;
                 InterlockedOr(g_values[(k / 64) * 8 + v / 32], 1u << (v % 32));
             }
         }

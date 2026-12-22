@@ -686,8 +686,8 @@ fn p_frame_table((best, worst): (u8, u8)) -> Box<Table> {
         Picked {
             quant_y: kernel_quantizer(quantizer(&quantization, 0, Profile::Zero)),
             quant_uv: kernel_quantizer(quantizer(&quantization, 1, Profile::Zero)),
-            sad_per_bit: cost::sad_per_bit(q),
-            rdmult: cost::rdmult(q),
+            sad_per_bit: cost::sad_per_bit(q, Profile::Zero),
+            rdmult: cost::rdmult(q, Profile::Zero),
             refresh_q: u32::from(refresh_q(q, best, worst)),
             pad: 0,
             levels: Levels {
@@ -943,10 +943,10 @@ impl<G: Gpu> Session<G> {
         let coders = Coders {
             converter: Converter::new(&gpu, (width, height), (input_width, input_height))?,
             intra: IntraCoder::new(&gpu, Profile::Zero)?,
-            inter: InterCoder::new(&gpu)?,
-            motion: MotionSearch::new(&gpu)?,
-            changes: ChangeDetector::new(&gpu)?,
-            estimate: SceneEstimate::new(&gpu)?,
+            inter: InterCoder::new(&gpu, Profile::Zero)?,
+            motion: MotionSearch::new(&gpu, Profile::Zero)?,
+            changes: ChangeDetector::new(&gpu, Profile::Zero)?,
+            estimate: SceneEstimate::new(&gpu, Profile::Zero)?,
             filter: FrameFilter::new(&gpu, Profile::Zero)?,
             entropy: EntropyCoder::new(&gpu, Profile::Zero)?,
             pick: QuantizerPick::new(&gpu, &p_frame_table(q_range))?,

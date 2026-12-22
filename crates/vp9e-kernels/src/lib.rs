@@ -365,7 +365,8 @@ pub mod mvref {
 /// one dispatch, then their vectors chosen in rounds, a dispatch each; every superblock's inter
 /// blocks coded in one dispatch; the intra blocks whose neighbours are coded, in rounds, a
 /// dispatch each, then those left, one anti-diagonal per dispatch; decided inter blocks
-/// relabelled with the cheapest mode for their vector in one dispatch.
+/// relabelled with the cheapest mode for their vector in one dispatch. The passes that read or
+/// write samples have builds for 10-bit pictures, their names with `_10`.
 pub mod inter_sb {
     use super::intra_sb::Quantizer;
     use super::{CStr, Kernel, KernelParams};
@@ -375,6 +376,11 @@ pub mod inter_sb {
     /// Weighs decided blocks' candidates, one dispatch, a workgroup per superblock in raster
     /// order.
     pub const CANDIDATES: Kernel = kernel!("inter_sb_candidates", group = [32, 1, 1]);
+    pub const CANDIDATES_10: Kernel = kernel!(
+        "inter_sb_candidates",
+        file = "inter_sb_candidates_10",
+        group = [32, 1, 1]
+    );
     /// Chooses decided blocks' vectors, a dispatch per round, each after a copy of the vectors
     /// into [`Frame::round_mvs`].
     pub const CHOOSE: Kernel = kernel!("inter_sb_choose", group = [32, 1, 1]);
@@ -382,12 +388,27 @@ pub mod inter_sb {
     /// about as well as their own, one dispatch, before [`CANDIDATES`] on decided frames that
     /// merge blocks.
     pub const PARTITION: Kernel = kernel!("inter_sb_partition", group = [32, 1, 1]);
+    pub const PARTITION_10: Kernel = kernel!(
+        "inter_sb_partition",
+        file = "inter_sb_partition_10",
+        group = [32, 1, 1]
+    );
     /// Codes the inter blocks, one dispatch.
     pub const CODE: Kernel = kernel!("inter_sb_code", group = [32, 1, 1]);
+    pub const CODE_10: Kernel = kernel!(
+        "inter_sb_code",
+        file = "inter_sb_code_10",
+        group = [32, 1, 1]
+    );
     /// [`CODE`] for frames whose residuals take transforms of at most 8x8, those that decide
     /// their blocks under TX_MODE_SELECT: a quarter of its groupshared memory, so about three
     /// times as many superblocks are coded at once.
     pub const CODE_8X8: Kernel = kernel!("inter_sb_code8x8", group = [32, 1, 1]);
+    pub const CODE_8X8_10: Kernel = kernel!(
+        "inter_sb_code8x8",
+        file = "inter_sb_code8x8_10",
+        group = [32, 1, 1]
+    );
     /// Counts each intra block's intra neighbours and queues the blocks with none, one dispatch,
     /// a 64-thread workgroup per superblock, after [`Frame::intra_queue`] is filled with
     /// `u32::MAX` and [`Frame::intra_counters`] with 0.
@@ -395,6 +416,11 @@ pub mod inter_sb {
     /// Codes every intra block once its neighbours are, one dispatch of any number of
     /// workgroups that take the blocks from PREPARE's queue as they become ready.
     pub const INTRA: Kernel = kernel!("inter_sb_intra", group = [32, 1, 1]);
+    pub const INTRA_10: Kernel = kernel!(
+        "inter_sb_intra",
+        file = "inter_sb_intra_10",
+        group = [32, 1, 1]
+    );
     /// Relabels decided inter blocks, one dispatch.
     pub const RELABEL: Kernel = kernel!("inter_sb_relabel", group = [32, 1, 1]);
 
@@ -639,6 +665,7 @@ pub mod static_sb {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("static_sb", group = [64, 1, 1]);
+    pub const KERNEL_10: Kernel = kernel!("static_sb", file = "static_sb_10", group = [64, 1, 1]);
 
     /// `StaticParams`.
     #[repr(C)]
@@ -672,7 +699,7 @@ pub mod static_sb {
         pub settle_frames: u32,
         pub pad: u32,
         /// Out, one word per superblock: the sum of absolute differences between its visible luma
-        /// samples and the previous frame's.
+        /// samples and the previous frame's, on the scale of 8-bit samples.
         pub sads: u64,
     }
 
@@ -682,12 +709,14 @@ pub mod static_sb {
     const _: () = assert!(size_of::<Params>() == 120);
 }
 
-/// `kernels/downsample.slang`: a plane at half size, each sample the rounded mean of a 2x2 square.
-/// One thread per output word.
+/// `kernels/downsample.slang`: a plane at half size in 8-bit samples, each the rounded mean of a 2x2
+/// square. One thread per output word.
 pub mod downsample {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("downsample", group = [64, 1, 1]);
+    /// From a plane of 10-bit samples.
+    pub const KERNEL_10: Kernel = kernel!("downsample", file = "downsample_10", group = [64, 1, 1]);
 
     /// `DownsampleParams`. Strides and sizes count samples; strides are multiples of 4.
     #[repr(C)]
@@ -714,6 +743,12 @@ pub mod motion_search {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("motion_search", group = [64, 1, 1]);
+    /// At full size on 10-bit samples; the pyramid stays 8-bit.
+    pub const KERNEL_10: Kernel = kernel!(
+        "motion_search",
+        file = "motion_search_10",
+        group = [64, 1, 1]
+    );
 
     /// `SearchParams`.
     #[repr(C)]
@@ -1286,6 +1321,11 @@ pub mod scene_estimate {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("scene_estimate", group = [64, 1, 1]);
+    pub const KERNEL_10: Kernel = kernel!(
+        "scene_estimate",
+        file = "scene_estimate_10",
+        group = [64, 1, 1]
+    );
 
     /// The histogram's bins: `vp9e_core::rate::ESTIMATE_BINS`.
     pub const BINS: usize = 52;
@@ -1334,6 +1374,8 @@ pub mod residual_sse {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("residual_sse", group = [64, 1, 1]);
+    pub const KERNEL_10: Kernel =
+        kernel!("residual_sse", file = "residual_sse_10", group = [64, 1, 1]);
 
     /// `ResidualParams`.
     #[repr(C)]

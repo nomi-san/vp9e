@@ -2,7 +2,7 @@
 
 use vp9e_core::header::Profile;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{convert_bgra, convert_nv12, convert_p010, scale_down};
+use vp9e_kernels::{Kernel, convert_bgra, convert_nv12, convert_p010, scale_down};
 
 /// The encoder's source picture on the GPU: planar 4:2:0, each plane padded to 64 luma samples by
 /// repeating its last visible column and row. Plane `p` holds `strides()[p]` samples per row, a
@@ -139,6 +139,14 @@ impl<'a, B> Plane<'a, B> {
 
 fn word(value: usize) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| Error::OutOfBounds)
+}
+
+/// The kernel for pictures of `profile`, of its 8-bit build and its 10-bit one.
+pub(crate) fn kernel_of(profile: Profile, eight: Kernel, ten: Kernel) -> Kernel {
+    match profile {
+        Profile::Zero => eight,
+        Profile::Two => ten,
+    }
 }
 
 /// Checks that `picture` is one of `profile`, whose kernels would write past a picture of another.

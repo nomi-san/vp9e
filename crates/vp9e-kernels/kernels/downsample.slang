@@ -1,7 +1,9 @@
-// A plane at half size for motion search's pyramid: each sample the rounded mean of a 2x2 square
-// of the input's, squares past the input's visible edges taking its last column and row. One
+// A plane at half size for motion search's pyramid, in 8-bit samples: each the rounded mean of a
+// 2x2 square of the input's, squares past the input's visible edges taking its last column and row.
+// The input holds lib/depth's samples: a frame's plane, or at 8 bits another of the pyramid's. One
 // thread per four output samples, a 32-bit word.
 
+import depth;
 import tx_block;
 import sizes32;
 
@@ -37,7 +39,10 @@ void downsample(uint3 id: SV_DispatchThreadID, uniform DownsampleParams p)
         int sum = sample(p.input, p.in_stride, left, top) + sample(p.input, p.in_stride, right, top)
                   + sample(p.input, p.in_stride, left, bottom)
                   + sample(p.input, p.in_stride, right, bottom);
-        packed |= uint((sum + 2) >> 2) << (i * 8);
+        // The largest 10-bit samples round past eight bits.
+        uint mean = BIT_DEPTH > 8 ? min(uint((sum + (2 << DEPTH_SHIFT)) >> (2 + DEPTH_SHIFT)), 255u)
+                                  : uint((sum + 2) >> 2);
+        packed |= mean << (i * 8);
     }
     p.output[id.x] = packed;
 }

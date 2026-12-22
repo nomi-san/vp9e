@@ -22,14 +22,14 @@
 //! ([`StaticMap::sse`], D163).
 
 use vp9e_core::block::BlockSize;
-use vp9e_core::header::{SegmentData, SegmentFeatures, SegmentMapUpdate, Segmentation};
+use vp9e_core::header::{Profile, SegmentData, SegmentFeatures, SegmentMapUpdate, Segmentation};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{residual_sse, static_sb};
 
 use crate::frame::{FrameOutput, cell_words};
 use crate::intra::word;
-use crate::source::GpuPicture;
+use crate::source::{GpuPicture, check_profile, kernel_of};
 
 /// The unchanged frames after which a superblock is static even if it has not settled. Some
 /// blocks never settle, re-coding a little residual every frame; by the 8th unchanged frame a
@@ -146,7 +146,7 @@ pub struct StaticMap<B> {
     /// a frame that is coded again.
     pub refresh: B,
     /// One word per superblock: the sum of absolute differences between its visible luma samples
-    /// and the previous frame's, from change detection (D156).
+    /// and the previous frame's, from change detection (D156), on the scale of 8-bit samples.
     pub sads: B,
     /// One word: scene detection's running average of the frame's sampled sums (libvpx's
     /// `avg_source_sad`), which the quantizer choice updates and key frames keep; and the word
@@ -154,8 +154,8 @@ pub struct StaticMap<B> {
     pub scene: B,
     pub saved_scene: B,
     /// Three words per superblock: the summed squared error of its residual against the previous
-    /// frame's reconstruction, luma, U and V, for the unchanged superblocks last coded above the
-    /// refinement's floor, zeros for the others (D163).
+    /// frame's reconstruction, luma, U and V, in the frame's own samples, for the unchanged
+    /// superblocks last coded above the refinement's floor, zeros for the others (D163).
     pub sse: B,
     /// [`crate::estimate::BINS`] words: on a scene change, the frame's histogram of coefficient
     /// magnitudes, which the quantizer choice bounds the frame's size with and then zeroes
@@ -231,18 +231,22 @@ impl<B: GpuBuffer> StaticMap<B> {
     }
 }
 
-/// The change detection kernel and the residual's, loaded.
+/// The change detection kernel and the residual's, loaded, for frames of one bit depth.
 #[derive(Debug)]
 pub struct ChangeDetector<K> {
     kernel: K,
     residual: K,
+    profile: Profile,
 }
 
 impl<K> ChangeDetector<K> {
-    pub fn new<G: Gpu<Kernel = K>>(gpu: &G) -> Result<Self, Error> {
+    /// Loads the kernels for frames of `profile`.
+    pub fn new<G: Gpu<Kernel = K>>(gpu: &G, profile: Profile) -> Result<Self, Error> {
+        let load = |eight, ten| gpu.load(&kernel_of(profile, eight, ten));
         Ok(Self {
-            kernel: gpu.load(&static_sb::KERNEL)?,
-            residual: gpu.load(&residual_sse::KERNEL)?,
+            kernel: load(static_sb::KERNEL, static_sb::KERNEL_10)?,
+            residual: load(residual_sse::KERNEL, residual_sse::KERNEL_10)?,
+            profile,
         })
     }
 
@@ -268,6 +272,9 @@ impl<K> ChangeDetector<K> {
     ) -> Result<(), Error> {
         let (width, height) = (source.width, source.height);
         let recon = &prev_frame.recon;
+        for picture in [source, prev, recon] {
+            check_profile(picture, self.profile)?;
+        }
         if (prev.width, prev.height) != (width, height)
             || (recon.width, recon.height) != (width, height)
             || (out.width, out.height) != (width, height)

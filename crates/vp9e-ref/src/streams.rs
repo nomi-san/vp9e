@@ -340,8 +340,8 @@ pub fn synthetic_picture<S: Sample>(width: usize, height: usize, rng: &mut Rng) 
 /// values on grids 16, 4 and 1 samples apart, the coarser two interpolated bilinearly, summed
 /// around mid-grey. Every block matches in one place only, at every level of a pyramid, which
 /// pure noise does not: shifted by a fraction of a sample, its 4x4 averages no longer correlate.
-pub fn textured_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
-    // Sixteenths of a sample's value, 16 fractional bits.
+pub fn textured_picture<S: Sample>(width: usize, height: usize, rng: &mut Rng) -> Picture<S> {
+    // The value in 8-bit samples, 16 fractional bits.
     let mut sum = std::vec![0i64; width * height];
     for (spacing, amplitude) in [(16usize, 200i64), (4, 90), (1, 40)] {
         let (gw, gh) = (width / spacing + 2, height / spacing + 2);
@@ -361,14 +361,15 @@ pub fn textured_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
             }
         }
     }
-    let mut picture = Picture::new(width, height, 0);
+    let scale = S::BIT_DEPTH - 8;
+    let mut picture = Picture::new(width, height, S::default());
     for p in 0..3 {
         let (w, h) = picture.plane_size(p);
         let stride = picture.strides[p];
         for y in 0..h {
             for x in 0..w {
-                let value = (128 + (sum[y * width + x] >> 16)).clamp(0, 255);
-                picture.planes[p][y * stride + x] = u8::try_from(value).unwrap_or(u8::MAX);
+                let value = (128 << scale) + (sum[y * width + x] >> (16 - scale));
+                picture.planes[p][y * stride + x] = S::clip(value);
             }
         }
     }

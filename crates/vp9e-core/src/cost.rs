@@ -3,10 +3,12 @@
 //! weighs these against distortion.
 
 use crate::bool_coder::Prob;
+use crate::header::Profile;
 use crate::modes::{
     INTER_MODE_TREE, INTRA_MODE_TREE, MV_CLASS_TREE, MV_FR_TREE, MV_JOINT_TREE, tree_cost,
 };
-use crate::tables::quant::{AC_QLOOKUP, DC_QLOOKUP};
+use crate::quant::{lookup, steps};
+use crate::tables::quant::AC_QLOOKUP;
 
 /// Costs count `1 << COST_SHIFT` to the bit.
 pub const COST_SHIFT: u32 = 9;
@@ -30,29 +32,28 @@ pub const PROB_COST: [u16; 256] = [
     60, 57, 54, 51, 48, 45, 42, 38, 35, 32, 29, 26, 23, 20, 18, 15, 12, 9, 6, 3,
 ];
 
-/// The weight of rate against squared error in an inter frame coded at `base_q_idx`, libvpx's
-/// `rdmult` (`vp9_compute_rd_mult_based_on_qindex`: the DC step squared, times 4.15 plus a
+/// The weight of rate against squared error in an inter frame of `profile` coded at `base_q_idx`,
+/// libvpx's `rdmult` (`vp9_compute_rd_mult_based_on_qindex`: the DC step squared, times 4.15 plus a
 /// thousandth of the index), in exact arithmetic. libvpx's `RDCOST` weighs a rate in 1/512 bits
-/// by `rdmult / 512` against a squared error in sixteenths of a squared sample, times 128.
-pub fn rdmult(base_q_idx: u8) -> u32 {
-    let step = DC_QLOOKUP
-        .get(usize::from(base_q_idx))
-        .copied()
-        .unwrap_or(0);
-    let q = u64::from(step.unsigned_abs());
+/// by `rdmult / 512` against a squared error in sixteenths of a squared sample, times 128. At 10
+/// bits the error is of 10-bit samples, 16 times that of 8-bit ones, and this weight is too; libvpx
+/// divides both by 16.
+pub fn rdmult(base_q_idx: u8, profile: Profile) -> u32 {
+    let [dc_steps, _] = steps(profile);
+    let q = u64::from(lookup(dc_steps, usize::from(base_q_idx)).unsigned_abs());
     u32::try_from(q * q * (4150 + u64::from(base_q_idx)) / 1000).unwrap_or(u32::MAX)
 }
 
-/// The weight of a bit against a sum of absolute differences at `base_q_idx`, libvpx's
-/// `sad_per_bit16lut` (`init_me_luts_bd`: `0.0418 * q + 2.4107`, truncated, `q` the AC step over
-/// 4), in exact arithmetic.
-pub fn sad_per_bit(base_q_idx: u8) -> u32 {
-    let step = AC_QLOOKUP
-        .get(usize::from(base_q_idx))
-        .copied()
-        .unwrap_or(0);
-    let q = u32::from(step.unsigned_abs());
-    (418 * q + 96_428) / 40_000
+/// The weight of a bit against a sum of absolute differences at `base_q_idx` in a frame of
+/// `profile`, libvpx's `sad_per_bit16lut` (`init_me_luts_bd`: `0.0418 * q + 2.4107`, truncated, `q`
+/// the AC step over 4 in 8-bit samples), in exact arithmetic. At 10 bits the differences are of
+/// 10-bit samples, 4 times those of 8-bit ones, and this weight is too; libvpx divides the
+/// differences by 4 instead.
+pub fn sad_per_bit(base_q_idx: u8, profile: Profile) -> u32 {
+    let [_, ac_steps] = steps(profile);
+    let q = lookup(ac_steps, usize::from(base_q_idx)).unsigned_abs();
+    let scale = 1 << (profile.bit_depth() - 8);
+    (418 * q + 96_428 * scale) / (40_000 * scale) * scale
 }
 
 /// The loop filter level for a frame at `base_q_idx`: libvpx's realtime rule
@@ -141,10 +142,30 @@ mod tests {
     #[test]
     fn lambdas_are_libvpxs() {
         // DC step 93 and AC step 112 at index 100.
-        assert_eq!(rdmult(100), 93 * 93 * 4250 / 1000);
-        assert_eq!(sad_per_bit(100), 3);
-        assert_eq!(sad_per_bit(255), 21);
-        assert_eq!(rdmult(0), 4 * 4 * 4150 / 1000);
+        assert_eq!(rdmult(100, Profile::Zero), 93 * 93 * 4250 / 1000);
+        assert_eq!(sad_per_bit(100, Profile::Zero), 3);
+        assert_eq!(sad_per_bit(255, Profile::Zero), 21);
+        assert_eq!(rdmult(0, Profile::Zero), 4 * 4 * 4150 / 1000);
+        // At 10 bits, DC steps 369 and 5347 and AC steps 441 and 7312 at indices 100 and 255.
+        assert_eq!(rdmult(100, Profile::Two), 369 * 369 * 4250 / 1000);
+        assert_eq!(rdmult(255, Profile::Two), 125_940_751);
+        assert_eq!(sad_per_bit(100, Profile::Two), 4 * 3);
+        assert_eq!(sad_per_bit(255, Profile::Two), 4 * 21);
+    }
+
+    /// Where the 10-bit steps are 4 times the 8-bit ones, within 2% from index 100 up, the weights
+    /// are the 8-bit ones on the scale of 10-bit differences and squared errors.
+    #[test]
+    fn weights_at_10_bits_are_those_of_8_on_its_samples_scale() {
+        for q in 100..=255u8 {
+            let [eight, ten] = [Profile::Zero, Profile::Two].map(|p| f64::from(rdmult(q, p)));
+            assert!((ten / (16.0 * eight) - 1.0).abs() < 0.03, "rdmult at {q}");
+            let [eight, ten] = [Profile::Zero, Profile::Two].map(|p| sad_per_bit(q, p));
+            assert!(
+                ten.abs_diff(4 * eight) <= 4,
+                "sad_per_bit at {q}: {eight}, {ten}"
+            );
+        }
     }
 
     #[test]

@@ -14,8 +14,9 @@
 // V's; the workgroup's histogram is added into the frame's, which rate_pick zeroes once it has
 // read it.
 //
-// Planes are 8-bit, four samples to a word.
+// Planes hold lib/depth's samples. The histogram's magnitudes are on the scale of 8-bit ones.
 
+import depth;
 import tx_block;
 import sizes32;
 
@@ -136,6 +137,8 @@ void estimate_block(uint* source, uint* last, uint stride, uint x0, uint y0, uin
     for (uint k = 0; k < 64; k++)
     {
         uint v = uint(abs(inter < intra ? r[k] : s[k]));
+        if (BIT_DEPTH > 8)
+            v = (v + 2) >> DEPTH_SHIFT;
         if (v != 0)
             InterlockedAdd(g_hist[bin(v)], 1u);
     }

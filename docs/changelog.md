@@ -2,6 +2,46 @@
 
 Working log, newest first.
 
+## 2026-12-23 - M8.5: inter frames code at 10 bits on the GPU
+
+- Every kernel that reads or writes an inter frame's samples is built for 10-bit pictures too, from
+  the same source: the passes that weigh, merge and code its blocks, the motion search, change
+  detection, the errors a refinement is priced by and the measure of a scene change. The 8-bit
+  kernels stay the same programs: all their PTX byte for byte, and their SPIR-V but for five files
+  in which only the numbering and the order of declarations changed.
+- Differences and squared errors stay those of 10-bit samples, and the weights of a bit against them
+  are 4 and 16 times the 8-bit ones; libvpx divides the errors instead, which drops their low bits.
+  Only the sums that detect a scene change and the measure of its size are on the scale of 8-bit
+  samples, for the thresholds they meet. One P frame of each of seven clips, coded at both depths at
+  the same quantizer, came out 2.7% larger at q 100, where 10-bit steps are 1.6% finer, for 0.23 dB
+  more luma PSNR, and 0.5% smaller at q 180 for 0.03 dB more, all together.
+- The motion search looks for whole vectors in 8-bit pictures of half and a quarter of the size at
+  either depth. A 10-bit picture's samples are rounded to 8 bits on the way and held to 255, as four
+  white ones round to 256.
+- Inter blocks begin to round their levels down further at four times the 8-bit steps, 188 and 448,
+  not at the steps of the same quantizer indices, which are up to 16% finer at 10 bits there.
+- Change detection loads 10-bit rows sixteen bytes at a time. A word at a time, as at 8 bits, it
+  took a Radeon 780M 3.5 times as long.
+- A 1080p P frame at q 100, the same content at both depths in turn, p50 of its GPU time from change
+  detection to entropy coding, 8 bits -> 10:
+
+  | GPU | A game | An animated desktop |
+  |---|---|---|
+  | RTX 5060, CUDA | 5.20 -> 5.42 ms | 3.32 -> 3.30 ms |
+  | RTX 5060, Vulkan | 5.32 -> 5.59 ms | 3.52 -> 3.48 ms |
+  | RX 9060 XT | 5.50 -> 5.64 ms | 3.50 -> 3.33 ms |
+  | Radeon 780M | 15.18 -> 17.09 ms | 9.62 -> 10.46 ms |
+  | Arc A380 | 20.10 -> 21.20 ms | 12.55 -> 13.08 ms |
+
+- No session codes 10 bits yet: its rate control and its input come next.
+- Tests: at both depths, the inter frames, merged blocks, static superblocks and colour corrections
+  match the CPU reference in levels, reconstruction and bytes and decode bit-exact in rusty_vp9; the
+  motion search finds known vectors, and its smaller pictures are exact; change detection finds a
+  change of one level in one sample; the scene change's measure is the host's. A new test codes one
+  P frame at both depths and wants much the same blocks and size, which a weight on the wrong scale
+  fails while everything still decodes. On an RTX 5060 on CUDA and Vulkan, an RX 9060 XT, a Radeon
+  780M and an Arc A380. Each of 39 mistakes made in turn in the 10-bit code fails a test.
+
 ## 2026-12-22 - M8.4: key frames code at 10 bits on the GPU
 
 - The key frame kernel and the entropy coder's token kernel are built for 10-bit pictures too, from

@@ -1,11 +1,12 @@
-//! Motion search on the GPU: a pyramid of the source's and LAST's luma at half and quarter size,
+//! Motion search on the GPU: a pyramid of the source's and LAST's luma at half and quarter size, in
+//! 8-bit samples at either bit depth,
 //! then a search per 16x16 block from a quarter of the size down to an eighth of a sample, or to
 //! a whole sample where the block's source is screen-like. Each block also searches around its
 //! vector in the previous frame, and around its superblock's jump straight up, down, left or right,
 //! where those lie beyond the search's reach around zero. A fast preset searches less
 //! ([`SearchDepth`]).
 
-use vp9e_core::header::InterpFilter;
+use vp9e_core::header::{InterpFilter, Profile};
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{downsample, inter_sb, motion_jumps, motion_search, param_bytes};
@@ -13,7 +14,7 @@ use vp9e_kernels::{downsample, inter_sb, motion_jumps, motion_search, param_byte
 use crate::frame::FrameOutput;
 use crate::inter::upload;
 use crate::intra::word;
-use crate::source::GpuPicture;
+use crate::source::{GpuPicture, check_profile, kernel_of};
 use crate::statics::StaticMap;
 
 /// How a frame's vectors are searched.
@@ -79,8 +80,8 @@ pub struct MotionOutput<B> {
     /// the high 16, in eighths of a sample; and its sum of absolute differences.
     pub vectors: B,
     pub costs: B,
-    /// The source's and LAST's luma at half and quarter size.
-    pyramid: [B; 4],
+    /// The source's luma at half and quarter size, then LAST's, in 8-bit samples.
+    pub pyramid: [B; 4],
     /// Per superblock in raster order: its jump.
     jumps: B,
     frame: B,
@@ -112,26 +113,33 @@ impl<B: GpuBuffer> MotionOutput<B> {
     }
 }
 
-/// The motion search kernels, loaded, and the filters they read, in device memory.
+/// The motion search kernels, loaded, for frames of one bit depth, and the filters they read, in
+/// device memory.
 #[derive(Debug)]
 pub struct MotionSearch<K, B> {
-    downsample: K,
+    /// To half size, from the frames' samples; to a quarter, from 8-bit ones.
+    to_half: K,
+    to_quarter: K,
     jumps: K,
     search: K,
     filters: B,
+    profile: Profile,
 }
 
 impl<K, B: GpuBuffer> MotionSearch<K, B> {
-    /// Loads the kernels and uploads the filters, waiting for the upload.
-    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
+    /// Loads the kernels for frames of `profile` and uploads the filters, waiting for the upload.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G, profile: Profile) -> Result<Self, Error> {
+        let load = |eight, ten| gpu.load(&kernel_of(profile, eight, ten));
         let filters = inter_sb::Filters {
             taps: SUBPEL_FILTERS.map(|filter| filter.map(|phase| phase.map(i32::from))),
         };
         Ok(Self {
-            downsample: gpu.load(&downsample::KERNEL)?,
+            to_half: load(downsample::KERNEL, downsample::KERNEL_10)?,
+            to_quarter: gpu.load(&downsample::KERNEL)?,
             jumps: gpu.load(&motion_jumps::KERNEL)?,
-            search: gpu.load(&motion_search::KERNEL)?,
+            search: load(motion_search::KERNEL, motion_search::KERNEL_10)?,
             filters: upload(gpu, &filters)?,
+            profile,
         })
     }
 
@@ -158,6 +166,8 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
         prev: Option<&FrameOutput<B>>,
         out: &MotionOutput<B>,
     ) -> Result<(), Error> {
+        check_profile(source, self.profile)?;
+        check_profile(last, self.profile)?;
         let (width, height) = (source.width, source.height);
         if (last.width, last.height) != (width, height)
             || (out.width, out.height) != (width, height)
@@ -174,11 +184,11 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
         };
         let (half, quarter) = (full.half(), full.half().half());
         let [source1, source2, last1, last2] = &out.pyramid;
-        for (input, from, output, to) in [
-            (&source.planes[0], full, source1, half),
-            (source1, half, source2, quarter),
-            (&last.planes[0], full, last1, half),
-            (last1, half, last2, quarter),
+        for (kernel, input, from, output, to) in [
+            (&self.to_half, &source.planes[0], full, source1, half),
+            (&self.to_quarter, source1, half, source2, quarter),
+            (&self.to_half, &last.planes[0], full, last1, half),
+            (&self.to_quarter, last1, half, last2, quarter),
         ] {
             let params = downsample::Params {
                 input: input.address(),
@@ -191,12 +201,7 @@ impl<K, B: GpuBuffer> MotionSearch<K, B> {
                 out_height: word(to.height)?,
             };
             let words = to.stride / 4 * to.height;
-            gpu.dispatch(
-                batch,
-                &self.downsample,
-                [word(words.div_ceil(64))?, 1, 1],
-                &params,
-            )?;
+            gpu.dispatch(batch, kernel, [word(words.div_ceil(64))?, 1, 1], &params)?;
         }
         let (sb_cols, sb_rows) = (width.div_ceil(64), height.div_ceil(64));
         let jumps = motion_jumps::Params {

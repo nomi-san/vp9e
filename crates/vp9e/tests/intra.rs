@@ -5,7 +5,7 @@
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
 
-use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput};
+use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, SymbolRoom};
 use vp9e::frame::Decisions;
 use vp9e::frame::{FrameOutput, block_info};
 use vp9e::intra::{IntraCoder, IntraFrameParams};
@@ -69,9 +69,11 @@ fn code_on_gpu<S: Sample, G: Gpu>(
     let gpu_source = GpuPicture::new(gpu, width, height, S::PROFILE).unwrap();
     let out = FrameOutput::new(gpu, width, height, S::PROFILE).unwrap();
     let tiles = 1 << (params.tiles.log2_cols + params.tiles.log2_rows);
-    // Any tile fits in the frame's size at 16 bytes a pixel.
-    let entropy_out =
-        EntropyOutput::new(gpu, width, height, tiles, 4096 + 16 * width * height).unwrap();
+    // Any tile fits in the frame's size at 16 bytes a pixel, and its symbols at 40 a pixel: noise in
+    // 32x32 transforms takes up to 36 at the finest quantizers at 10 bits, 25 at 8.
+    let capacity = 4096 + 16 * width * height;
+    let room = SymbolRoom::new((40 * width * height).max(1 << 20));
+    let entropy_out = EntropyOutput::with_room(gpu, width, height, tiles, capacity, room).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {

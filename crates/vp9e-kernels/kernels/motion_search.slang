@@ -13,16 +13,18 @@
 // candidate, and sums are integers, so every runtime finds the same vector. With `use_statics`, the
 // blocks of static superblocks are not searched: they get the zero vector and a cost of 0.
 //
-// Planes are 8-bit, four samples to a word. Samples past a plane's visible edges repeat the edge,
-// as the decoder's prediction reads LAST.
+// The planes at full size hold lib/depth's samples, those of the pyramid 8-bit ones at either
+// depth, four to a word: the quarter-size search's keys have room for no more. Samples past a
+// plane's visible edges repeat the edge, as the decoder's prediction reads LAST.
 
+import depth;
 import tx_block;
 import sizes32;
 import mvref;
 
 struct SearchFrame
 {
-    // The source and LAST at full, half and quarter size.
+    // The source and LAST at full, half and quarter size, the last two 8-bit (downsample).
     uint* source0;
     uint* source1;
     uint* source2;
@@ -85,6 +87,14 @@ int at(uint* plane, uint stride, int x, int y, uint width, uint height)
     return sample(plane, stride, uint(clamp(x, 0, int(width) - 1)), uint(clamp(y, 0, int(height) - 1)));
 }
 
+// `at` for a plane of the pyramid, of 8-bit samples.
+int coarse(uint* plane, uint stride, int x, int y, uint width, uint height)
+{
+    uint cx = uint(clamp(x, 0, int(width) - 1));
+    uint cy = uint(clamp(y, 0, int(height) - 1));
+    return int((plane[cy * (stride / 4) + cx / 4] >> ((cx % 4) * 8)) & 0xff);
+}
+
 // The least of the workgroup's keys.
 uint least(uint key, uint t)
 {
@@ -111,7 +121,7 @@ void clear_sads(uint t)
 // Round2(sum, 7), clipped to a sample.
 int filtered(int sum)
 {
-    return clamp((sum + 64) >> 7, 0, 255);
+    return clamp((sum + 64) >> 7, 0, LARGEST);
 }
 
 // Samples the workgroup reads many times, one phase at a time:
@@ -174,8 +184,8 @@ uint around(SearchFrame* f, int2 centre, int reach, uint first, int wx, int wy, 
         return best;
     GroupMemoryBarrierWithGroupSync();
     for (uint k = t; k < 16 * 16; k += 64)
-        g_samples[k] = at(f.last2, f.stride2, wx + centre.x - 4 + int(k % 16),
-                          wy + centre.y - 4 + int(k / 16), f.width2, f.height2);
+        g_samples[k] = coarse(f.last2, f.stride2, wx + centre.x - 4 + int(k % 16),
+                              wy + centre.y - 4 + int(k / 16), f.width2, f.height2);
     GroupMemoryBarrierWithGroupSync();
     for (uint i = t; i < 9 * 9; i += 64)
     {
@@ -210,11 +220,11 @@ int2 quarter_search<let R : int>(SearchFrame* f, uint bx, uint by, uint t)
     for (uint k = t; k < side * side; k += 64)
     {
         uint at_k = skip == 0 ? k : (skip + k / side) * REACH + skip + k % side;
-        g_samples[at_k] = at(f.last2, f.stride2, wx - R + int(k % side), wy - R + int(k / side),
-                             f.width2, f.height2);
+        g_samples[at_k] = coarse(f.last2, f.stride2, wx - R + int(k % side),
+                                 wy - R + int(k / side), f.width2, f.height2);
     }
-    g_samples[WINDOW + t] = at(f.source2, f.stride2, wx + int(t % 8), wy + int(t / 8), f.width2,
-                               f.height2);
+    g_samples[WINDOW + t] = coarse(f.source2, f.stride2, wx + int(t % 8), wy + int(t / 8),
+                                   f.width2, f.height2);
     GroupMemoryBarrierWithGroupSync();
     uint best = 0xffffffffu;
     for (uint i = t; i < n * n; i += 64)
@@ -244,8 +254,8 @@ int2 quarter_search<let R : int>(SearchFrame* f, uint bx, uint by, uint t)
     return v;
 }
 
-// The most distinct luma values the source of an 8x8 cell holds where it is screen-like, as the
-// coding kernels choose 4x4 transforms (lib/inter_sb's SCREEN_VALUES).
+// The most distinct luma values, by their eight high bits, the source of an 8x8 cell holds where it
+// is screen-like, as the coding kernels choose 4x4 transforms (lib/inter_sb's SCREEN_VALUES).
 static const uint SCREEN_VALUES = 8;
 
 // The luma values each of the block's four 8x8 cells holds, a 256-bit set each.
@@ -263,7 +273,7 @@ bool screen_like(int source[4], uint bx, uint by, uint width, uint height, uint 
     for (uint j = 0; j < 4; j++)
     {
         // The sample at (t % 16, t / 16 + 4 j), in cell (j / 2) * 2 + (t % 16) / 8.
-        uint v = uint(source[j]);
+        uint v = uint(source[j]) >> DEPTH_SHIFT;
         InterlockedOr(g_values[((j / 2) * 2 + (t % 16) / 8) * 8 + v / 32], 1u << (v % 32));
     }
     GroupMemoryBarrierWithGroupSync();
@@ -325,11 +335,12 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
         {
             int x = int(bx) * 8 + int(t % 8);
             int y = int(by) * 8 + int(t / 8);
-            int s = at(f.source1, f.stride1, x, y, f.width1, f.height1);
+            int s = coarse(f.source1, f.stride1, x, y, f.width1, f.height1);
             for (uint c = 0; c < 25; c++)
             {
                 int2 d = center + int2(int(c % 5) - 2, int(c / 5) - 2);
-                InterlockedAdd(g_sad[c], uint(abs(s - at(f.last1, f.stride1, x + d.x, y + d.y, f.width1, f.height1))));
+                InterlockedAdd(g_sad[c], uint(abs(s - coarse(f.last1, f.stride1, x + d.x, y + d.y,
+                                                             f.width1, f.height1))));
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -459,8 +470,8 @@ void motion_search(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, unifo
             int start_x = ((int(bx) * 16) << 4) + 2 * (mv.x + (int(column) - 1) * step);
             uint kernel_x = (f.filter * 16 + uint(start_x & 15)) * 8;
             // The taps sign-extended from 16 bits and the samples from 24: no value changes (taps
-            // are -128 to 128, samples 0 to 255), but RDNA's compiler then multiplies them with
-            // full-rate 24-bit multiply-adds, not quarter-rate 32-bit multiplies (D203).
+            // are -128 to 128, samples 0 to 1023 at most), but RDNA's compiler then multiplies them
+            // with full-rate 24-bit multiply-adds, not quarter-rate 32-bit multiplies (D203).
             int taps[8];
             [ForceUnroll]
             for (uint j = 0; j < 8; j++)

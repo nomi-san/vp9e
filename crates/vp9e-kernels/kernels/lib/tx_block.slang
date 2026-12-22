@@ -5,9 +5,7 @@
 // conform. vp9e-ref's encoder computes exactly the same. For mode decision, residual_gain measures
 // what coding a residual would gain and cost, without coding it.
 //
-// Samples are lib/depth's, but in the functions only inter frames call, which take 8-bit ones:
-// residual_gain, store_prediction, code_dc and those for batches of 4x4 blocks. Every thread of a
-// 32-thread workgroup calls these functions together.
+// Samples are lib/depth's. Every thread of a 32-thread workgroup calls these functions together.
 
 import depth;
 import transform;
@@ -36,7 +34,7 @@ static groupshared int g_left[64];
 
 // The middle of the samples' range, and the largest sample.
 static const int MIDDLE = 128 << DEPTH_SHIFT;
-static const int LARGEST = (256 << DEPTH_SHIFT) - 1;
+public static const int LARGEST = (256 << DEPTH_SHIFT) - 1;
 
 // The sample at (x, y) of a plane with `stride` samples per row.
 public int sample(uint* plane, uint stride, uint x, uint y)
@@ -160,19 +158,19 @@ public void load_prediction(uint* plane, uint stride, uint x, uint y, uint size,
 // skipped block has no residual.
 public void store_prediction(uint* recon, uint stride, uint x, uint y, uint size, uint t)
 {
-    // Each thread packs four samples that other threads predicted (predict_intra): wait for them.
+    // Each thread packs samples that other threads predicted (predict_intra): wait for them.
     // Where the workgroup runs as more than one hardware thread (an Arc A380), the threads drift
     // apart, and one packed what the previous block left in g_pred.
     GroupMemoryBarrierWithGroupSync();
-    uint words = size / 4;
+    uint words = size / WORD_SAMPLES;
     for (uint k = t; k < size * words; k += 32)
     {
         uint i = k / words;
         uint w = k % words;
         uint packed = 0;
-        for (uint b = 0; b < 4; b++)
-            packed |= uint(g_pred[i * size + w * 4 + b]) << (b * 8);
-        recon[(y + i) * (stride / 4) + x / 4 + w] = packed;
+        for (uint b = 0; b < WORD_SAMPLES; b++)
+            packed |= uint(g_pred[i * size + w * WORD_SAMPLES + b]) << (b * SAMPLE_BITS);
+        recon[(y + i) * (stride / WORD_SAMPLES) + x / WORD_SAMPLES + w] = packed;
     }
     AllMemoryBarrierWithGroupSync();
 }
@@ -254,10 +252,13 @@ static groupshared uint g_symbols8[8];
 static groupshared int g_above8[8 * 5];
 static groupshared int g_left8[8 * 4];
 
-// Row r of the 4x4 block at (x, y) of a plane: four samples, the first in the low byte.
-uint row_word(uint* plane, uint stride, uint x, uint y, uint r)
+// The words a row of four samples takes.
+static const uint ROW_WORDS = 4 / WORD_SAMPLES;
+
+// Word w of row r of the 4x4 block at (x, y) of a plane, its first sample in the low bits.
+uint row_word(uint* plane, uint stride, uint x, uint y, uint r, uint w)
 {
-    return plane[(y + r) * (stride / 4) + x / 4];
+    return plane[(y + r) * (stride / WORD_SAMPLES) + x / WORD_SAMPLES + w];
 }
 
 // The prediction of the slot's block, an inter block's, into g_pred.
@@ -266,9 +267,13 @@ public void load_prediction_batch(uint* plane, uint stride, uint x, uint y, bool
     uint at = t * 4;
     if (active)
     {
-        uint word = row_word(plane, stride, x, y, t % 4);
-        for (uint i = 0; i < 4; i++)
-            g_pred[at + i] = int((word >> (i * 8)) & 0xff);
+        [ForceUnroll]
+        for (uint w = 0; w < ROW_WORDS; w++)
+        {
+            uint word = row_word(plane, stride, x, y, t % 4, w);
+            for (uint i = 0; i < WORD_SAMPLES; i++)
+                g_pred[at + w * WORD_SAMPLES + i] = int((word >> (i * SAMPLE_BITS)) & SAMPLE_MASK);
+        }
     }
 }
 
@@ -276,11 +281,17 @@ public void load_prediction_batch(uint* plane, uint stride, uint x, uint y, bool
 void load_batch_residual(uint* source, uint stride, uint x, uint y, bool active, uint t)
 {
     uint at = t * 4;
-    uint word = 0;
-    if (active)
-        word = row_word(source, stride, x, y, t % 4);
-    for (uint i = 0; i < 4; i++)
-        g_block[at + i] = active ? int((word >> (i * 8)) & 0xff) - g_pred[at + i] : 0;
+    [ForceUnroll]
+    for (uint w = 0; w < ROW_WORDS; w++)
+    {
+        uint word = 0;
+        if (active)
+            word = row_word(source, stride, x, y, t % 4, w);
+        uint first = at + w * WORD_SAMPLES;
+        for (uint i = 0; i < WORD_SAMPLES; i++)
+            g_block[first + i] =
+                active ? int((word >> (i * SAMPLE_BITS)) & SAMPLE_MASK) - g_pred[first + i] : 0;
+    }
     GroupMemoryBarrierWithGroupSync();
 }
 
@@ -399,14 +410,19 @@ public bool code_residual_batch(uint* source, uint* recon, int* levels, uint* no
     {
         uint eob = g_eob8[b];
         bool kept = eob != 0;
-        uint packed = 0;
-        for (uint i = 0; i < 4; i++)
+        [ForceUnroll]
+        for (uint w = 0; w < ROW_WORDS; w++)
         {
-            levels[(y + r) * stride + x + i] = kept ? g_levels[at + i] : 0;
-            int value = g_pred[at + i] + (kept ? g_block[at + i] : 0);
-            packed |= uint(clamp(value, 0, 255)) << (i * 8);
+            uint packed = 0;
+            for (uint b = 0; b < WORD_SAMPLES; b++)
+            {
+                uint i = w * WORD_SAMPLES + b;
+                levels[(y + r) * stride + x + i] = kept ? g_levels[at + i] : 0;
+                int value = g_pred[at + i] + (kept ? g_block[at + i] : 0);
+                packed |= uint(clamp(value, 0, LARGEST)) << (b * SAMPLE_BITS);
+            }
+            recon[(y + r) * (stride / WORD_SAMPLES) + x / WORD_SAMPLES + w] = packed;
         }
-        recon[(y + r) * (stride / 4) + x / 4] = packed;
         if (r == 0)
             nonzero[(y / 4) * (stride / 4) + x / 4] =
                 kept ? eob | ((g_symbols8[b] + (eob < 16 ? 1 : 0)) << SYMBOLS_SHIFT) : 0;
@@ -429,15 +445,15 @@ public void load_shared_edges_batch(uint* recon, uint stride, uint x, uint y, bo
     if (active)
     {
         g_above8[b * 5 + 1 + i] =
-            have_above ? edge_sample<true>(recon, stride, min(max_x, x + i), y - 1) : 127;
+            have_above ? edge_sample<true>(recon, stride, min(max_x, x + i), y - 1) : MIDDLE - 1;
         g_left8[b * 4 + i] =
-            have_left ? edge_sample<true>(recon, stride, x - 1, min(max_y, y + i)) : 129;
+            have_left ? edge_sample<true>(recon, stride, x - 1, min(max_y, y + i)) : MIDDLE + 1;
         if (i == 0)
         {
             if (have_above && have_left)
                 g_above8[b * 5] = edge_sample<true>(recon, stride, min(max_x, x - 1), y - 1);
             else
-                g_above8[b * 5] = have_above ? 129 : 127;
+                g_above8[b * 5] = have_above ? MIDDLE + 1 : MIDDLE - 1;
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -458,7 +474,7 @@ public void predict_intra_batch(uint mode, bool active, bool have_above, bool ha
             sum_above += g_above8[b * 5 + 1 + j];
             sum_left += g_left8[b * 4 + j];
         }
-        int dc = 128;
+        int dc = MIDDLE;
         if (have_above && have_left)
             dc = (sum_above + sum_left + 4) >> 3;
         else if (have_left)
@@ -473,7 +489,8 @@ public void predict_intra_batch(uint mode, bool active, bool have_above, bool ha
             else if (mode == H_PRED)
                 value = g_left8[b * 4 + r];
             else if (mode == TM_PRED)
-                value = clamp(g_above8[b * 5 + 1 + j] + g_left8[b * 4 + r] - g_above8[b * 5], 0, 255);
+                value = clamp(g_above8[b * 5 + 1 + j] + g_left8[b * 4 + r] - g_above8[b * 5], 0,
+                              LARGEST);
             g_pred[t * 4 + j] = value;
         }
     }
@@ -485,10 +502,14 @@ public void store_prediction_batch(uint* recon, uint stride, uint x, uint y, boo
 {
     if (active)
     {
-        uint packed = 0;
-        for (uint i = 0; i < 4; i++)
-            packed |= uint(g_pred[t * 4 + i]) << (i * 8);
-        recon[(y + t % 4) * (stride / 4) + x / 4] = packed;
+        [ForceUnroll]
+        for (uint w = 0; w < ROW_WORDS; w++)
+        {
+            uint packed = 0;
+            for (uint i = 0; i < WORD_SAMPLES; i++)
+                packed |= uint(g_pred[t * 4 + w * WORD_SAMPLES + i]) << (i * SAMPLE_BITS);
+            recon[(y + t % 4) * (stride / WORD_SAMPLES) + x / WORD_SAMPLES + w] = packed;
+        }
     }
     AllMemoryBarrierWithGroupSync();
 }
@@ -569,18 +590,18 @@ public void code_dc(uint* recon, int* levels, uint* nonzero, uint stride, uint x
     // "More coefficients", the token, its extra bits, the sign, and "no more coefficients".
     uint token = token_of(uint(abs(level)));
     uint symbols = 3 + TOKEN_LENGTH[token] + (token >= 5 ? CAT_BITS[token - 5] : 0);
-    // 4x4 units across, each a word of samples wide.
     uint across = size / 4;
     for (uint k = t; k < across * across; k += 32)
         nonzero[(y / 4 + k / across) * (stride / 4) + x / 4 + k % across] =
             1 | (symbols << SYMBOLS_SHIFT);
-    for (uint k = t; k < size * across; k += 32)
+    uint words = size / WORD_SAMPLES;
+    for (uint k = t; k < size * words; k += 32)
     {
-        uint at = (y + k / across) * (stride / 4) + x / 4 + k % across;
+        uint at = (y + k / words) * (stride / WORD_SAMPLES) + x / WORD_SAMPLES + k % words;
         uint word = recon[at];
         uint packed = 0;
-        for (uint b = 0; b < 32; b += 8)
-            packed |= uint(clamp(int((word >> b) & 0xff) + added, 0, 255)) << b;
+        for (uint b = 0; b < 32; b += SAMPLE_BITS)
+            packed |= uint(clamp(int((word >> b) & SAMPLE_MASK) + added, 0, LARGEST)) << b;
         recon[at] = packed;
     }
 }

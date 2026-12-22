@@ -128,6 +128,7 @@ use core::f64::consts::{LN_2, LN_10};
 use core::fmt;
 
 use crate::cost;
+use crate::header::Profile;
 use crate::tables::quant::AC_QLOOKUP;
 
 /// libvpx's floor under a frame's estimated size (`FRAME_OVERHEAD_BITS`).
@@ -1113,8 +1114,10 @@ impl RateControl {
         };
         let behind = u32::try_from(behind.clamp(0, MOST_BEHIND.into())).unwrap_or(0);
         Weights {
-            sad_per_bit: cost::sad_per_bit(worst) * (16 + SAD_STEP * behind) / 16,
-            rdmult: cost::rdmult(worst) * (16 + ERROR_STEP * behind.saturating_sub(SAD_ALONE)) / 16,
+            sad_per_bit: cost::sad_per_bit(worst, Profile::Zero) * (16 + SAD_STEP * behind) / 16,
+            rdmult: cost::rdmult(worst, Profile::Zero)
+                * (16 + ERROR_STEP * behind.saturating_sub(SAD_ALONE))
+                / 16,
         }
     }
 
@@ -4742,8 +4745,8 @@ mod tests {
     fn weighed(q: u8, behind: u32) -> Weights {
         let error = behind.saturating_sub(11);
         Weights {
-            sad_per_bit: cost::sad_per_bit(q) * (16 + 4 * behind) / 16,
-            rdmult: cost::rdmult(q) * (16 + error) / 16,
+            sad_per_bit: cost::sad_per_bit(q, Profile::Zero) * (16 + 4 * behind) / 16,
+            rdmult: cost::rdmult(q, Profile::Zero) * (16 + error) / 16,
         }
     }
 
@@ -4755,8 +4758,11 @@ mod tests {
         // six shares. After a finer frame, they stay libvpx's however far behind the link is.
         assert_eq!(weighed(255, 0).sad_per_bit, 21);
         assert_eq!(weighed(255, 12).sad_per_bit, 84);
-        assert_eq!(weighed(255, 11).rdmult, cost::rdmult(255));
-        assert_eq!(weighed(255, 27).rdmult, 2 * cost::rdmult(255));
+        assert_eq!(weighed(255, 11).rdmult, cost::rdmult(255, Profile::Zero));
+        assert_eq!(
+            weighed(255, 27).rdmult,
+            2 * cost::rdmult(255, Profile::Zero)
+        );
         for screen in [false, true] {
             let mut rc = RateControl::new(Config {
                 screen,

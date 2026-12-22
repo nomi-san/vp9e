@@ -1,6 +1,7 @@
-//! GPU change detection against vp9e-ref's: on random pictures whose superblocks each change in
-//! one visible sample of one plane, or not at all, and change everywhere past the visible edges,
-//! and on unrelated pictures, after previous frames whose superblocks each kept one block
+//! GPU change detection against vp9e-ref's, at both bit depths: on random pictures whose superblocks
+//! each change in one visible sample of one plane, by one level half the time, or not at all, and
+//! change everywhere past the visible edges, on unrelated pictures, and on a white one over a black
+//! reconstruction, after previous frames whose superblocks each kept one block
 //! unskipped, or none, and had been unchanged for random counts of frames, the kernel must find
 //! the same unchanged and settled superblocks, count the same unchanged frames, and sum the same
 //! absolute luma differences, on every runtime; and, for the unchanged superblocks last coded
@@ -17,7 +18,7 @@ use vp9e::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use vp9e::source::GpuPicture;
 use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap};
 use vp9e_core::block::{BlockSize, TxSize};
-use vp9e_core::header::{InterpFilter, Profile};
+use vp9e_core::header::InterpFilter;
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
@@ -25,6 +26,7 @@ use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Picture, superblock_changes, superblock_residual_sse, superblock_sads};
 use vp9e_ref::inter::translate;
+use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{Rng, synthetic_picture};
 
 /// Superblocks cut by the right and bottom edges, of odd and even sizes, and single ones.
@@ -40,10 +42,13 @@ const SIZES: [(usize, usize); 9] = [
     (136, 264),
 ];
 
-/// `prev` with changes: each superblock, half the time, gets one visible sample changed, in a
-/// random plane, half of those in the last visible column or row the superblock has there; and
-/// every sample past the visible edges changes.
-fn changed(prev: &Picture, rng: &mut Rng) -> Picture {
+/// `prev` with changes: each superblock, half the time, gets one visible sample changed, by one level
+/// half of those times, in a random plane, half of them in the last visible column or row the
+/// superblock has there; and every sample past the visible edges changes.
+fn changed<S: Sample>(prev: &Picture<S>, rng: &mut Rng) -> Picture<S> {
+    let levels = 1u64 << S::BIT_DEPTH;
+    // Another sample than `s`, `by` levels on.
+    let moved = |s: S, by: u64| S::clip((s.value() as i64 + by as i64) % levels as i64);
     let mut source = prev.clone();
     let sb_cols = prev.width.div_ceil(64);
     // A position in lo..hi, the last half the time.
@@ -65,14 +70,19 @@ fn changed(prev: &Picture, rng: &mut Rng) -> Picture {
         let x = pick(x0, w.min(x0 + span), rng);
         let y = pick(y0, h.min(y0 + span), rng);
         let at = y * prev.strides[p] + x;
-        source.planes[p][at] = source.planes[p][at].wrapping_add(1 + rng.below(255) as u8);
+        let by = if rng.below(2) == 0 {
+            1
+        } else {
+            1 + rng.below(levels - 1)
+        };
+        source.planes[p][at] = moved(source.planes[p][at], by);
     }
     for p in 0..3 {
         let (w, h) = prev.plane_size(p);
         let stride = prev.strides[p];
         for (i, s) in source.planes[p].iter_mut().enumerate() {
             if i % stride >= w || i / stride >= h {
-                *s = s.wrapping_add(1 + rng.below(255) as u8);
+                *s = moved(*s, 1 + rng.below(levels - 1));
             }
         }
     }
@@ -147,35 +157,36 @@ struct Found {
     clippy::too_many_arguments,
     reason = "the pictures, the frame before's state, the floor and the attempt"
 )]
-fn find<G: Gpu>(
+fn find<S: Sample, G: Gpu>(
     gpu: &G,
-    source: &Picture,
-    prev: &Picture,
+    source: &Picture<S>,
+    prev: &Picture<S>,
     grid: &[BlockInfo],
     ages: &[u32],
-    last: &Picture,
+    last: &Picture<S>,
     last_q: &[u32],
     floor: u8,
     again: bool,
 ) -> Found {
     let (width, height) = (source.width, source.height);
-    let detector = ChangeDetector::new(gpu).unwrap();
-    let search = MotionSearch::new(gpu).unwrap();
+    let detector = ChangeDetector::new(gpu, S::PROFILE).unwrap();
+    let search = MotionSearch::new(gpu, S::PROFILE).unwrap();
     let statics = StaticMap::new(gpu, width, height).unwrap();
     let outputs = [0, 1].map(|_| MotionOutput::new(gpu, width, height).unwrap());
     let pictures =
-        [source, prev, last].map(|_| GpuPicture::new(gpu, width, height, Profile::Zero).unwrap());
+        [source, prev, last].map(|_| GpuPicture::new(gpu, width, height, S::PROFILE).unwrap());
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     for (picture, to) in [source, prev, last].iter().zip(&pictures) {
         for (plane, dst) in picture.planes.iter().zip(&to.planes) {
-            let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
-            host.write(0, plane).unwrap();
-            gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
+            let bytes: Vec<u8> = plane.iter().flat_map(|s| s.bytes()).collect();
+            let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
+            host.write(0, &bytes).unwrap();
+            gpu.copy(&mut batch, &host, 0, dst, 0, bytes.len()).unwrap();
             keep.push(host);
         }
     }
-    let prev_frame = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
+    let prev_frame = FrameOutput::new(gpu, width, height, S::PROFILE).unwrap();
     let cells: Vec<u8> = grid
         .iter()
         .flat_map(|b| cell_words(b)[0].to_le_bytes())
@@ -198,9 +209,10 @@ fn find<G: Gpu>(
         keep.push(host);
     }
     for (plane, dst) in last.planes.iter().zip(&prev_frame.recon.planes) {
-        let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
-        host.write(0, plane).unwrap();
-        gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
+        let bytes: Vec<u8> = plane.iter().flat_map(|s| s.bytes()).collect();
+        let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
+        host.write(0, &bytes).unwrap();
+        gpu.copy(&mut batch, &host, 0, dst, 0, bytes.len()).unwrap();
         keep.push(host);
     }
     let [source_gpu, prev_gpu, last_gpu] = &pictures;
@@ -286,7 +298,9 @@ fn find<G: Gpu>(
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_changes_match_the_reference() {
-    changes_match_the_reference(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    changes_match_the_reference::<u8, _>(&gpu);
+    changes_match_the_reference::<u16, _>(&gpu);
 }
 
 #[test]
@@ -294,19 +308,27 @@ fn cuda_changes_match_the_reference() {
 fn vulkan_changes_match_the_reference() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        changes_match_the_reference(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        changes_match_the_reference::<u8, _>(&gpu);
+        changes_match_the_reference::<u16, _>(&gpu);
     }
 }
 
-fn changes_match_the_reference<G: Gpu>(gpu: &G) {
+fn changes_match_the_reference<S: Sample, G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x7374_6174_6963);
     for (width, height) in SIZES {
-        for round in 0..10 {
-            let prev = synthetic_picture(width, height, &mut rng);
-            let source = if round < 8 {
-                changed(&prev, &mut rng)
+        for round in 0..11 {
+            // The last round: a still white picture, the largest errors against black.
+            let white = round == 10;
+            let prev: Picture<S> = if white {
+                Picture::new(width, height, S::clip(i64::MAX))
             } else {
                 synthetic_picture(width, height, &mut rng)
+            };
+            let source = match round {
+                0..8 => changed(&prev, &mut rng),
+                10 => prev.clone(),
+                _ => synthetic_picture(width, height, &mut rng),
             };
             let grid = prev_grid(width, height, &mut rng);
             // Counts of unchanged frames, half of them one short of the limit or at it.
@@ -321,7 +343,11 @@ fn changes_match_the_reference<G: Gpu>(gpu: &G) {
                 })
                 .collect();
             // LAST, where most blocks find a vector other than zero.
-            let last = translate(&prev, Mv { row: 24, col: -40 }, InterpFilter::Regular);
+            let last = if white {
+                Picture::new(width, height, S::default())
+            } else {
+                translate(&prev, Mv { row: 24, col: -40 }, InterpFilter::Regular)
+            };
             // Last quantizers about the floor, at it now and then.
             let floor = 40 + rng.below(100) as u8;
             let last_q: Vec<u32> = (0..ages.len())

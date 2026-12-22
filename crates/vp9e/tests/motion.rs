@@ -1,7 +1,9 @@
 //! GPU motion search on pictures moved by known vectors: every block clear of the frame's edges
 //! must find its vector exactly, beyond the search's reach where the previous frame's blocks moved
 //! near it or where a pane jumps straight up, down or across, and every runtime must find the same
-//! vectors. A fast preset's shallower search finds what lies in its reach, at its precision.
+//! vectors. A fast preset's shallower search finds what lies in its reach, at its precision. The
+//! pyramid it searches holds the rounded means of its pictures in 8 bits. All of it at both bit
+//! depths.
 
 #![cfg(windows)]
 
@@ -9,42 +11,75 @@ use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::{BlockSize, TxSize};
-use vp9e_core::header::{InterpFilter, Profile};
+use vp9e_core::header::InterpFilter;
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::Picture;
 use vp9e_ref::inter::translate;
+use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{Rng, synthetic_picture, textured_picture};
+
+fn bytes_of<G: Gpu>(gpu: &G, buffer: &G::Buffer) -> Vec<u8> {
+    let host = gpu.alloc(buffer.size(), Memory::Host).unwrap();
+    let mut batch = gpu.batch().unwrap();
+    gpu.copy(&mut batch, buffer, 0, &host, 0, buffer.size())
+        .unwrap();
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+    let mut bytes = vec![0u8; host.size()];
+    host.read(0, &mut bytes).unwrap();
+    bytes
+}
 
 /// Uploads `source` and `last`, and with `prev` the previous frame's blocks, one per 8x8 cell in
 /// raster order; searches every 16x16 block of `source` in `last`, and reads the vectors back.
-fn search<G: Gpu>(
+fn search<S: Sample, G: Gpu>(
     gpu: &G,
     searcher: &MotionSearch<G::Kernel, G::Buffer>,
-    source: &Picture,
-    last: &Picture,
+    source: &Picture<S>,
+    last: &Picture<S>,
     params: &MotionParams,
     prev: Option<&[BlockInfo]>,
 ) -> Vec<Mv> {
+    let out = searched(gpu, searcher, source, last, params, prev);
+    bytes_of(gpu, &out.vectors)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r0, r1, c0, c1]| Mv {
+            row: i16::from_le_bytes([r0, r1]),
+            col: i16::from_le_bytes([c0, c1]),
+        })
+        .collect()
+}
+
+/// [`search`]'s output, left on the GPU.
+fn searched<S: Sample, G: Gpu>(
+    gpu: &G,
+    searcher: &MotionSearch<G::Kernel, G::Buffer>,
+    source: &Picture<S>,
+    last: &Picture<S>,
+    params: &MotionParams,
+    prev: Option<&[BlockInfo]>,
+) -> MotionOutput<G::Buffer> {
     let (width, height) = (source.width, source.height);
     let out = MotionOutput::new(gpu, width, height).unwrap();
-    let pictures =
-        [source, last].map(|_| GpuPicture::new(gpu, width, height, Profile::Zero).unwrap());
+    let pictures = [source, last].map(|_| GpuPicture::new(gpu, width, height, S::PROFILE).unwrap());
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     for (picture, to) in [source, last].iter().zip(&pictures) {
         for (plane, dst) in picture.planes.iter().zip(&to.planes) {
-            let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
-            host.write(0, plane).unwrap();
-            gpu.copy(&mut batch, &host, 0, dst, 0, plane.len()).unwrap();
+            let bytes: Vec<u8> = plane.iter().flat_map(|s| s.bytes()).collect();
+            let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
+            host.write(0, &bytes).unwrap();
+            gpu.copy(&mut batch, &host, 0, dst, 0, bytes.len()).unwrap();
             keep.push(host);
         }
     }
     let mut prev_frame = None;
     if let Some(blocks) = prev {
-        let frame = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
+        let frame = FrameOutput::new(gpu, width, height, S::PROFILE).unwrap();
         let words: Vec<[u32; 2]> = blocks.iter().map(cell_words).collect();
         for (i, to) in [&frame.grid, &frame.mvs].into_iter().enumerate() {
             let bytes: Vec<u8> = words.iter().flat_map(|w| w[i].to_le_bytes()).collect();
@@ -67,21 +102,8 @@ fn search<G: Gpu>(
             &out,
         )
         .unwrap();
-    let host = gpu.alloc(out.vectors.size(), Memory::Host).unwrap();
-    gpu.copy(&mut batch, &out.vectors, 0, &host, 0, out.vectors.size())
-        .unwrap();
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
-    let mut bytes = vec![0u8; host.size()];
-    host.read(0, &mut bytes).unwrap();
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&[r0, r1, c0, c1]| Mv {
-            row: i16::from_le_bytes([r0, r1]),
-            col: i16::from_le_bytes([c0, c1]),
-        })
-        .collect()
+    out
 }
 
 /// Whether the 16x16 block at (bx, by) and every sample its prediction with `mv` reads lie inside
@@ -116,7 +138,9 @@ const VECTORS: [Mv; 6] = [
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_known_vectors_are_found() {
-    known_vectors_are_found(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    known_vectors_are_found::<u8, _>(&gpu);
+    known_vectors_are_found::<u16, _>(&gpu);
 }
 
 #[test]
@@ -124,15 +148,17 @@ fn cuda_known_vectors_are_found() {
 fn vulkan_known_vectors_are_found() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        known_vectors_are_found(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        known_vectors_are_found::<u8, _>(&gpu);
+        known_vectors_are_found::<u16, _>(&gpu);
     }
 }
 
-fn known_vectors_are_found<G: Gpu>(gpu: &G) {
-    let searcher = MotionSearch::new(gpu).unwrap();
+fn known_vectors_are_found<S: Sample, G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu, S::PROFILE).unwrap();
     let mut rng = Rng::new(0x6d6f_7469_6f6e);
     let (width, height) = (352, 288);
-    let last = textured_picture(width, height, &mut rng);
+    let last: Picture<S> = textured_picture(width, height, &mut rng);
     for filter in [InterpFilter::Regular, InterpFilter::Sharp] {
         for mv in VECTORS {
             let source = translate(&last, mv, filter);
@@ -163,7 +189,9 @@ fn known_vectors_are_found<G: Gpu>(gpu: &G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_screen_like_blocks_keep_whole_vectors() {
-    screen_like_blocks_keep_whole_vectors(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    screen_like_blocks_keep_whole_vectors::<u8, _>(&gpu);
+    screen_like_blocks_keep_whole_vectors::<u16, _>(&gpu);
 }
 
 #[test]
@@ -171,29 +199,31 @@ fn cuda_screen_like_blocks_keep_whole_vectors() {
 fn vulkan_screen_like_blocks_keep_whole_vectors() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        screen_like_blocks_keep_whole_vectors(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        screen_like_blocks_keep_whole_vectors::<u8, _>(&gpu);
+        screen_like_blocks_keep_whole_vectors::<u16, _>(&gpu);
     }
 }
 
-/// Text-like luma, each 2x2 square dark or light, moved by a fraction of a sample: every block,
-/// those whose last row of 8x8 cells lies past the frame's bottom included, holds two values, so
-/// it keeps a whole vector, within a sample of the motion where clear of the edges.
-fn screen_like_blocks_keep_whole_vectors<G: Gpu>(gpu: &G) {
-    let searcher = MotionSearch::new(gpu).unwrap();
+/// Text-like luma, each 2x2 square of one of four levels, moved by a fraction of a sample: every
+/// block, those whose last row of 8x8 cells lies past the frame's bottom included, holds four
+/// values, at 10 bits sixteen with their two low bits, which are random and do not count, so it
+/// keeps a whole vector, within a sample of the motion where clear of the edges.
+fn screen_like_blocks_keep_whole_vectors<S: Sample, G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu, S::PROFILE).unwrap();
     let mut rng = Rng::new(0x7465_7874);
     let (width, height) = (352, 280);
-    let mut source = Picture::new(width, height, 128);
+    let scale = S::BIT_DEPTH - 8;
+    let mut source = Picture::new(width, height, S::clip(128 << scale));
     let stride = source.strides[0];
-    let squares: Vec<bool> = (0..(width / 2) * (height / 2))
-        .map(|_| rng.below(2) == 0)
+    let squares: Vec<i64> = (0..(width / 2) * (height / 2))
+        .map(|_| rng.pick(&[30, 90, 150, 220]))
         .collect();
     for y in 0..height {
         for x in 0..width {
-            source.planes[0][y * stride + x] = if squares[(y / 2) * (width / 2) + x / 2] {
-                30
-            } else {
-                220
-            };
+            let level = squares[(y / 2) * (width / 2) + x / 2] << scale;
+            let low = i64::try_from(rng.below(1 << scale)).unwrap();
+            source.planes[0][y * stride + x] = S::clip(level + low);
         }
     }
     source.extend_edges();
@@ -231,7 +261,9 @@ fn screen_like_blocks_keep_whole_vectors<G: Gpu>(gpu: &G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_motion_beyond_the_reach_follows_the_previous_frame() {
-    motion_beyond_the_reach_follows_the_previous_frame(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    motion_beyond_the_reach_follows_the_previous_frame::<u8, _>(&gpu);
+    motion_beyond_the_reach_follows_the_previous_frame::<u16, _>(&gpu);
 }
 
 #[test]
@@ -239,7 +271,9 @@ fn cuda_motion_beyond_the_reach_follows_the_previous_frame() {
 fn vulkan_motion_beyond_the_reach_follows_the_previous_frame() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        motion_beyond_the_reach_follows_the_previous_frame(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        motion_beyond_the_reach_follows_the_previous_frame::<u8, _>(&gpu);
+        motion_beyond_the_reach_follows_the_previous_frame::<u16, _>(&gpu);
     }
 }
 
@@ -247,11 +281,11 @@ fn vulkan_motion_beyond_the_reach_follows_the_previous_frame() {
 /// samples around zero and off the straight moves a superblock's jump takes: every block clear of
 /// the edges finds the vector where the previous frame's blocks moved near it (7 and 5 samples
 /// off), and none without them, or with a fast preset's search, which leaves the windows out.
-fn motion_beyond_the_reach_follows_the_previous_frame<G: Gpu>(gpu: &G) {
-    let searcher = MotionSearch::new(gpu).unwrap();
+fn motion_beyond_the_reach_follows_the_previous_frame<S: Sample, G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu, S::PROFILE).unwrap();
     let mut rng = Rng::new(0x0066_6172);
     let (width, height) = (352, 288);
-    let last = textured_picture(width, height, &mut rng);
+    let last: Picture<S> = textured_picture(width, height, &mut rng);
     let mv = Mv {
         row: -480,
         col: 800,
@@ -304,7 +338,9 @@ fn motion_beyond_the_reach_follows_the_previous_frame<G: Gpu>(gpu: &G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_a_pane_jump_is_found_in_its_frame() {
-    a_pane_jump_is_found_in_its_frame(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    a_pane_jump_is_found_in_its_frame::<u8, _>(&gpu);
+    a_pane_jump_is_found_in_its_frame::<u16, _>(&gpu);
 }
 
 #[test]
@@ -312,7 +348,9 @@ fn cuda_a_pane_jump_is_found_in_its_frame() {
 fn vulkan_a_pane_jump_is_found_in_its_frame() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        a_pane_jump_is_found_in_its_frame(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        a_pane_jump_is_found_in_its_frame::<u8, _>(&gpu);
+        a_pane_jump_is_found_in_its_frame::<u16, _>(&gpu);
     }
 }
 
@@ -321,11 +359,11 @@ fn vulkan_a_pane_jump_is_found_in_its_frame() {
 /// in from its edges finds the jump, beyond the search's reach around zero, and none does with the
 /// windows left out. (Blocks on the edges search at a quarter of the size with a window reaching
 /// past the pane.)
-fn a_pane_jump_is_found_in_its_frame<G: Gpu>(gpu: &G) {
-    let searcher = MotionSearch::new(gpu).unwrap();
+fn a_pane_jump_is_found_in_its_frame<S: Sample, G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu, S::PROFILE).unwrap();
     let mut rng = Rng::new(0x6a75_6d70);
     let (width, height) = (352, 288);
-    let last = textured_picture(width, height, &mut rng);
+    let last: Picture<S> = textured_picture(width, height, &mut rng);
     let mut source = last.clone();
     let stride = source.strides[0];
     let (left, right, top, bottom) = (64, 320, 128, 256);
@@ -371,7 +409,9 @@ fn a_pane_jump_is_found_in_its_frame<G: Gpu>(gpu: &G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_shallow_searches_find_what_they_reach() {
-    shallow_searches_find_what_they_reach(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    shallow_searches_find_what_they_reach::<u8, _>(&gpu);
+    shallow_searches_find_what_they_reach::<u16, _>(&gpu);
 }
 
 #[test]
@@ -379,7 +419,9 @@ fn cuda_shallow_searches_find_what_they_reach() {
 fn vulkan_shallow_searches_find_what_they_reach() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        shallow_searches_find_what_they_reach(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        shallow_searches_find_what_they_reach::<u8, _>(&gpu);
+        shallow_searches_find_what_they_reach::<u16, _>(&gpu);
     }
 }
 
@@ -388,11 +430,11 @@ fn vulkan_shallow_searches_find_what_they_reach() {
 /// half-size refinement alone. No vector is finer than the search refines; every vector within
 /// its reach is found exactly where the search's precision holds it, else within that precision;
 /// and none beyond its reach is found.
-fn shallow_searches_find_what_they_reach<G: Gpu>(gpu: &G) {
-    let searcher = MotionSearch::new(gpu).unwrap();
+fn shallow_searches_find_what_they_reach<S: Sample, G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu, S::PROFILE).unwrap();
     let mut rng = Rng::new(0x7368_616c);
     let (width, height) = (352, 288);
-    let last = textured_picture(width, height, &mut rng);
+    let last: Picture<S> = textured_picture(width, height, &mut rng);
     let fast = SearchDepth {
         half_size: false,
         ..SearchDepth::FULL
@@ -461,12 +503,91 @@ fn shallow_searches_find_what_they_reach<G: Gpu>(gpu: &G) {
 }
 
 #[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_pyramids_hold_the_rounded_means() {
+    let gpu = CudaDevice::open(0).unwrap();
+    pyramids_hold_the_rounded_means::<u8, _>(&gpu);
+    pyramids_hold_the_rounded_means::<u16, _>(&gpu);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_pyramids_hold_the_rounded_means() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        let gpu = instance.open(device).unwrap();
+        pyramids_hold_the_rounded_means::<u8, _>(&gpu);
+        pyramids_hold_the_rounded_means::<u16, _>(&gpu);
+    }
+}
+
+/// The half-size plane of `plane`, of `width` by `height` samples in rows of `stride`, each `scale`
+/// times 8-bit ones', and its own size and stride: the rounded means of its 2x2 squares in 8-bit
+/// samples, those past the plane's edges of its last column and row.
+fn halved(
+    plane: &[i32],
+    stride: usize,
+    (width, height): (usize, usize),
+    scale: i32,
+) -> (Vec<i32>, usize, (usize, usize)) {
+    let (w, h) = (width.div_ceil(2), height.div_ceil(2));
+    let out_stride = w.next_multiple_of(4);
+    let at = |x: usize, y: usize| plane[y.min(height - 1) * stride + x.min(width - 1)];
+    let means = (0..h)
+        .flat_map(|y| (0..out_stride).map(move |x| (2 * x, 2 * y)))
+        .map(|(x, y)| {
+            let sum = at(x, y) + at(x + 1, y) + at(x, y + 1) + at(x + 1, y + 1);
+            ((sum + 2 * scale) / (4 * scale)).min(255)
+        })
+        .collect();
+    (means, out_stride, (w, h))
+}
+
+/// The pyramids of a picture of flat areas, patterns and noise and of a white one, at odd and even
+/// sizes: at 10 bits four white samples, 1023 each, have a mean of 256 in 8-bit samples if it is not
+/// held to 255.
+fn pyramids_hold_the_rounded_means<S: Sample, G: Gpu>(gpu: &G) {
+    let searcher = MotionSearch::new(gpu, S::PROFILE).unwrap();
+    let mut rng = Rng::new(0x7079_7261);
+    for (width, height) in [(352, 288), (17, 9), (65, 33), (8, 8), (130, 71)] {
+        let source: Picture<S> = synthetic_picture(width, height, &mut rng);
+        let last = Picture::new(width, height, S::clip(i64::MAX));
+        let params = MotionParams {
+            filter: InterpFilter::Regular,
+            allow_high_precision_mv: true,
+            depth: SearchDepth::FULL,
+        };
+        let out = searched(gpu, &searcher, &source, &last, &params, None);
+        for (picture, planes) in [(&source, &out.pyramid[..2]), (&last, &out.pyramid[2..])] {
+            let luma: Vec<i32> = picture.planes[0].iter().map(|s| s.value()).collect();
+            let scale = 1 << (S::BIT_DEPTH - 8);
+            let (half, stride, size) = halved(&luma, picture.strides[0], (width, height), scale);
+            let (quarter, ..) = halved(&half, stride, size, 1);
+            for (level, expected) in planes.iter().zip([half, quarter]) {
+                let got: Vec<i32> = bytes_of(gpu, level).into_iter().map(i32::from).collect();
+                assert!(
+                    got == expected,
+                    "{width}x{height}, {} samples, on {}",
+                    expected.len(),
+                    gpu.name()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 #[ignore = "needs an NVIDIA GPU and Vulkan"]
 fn every_runtime_finds_the_same_vectors() {
+    runtimes_find_the_same_vectors::<u8>();
+    runtimes_find_the_same_vectors::<u16>();
+}
+
+fn runtimes_find_the_same_vectors<S: Sample>() {
     let mut rng = Rng::new(0x7361_6d65);
     let (width, height) = (640, 360);
     // Gradients, two-level patterns and noise, which leave many blocks with ties.
-    let last = synthetic_picture(width, height, &mut rng);
+    let last: Picture<S> = synthetic_picture(width, height, &mut rng);
     let source = translate(
         &synthetic_picture(width, height, &mut rng),
         Mv { row: 13, col: -21 },
@@ -504,7 +625,7 @@ fn every_runtime_finds_the_same_vectors() {
     let cuda = CudaDevice::open(0).unwrap();
     let expected = search(
         &cuda,
-        &MotionSearch::new(&cuda).unwrap(),
+        &MotionSearch::new(&cuda, S::PROFILE).unwrap(),
         &source,
         &last,
         &params,
@@ -515,7 +636,7 @@ fn every_runtime_finds_the_same_vectors() {
         let gpu = instance.open(device).unwrap();
         let found = search(
             &gpu,
-            &MotionSearch::new(&gpu).unwrap(),
+            &MotionSearch::new(&gpu, S::PROFILE).unwrap(),
             &source,
             &last,
             &params,

@@ -6,7 +6,11 @@
 // superblock: thread t takes its luma row t, and its chroma row t % 32, of U for the first 32
 // threads and of V for the others.
 //
-// Planes are 8-bit, four samples to a word; the source and the reconstruction share the layout.
+// Planes hold lib/depth's samples; the source and the reconstruction share the layout. The errors
+// of 10-bit samples are on their scale, sixteen times that of 8-bit ones; a superblock's largest
+// sum, 4096 times 1023 squared, still fits 32 bits.
+
+import depth;
 
 struct ResidualParams
 {
@@ -36,24 +40,52 @@ struct ResidualParams
 static groupshared uint g_sse[3];
 static groupshared uint g_skip;
 
-// A row's `count` samples (a multiple of 4, at most 64) from (x, y) of planes `a` and `b`, four
-// to a word, every word loaded before any is used, so that the loads wait together rather than
-// each for the one before (D208, D222). A word past `count`, or wholly at or past column `width`,
-// is the row's first word again, which visible_mask leaves out: no load leaves the visible row.
+// Sixteen words, from word `first`, of a row's `count` samples (a multiple of 4, at most 64) from
+// (x, y) of planes `a` and `b`, every word loaded before any is used, so that the loads wait
+// together rather than each for the one before (D208, D222). A word past `count`, or wholly at or
+// past column `width`, is the row's first word again, which visible_mask leaves out: no load leaves
+// the visible row.
 struct RowWords
 {
     uint a[16];
     uint b[16];
 };
 
-RowWords load_row(uint* a, uint* b, uint stride, uint x, uint y, uint count, uint width)
+RowWords load_row(uint* a, uint* b, uint stride, uint x, uint y, uint first, uint count,
+                  uint width)
 {
     RowWords w;
+    // 10-bit rows sixteen bytes at a time: loaded a word at a time, they took the Radeon 780M 3.5
+    // times as long (D333). A row's samples are allocated to a multiple of 64 (chroma's of 32), so
+    // those past `width` may be read, and are left out as above.
+    if (BIT_DEPTH > 8)
+    {
+        uint4* from_a = (uint4*)a;
+        uint4* from_b = (uint4*)b;
+        const uint span = 4 * WORD_SAMPLES;
+        [ForceUnroll]
+        for (uint j = 0; j < 16; j += 4)
+        {
+            uint x0 = x + WORD_SAMPLES * (first + j);
+            uint at = (y * stride + (WORD_SAMPLES * (first + j) < count && x0 < width ? x0 : x))
+                      / span;
+            uint4 four_a = from_a[at];
+            uint4 four_b = from_b[at];
+            [ForceUnroll]
+            for (uint i = 0; i < 4; i++)
+            {
+                w.a[j + i] = four_a[i];
+                w.b[j + i] = four_b[i];
+            }
+        }
+        return w;
+    }
     [ForceUnroll]
     for (uint j = 0; j < 16; j++)
     {
-        uint x0 = x + 4 * j;
-        uint at = (y * stride + (4 * j < count && x0 < width ? x0 : x)) / 4;
+        uint x0 = x + WORD_SAMPLES * (first + j);
+        uint at = (y * stride + (WORD_SAMPLES * (first + j) < count && x0 < width ? x0 : x))
+                  / WORD_SAMPLES;
         w.a[j] = a[at];
         w.b[j] = b[at];
     }
@@ -63,28 +95,32 @@ RowWords load_row(uint* a, uint* b, uint stride, uint x, uint y, uint count, uin
 // The bits of word j of a row from x whose samples are among its `count` and short of `width`.
 uint visible_mask(uint x, uint j, uint count, uint width)
 {
-    uint x0 = x + 4 * j;
-    if (4 * j >= count || x0 >= width)
+    uint x0 = x + WORD_SAMPLES * j;
+    if (WORD_SAMPLES * j >= count || x0 >= width)
         return 0;
-    return x0 + 4 <= width ? 0xffffffffu : (1u << ((width - x0) * 8)) - 1;
+    return x0 + WORD_SAMPLES <= width ? 0xffffffffu : (1u << ((width - x0) * SAMPLE_BITS)) - 1;
 }
 
 // The summed squared differences between the `count` samples from (x, y) of planes `a` and `b`,
 // leaving out samples at or past column `width`.
 uint row_sse(uint* a, uint* b, uint stride, uint x, uint y, uint count, uint width)
 {
-    RowWords w = load_row(a, b, stride, x, y, count, width);
     uint sum = 0;
     [ForceUnroll]
-    for (uint j = 0; j < 16; j++)
+    for (uint first = 0; first < 64 / WORD_SAMPLES; first += 16)
     {
-        uint visible = visible_mask(x, j, count, width);
-        uint wa = w.a[j] & visible;
-        uint wb = w.b[j] & visible;
-        for (uint shift = 0; shift < 32; shift += 8)
+        RowWords w = load_row(a, b, stride, x, y, first, count, width);
+        [ForceUnroll]
+        for (uint j = 0; j < 16; j++)
         {
-            int d = int((wa >> shift) & 0xff) - int((wb >> shift) & 0xff);
-            sum += uint(d * d);
+            uint visible = visible_mask(x, first + j, count, width);
+            uint wa = w.a[j] & visible;
+            uint wb = w.b[j] & visible;
+            for (uint shift = 0; shift < 32; shift += SAMPLE_BITS)
+            {
+                int d = int((wa >> shift) & SAMPLE_MASK) - int((wb >> shift) & SAMPLE_MASK);
+                sum += uint(d * d);
+            }
         }
     }
     return sum;

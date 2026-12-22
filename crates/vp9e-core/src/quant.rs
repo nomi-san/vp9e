@@ -19,12 +19,12 @@ pub struct Quantizer {
     pub quant: [i32; 2],
 }
 
-fn lookup(table: &[i16; 256], index: usize) -> i32 {
+pub(crate) fn lookup(table: &[i16; 256], index: usize) -> i32 {
     table.get(index).map_or(0, |&step| i32::from(step))
 }
 
 /// The step sizes by quantizer index at a profile's bit depth, for DC and AC.
-fn steps(profile: Profile) -> [&'static [i16; 256]; 2] {
+pub(crate) fn steps(profile: Profile) -> [&'static [i16; 256]; 2] {
     match profile {
         Profile::Zero => [&DC_QLOOKUP, &AC_QLOOKUP],
         Profile::Two => [&DC_QLOOKUP_10, &AC_QLOOKUP_10],
@@ -74,20 +74,14 @@ pub fn quantizer(q: &Quantization, plane: usize, profile: Profile) -> Quantizer 
 pub const INTER_AC_ROUND: i32 = 14;
 
 /// The AC steps between which the inter blocks' rounding falls from libvpx's 42 to
-/// [`INTER_AC_ROUND`], linearly: those of quantizer indices 40 and 100. At the finest quantizers a
-/// constant bitrate codes desktop content with bits to spare, where a wider dead zone only drops
-/// quality (D301: chroma 1.5-2 dB at 4-16 Mbps).
+/// [`INTER_AC_ROUND`], linearly, in 8-bit samples: those of quantizer indices 40 and 100. At the
+/// finest quantizers a constant bitrate codes desktop content with bits to spare, where a wider dead
+/// zone only drops quality (D301: chroma 1.5-2 dB at 4-16 Mbps).
 pub const INTER_ROUND_STEPS: [i32; 2] = [47, 112];
-
-/// [`INTER_ROUND_STEPS`] at 10 bits: the steps of the same two indices.
-pub const INTER_ROUND_STEPS_10: [i32; 2] = [158, 441];
 
 /// The inter blocks' rounding factor at AC step `step` in a frame of `profile`.
 fn inter_ac_factor(step: i32, profile: Profile) -> i32 {
-    let [fine, coarse] = match profile {
-        Profile::Zero => INTER_ROUND_STEPS,
-        Profile::Two => INTER_ROUND_STEPS_10,
-    };
+    let [fine, coarse] = INTER_ROUND_STEPS.map(|step| step << (profile.bit_depth() - 8));
     if step <= fine {
         42
     } else if step >= coarse {
@@ -120,20 +114,19 @@ mod tests {
 
     use super::*;
 
-    /// At both bit depths, inter blocks round AC as libvpx does up to the AC step of index 40, at
-    /// [`INTER_AC_ROUND`] from that of index 100, and between them never finer than libvpx, ever
-    /// coarser with the step; blocks in 4x4 luma transforms or unchanged superblocks keep libvpx's
-    /// rounding, and DC and the steps are kept. From index 100 a coefficient of 0.75 of the AC step,
-    /// a level of 1 at libvpx's rounding, rounds to 0.
+    /// At both bit depths, inter blocks round AC as libvpx does up to the AC step of index 40 at 8
+    /// bits, at [`INTER_AC_ROUND`] from that of index 100, and between them never finer than libvpx,
+    /// ever coarser with the step; blocks in 4x4 luma transforms or unchanged superblocks keep
+    /// libvpx's rounding, and DC and the steps are kept. From the coarser step on, a coefficient of
+    /// 0.75 of the AC step, a level of 1 at libvpx's rounding, rounds to 0.
     #[test]
     fn inter_blocks_round_ac_down_but_in_luma_4x4() {
+        assert_eq!(INTER_ROUND_STEPS, [40, 100].map(|i| lookup(&AC_QLOOKUP, i)));
         check_inter_rounding(Profile::Zero, INTER_ROUND_STEPS);
-        check_inter_rounding(Profile::Two, INTER_ROUND_STEPS_10);
+        check_inter_rounding(Profile::Two, INTER_ROUND_STEPS.map(|step| 4 * step));
     }
 
-    fn check_inter_rounding(profile: Profile, round_steps: [i32; 2]) {
-        let [_, ac_steps] = steps(profile);
-        assert_eq!(round_steps, [40, 100].map(|i| lookup(ac_steps, i)));
+    fn check_inter_rounding(profile: Profile, [fine, coarse]: [i32; 2]) {
         let level = |q: &Quantizer| (q.dequant[1] * 3 / 4 + q.round[1]) / q.dequant[1];
         let sizes = [
             TxSize::Tx4x4,
@@ -163,14 +156,14 @@ mod tests {
                         "{what}"
                     );
                     assert!(inter.round[1] <= q.round[1], "{what}");
-                    if kept || base_q_idx <= 40 {
+                    if kept || q.dequant[1] <= fine {
                         assert_eq!(inter, q, "{what}");
-                    } else if base_q_idx >= 100 {
+                    } else if q.dequant[1] >= coarse {
                         assert_eq!((level(&q), level(&inter)), (1, 0), "{what}");
                     }
                 }
             }
-            let factor = inter_ac_factor(lookup(ac_steps, usize::from(base_q_idx)), profile);
+            let factor = inter_ac_factor(quantizer(&at, 0, profile).dequant[1], profile);
             assert!(
                 factor <= last,
                 "{profile:?} q {base_q_idx}: {factor} after {last}"
