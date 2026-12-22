@@ -4,7 +4,7 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use vp9e_core::block::{TxSize, TxType};
-use vp9e_core::header::Quantization;
+use vp9e_core::header::{Profile, Quantization};
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
@@ -135,6 +135,7 @@ fn quantizer_at(base_q_idx: u8) -> Quantizer {
             delta_q_uv_ac: 0,
         },
         0,
+        Profile::Zero,
     )
 }
 
@@ -241,7 +242,7 @@ fn transforms_match_the_reference<G: Gpu>(gpu: &G) {
                 .chunks_exact(n * n)
                 .zip(levels.chunks_exact_mut(n * n))
             {
-                quantize(c, size, &q, l);
+                quantize(c, size, &q, Profile::Zero, l);
             }
             halvings += check_inverse(gpu, &kernel, &levels, size, tx_type, &q);
 
@@ -253,7 +254,7 @@ fn transforms_match_the_reference<G: Gpu>(gpu: &G) {
             let mut coefficients = vec![0i32; n * n];
             forward_transform(&step, n, size, tx_type, false, &mut coefficients);
             let mut levels = vec![0i32; n * n];
-            quantize(&coefficients, size, &q, &mut levels);
+            quantize(&coefficients, size, &q, Profile::Zero, &mut levels);
             halvings += check_inverse(gpu, &kernel, &levels, size, tx_type, &q);
         }
     }

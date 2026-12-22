@@ -14,11 +14,13 @@ use vp9e_core::header::{
 use vp9e_core::loopfilter::{Deltas, levels as filter_levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::probs::FrameContext;
+use vp9e_core::tokens::max_level;
 
 use crate::encoder::{
     CodedFrame, Layout, Picture, blocks_in_order, encode_inter_frame, encode_key_frame,
 };
 use crate::loopfilter::loop_filter;
+use crate::sample::Sample;
 
 /// A small deterministic generator: xorshift64*.
 #[derive(Debug, Clone)]
@@ -288,33 +290,45 @@ pub fn random_tiles(width: usize, rng: &mut Rng) -> TileLayout {
 
 /// A picture with what a codec finds hard and easy side by side: gradients, a sharp two-level
 /// pattern like text, and noise, in 16x16 patches; and, as desktops have, flat 32x32 areas of
-/// nearby values, where the loop filter's widest filter applies.
-pub fn synthetic_picture(width: usize, height: usize, rng: &mut Rng) -> Picture {
-    let mut picture = Picture::new(width, height, 0);
+/// nearby values, where the loop filter's widest filter applies. At 10 bits its values take the
+/// whole range, and some flat areas are dithered, by up to 4, which the loop filter still takes
+/// for flat, or by more.
+pub fn synthetic_picture<S: Sample>(width: usize, height: usize, rng: &mut Rng) -> Picture<S> {
+    let mut picture = Picture::new(width, height, S::default());
+    let max = (1 << S::BIT_DEPTH) - 1;
+    let scale = S::BIT_DEPTH - 8;
+    let sample = |value: u64| S::clip(i64::try_from(value).unwrap_or(i64::MAX));
     for p in 0..3 {
         let (w, h) = picture.plane_size(p);
         let stride = picture.strides[p];
         let areas = w.div_ceil(32);
-        let flat: Vec<Option<u8>> = (0..areas * h.div_ceil(32))
-            .map(|_| (rng.below(3) == 0).then(|| 100 + rng.pick(&[0, 1, 2, 6, 12, 24])))
+        // Each flat area's value, and how far above it its dither goes.
+        let flat: Vec<Option<(u64, u64)>> = (0..areas * h.div_ceil(32))
+            .map(|_| {
+                (rng.below(3) == 0).then(|| {
+                    let value = 100 + rng.pick(&[0, 1, 2, 6, 12, 24]);
+                    let dither = if scale > 0 {
+                        rng.pick(&[0, 4, 5, 8])
+                    } else {
+                        0
+                    };
+                    (value << scale, dither)
+                })
+            })
             .collect();
         for y in 0..h {
             for x in 0..w {
-                if let Some(value) = flat[(y / 32) * areas + x / 32] {
-                    picture.planes[p][y * stride + x] = value;
-                    continue;
-                }
-                picture.planes[p][y * stride + x] = match (x / 16 + y / 16 + p) % 3 {
-                    0 => u8::try_from(x * 255 / w).unwrap_or(u8::MAX),
-                    1 => {
-                        if (x / 2 + y / 3) % 2 == 0 {
-                            30
-                        } else {
-                            220
-                        }
-                    }
-                    _ => rng.next_u64().to_le_bytes()[0],
+                let value = match flat[(y / 32) * areas + x / 32] {
+                    Some((value, 0)) => value,
+                    Some((value, dither)) => value + rng.below(dither + 1),
+                    None => match (x / 16 + y / 16 + p) % 3 {
+                        0 => (x * max / w) as u64,
+                        1 if (x / 2 + y / 3) % 2 == 0 => 30 << scale,
+                        1 => 220 << scale,
+                        _ => rng.next_u64() % (max as u64 + 1),
+                    },
                 };
+                picture.planes[p][y * stride + x] = sample(value);
             }
         }
     }
@@ -493,8 +507,8 @@ pub fn random_loop_filter(rng: &mut Rng, base_q_idx: u8) -> LoopFilter {
 /// Filters a frame's reconstruction as a decoder does, with the frame's loop filter, the
 /// adjustments in force after its header (which `deltas` tracks), and the segment features it
 /// sends.
-fn filter_frame(
-    picture: &mut Picture,
+fn filter_frame<S: Sample>(
+    picture: &mut Picture<S>,
     grid: &[BlockInfo],
     layout: &Layout,
     header: &FrameHeader,
@@ -680,9 +694,9 @@ pub struct StreamConfig {
 
 /// A coded test stream, frame by frame, with the picture every decoder must output for each.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TestStream {
+pub struct TestStream<S = u8> {
     pub frames: Vec<Vec<u8>>,
-    pub pictures: Vec<Picture>,
+    pub pictures: Vec<Picture<S>>,
 }
 
 fn write(frame: &Frame<'_>) -> Result<Vec<u8>, WriteError> {
@@ -694,7 +708,7 @@ fn write(frame: &Frame<'_>) -> Result<Vec<u8>, WriteError> {
 }
 
 /// The coefficient levels of a coded frame, as the frame writer reads them.
-fn levels(coded: &CodedFrame) -> [Levels<'_>; 3] {
+fn levels<S>(coded: &CodedFrame<S>) -> [Levels<'_>; 3] {
     [0, 1, 2].map(|p| Levels {
         levels: &coded.levels[p],
         stride: coded.recon.strides[p],
@@ -703,7 +717,7 @@ fn levels(coded: &CodedFrame) -> [Levels<'_>; 3] {
 
 /// Codes a key frame of a synthetic picture with random partitions and intra modes, then the P
 /// frames [`append_inter_frames`] codes.
-pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
+pub fn test_stream<S: Sample>(config: &StreamConfig) -> Result<TestStream<S>, WriteError> {
     let StreamConfig {
         width,
         height,
@@ -719,6 +733,7 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
     let source = synthetic_picture(width, height, &mut rng);
     let mut grid = random_intra_grid(&layout, &mut rng, false);
     let mut header = key_header(width, height, tiles, base_q_idx);
+    header.profile = S::PROFILE;
     header.loop_filter = random_loop_filter(&mut rng, base_q_idx);
     header.segmentation = random_segmentation(&mut rng, true);
     // A key frame resets what the decoder keeps.
@@ -758,13 +773,17 @@ pub fn test_stream(config: &StreamConfig) -> Result<TestStream, WriteError> {
 /// predicts, and every segment skips and predicts from LAST, with a level of its own, absolute or
 /// relative. It filters its blocks' edges with a random loop filter. Returns its bytes, its grid
 /// and its picture.
-pub fn copy_frame(
+#[expect(
+    clippy::type_complexity,
+    reason = "the bytes, the grid and the picture"
+)]
+pub fn copy_frame<S: Sample>(
     config: &StreamConfig,
     rng: &mut Rng,
     prev: &[BlockInfo],
-    last: &Picture,
+    last: &Picture<S>,
     state: &mut DecoderState,
-) -> Result<(Vec<u8>, Vec<BlockInfo>, Picture), WriteError> {
+) -> Result<(Vec<u8>, Vec<BlockInfo>, Picture<S>), WriteError> {
     let StreamConfig {
         width,
         height,
@@ -786,6 +805,7 @@ pub fn copy_frame(
         tx_size: tx_mode.tx_size(size),
     });
     let mut header = copy_header(width, height, tiles, base_q_idx);
+    header.profile = S::PROFILE;
     header.loop_filter = random_loop_filter(rng, base_q_idx);
     if let Some(data) = &mut header.segmentation.data {
         data.absolute = rng.below(2) == 0;
@@ -832,12 +852,12 @@ pub fn copy_frame(
 /// interpolation filter, motion vector precision, loop filter and segmentation; the last repeats
 /// its reference ([`copy_frame`]). Every P frame predicts from the frame before it, filtered, and
 /// reads that frame's motion vectors.
-pub fn append_inter_frames(
+pub fn append_inter_frames<S: Sample>(
     config: &StreamConfig,
     rng: &mut Rng,
     mut prev: Vec<BlockInfo>,
     state: &mut DecoderState,
-    stream: &mut TestStream,
+    stream: &mut TestStream<S>,
 ) -> Result<(), WriteError> {
     let StreamConfig {
         width,
@@ -870,6 +890,7 @@ pub fn append_inter_frames(
             }
             let params = random_inter_params(rng);
             let mut header = inter_header(width, height, tiles, base_q_idx, params);
+            header.profile = S::PROFILE;
             header.loop_filter = random_loop_filter(rng, base_q_idx);
             header.segmentation = random_segmentation(rng, false);
             assign_segments(
@@ -911,4 +932,53 @@ pub fn append_inter_frames(
         prev = grid;
     }
     Ok(())
+}
+
+/// A 10-bit key frame with levels only 10 bits have, those that need DCT_VAL_CATEGORY6's two high
+/// bits: a black half predicted from the white half above it, in 32x32 transforms at the finest
+/// quantizer. No smaller transform reaches such levels, and 32x32 ones only at quantizer indices
+/// up to 4 and near full scale, so that random streams may never have one.
+pub fn high_level_stream() -> Result<TestStream<u16>, WriteError> {
+    let (width, height) = (128, 128);
+    let tx_mode = TxMode::Allow32x32;
+    let layout = Layout::new(width, height, 0, tx_mode);
+    let mut source = Picture::new(width, height, u16::clip(i64::MAX));
+    for plane in &mut source.planes {
+        let half = plane.len() / 2;
+        plane[half..].fill(0);
+    }
+    let size = BlockSize::B32x32;
+    let block = BlockInfo {
+        size,
+        skip: false,
+        segment_id: 0,
+        prediction: Prediction::Intra {
+            y: IntraMode::V,
+            uv: IntraMode::V,
+        },
+        tx_size: tx_mode.tx_size(size),
+    };
+    let mut grid = std::vec![block; layout.mi_rows * layout.mi_cols];
+    let mut header = key_header(width, height, TileLayout::default(), 1);
+    header.profile = u16::PROFILE;
+    let coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
+    let largest = coded.levels[0].iter().map(|l| l.unsigned_abs()).max();
+    assert!(
+        largest > Some(max_level(u8::PROFILE)),
+        "no level needs the high bits: {largest:?}"
+    );
+    let frame = write(&Frame {
+        header,
+        tx_mode,
+        probs: &FrameContext::DEFAULT,
+        updates: true,
+        blocks: &grid,
+        levels: Some(levels(&coded)),
+        prev_blocks: None,
+        prev_segment_ids: None,
+    })?;
+    Ok(TestStream {
+        frames: std::vec![frame],
+        pictures: std::vec![coded.recon],
+    })
 }

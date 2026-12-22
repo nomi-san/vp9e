@@ -2,6 +2,26 @@
 
 Working log, newest first.
 
+## 2026-12-22 - M8.2: the CPU reference codes 10-bit pictures
+
+- The CPU reference encoder, which the GPU's kernels are checked against, codes 10-bit 4:2:0
+  pictures (VP9 profile 2) beside 8-bit ones. Its pictures, prediction, reconstruction and loop
+  filter are generic over the sample: a byte at 8 bits, a 16-bit word at 10. What the specification
+  scales with the bit depth is scaled: the quantizer's steps, the samples predicted from where there
+  are none (511 and 513 around 512), the clips to 1023, the loop filter's thresholds and its narrow
+  filter's clamp, the 18 bits a coefficient must fit in, and the 16 extra bits of the largest
+  tokens. The quantizer is libvpx's for high bit depths, which does not clamp a coefficient: no
+  residual gives a level that leaves those 18 bits.
+- Inter blocks round small coefficients to zero over the same quantizer indices as at 8 bits.
+- `vp9e-cli oracle --bit-depth 10` codes the test streams at 10 bits, and one more whose levels
+  only 10 bits have. The GPU still codes 8 bits only.
+- Tests: the 8-bit streams are byte for byte the previous build's. 166 10-bit streams, from 1x1 to
+  1920x1080 and from lossless to quantizer 255, decode bit-exact in rusty_vp9 and FFmpeg's VP9
+  decoder, 56 of them in libvpx too; in D3D11VA and QSV on an Arc A380; in Chrome 159; and, those of
+  at least 128x128, in NVDEC and D3D11VA on an RTX 5060. D3D11VA on a Radeon 780M decodes all but
+  six bit-exact and refuses those, 1080p streams with key frames of 2.7 MB and more: its limit is
+  the same as at 8 bits. Each of 30 mistakes made in turn in the 10-bit rules fails a test.
+
 ## 2026-12-22 - M6.8: on Arc A-series GPUs a session runs on the graphics queue
 
 - Intel's Arc A-series (DG2) never runs its compute engine beside its graphics engine: the firmware

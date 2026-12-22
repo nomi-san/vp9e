@@ -74,11 +74,7 @@ pub(crate) struct Encoded {
 
 /// The MD5 of a flat grey picture's visible samples: a replaced key frame's.
 fn grey_md5(width: usize, height: usize) -> [u8; 16] {
-    let mut picture = Picture::new(width, height, 0);
-    for plane in &mut picture.planes {
-        plane.fill(128);
-    }
-    picture.md5()
+    Picture::new(width, height, 128_u8).md5()
 }
 
 /// The GPU's coders on one device.

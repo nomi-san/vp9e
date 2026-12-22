@@ -26,7 +26,7 @@ use core::ops::Range;
 use crate::block::{BlockSize, Partition};
 use crate::compressed::TxMode;
 use crate::frame::Levels;
-use crate::header::{MAX_SEGMENTS, SegmentFeatures, SegmentMapUpdate};
+use crate::header::{MAX_SEGMENTS, Profile, SegmentFeatures, SegmentMapUpdate};
 use crate::modes::{
     BlockInfo, INTER_MODE_TREE, INTRA_MODE_TREE, InterMode, IntraMode, Mv, PARTITION_TREE,
     Prediction, RefFrame, SEGMENT_TREE, tx_type, write_tree, write_tree_at,
@@ -42,6 +42,7 @@ use crate::{WriteError, check};
 /// What every tile of a frame reads.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TileContext<'a> {
+    pub(crate) profile: Profile,
     /// The mode-info grid, `mi_rows` rows of `mi_cols` cells.
     pub(crate) grid: &'a [BlockInfo],
     pub(crate) mi_rows: usize,
@@ -424,6 +425,7 @@ impl<S: Sink> Tile<'_, S> {
             let (base_x4, base_y4) = ((mi_col * 2) >> ss, (mi_row * 2) >> ss);
             let (max_x4, max_y4) = ((self.cx.mi_cols * 2) >> ss, (self.cx.mi_rows * 2) >> ss);
             let cx = TokenContext {
+                profile: self.cx.profile,
                 size,
                 tx_type: tx_type(plane, size, self.cx.lossless, block.prediction),
                 plane_type: ss,

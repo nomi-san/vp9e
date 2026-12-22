@@ -5,6 +5,7 @@
 
 use crate::block::{TxSize, TxType};
 use crate::bool_coder::Prob;
+use crate::header::Profile;
 use crate::modes::{tree_bits, write_tree_at};
 use crate::probs::slot;
 use crate::sink::Sink;
@@ -19,18 +20,29 @@ const TOKEN_TREE: [i8; 20] = [
     0, 2, -1, 4, 6, 10, -2, 8, -3, -4, 12, 14, -5, -6, 16, 18, -7, -8, -9, -10,
 ];
 
-/// The smallest magnitude of each token, then its extra bits and their probabilities.
-const CATEGORIES: [(u32, &[Prob]); 6] = [
-    (5, &token::CAT1_PROBS),
-    (7, &token::CAT2_PROBS),
-    (11, &token::CAT3_PROBS),
-    (19, &token::CAT4_PROBS),
-    (35, &token::CAT5_PROBS),
-    (67, &token::CAT6_PROBS),
-];
+/// The smallest magnitude of each token from DCT_VAL_CATEGORY1 on, then its extra bits and their
+/// probabilities, in a frame of `profile`: DCT_VAL_CATEGORY6 takes 14 extra bits at 8 bits, and
+/// two more above them at 10 (the specification's `high_bit`).
+fn categories(profile: Profile) -> [(u32, &'static [Prob]); 6] {
+    let category6: &[Prob] = match profile {
+        Profile::Zero => &token::CAT6_PROBS,
+        Profile::Two => &token::CAT6_PROBS_HIGH12[2..],
+    };
+    [
+        (5, &token::CAT1_PROBS),
+        (7, &token::CAT2_PROBS),
+        (11, &token::CAT3_PROBS),
+        (19, &token::CAT4_PROBS),
+        (35, &token::CAT5_PROBS),
+        (67, category6),
+    ]
+}
 
-/// The largest magnitude a level can have at 8 bits: DCT_VAL_CATEGORY6 with 14 extra bits.
-pub const MAX_LEVEL: u32 = 67 + (1 << 14) - 1;
+/// The largest magnitude a level can have in a frame of `profile`: DCT_VAL_CATEGORY6 with every
+/// extra bit set.
+pub const fn max_level(profile: Profile) -> u32 {
+    67 + (1 << (profile.bit_depth() + 6)) - 1
+}
 
 /// A scan order and, for each position in it, the two earlier positions whose tokens give its
 /// context.
@@ -82,12 +94,12 @@ fn entry<T>(table: &[T], index: usize) -> Result<&T, WriteError> {
         .ok_or(WriteError::Inconsistent("table index out of range"))
 }
 
-/// How many bool symbols [`write_tokens`] codes for a transform block whose levels are `levels` in
-/// raster order: for each place in the scan before the end of block, the "more coefficients" flag
-/// unless the level before is zero, the token's path through the tree, a category's extra bits and
-/// the sign of a nonzero level; then one "no more coefficients" flag if the end of block falls
-/// short of the block's last place.
-pub fn token_symbols(size: TxSize, tx_type: TxType, levels: &[i32]) -> usize {
+/// How many bool symbols [`write_tokens`] codes for a transform block of a frame of `profile`
+/// whose levels are `levels` in raster order: for each place in the scan before the end of block,
+/// the "more coefficients" flag unless the level before is zero, the token's path through the
+/// tree, a category's extra bits and the sign of a nonzero level; then one "no more coefficients"
+/// flag if the end of block falls short of the block's last place.
+pub fn token_symbols(size: TxSize, tx_type: TxType, levels: &[i32], profile: Profile) -> usize {
     let order = scan(size, tx_type).order;
     let at = |c: usize| {
         order
@@ -100,13 +112,14 @@ pub fn token_symbols(size: TxSize, tx_type: TxType, levels: &[i32]) -> usize {
         .rev()
         .find(|&c| at(c) != 0)
         .map_or(0, |c| c + 1);
+    let categories = categories(profile);
     let mut symbols = usize::from(eob < order.len());
     for c in 0..eob {
         let magnitude = at(c).unsigned_abs();
         let token = token_of(magnitude);
         symbols += usize::from(c == 0 || at(c - 1) != 0) + tree_bits(&TOKEN_TREE, token);
         if let Some(category) = token.checked_sub(5) {
-            symbols += CATEGORIES
+            symbols += categories
                 .get(usize::from(category))
                 .map_or(0, |c| c.1.len());
         }
@@ -118,6 +131,8 @@ pub fn token_symbols(size: TxSize, tx_type: TxType, levels: &[i32]) -> usize {
 /// What the tokens of one transform block are coded with.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TokenContext {
+    /// The frame's.
+    pub(crate) profile: Profile,
     pub(crate) size: TxSize,
     pub(crate) tx_type: TxType,
     /// Luma 0, chroma 1.
@@ -155,6 +170,7 @@ pub(crate) fn write_tokens(
     } else {
         &token::COEFBAND_8X8PLUS
     };
+    let (categories, max_level) = (categories(cx.profile), max_level(cx.profile));
     // The energy class of the token coded at each raster position.
     let mut cache = [0u8; 32 * 32];
     let mut check_eob = true;
@@ -185,7 +201,7 @@ pub(crate) fn write_tokens(
         let level = at(c)?;
         let magnitude = level.unsigned_abs();
         check(
-            magnitude <= MAX_LEVEL,
+            magnitude <= max_level,
             WriteError::OutOfRange("coefficient level"),
         )?;
         let token = token_of(magnitude);
@@ -198,7 +214,7 @@ pub(crate) fn write_tokens(
             continue;
         }
         if token >= 5 {
-            let (base, cat_probs) = *entry(&CATEGORIES, usize::from(token - 5))?;
+            let (base, cat_probs) = *entry(&categories, usize::from(token - 5))?;
             let extra = magnitude - base;
             let bits = cat_probs.len();
             for (e, &p) in cat_probs.iter().enumerate() {
@@ -239,6 +255,7 @@ mod tests {
         TxSize::Tx16x16,
         TxSize::Tx32x32,
     ];
+    const PROFILES: [Profile; 2] = [Profile::Zero, Profile::Two];
 
     /// The neighbors the specification derives for scan position `c` (the `nb` rule under the
     /// `more_coefs` probability).
@@ -365,13 +382,24 @@ mod tests {
                 check_eob = false;
                 continue;
             }
-            let mut magnitude = u32::from(token.min(4));
-            if token >= 5 {
-                let (base, cat_probs) = CATEGORIES[usize::from(token - 5)];
-                magnitude = base;
-                for (e, &p) in cat_probs.iter().enumerate() {
-                    magnitude += u32::from(d.read(p)) << (cat_probs.len() - 1 - e);
+            // The specification's extra_bits and cat_probs.
+            let (mut magnitude, cat_probs): (u32, &[Prob]) = match token {
+                5 => (5, &token::CAT1_PROBS),
+                6 => (7, &token::CAT2_PROBS),
+                7 => (11, &token::CAT3_PROBS),
+                8 => (19, &token::CAT4_PROBS),
+                9 => (35, &token::CAT5_PROBS),
+                CATEGORY6_TOKEN => (67, &token::CAT6_PROBS),
+                small => (u32::from(small), &[]),
+            };
+            if token == CATEGORY6_TOKEN {
+                let bit_depth = cx.profile.bit_depth();
+                for e in 0..bit_depth - 8 {
+                    magnitude += u32::from(d.read(255)) << (5 + bit_depth - e);
                 }
+            }
+            for (e, &p) in cat_probs.iter().enumerate() {
+                magnitude += u32::from(d.read(p)) << (cat_probs.len() - 1 - e);
             }
             let sign = d.read(128);
             levels[pos] = if sign {
@@ -390,7 +418,7 @@ mod tests {
         let fc = FrameContext::DEFAULT;
         let table = Table::new(&fc);
         let mut rng = Rng::new(0x7379_6d62);
-        for size in SIZES {
+        for (profile, size) in PROFILES.iter().flat_map(|&p| SIZES.map(|s| (p, s))) {
             for tx_type in TYPES {
                 let n = size.width() * size.width();
                 let mut buf = std::vec![0u8; 1 << 20];
@@ -408,7 +436,7 @@ mod tests {
                                 0..=39 => 0,
                                 40..=89 => rng.below(5) as i32,
                                 90..=97 => rng.below(70) as i32,
-                                _ => rng.below(u64::from(MAX_LEVEL) + 1) as i32,
+                                _ => rng.below(u64::from(max_level(profile)) + 1) as i32,
                             };
                             let magnitude = if i < eob { magnitude } else { 0 };
                             if rng.below(2) == 0 {
@@ -419,6 +447,7 @@ mod tests {
                         })
                         .collect();
                     let cx = TokenContext {
+                        profile,
                         size,
                         tx_type,
                         plane_type: 0,
@@ -435,8 +464,8 @@ mod tests {
                     read_tokens(&mut d, cx, &fc);
                     assert_eq!(
                         d.reads - before,
-                        token_symbols(size, tx_type, levels),
-                        "{size:?} {tx_type:?}"
+                        token_symbols(size, tx_type, levels, profile),
+                        "{profile:?} {size:?} {tx_type:?}"
                     );
                 }
             }
@@ -448,7 +477,7 @@ mod tests {
         let mut rng = Rng::new(0x746f_6b65);
         let fc = random_coef(&mut rng);
         let table = Table::new(&fc);
-        for size in SIZES {
+        for (profile, size) in PROFILES.iter().flat_map(|&p| SIZES.map(|s| (p, s))) {
             for tx_type in TYPES {
                 for inter in [false, true] {
                     let n = size.width() * size.width();
@@ -469,7 +498,7 @@ mod tests {
                                     0..=39 => 0,
                                     40..=89 => rng.below(5) as i32,
                                     90..=97 => rng.below(70) as i32,
-                                    _ => rng.below(u64::from(MAX_LEVEL) + 1) as i32,
+                                    _ => rng.below(u64::from(max_level(profile)) + 1) as i32,
                                 };
                                 let magnitude = if i < eob { magnitude } else { 0 };
                                 if rng.below(2) == 0 {
@@ -480,6 +509,7 @@ mod tests {
                             })
                             .collect();
                         let cx = TokenContext {
+                            profile,
                             size,
                             tx_type,
                             plane_type: usize::from(inter),
@@ -496,7 +526,7 @@ mod tests {
                         assert_eq!(
                             &read_tokens(&mut d, cx, &fc),
                             levels,
-                            "{size:?} {tx_type:?}"
+                            "{profile:?} {size:?} {tx_type:?}"
                         );
                     }
                 }

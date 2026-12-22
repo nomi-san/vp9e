@@ -22,8 +22,8 @@ use vp9e_core::compressed::TxMode;
 use vp9e_core::cost::sad_per_bit;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
 use vp9e_core::header::{
-    FrameHeader, FrameType, InterParams, InterpFilter, Quantization, Segmentation, TileLayout,
-    tile_cols_log2_range,
+    FrameHeader, FrameType, InterParams, InterpFilter, Profile, Quantization, Segmentation,
+    TileLayout, tile_cols_log2_range,
 };
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
@@ -440,7 +440,7 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                         translate(&coded.recon, mv, inter.interp_filter)
                     }
                     _ if decide => {
-                        let most = quantizer(&quantization, 1).dequant[0] * 3 / 16;
+                        let most = quantizer(&quantization, 1, Profile::Zero).dequant[0] * 3 / 16;
                         tinted(&coded.recon, 32, most, &mut rng)
                     }
                     _ => coded.recon.clone(),
@@ -1237,8 +1237,8 @@ fn corrections(
             // The coefficient, 128 times the average, and what its level adds to every sample.
             let (dc, width) = (sum / scale, chroma.width());
             let mut level = vec![0; width * width];
-            quantize(&[dc], chroma, q, &mut level[..1]);
-            let mut grey = vec![128; width * width];
+            quantize(&[dc], chroma, q, Profile::Zero, &mut level[..1]);
+            let mut grey = vec![128u8; width * width];
             let [dc_q, ac_q] = q.dequant;
             let dct = TxType::DctDct;
             reconstruct(&level, chroma, dct, false, dc_q, ac_q, &mut grey, width).unwrap();
@@ -1276,7 +1276,7 @@ fn average_colours_are_corrected<G: Gpu>(gpu: &G) {
             delta_q_uv_dc: 0,
             delta_q_uv_ac: 0,
         };
-        let q = quantizer(&quantization, 1);
+        let q = quantizer(&quantization, 1, Profile::Zero);
         for (key, halves) in [(&textured, 3), (&flat, 5)] {
             for size in [BlockSize::B32x32, BlockSize::B64x64] {
                 let what = format!("{size:?} at q {base_q_idx} on {}", gpu.name());

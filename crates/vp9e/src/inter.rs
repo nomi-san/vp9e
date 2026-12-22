@@ -13,7 +13,7 @@
 use vp9e_core::bool_coder::Prob;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost;
-use vp9e_core::header::{InterpFilter, Quantization, TileLayout};
+use vp9e_core::header::{InterpFilter, Profile, Quantization, TileLayout};
 use vp9e_core::probs::FrameContext;
 use vp9e_core::quant::quantizer;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
@@ -261,8 +261,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             static_cell: static_cell(),
             merge32: merge.bits32.min(1 << 16),
             merge64: merge.bits64.min(1 << 16),
-            quant_y: kernel_quantizer(quantizer(&params.quantization, 0)),
-            quant_uv: kernel_quantizer(quantizer(&params.quantization, 1)),
+            quant_y: kernel_quantizer(quantizer(&params.quantization, 0, Profile::Zero)),
+            quant_uv: kernel_quantizer(quantizer(&params.quantization, 1, Profile::Zero)),
             refresh: match params.picked {
                 Some(picked) => {
                     picked.address() + u64::try_from(size_of::<rate_pick::Picked>()).unwrap_or(0)

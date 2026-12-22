@@ -3,7 +3,7 @@
 
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
-use vp9e_core::header::{Quantization, TileLayout};
+use vp9e_core::header::{Profile, Quantization, TileLayout};
 use vp9e_core::quant::{Quantizer, quantizer};
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
 use vp9e_kernels::{intra_sb, param_bytes};
@@ -142,8 +142,8 @@ impl<K, B: GpuBuffer> IntraCoder<K, B> {
             sb_cols: word(sb_cols)?,
             tile_cols_log2: u32::from(tiles.log2_cols),
             tx_mode: (tx_mode.largest() as u32).min(3),
-            quant_y: kernel_quantizer(quantizer(&quantization, 0)),
-            quant_uv: kernel_quantizer(quantizer(&quantization, 1)),
+            quant_y: kernel_quantizer(quantizer(&quantization, 0, Profile::Zero)),
+            quant_uv: kernel_quantizer(quantizer(&quantization, 1, Profile::Zero)),
         };
         let frame_bytes = param_bytes(&frame);
         out.staging.write(0, frame_bytes)?;

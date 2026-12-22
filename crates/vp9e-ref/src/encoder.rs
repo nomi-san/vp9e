@@ -6,7 +6,9 @@ use std::ops::Range;
 use vp9e_core::block::{BlockSize, Partition, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::tile_offset;
-use vp9e_core::header::{InterParams, InterpFilter, MAX_SEGMENTS, Quantization, Segmentation};
+use vp9e_core::header::{
+    InterParams, InterpFilter, MAX_SEGMENTS, Profile, Quantization, Segmentation,
+};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame, tx_type};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
 use vp9e_core::rate::Change;
@@ -16,23 +18,24 @@ use crate::fdct::forward_transform;
 use crate::inter::predict_inter;
 use crate::intra::{Edges, PlaneMut, predict};
 use crate::quant;
+use crate::sample::Sample;
 use crate::transform::reconstruct;
 
 /// A 4:2:0 picture. Its planes extend to the frame size rounded up to 64 luma samples, so that
 /// every transform block that starts inside the frame fits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Picture {
+pub struct Picture<S = u8> {
     /// The visible size in luma samples.
     pub width: usize,
     pub height: usize,
-    pub planes: [Vec<u8>; 3],
+    pub planes: [Vec<S>; 3],
     /// The allocated width of each plane, which is also its stride.
     pub strides: [usize; 3],
 }
 
-impl Picture {
+impl<S: Sample> Picture<S> {
     /// A picture of `width` by `height` with every sample set to `value`.
-    pub fn new(width: usize, height: usize, value: u8) -> Self {
+    pub fn new(width: usize, height: usize, value: S) -> Self {
         let (w, h) = (width.next_multiple_of(64), height.next_multiple_of(64));
         Self {
             width,
@@ -56,7 +59,7 @@ impl Picture {
     }
 
     /// The visible samples of plane `p`, row after row.
-    pub fn visible(&self, p: usize) -> Vec<u8> {
+    pub fn visible(&self, p: usize) -> Vec<S> {
         let (w, h) = self.plane_size(p);
         (0..h)
             .flat_map(|row| {
@@ -66,16 +69,17 @@ impl Picture {
             .collect()
     }
 
-    /// The MD5 of the visible samples, Y, U and V one plane after another: the checksum a
+    /// The visible samples of plane `p`, row after row, as decoders write them ([`Sample::bytes`]).
+    pub fn bytes(&self, p: usize) -> Vec<u8> {
+        self.visible(p).into_iter().flat_map(S::bytes).collect()
+    }
+
+    /// The MD5 of the visible samples' bytes, Y, U and V one plane after another: the checksum a
     /// decoded frame is compared by.
     pub fn md5(&self) -> [u8; 16] {
         let mut md5 = crate::md5::Md5::new();
         for p in 0..3 {
-            let (w, h) = self.plane_size(p);
-            for row in 0..h {
-                let start = row * self.strides[p];
-                md5.update(&self.planes[p][start..start + w]);
-            }
+            md5.update(&self.bytes(p));
         }
         md5.finish()
     }
@@ -509,11 +513,12 @@ pub fn tx_blocks(
 /// Where a nonzero map word's token symbols start, above its end of block (see [`nonzero_maps`]).
 pub const SYMBOLS_SHIFT: u32 = 11;
 
-/// The nonzero maps the frame coding kernels write for blocks `grid` with levels `levels` (one
-/// value per sample, `strides` apart): per 4x4 unit of each plane, the word of the transform block
-/// covering it, 0 where the block keeps no nonzero level, otherwise its end of block in bits 0-10
-/// and the bool symbols its tokens take ([`token_symbols`]) from bit [`SYMBOLS_SHIFT`]. Units that
-/// no transform block starting inside the frame covers are `uncovered`.
+/// The nonzero maps the frame coding kernels, which code 8 bits, write for blocks `grid` with
+/// levels `levels` (one value per sample, `strides` apart): per 4x4 unit of each plane, the word
+/// of the transform block covering it, 0 where the block keeps no nonzero level, otherwise its end
+/// of block in bits 0-10 and the bool symbols its tokens take ([`token_symbols`]) from bit
+/// [`SYMBOLS_SHIFT`]. Units that no transform block starting inside the frame covers are
+/// `uncovered`.
 pub fn nonzero_maps(
     layout: &Layout,
     grid: &[BlockInfo],
@@ -540,7 +545,7 @@ pub fn nonzero_maps(
             let word = if eob == 0 {
                 0
             } else {
-                let symbols = token_symbols(tx.size, tx_type, &block_levels);
+                let symbols = token_symbols(tx.size, tx_type, &block_levels, Profile::Zero);
                 u32::try_from(eob | (symbols << SYMBOLS_SHIFT)).unwrap_or(u32::MAX)
             };
             let units = n / 4;
@@ -554,7 +559,11 @@ pub fn nonzero_maps(
 }
 
 /// Plane `plane` of `picture`, with the frame limits prediction reads within.
-pub fn plane_mut<'a>(picture: &'a mut Picture, layout: &Layout, plane: usize) -> PlaneMut<'a> {
+pub fn plane_mut<'a, S>(
+    picture: &'a mut Picture<S>,
+    layout: &Layout,
+    plane: usize,
+) -> PlaneMut<'a, S> {
     let ss = usize::from(plane > 0);
     PlaneMut {
         stride: picture.strides[plane],
@@ -566,13 +575,13 @@ pub fn plane_mut<'a>(picture: &'a mut Picture, layout: &Layout, plane: usize) ->
 
 /// Reconstructs a key frame of skipped blocks: prediction only, which is what a decoder outputs
 /// for it.
-pub fn predict_skipped_key_frame(
+pub fn predict_skipped_key_frame<S: Sample>(
     grid: &[BlockInfo],
     layout: &Layout,
     width: usize,
     height: usize,
-) -> Picture {
-    let mut recon = Picture::new(width, height, 0);
+) -> Picture<S> {
+    let mut recon = Picture::new(width, height, S::default());
     for at in blocks_in_order(grid, layout) {
         let block = &grid[at.mi_row * layout.mi_cols + at.mi_col];
         let Prediction::Intra { y, uv } = block.prediction else {
@@ -590,8 +599,8 @@ pub fn predict_skipped_key_frame(
 /// A coded frame: what a decoder reconstructs, and the coefficient levels of each plane, laid out
 /// like the reconstruction's samples.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodedFrame {
-    pub recon: Picture,
+pub struct CodedFrame<S = u8> {
+    pub recon: Picture<S>,
     pub levels: [Vec<i32>; 3],
 }
 
@@ -599,12 +608,12 @@ pub struct CodedFrame {
 /// predicted from the reconstruction so far, its residual transformed and quantized, and the
 /// result reconstructed, in decoding order. A block left without a nonzero level is marked
 /// skipped in `grid`.
-pub fn encode_key_frame(
-    source: &Picture,
+pub fn encode_key_frame<S: Sample>(
+    source: &Picture<S>,
     grid: &mut [BlockInfo],
     layout: &Layout,
     quantization: &Quantization,
-) -> CodedFrame {
+) -> CodedFrame<S> {
     let mut coder = Coder::new(source, layout, quantization, &Segmentation::default());
     for at in blocks_in_order(grid, layout) {
         let mut block = grid[at.mi_row * layout.mi_cols + at.mi_col];
@@ -637,18 +646,18 @@ pub fn encode_key_frame(
     clippy::too_many_arguments,
     reason = "the frame's pictures, blocks and header fields"
 )]
-pub fn encode_inter_frame(
-    source: &Picture,
+pub fn encode_inter_frame<S: Sample>(
+    source: &Picture<S>,
     grid: &mut [BlockInfo],
     layout: &Layout,
     quantization: &Quantization,
     segmentation: &Segmentation,
     params: &InterParams,
-    last: &Picture,
+    last: &Picture<S>,
     prev_blocks: Option<&[BlockInfo]>,
     tints: &[[i32; 2]],
     unchanged: &[bool],
-) -> CodedFrame {
+) -> CodedFrame<S> {
     let mut coder = Coder::new(source, layout, quantization, segmentation);
     let [last_ref, golden, altref] = params.refs.map(|r| r.sign_bias);
     let sb_cols = layout.mi_cols.div_ceil(8);
@@ -746,19 +755,19 @@ fn fill(grid: &mut [BlockInfo], layout: &Layout, at: &BlockAt, block: BlockInfo)
 }
 
 /// A frame being coded: its reconstruction so far and its coefficient levels.
-struct Coder<'a> {
-    source: &'a Picture,
+struct Coder<'a, S> {
+    source: &'a Picture<S>,
     layout: &'a Layout,
     lossless: bool,
     /// Each segment's planes' quantizers.
     quantizers: [[quant::Quantizer; 3]; MAX_SEGMENTS],
-    recon: Picture,
+    recon: Picture<S>,
     levels: [Vec<i32>; 3],
 }
 
-impl<'a> Coder<'a> {
+impl<'a, S: Sample> Coder<'a, S> {
     fn new(
-        source: &'a Picture,
+        source: &'a Picture<S>,
         layout: &'a Layout,
         quantization: &Quantization,
         segmentation: &Segmentation,
@@ -771,9 +780,9 @@ impl<'a> Coder<'a> {
             quantizers: [(); MAX_SEGMENTS].map(|()| {
                 let at = quantization.of_segment(segmentation, id);
                 id += 1;
-                [0, 1, 2].map(|plane| quant::quantizer(&at, plane))
+                [0, 1, 2].map(|plane| quant::quantizer(&at, plane, S::PROFILE))
             }),
-            recon: Picture::new(source.width, source.height, 0),
+            recon: Picture::new(source.width, source.height, S::default()),
             levels: [0, 1, 2].map(|p| std::vec![0i32; source.planes[p].len()]),
         }
     }
@@ -814,8 +823,8 @@ impl<'a> Coder<'a> {
             for r in 0..n {
                 for c in 0..n {
                     let at = (tx.y + r) * stride + tx.x + c;
-                    residual[r * n + c] = i32::from(source.planes[tx.plane][at])
-                        - i32::from(self.recon.planes[tx.plane][at]);
+                    residual[r * n + c] = source.planes[tx.plane][at].value()
+                        - self.recon.planes[tx.plane][at].value();
                 }
             }
             let tx_type =
@@ -834,11 +843,17 @@ impl<'a> Coder<'a> {
             let segment = self.quantizers[usize::from(block.segment_id)][tx.plane];
             let quantizer = &match block.prediction {
                 Prediction::Inter { .. } => {
-                    quant::inter_quantizer(segment, block.tx_size, unchanged)
+                    quant::inter_quantizer(segment, block.tx_size, unchanged, S::PROFILE)
                 }
                 Prediction::Intra { .. } => segment,
             };
-            quant::quantize(&coefficients[..n * n], tx.size, quantizer, block_levels);
+            quant::quantize(
+                &coefficients[..n * n],
+                tx.size,
+                quantizer,
+                S::PROFILE,
+                block_levels,
+            );
             if let Some([u, v]) = tint {
                 block_levels.fill(0);
                 block_levels[0] = [0, u, v][tx.plane];
@@ -869,7 +884,7 @@ impl<'a> Coder<'a> {
         nonzero
     }
 
-    fn finish(self) -> CodedFrame {
+    fn finish(self) -> CodedFrame<S> {
         CodedFrame {
             recon: self.recon,
             levels: self.levels,
@@ -880,16 +895,16 @@ impl<'a> Coder<'a> {
 /// Adds a transform block's residual, reconstructed from `levels`, to its prediction in `dst`.
 ///
 /// On sharp, high-contrast edges, coarse quantization can overshoot so far that the inverse
-/// transform leaves the 16-bit range the specification requires, and decoders then disagree. The
-/// levels are halved toward zero until they conform; all-zero levels always do. Returns the
-/// number of halvings. The GPU encoder applies the same rule.
-pub fn reconstruct_conforming(
+/// transform leaves the range the specification requires, 16 bits at 8 bits a sample, and decoders
+/// then disagree. The levels are halved toward zero until they conform; all-zero levels always do.
+/// Returns the number of halvings. The GPU encoder applies the same rule.
+pub fn reconstruct_conforming<S: Sample>(
     levels: &mut [i32],
     size: TxSize,
     tx_type: TxType,
     lossless: bool,
     quantizer: &quant::Quantizer,
-    dst: &mut [u8],
+    dst: &mut [S],
     stride: usize,
 ) -> u32 {
     let [dc_q, ac_q] = quantizer.dequant;
@@ -907,8 +922,8 @@ pub fn reconstruct_conforming(
 mod tests {
     use super::*;
     use crate::streams::{
-        Rng, STREAM_TX_MODES, StreamConfig, TX_MODES, key_header, random_intra_grid, random_tiles,
-        test_stream,
+        Rng, STREAM_TX_MODES, StreamConfig, TX_MODES, TestStream, high_level_stream, key_header,
+        random_intra_grid, random_tiles, synthetic_picture, test_stream,
     };
     use vp9e_core::frame::Frame;
     use vp9e_core::header::{TileLayout, tile_cols_log2_range};
@@ -916,24 +931,33 @@ mod tests {
 
     #[test]
     fn the_checksum_covers_the_visible_samples_only() {
-        let mut picture = crate::streams::synthetic_picture(17, 9, &mut Rng::new(3));
-        let visible: Vec<u8> = (0..3).flat_map(|p| picture.visible(p)).collect();
+        check_checksum::<u8>();
+        check_checksum::<u16>();
+        assert_eq!(Picture::new(1, 1, 0x0123_u16).bytes(0), [0x23, 0x01]);
+    }
+
+    fn check_checksum<S: Sample>() {
+        let mut picture: Picture<S> = synthetic_picture(17, 9, &mut Rng::new(3));
+        let visible: Vec<u8> = (0..3).flat_map(|p| picture.bytes(p)).collect();
         assert_eq!(picture.md5(), crate::md5::md5(&visible));
+        let changed = |s: S| S::clip(i64::from(s.value() ^ 1));
         let last = picture.strides[2] - 1;
-        picture.planes[2][last] ^= 1;
+        picture.planes[2][last] = changed(picture.planes[2][last]);
         assert_eq!(picture.md5(), crate::md5::md5(&visible));
-        picture.planes[2][0] ^= 1;
+        picture.planes[2][0] = changed(picture.planes[2][0]);
         assert_ne!(picture.md5(), crate::md5::md5(&visible));
     }
 
-    /// Decodes a stream with rusty_vp9 and returns each frame's visible planes.
-    fn decode(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {
+    /// Decodes a stream of `S`'s bit depth with rusty_vp9 and returns the bytes of each frame's
+    /// visible planes.
+    fn decode<S: Sample>(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {
         let mut decoder = rusty_vp9::Vp9Decoder::new();
         frames
             .iter()
             .map(|data| {
                 decoder.push(data, None).unwrap();
                 let frame = decoder.next_frame().unwrap();
+                assert_eq!(frame.bit_depth, S::BIT_DEPTH);
                 let (w, h) = (frame.width as usize, frame.height as usize);
                 let chroma = (w.div_ceil(2), h.div_ceil(2));
                 let sizes = [(w, h), chroma, chroma];
@@ -942,12 +966,27 @@ mod tests {
                     (0..ph)
                         .flat_map(|row| {
                             let start = row * frame.strides[p];
-                            frame.planes[p][start..start + pw].iter().copied()
+                            let end = start + pw * size_of::<S>();
+                            frame.planes[p][start..end].iter().copied()
                         })
                         .collect()
                 })
             })
             .collect()
+    }
+
+    /// Every frame of `stream` decodes to its picture.
+    fn check_stream<S: Sample>(stream: &TestStream<S>, what: &str) {
+        let decoded = decode::<S>(&stream.frames);
+        assert_eq!(decoded.len(), stream.pictures.len(), "{what}");
+        for (f, (decoded, picture)) in decoded.iter().zip(&stream.pictures).enumerate() {
+            for (p, plane) in decoded.iter().enumerate() {
+                assert!(
+                    picture.bytes(p) == *plane,
+                    "{what}: frame {f} plane {p} differs"
+                );
+            }
+        }
     }
 
     const SIZES: [(usize, usize); 10] = [
@@ -965,6 +1004,11 @@ mod tests {
 
     #[test]
     fn skipped_key_frames_predict_what_the_decoder_outputs() {
+        check_skipped_key_frames::<u8>();
+        check_skipped_key_frames::<u16>();
+    }
+
+    fn check_skipped_key_frames<S: Sample>() {
         let mut rng = Rng::new(0x7072_6564);
         for (width, height) in SIZES {
             for tx_mode in TX_MODES {
@@ -972,8 +1016,10 @@ mod tests {
                 let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
                 let grid = random_intra_grid(&layout, &mut rng, true);
                 let mut out = std::vec![0; 1 << 16];
+                let mut header = key_header(width, height, tiles, 60);
+                header.profile = S::PROFILE;
                 let len = Frame {
-                    header: key_header(width, height, tiles, 60),
+                    header,
                     tx_mode,
                     probs: &FrameContext::DEFAULT,
                     updates: true,
@@ -984,20 +1030,31 @@ mod tests {
                 }
                 .write(&mut out)
                 .unwrap();
-                let decoded = decode(&[out[..len].to_vec()]);
-                let recon = predict_skipped_key_frame(&grid, &layout, width, height);
-                for (p, plane) in decoded[0].iter().enumerate() {
-                    assert!(
-                        recon.visible(p) == *plane,
-                        "{width}x{height} {tx_mode:?} {tiles:?}: plane {p} differs"
-                    );
-                }
+                let stream = TestStream::<S> {
+                    frames: std::vec![out[..len].to_vec()],
+                    pictures: std::vec![predict_skipped_key_frame(&grid, &layout, width, height)],
+                };
+                check_stream(&stream, &format!("{width}x{height} {tx_mode:?} {tiles:?}"));
             }
         }
     }
 
     #[test]
     fn streams_with_residual_decode_to_the_reconstruction() {
+        check_streams_with_residual::<u8>();
+    }
+
+    #[test]
+    fn ten_bit_streams_with_residual_decode_to_the_reconstruction() {
+        check_streams_with_residual::<u16>();
+    }
+
+    #[test]
+    fn levels_only_ten_bits_have_decode_to_the_reconstruction() {
+        check_stream(&high_level_stream().unwrap(), "levels past 14 bits");
+    }
+
+    fn check_streams_with_residual<S: Sample>() {
         let mut rng = Rng::new(0x7265_7369);
         for (width, height) in SIZES {
             for (i, base_q_idx) in [0u8, 1, 40, 120, 255].into_iter().enumerate() {
@@ -1019,30 +1076,24 @@ mod tests {
                     inter_frames: 3,
                     seed: rng.next_u64(),
                 };
-                let stream = test_stream(&config).unwrap();
-                for (f, (decoded, picture)) in decode(&stream.frames)
-                    .iter()
-                    .zip(&stream.pictures)
-                    .enumerate()
-                {
-                    for (p, plane) in decoded.iter().enumerate() {
-                        assert!(
-                            picture.visible(p) == *plane,
-                            "{config:?}: frame {f} plane {p} differs"
-                        );
-                    }
-                }
+                let stream: TestStream<S> = test_stream(&config).unwrap();
+                check_stream(&stream, &format!("{config:?}"));
             }
         }
     }
 
     #[test]
     fn lossless_key_frames_reproduce_the_source() {
+        check_lossless_key_frames::<u8>();
+        check_lossless_key_frames::<u16>();
+    }
+
+    fn check_lossless_key_frames<S: Sample>() {
         let mut rng = Rng::new(0x6c6f_7373);
         for (width, height) in SIZES {
             let tiles = random_tiles(width, &mut rng);
             let layout = Layout::new(width, height, tiles.log2_cols, TxMode::Only4x4);
-            let source = crate::streams::synthetic_picture(width, height, &mut rng);
+            let source: Picture<S> = synthetic_picture(width, height, &mut rng);
             let mut grid = random_intra_grid(&layout, &mut rng, false);
             let header = key_header(width, height, tiles, 0);
             let coded = encode_key_frame(&source, &mut grid, &layout, &header.quantization);
@@ -1057,14 +1108,21 @@ mod tests {
 
     #[test]
     fn levels_that_break_the_range_are_halved_until_they_conform() {
+        check_halving::<u8>(100);
+        check_halving::<u16>(114);
+    }
+
+    fn check_halving<S: Sample>(base_q_idx: u8) {
         use crate::fdct::forward_transform;
         use crate::quant::{quantize, quantizer};
         use vp9e_core::header::Quantization;
-        // A full-scale vertical step through a 16x16 block at quantizer 100: the coarse levels
-        // overshoot past 16 bits inside the inverse transform.
+        // A full-scale vertical step through a 16x16 block: at some quantizers the coarse levels
+        // overshoot past 8 + BitDepth bits inside the inverse transform.
         let n = 16;
+        let full = S::clip(i64::MAX).value();
+        let middle = S::clip(i64::from(full / 2 + 1));
         let residual: Vec<i32> = (0..n * n)
-            .map(|i| if i % n < n / 2 { 255 } else { -255 })
+            .map(|i| if i % n < n / 2 { full } else { -full })
             .collect();
         let mut coefficients = std::vec![0i32; n * n];
         forward_transform(
@@ -1077,16 +1135,17 @@ mod tests {
         );
         let q = quantizer(
             &Quantization {
-                base_q_idx: 100,
+                base_q_idx,
                 delta_q_y_dc: 0,
                 delta_q_uv_dc: 0,
                 delta_q_uv_ac: 0,
             },
             0,
+            S::PROFILE,
         );
         let mut levels = std::vec![0i32; n * n];
-        quantize(&coefficients, TxSize::Tx16x16, &q, &mut levels);
-        let mut dst = std::vec![128u8; n * n];
+        quantize(&coefficients, TxSize::Tx16x16, &q, S::PROFILE, &mut levels);
+        let mut dst = std::vec![middle; n * n];
         let [dc_q, ac_q] = q.dequant;
         assert!(
             reconstruct(
@@ -1102,7 +1161,7 @@ mod tests {
             .is_err()
         );
         assert!(
-            dst.iter().all(|&p| p == 128),
+            dst.iter().all(|&p| p == middle),
             "a refused block leaves the picture alone"
         );
         let halvings = reconstruct_conforming(
@@ -1116,7 +1175,7 @@ mod tests {
         );
         assert!(halvings >= 1);
         assert!(levels.iter().any(|&l| l != 0));
-        let mut again = std::vec![128u8; n * n];
+        let mut again = std::vec![middle; n * n];
         assert!(
             reconstruct(
                 &levels,

@@ -135,7 +135,8 @@ cargo run --release -p vp9e-cli -- oracle      # test streams through every avai
 The oracle checks that rusty_vp9 (in process), FFmpeg's native VP9 decoder and libvpx (through
 FFmpeg, found on `PATH` or through `VP9E_FFMPEG`) all output exactly the encoder's
 reconstruction, frame by frame. With `--gpu cuda` or `--gpu vulkan:N` the streams are coded on
-the GPU, each frame checked against the CPU reference encoder first.
+the GPU, each frame checked against the CPU reference encoder first. With `--bit-depth 10` they
+are 10-bit (profile 2), which only the CPU reference codes so far.
 
 Hardware decoders are checked with `vp9e-play`, on streams the oracle keeps with the checksum
 of each reconstructed frame beside them:

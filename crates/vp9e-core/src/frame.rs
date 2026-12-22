@@ -220,6 +220,7 @@ impl Frame<'_> {
         };
         let seg = &h.segmentation;
         let cx = TileContext {
+            profile: h.profile,
             grid: self.blocks,
             mi_rows,
             mi_cols,

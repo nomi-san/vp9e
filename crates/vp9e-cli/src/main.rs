@@ -24,9 +24,13 @@ use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::header::{TileLayout, tile_cols_log2_range};
 use vp9e_core::ivf;
+#[cfg(windows)]
 use vp9e_ref::encoder::Picture;
 use vp9e_ref::md5::hex;
-use vp9e_ref::streams::{Rng, STREAM_TX_MODES, StreamConfig, TestStream, test_stream};
+use vp9e_ref::sample::Sample;
+use vp9e_ref::streams::{
+    Rng, STREAM_TX_MODES, StreamConfig, TestStream, high_level_stream, test_stream,
+};
 
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
@@ -46,6 +50,8 @@ options:
                    missing, unless named)
   --ffmpeg PATH    the FFmpeg executable (default: $VP9E_FFMPEG, then ffmpeg on PATH)
   --seeds N        streams per size and quantizer (default 1)
+  --bit-depth N    the streams' samples, 8 bits (default) or 10, profile 2, which the GPU does not
+                   code; at 10 bits one more stream has levels that only 10 bits have
   --gpu RUNTIME    code the streams on the GPU, on `cuda` or on `vulkan:N`, the Vulkan loader's
                    Nth device: the key frames on the GPU's decisions, the P frames on random
                    ones, each frame checked against the CPU reference encoder given the same
@@ -177,6 +183,7 @@ struct Options {
     named: bool,
     ffmpeg: PathBuf,
     seeds: usize,
+    bit_depth: u32,
     gpu: Option<String>,
     keep: Option<PathBuf>,
 }
@@ -188,6 +195,7 @@ impl Options {
             named: false,
             ffmpeg: std::env::var_os("VP9E_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
             seeds: 1,
+            bit_depth: 8,
             gpu: None,
             keep: None,
         };
@@ -216,13 +224,60 @@ impl Options {
                         .parse()
                         .map_err(|_| format!("--seeds needs a count\n\n{USAGE}"))?;
                 }
+                "--bit-depth" => {
+                    options.bit_depth = match value()?.as_str() {
+                        "8" => 8,
+                        "10" => 10,
+                        other => return Err(format!("--bit-depth is 8 or 10, not {other}")),
+                    };
+                }
                 "--gpu" => options.gpu = Some(value()?.clone()),
                 "--keep" => options.keep = Some(value()?.into()),
                 _ => return Err(format!("unknown option {flag}\n\n{USAGE}")),
             }
         }
+        if options.gpu.is_some() && options.bit_depth != 8 {
+            return Err("the GPU codes 8-bit streams only".to_owned());
+        }
         Ok(options)
     }
+}
+
+/// A coded stream of any bit depth, and what every decoder must output for its frames.
+struct OracleStream {
+    width: usize,
+    height: usize,
+    bit_depth: u32,
+    frames: Vec<Vec<u8>>,
+    /// Each picture's visible Y, U and V samples, as decoders write them.
+    planes: Vec<[Vec<u8>; 3]>,
+    md5s: Vec<[u8; 16]>,
+}
+
+impl<S: Sample> From<TestStream<S>> for OracleStream {
+    fn from(stream: TestStream<S>) -> Self {
+        let pictures = &stream.pictures;
+        Self {
+            width: pictures[0].width,
+            height: pictures[0].height,
+            bit_depth: S::BIT_DEPTH,
+            planes: pictures
+                .iter()
+                .map(|picture| [0, 1, 2].map(|p| picture.bytes(p)))
+                .collect(),
+            md5s: pictures.iter().map(|picture| picture.md5()).collect(),
+            frames: stream.frames,
+        }
+    }
+}
+
+/// The test stream of `config`, coded on the CPU at `bit_depth`.
+fn cpu_stream(config: &StreamConfig, bit_depth: u32) -> Result<OracleStream, String> {
+    match bit_depth {
+        10 => test_stream::<u16>(config).map(OracleStream::from),
+        _ => test_stream::<u8>(config).map(OracleStream::from),
+    }
+    .map_err(|e| format!("{e:?}"))
 }
 
 /// Runs every stream through every decoder; returns whether all matched.
@@ -287,23 +342,14 @@ fn oracle(options: &Options) -> Result<bool, String> {
                 let block = GPU_BLOCKS[streams % GPU_BLOCKS.len()];
                 #[cfg(windows)]
                 let stream = match &gpu {
-                    Some((coders, _)) => coders.stream(&config, block),
-                    None => test_stream(&config).map_err(|e| format!("{e:?}")),
+                    Some((coders, _)) => coders.stream(&config, block).map(OracleStream::from),
+                    None => cpu_stream(&config, options.bit_depth),
                 };
                 #[cfg(not(windows))]
-                let stream = test_stream(&config).map_err(|e| format!("{e:?}"));
+                let stream = cpu_stream(&config, options.bit_depth);
                 let stream = stream.map_err(|e| format!("{config:?}: {e}"))?;
-                let path = dir.join(format!(
-                    "{width}x{height}_q{base_q_idx}_{:016x}.ivf",
-                    config.seed
-                ));
-                write_ivf(&path, &stream.frames, width, height, 30)?;
-                if options.keep.is_some() {
-                    let md5s = stream.pictures.iter().map(Picture::md5);
-                    write_md5(&path.with_extension("md5"), md5s)?;
-                }
-                let mut line = format!(
-                    "{width}x{height} q {base_q_idx} {:?} tiles {}x{}{}:",
+                let what = format!(
+                    "{width}x{height} q {base_q_idx} {:?} tiles {}x{}{}",
                     config.tx_mode,
                     1 << config.tiles.log2_cols,
                     1 << config.tiles.log2_rows,
@@ -313,24 +359,25 @@ fn oracle(options: &Options) -> Result<bool, String> {
                         String::new()
                     }
                 );
-                for &decoder in &decoders {
-                    let verdict = match run(decoder, &options.ffmpeg, &path, &stream) {
-                        Ok(decoded) => compare(&decoded, &stream.pictures),
-                        Err(e) => Err(e),
-                    };
-                    match verdict {
-                        Ok(()) => write!(line, " {} ok", decoder.name()),
-                        Err(e) => {
-                            failures += 1;
-                            write!(line, " {} FAILED ({e})", decoder.name())
-                        }
-                    }
-                    .map_err(|e| e.to_string())?;
-                }
-                println!("{line}");
+                let depth = if options.bit_depth == 10 {
+                    "_10bit"
+                } else {
+                    ""
+                };
+                let name = format!(
+                    "{width}x{height}_q{base_q_idx}{depth}_{:016x}.ivf",
+                    config.seed
+                );
+                failures += check(options, &decoders, &dir.join(name), &what, &stream)?;
                 streams += 1;
             }
         }
+    }
+    if options.bit_depth == 10 {
+        let stream = high_level_stream().map_err(|e| format!("{e:?}"))?.into();
+        let path = dir.join("levels_past_14_bits.ivf");
+        failures += check(options, &decoders, &path, "levels past 14 bits", &stream)?;
+        streams += 1;
     }
     if options.keep.is_none() {
         // Best effort: a leftover temporary directory is harmless.
@@ -344,6 +391,39 @@ fn oracle(options: &Options) -> Result<bool, String> {
         names.join(",")
     );
     Ok(failures == 0)
+}
+
+/// Writes `stream` to the IVF file `path`, with its MD5 file when it is kept, runs it through
+/// every decoder and prints what each made of it after `what`. Returns how many failed.
+fn check(
+    options: &Options,
+    decoders: &[Decoder],
+    path: &Path,
+    what: &str,
+    stream: &OracleStream,
+) -> Result<usize, String> {
+    write_ivf(path, &stream.frames, stream.width, stream.height, 30)?;
+    if options.keep.is_some() {
+        write_md5(&path.with_extension("md5"), stream.md5s.iter().copied())?;
+    }
+    let mut line = format!("{what}:");
+    let mut failures = 0;
+    for &decoder in decoders {
+        let verdict = match run(decoder, &options.ffmpeg, path, stream) {
+            Ok(decoded) => compare(&decoded, stream),
+            Err(e) => Err(e),
+        };
+        match verdict {
+            Ok(()) => write!(line, " {} ok", decoder.name()),
+            Err(e) => {
+                failures += 1;
+                write!(line, " {} FAILED ({e})", decoder.name())
+            }
+        }
+        .map_err(|e| e.to_string())?;
+    }
+    println!("{line}");
+    Ok(failures)
 }
 
 /// Reads one raw I420 frame of `width` by `height`; `None` at the end of the input.
@@ -836,7 +916,7 @@ fn run(
     decoder: Decoder,
     ffmpeg: &Path,
     path: &Path,
-    stream: &TestStream,
+    stream: &OracleStream,
 ) -> Result<Vec<Vec<u8>>, String> {
     match decoder {
         Decoder::Rusty => {
@@ -849,11 +929,13 @@ fn run(
                     let frame = d.next_frame().map_err(|e| e.to_string())?;
                     let (w, h) = (frame.width as usize, frame.height as usize);
                     let chroma = (w.div_ceil(2), h.div_ceil(2));
+                    // Above 8 bits rusty_vp9 gives each sample as a little-endian 16-bit word.
+                    let bytes = if frame.bit_depth > 8 { 2 } else { 1 };
                     let mut samples = Vec::new();
                     for (p, (pw, ph)) in [(w, h), chroma, chroma].into_iter().enumerate() {
                         let (plane, stride) = (&frame.planes[p], frame.strides[p]);
                         for row in 0..ph {
-                            samples.extend(&plane[row * stride..row * stride + pw]);
+                            samples.extend(&plane[row * stride..row * stride + pw * bytes]);
                         }
                     }
                     Ok(samples)
@@ -866,17 +948,22 @@ fn run(
             } else {
                 "vp9"
             };
+            // The stream's own format: FFmpeg would convert to any other without a word.
+            let format = match stream.bit_depth {
+                10 => "yuv420p10le",
+                _ => "yuv420p",
+            };
             let output = Command::new(ffmpeg)
                 .args(["-v", "error", "-c:v", codec, "-i"])
                 .arg(path)
-                .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+                .args(["-f", "rawvideo", "-pix_fmt", format, "-"])
                 .output()
                 .map_err(|e| e.to_string())?;
             if !output.status.success() {
                 let message = String::from_utf8_lossy(&output.stderr);
                 return Err(message.lines().next().unwrap_or("failed").to_owned());
             }
-            let size = frame_size(&stream.pictures[0]);
+            let size: usize = stream.planes[0].iter().map(Vec::len).sum();
             if output.stdout.len() != size * stream.frames.len() {
                 return Err(format!(
                     "{} bytes of output for {} frames",
@@ -889,29 +976,25 @@ fn run(
     }
 }
 
-fn frame_size(picture: &Picture) -> usize {
-    (0..3)
-        .map(|p| {
-            let (w, h) = picture.plane_size(p);
-            w * h
-        })
-        .sum()
-}
-
 /// Where the first decoded frame differs from what the reference reconstructed.
-fn compare(decoded: &[Vec<u8>], pictures: &[Picture]) -> Result<(), String> {
-    if decoded.len() != pictures.len() {
-        return Err(format!("{} frames for {}", decoded.len(), pictures.len()));
+fn compare(decoded: &[Vec<u8>], stream: &OracleStream) -> Result<(), String> {
+    if decoded.len() != stream.planes.len() {
+        return Err(format!(
+            "{} frames for {}",
+            decoded.len(),
+            stream.planes.len()
+        ));
     }
-    for (f, (samples, picture)) in decoded.iter().zip(pictures).enumerate() {
+    let bytes = if stream.bit_depth > 8 { 2 } else { 1 };
+    for (f, (samples, planes)) in decoded.iter().zip(&stream.planes).enumerate() {
         let mut offset = 0;
-        for p in 0..3 {
-            let expected = picture.visible(p);
+        for (p, expected) in planes.iter().enumerate() {
             let got = samples
                 .get(offset..offset + expected.len())
                 .unwrap_or_default();
             if let Some(i) = expected.iter().zip(got).position(|(a, b)| a != b) {
-                let w = picture.plane_size(p).0;
+                let w = stream.width.div_ceil(if p == 0 { 1 } else { 2 });
+                let i = i / bytes;
                 return Err(format!("frame {f} plane {p} at ({}, {})", i % w, i / w));
             }
             if got.len() != expected.len() {

@@ -29,6 +29,7 @@ jobs:
       - run: cargo test -p vp9e-core -p vp9e-ref
       # Test streams against the in-process decoder; hosted runners have no pinned FFmpeg.
       - run: cargo run --release -p vp9e-cli -- oracle --decoders rusty
+      - run: cargo run --release -p vp9e-cli -- oracle --decoders rusty --bit-depth 10
 
   # The minimum supported version is the one in Cargo.toml, checked on exactly that version.
   msrv:

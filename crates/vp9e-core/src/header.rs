@@ -24,15 +24,18 @@ const SYNC_CODE: u32 = 0x49_8342;
 pub enum Profile {
     /// 8-bit 4:2:0.
     Zero,
-    /// 10- or 12-bit 4:2:0.
-    Two(HighBitDepth),
+    /// 10-bit 4:2:0. The profile's 12-bit samples are not produced.
+    Two,
 }
 
-/// The sample depth of profile 2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HighBitDepth {
-    Ten,
-    Twelve,
+impl Profile {
+    /// The bits of a sample: the specification's `BitDepth`.
+    pub const fn bit_depth(self) -> u32 {
+        match self {
+            Self::Zero => 8,
+            Self::Two => 10,
+        }
+    }
 }
 
 /// The colour matrix signalled in the bitstream. sRGB exists only in 4:4:4 profiles.
@@ -261,7 +264,7 @@ fn write_profile(w: &mut BitWriter<'_>, profile: Profile) {
     w.write_literal(
         match profile {
             Profile::Zero => 0,
-            Profile::Two(_) => 1,
+            Profile::Two => 1,
         },
         2,
     );
@@ -462,8 +465,8 @@ impl FrameHeader {
     }
 
     fn write_color(&self, w: &mut BitWriter<'_>) {
-        if let Profile::Two(depth) = self.profile {
-            w.write_bit(depth == HighBitDepth::Twelve);
+        if self.profile == Profile::Two {
+            w.write_bit(false); // ten_or_twelve_bit
         }
         w.write_literal(self.color.space as u32, 3);
         // Not sRGB: the range follows, and profiles 0 and 2 imply 4:2:0 with no further bits.
@@ -832,7 +835,7 @@ mod tests {
     #[test]
     fn profile_two_parses_back() {
         let mut header = key(1920, 1080);
-        header.profile = Profile::Two(HighBitDepth::Ten);
+        header.profile = Profile::Two;
         header.color = ColorConfig {
             space: ColorSpace::Bt2020,
             full_range: false,

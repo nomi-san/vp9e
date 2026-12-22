@@ -9,6 +9,8 @@
 
 use vp9e_core::block::{TxSize, TxType};
 
+use crate::sample::Sample;
+
 /// Coefficients whose inverse transform breaks the specification's range requirements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NonConformant;
@@ -42,12 +44,6 @@ fn sin64(angle: i64) -> i64 {
 
 fn round2(x: i64, n: u32) -> i64 {
     (x + (1 << (n - 1))) >> n
-}
-
-/// `Clip1` at 8 bits.
-#[expect(clippy::cast_sign_loss, reason = "clamped to 0..=255")]
-pub(crate) fn clip_pixel(value: i64) -> u8 {
-    value.clamp(0, 255) as u8
 }
 
 /// The bit reversal of the low `bits` bits of `x`.
@@ -404,25 +400,25 @@ pub fn inverse_transform_2d(
 
 /// The 8.6.2 reconstruct process: dequantizes `levels` (the `n0 * n0` coefficient levels of one
 /// transform block in raster order) with `dc_q` and `ac_q`, inverse transforms them, and adds the
-/// residual to the prediction in `dst`, rows `stride` apart, clipping to 8 bits. Levels that
+/// residual to the prediction in `dst`, rows `stride` apart, clipping to a sample. Levels that
 /// break the specification's range requirements leave `dst` unchanged.
 #[expect(
     clippy::too_many_arguments,
     reason = "the specification's inputs, one to one"
 )]
-pub fn reconstruct(
+pub fn reconstruct<S: Sample>(
     levels: &[i32],
     size: TxSize,
     tx_type: TxType,
     lossless: bool,
     dc_q: i32,
     ac_q: i32,
-    dst: &mut [u8],
+    dst: &mut [S],
     stride: usize,
 ) -> Result<(), NonConformant> {
     let n0 = size.width();
     let denominator = if size == TxSize::Tx32x32 { 2 } else { 1 };
-    let max = (1i64 << 15) - 1;
+    let max = (1i64 << (7 + S::BIT_DEPTH)) - 1;
     let mut conformant = true;
     let mut block = [0i64; 32 * 32];
     let block = &mut block[..n0 * n0];
@@ -435,11 +431,11 @@ pub fn reconstruct(
     if !conformant {
         return Err(NonConformant);
     }
-    inverse_transform_2d(block, size, tx_type, lossless, 8)?;
+    inverse_transform_2d(block, size, tx_type, lossless, S::BIT_DEPTH)?;
     for i in 0..n0 {
         for j in 0..n0 {
             let p = &mut dst[i * stride + j];
-            *p = clip_pixel(i64::from(*p) + block[i * n0 + j]);
+            *p = S::clip(i64::from(p.value()) + block[i * n0 + j]);
         }
     }
     Ok(())
@@ -540,36 +536,26 @@ mod tests {
 
     #[test]
     fn out_of_range_coefficients_are_reported() {
-        let mut levels = [0i32; 16];
-        levels[0] = 4000;
-        let mut dst = [128u8; 16];
-        // 4000 * 1336 does not fit in 16 bits.
-        assert_eq!(
-            reconstruct(
-                &levels,
-                TxSize::Tx4x4,
-                TxType::DctDct,
-                false,
-                1336,
-                1828,
-                &mut dst,
-                4
-            ),
-            Err(NonConformant)
-        );
-        levels[0] = 20;
-        assert_eq!(
-            reconstruct(
-                &levels,
-                TxSize::Tx4x4,
-                TxType::DctDct,
-                false,
-                8,
-                8,
-                &mut dst,
-                4
-            ),
-            Ok(())
-        );
+        check_range::<u8>();
+        check_range::<u16>();
+    }
+
+    /// Coefficients up to the ends of a signed integer of 8 + BitDepth bits are taken, those one
+    /// past them reported.
+    fn check_range<S: Sample>() {
+        let end = 1i32 << (7 + S::BIT_DEPTH);
+        for (coefficient, taken) in [
+            (end - 1, true),
+            (end, false),
+            (-end, true),
+            (-end - 1, false),
+        ] {
+            let mut levels = [0i32; 16];
+            levels[0] = coefficient;
+            let (size, dct) = (TxSize::Tx4x4, TxType::DctDct);
+            let mut dst = [S::default(); 16];
+            let result = reconstruct(&levels, size, dct, false, 1, 1, &mut dst, 4);
+            assert_eq!(result.is_ok(), taken, "{:?} {coefficient}", S::PROFILE);
+        }
     }
 }

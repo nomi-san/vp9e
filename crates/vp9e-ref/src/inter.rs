@@ -9,18 +9,18 @@ use vp9e_core::modes::Mv;
 use vp9e_core::tables::filter::SUBPEL_FILTERS;
 
 use crate::encoder::{Layout, Picture};
-use crate::transform::clip_pixel;
+use crate::sample::Sample;
 
 /// `INTERP_EXTEND`: how far past a block, in samples, the filter taps reach.
 const INTERP_EXTEND: isize = 4;
 
 /// The eight taps of `kernel` applied to `samples`, rounded off by 7 bits (`Round2(sum, 7)`) and
 /// clipped to a sample.
-fn filtered(kernel: &[i16; 8], samples: impl Fn(isize) -> i32) -> i32 {
+fn filtered<S: Sample>(kernel: &[i16; 8], samples: impl Fn(isize) -> i32) -> S {
     let sum: i32 = (0..8)
         .map(|t| i32::from(kernel[t]) * samples(t.cast_signed()))
         .sum();
-    i32::from(clip_pixel(i64::from((sum + 64) >> 7)))
+    S::clip(i64::from((sum + 64) >> 7))
 }
 
 /// Predicts every plane of the block of `size` at `(mi_row, mi_col)` from `reference`,
@@ -33,9 +33,9 @@ fn filtered(kernel: &[i16; 8], samples: impl Fn(isize) -> i32) -> i32 {
     clippy::too_many_arguments,
     reason = "the block, where it is, and how it predicts"
 )]
-pub fn predict_inter(
-    dst: &mut Picture,
-    reference: &Picture,
+pub fn predict_inter<S: Sample>(
+    dst: &mut Picture<S>,
+    reference: &Picture<S>,
     layout: &Layout,
     mi_row: usize,
     mi_col: usize,
@@ -73,12 +73,12 @@ pub fn predict_inter(
         let sample = |row: isize, col: isize| {
             let at = row.clamp(0, last_y).unsigned_abs() * src_stride
                 + col.clamp(0, last_x).unsigned_abs();
-            i32::from(src[at])
+            src[at].value()
         };
         let kernel_x = &kernels[(start_x & 15).unsigned_abs()];
         let kernel_y = &kernels[(start_y & 15).unsigned_abs()];
         let (col0, row0) = ((start_x >> 4) - 3, (start_y >> 4) - 3);
-        let mut intermediate = std::vec![0i32; (h + 7) * w];
+        let mut intermediate = std::vec![S::default(); (h + 7) * w];
         for r in 0..h + 7 {
             for c in 0..w {
                 let col = col0 + c.cast_signed();
@@ -89,8 +89,9 @@ pub fn predict_inter(
         let dst_stride = dst.strides[plane];
         for r in 0..h {
             for c in 0..w {
-                let value = filtered(kernel_y, |t| intermediate[(r + t.unsigned_abs()) * w + c]);
-                dst.planes[plane][(y + r) * dst_stride + x + c] = clip_pixel(i64::from(value));
+                dst.planes[plane][(y + r) * dst_stride + x + c] = filtered(kernel_y, |t| {
+                    intermediate[(r + t.unsigned_abs()) * w + c].value()
+                });
             }
         }
     }
@@ -179,7 +180,7 @@ mod tests {
                                 * i32::from(reference.planes[1][(y + t - 3) * 32 + x + 1])
                         })
                         .sum();
-                    clip_pixel(i64::from((sum + 64) >> 7))
+                    u8::clip(i64::from((sum + 64) >> 7))
                 });
             }
         }

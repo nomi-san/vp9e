@@ -16,11 +16,12 @@ use vp9e_core::loopfilter::Levels;
 use vp9e_core::modes::{BlockInfo, InterMode, Prediction};
 
 use crate::encoder::{Layout, Picture};
+use crate::sample::Sample;
 
 /// Filters `picture`, the reconstruction of a frame of `grid`'s blocks, in place (8.8), each
 /// block's edges by its transform size.
-pub fn loop_filter(
-    picture: &mut Picture,
+pub fn loop_filter<S: Sample>(
+    picture: &mut Picture<S>,
     grid: &[BlockInfo],
     layout: &Layout,
     levels: &Levels,
@@ -52,8 +53,8 @@ struct Superblock {
     vertical: bool,
 }
 
-fn filter_superblock(
-    picture: &mut Picture,
+fn filter_superblock<S: Sample>(
+    picture: &mut Picture<S>,
     grid: &[BlockInfo],
     layout: &Layout,
     levels: &Levels,
@@ -129,7 +130,7 @@ fn filter_superblock(
                 mi_rows,
                 mi_cols,
             );
-            let strength = Strength::new(lvl, sharpness);
+            let strength = Strength::new(lvl, sharpness, S::BIT_DEPTH);
             let stride = picture.strides[sb.plane];
             let line = Line {
                 start: (y >> sub_y) * stride + (x >> sub_x),
@@ -185,7 +186,7 @@ fn filter_size(
     }
 }
 
-/// How strongly an edge is filtered (8.8.4).
+/// How strongly an edge is filtered (8.8.4), at the samples' scale (8.8.5.1).
 struct Strength {
     limit: i32,
     blimit: i32,
@@ -193,7 +194,7 @@ struct Strength {
 }
 
 impl Strength {
-    fn new(lvl: u8, sharpness: u8) -> Self {
+    fn new(lvl: u8, sharpness: u8, bit_depth: u32) -> Self {
         let lvl = i32::from(lvl);
         let shift = match sharpness {
             0 => 0,
@@ -205,10 +206,11 @@ impl Strength {
         } else {
             (lvl >> shift).max(1)
         };
+        let scale = bit_depth - 8;
         Self {
-            limit,
-            blimit: 2 * (lvl + 2) + limit,
-            thresh: lvl >> 4,
+            limit: limit << scale,
+            blimit: (2 * (lvl + 2) + limit) << scale,
+            thresh: (lvl >> 4) << scale,
         }
     }
 }
@@ -230,8 +232,8 @@ impl Line {
 }
 
 /// 8.8.5: the masks, then the narrow filter, the wide filter over 8 or the wide filter over 16.
-fn filter_line(samples: &mut [u8], line: &Line, strength: &Strength, size: TxSize) {
-    let s = |k: isize| i32::from(samples[line.at(k)]);
+fn filter_line<S: Sample>(samples: &mut [S], line: &Line, strength: &Strength, size: TxSize) {
+    let s = |k: isize| samples[line.at(k)].value();
     let (q0, q1, q2, q3) = (s(0), s(1), s(2), s(3));
     let (p0, p1, p2, p3) = (s(-1), s(-2), s(-3), s(-4));
     let hev = (p1 - p0).abs() > strength.thresh || (q1 - q0).abs() > strength.thresh;
@@ -246,7 +248,7 @@ fn filter_line(samples: &mut [u8], line: &Line, strength: &Strength, size: TxSiz
     if !filter {
         return;
     }
-    let near = |a: i32, b: i32| (a - b).abs() <= 1;
+    let near = |a: i32, b: i32| (a - b).abs() <= 1 << (S::BIT_DEPTH - 8);
     let flat = size >= TxSize::Tx8x8
         && near(p1, p0)
         && near(q1, q0)
@@ -264,21 +266,19 @@ fn filter_line(samples: &mut [u8], line: &Line, strength: &Strength, size: TxSiz
     }
 }
 
-/// filter4_clamp: a signed 8-bit value.
-fn clamp4(v: i32) -> i32 {
-    v.clamp(-128, 127)
-}
-
 /// 8.8.5.2: one or two samples each side.
-fn narrow(samples: &mut [u8], line: &Line, hev: bool) {
-    let s = |k: isize| i32::from(samples[line.at(k)]) - 128;
+fn narrow<S: Sample>(samples: &mut [S], line: &Line, hev: bool) {
+    // Samples count from the middle of their range, and filter4_clamp keeps them in it.
+    let middle = 1 << (S::BIT_DEPTH - 1);
+    let clamp4 = |v: i32| v.clamp(-middle, middle - 1);
+    let s = |k: isize| samples[line.at(k)].value() - middle;
     let (ps1, ps0, qs0, qs1) = (s(-2), s(-1), s(0), s(1));
     let filter = if hev { clamp4(ps1 - qs1) } else { 0 };
     let filter = clamp4(filter + 3 * (qs0 - ps0));
     let filter1 = clamp4(filter + 4) >> 3;
     let filter2 = clamp4(filter + 3) >> 3;
     let mut set = |k: isize, v: i32| {
-        samples[line.at(k)] = u8::try_from(clamp4(v) + 128).expect("a sample");
+        samples[line.at(k)] = S::clip(i64::from(clamp4(v) + middle));
     };
     set(0, qs0 - filter1);
     set(-1, ps0 + filter2);
@@ -291,9 +291,9 @@ fn narrow(samples: &mut [u8], line: &Line, hev: bool) {
 
 /// 8.8.5.3: a low-pass filter over 2^`log2_size` taps, the samples past the outermost ones
 /// repeating them.
-fn wide(samples: &mut [u8], line: &Line, log2_size: u32) {
+fn wide<S: Sample>(samples: &mut [S], line: &Line, log2_size: u32) {
     let n: isize = (1 << (log2_size - 1)) - 1;
-    let s = |k: isize| i32::from(samples[line.at(k)]);
+    let s = |k: isize| samples[line.at(k)].value();
     let filtered: Vec<i32> = (-n..n)
         .map(|i| {
             let t = s(i) + (-n..=n).map(|j| s((i + j).clamp(-(n + 1), n))).sum::<i32>();
@@ -301,6 +301,6 @@ fn wide(samples: &mut [u8], line: &Line, log2_size: u32) {
         })
         .collect();
     for (i, value) in (-n..n).zip(filtered) {
-        samples[line.at(i)] = u8::try_from(value).expect("a sample");
+        samples[line.at(i)] = S::clip(i64::from(value));
     }
 }

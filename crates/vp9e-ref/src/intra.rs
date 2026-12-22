@@ -5,7 +5,7 @@
 use vp9e_core::block::TxSize;
 use vp9e_core::modes::IntraMode;
 
-use crate::transform::clip_pixel;
+use crate::sample::Sample;
 
 /// Which neighboring samples a transform block may read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,8 +23,8 @@ pub struct Edges {
 /// transform block that starts inside the frame whole: the frame's size rounded up to 64 in
 /// luma.
 #[derive(Debug)]
-pub struct PlaneMut<'a> {
-    pub samples: &'a mut [u8],
+pub struct PlaneMut<'a, S = u8> {
+    pub samples: &'a mut [S],
     pub stride: usize,
     /// The last column and row of the mode-info-aligned frame in this plane: `(MiCols * 8 >>
     /// subsampling_x) - 1` and the same for rows.
@@ -32,8 +32,12 @@ pub struct PlaneMut<'a> {
     pub max_y: usize,
 }
 
-fn round2(x: u32, n: u32) -> u8 {
-    clip_pixel(i64::from((x + (1 << (n - 1))) >> n))
+fn sample<S: Sample>(value: u32) -> S {
+    S::clip(i64::from(value))
+}
+
+fn round2<S: Sample>(x: u32, n: u32) -> S {
+    sample((x + (1 << (n - 1))) >> n)
 }
 
 /// Predicts the transform block of size `tx_size` at `(x, y)` with `mode`, writing the
@@ -42,10 +46,10 @@ fn round2(x: u32, n: u32) -> u8 {
     clippy::needless_range_loop,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "the specification's index loops over 8-bit samples, with the above row indexed from -1"
+    reason = "the specification's index loops, with the above row indexed from -1"
 )]
-pub fn predict(
-    plane: &mut PlaneMut<'_>,
+pub fn predict<S: Sample>(
+    plane: &mut PlaneMut<'_, S>,
     x: usize,
     y: usize,
     edges: Edges,
@@ -55,7 +59,9 @@ pub fn predict(
     let log2 = tx_size.log2();
     let size = tx_size.width();
     let stride = plane.stride;
-    let at = |s: &[u8], row: usize, col: usize| u32::from(s[row * stride + col]);
+    let at = |s: &[S], row: usize, col: usize| s[row * stride + col].value() as u32;
+    // Samples outside the frame or the tile are the middle of the range, or next to it.
+    let middle = 1u32 << (S::BIT_DEPTH - 1);
 
     // aboveRow[-1..2 * size - 1] is held as above[0..=2 * size].
     let mut above = [0u32; 65];
@@ -65,7 +71,7 @@ pub fn predict(
         above[1 + i] = if edges.have_above {
             at(s, y - 1, plane.max_x.min(x + i))
         } else {
-            127
+            middle - 1
         };
     }
     for i in size..2 * size {
@@ -77,36 +83,36 @@ pub fn predict(
     }
     above[0] = match (edges.have_above, edges.have_left) {
         (true, true) => at(s, y - 1, plane.max_x.min(x - 1)),
-        (true, false) => 129,
-        (false, _) => 127,
+        (true, false) => middle + 1,
+        (false, _) => middle - 1,
     };
     for (i, l) in left.iter_mut().enumerate().take(size) {
         *l = if edges.have_left {
             at(s, plane.max_y.min(y + i), x - 1)
         } else {
-            129
+            middle + 1
         };
     }
     // aboveRow[k] for k in -1..
     let a = |k: isize| above[(k + 1) as usize];
 
-    let mut pred = [[0u8; 32]; 32];
+    let mut pred = [[S::default(); 32]; 32];
     match mode {
         IntraMode::V => {
             for row in pred.iter_mut().take(size) {
                 for (j, p) in row.iter_mut().enumerate().take(size) {
-                    *p = above[1 + j] as u8;
+                    *p = sample(above[1 + j]);
                 }
             }
         }
         IntraMode::H => {
             for (i, row) in pred.iter_mut().enumerate().take(size) {
-                row[..size].fill(left[i] as u8);
+                row[..size].fill(sample(left[i]));
             }
         }
         IntraMode::D207 => {
             for j in 0..size {
-                pred[size - 1][j] = left[size - 1] as u8;
+                pred[size - 1][j] = sample(left[size - 1]);
             }
             for i in 0..size - 1 {
                 pred[i][0] = round2(left[i] + left[i + 1], 1);
@@ -128,7 +134,7 @@ pub fn predict(
                     pred[i][j] = if i + j + 2 < size * 2 {
                         round2(a(k) + a(k + 1) * 2 + a(k + 2), 2)
                     } else {
-                        a(2 * size as isize - 1) as u8
+                        sample(a(2 * size as isize - 1))
                     };
                 }
             }
@@ -204,9 +210,8 @@ pub fn predict(
         IntraMode::Tm => {
             for i in 0..size {
                 for j in 0..size {
-                    pred[i][j] = clip_pixel(
-                        i64::from(above[1 + j]) + i64::from(left[i]) - i64::from(above[0]),
-                    );
+                    pred[i][j] =
+                        S::clip(i64::from(above[1 + j]) + i64::from(left[i]) - i64::from(above[0]));
                 }
             }
         }
@@ -217,10 +222,10 @@ pub fn predict(
                 (true, true) => (sum_above + sum_left + size as u32) >> (log2 + 1),
                 (true, false) => (sum_left + (1 << (log2 - 1))) >> log2,
                 (false, true) => (sum_above + (1 << (log2 - 1))) >> log2,
-                (false, false) => 128,
+                (false, false) => middle,
             };
             for row in pred.iter_mut().take(size) {
-                row[..size].fill(value as u8);
+                row[..size].fill(sample(value));
             }
         }
     }

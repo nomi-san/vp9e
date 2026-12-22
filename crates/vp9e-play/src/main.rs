@@ -291,13 +291,15 @@ options:
         use crate::lavc::HWACCELS;
         use vp9e_core::compressed::TxMode;
         use vp9e_core::header::TileLayout;
-        use vp9e_ref::streams::{StreamConfig, test_stream};
+        use vp9e_ref::sample::Sample;
+        use vp9e_ref::streams::{StreamConfig, TestStream, test_stream};
 
-        /// Decodes a test stream and compares each picture with the reference reconstruction.
-        fn decodes_to_the_reference(hwaccel: Option<Hwaccel>) {
+        /// Decodes a test stream of `S`'s bit depth and compares each picture with the reference
+        /// reconstruction.
+        fn decodes_to_the_reference<S: Sample>(hwaccel: Option<Hwaccel>) {
             let lavc = load(None).unwrap();
             // At least 128 pixels each way, the least NVIDIA's decoder takes.
-            let stream = test_stream(&StreamConfig {
+            let stream: TestStream<S> = test_stream(&StreamConfig {
                 width: 200,
                 height: 136,
                 base_q_idx: 60,
@@ -323,13 +325,16 @@ options:
         #[test]
         #[ignore = "needs FFmpeg's DLLs"]
         fn software_decoding_gives_the_reference() {
-            decodes_to_the_reference(None);
+            decodes_to_the_reference::<u8>(None);
+            decodes_to_the_reference::<u16>(None);
         }
 
         #[test]
         #[ignore = "needs FFmpeg's DLLs and a D3D11 GPU"]
         fn d3d11va_decoding_gives_the_reference() {
-            decodes_to_the_reference(HWACCELS.iter().find(|h| h.name == "d3d11va").copied());
+            let d3d11va = HWACCELS.iter().find(|h| h.name == "d3d11va").copied();
+            decodes_to_the_reference::<u8>(d3d11va);
+            decodes_to_the_reference::<u16>(d3d11va);
         }
     }
 }

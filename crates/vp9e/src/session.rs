@@ -684,8 +684,8 @@ fn p_frame_table((best, worst): (u8, u8)) -> Box<Table> {
         let lf = loop_filter(q, false);
         let quantization = quantization(q);
         Picked {
-            quant_y: kernel_quantizer(quantizer(&quantization, 0)),
-            quant_uv: kernel_quantizer(quantizer(&quantization, 1)),
+            quant_y: kernel_quantizer(quantizer(&quantization, 0, Profile::Zero)),
+            quant_uv: kernel_quantizer(quantizer(&quantization, 1, Profile::Zero)),
             sad_per_bit: cost::sad_per_bit(q),
             rdmult: cost::rdmult(q),
             refresh_q: u32::from(refresh_q(q, best, worst)),
