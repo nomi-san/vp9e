@@ -2,6 +2,28 @@
 
 Working log, newest first.
 
+## 2026-12-22 - M8.3: the loop filter takes 15% less time through Vulkan on an RTX 5060
+
+- The words a thread loads go through one array, read inside a small loop that is left a loop, and
+  the words it stores are packed in an unrolled one. NVIDIA's Vulkan compiler makes slower code of
+  the first with the loop unrolled or each word a variable of its own, Intel's of the second as a
+  loop. Both bit depths take this form, in less code: 10-bit samples need no array of their own for
+  their second word.
+- A 1080p frame of a game at q 100, p50, the old kernel and the new in turn within one process:
+
+  | GPU | 8 bits | 10 bits |
+  |---|---|---|
+  | RTX 5060, Vulkan | 0.428 -> 0.366 ms | 0.422 -> 0.358 ms |
+  | RTX 5060, CUDA | 0.425 -> 0.425 ms | 0.388 -> 0.388 ms |
+  | RX 9060 XT | 0.355 -> 0.355 ms | 0.339 -> 0.339 ms |
+  | Radeon 780M | 0.872 -> 0.873 ms | 0.939 -> 0.937 ms |
+  | Arc A380 | 1.091 -> 1.052 ms | 1.198 -> 1.198 ms |
+
+  Beside a synthetic load of 7 ms a pass the gains are the same: 14 and 15% on the RTX 5060, 3% on
+  the Arc A380.
+- Tests: both kernels match the CPU reference on these GPUs. Each of 16 mistakes made in turn in the
+  code that moves the samples fails a test at every bit depth where it changes the result.
+
 ## 2026-12-22 - M8.3: 10-bit pictures on the GPU, P010 input and the loop filter
 
 - Pictures on the GPU hold 10-bit samples too, two to a 32-bit word where 8-bit ones lie four to a
@@ -27,9 +49,10 @@ Working log, newest first.
   on CUDA and Vulkan, an RX 9060 XT, a Radeon 780M and an Arc A380. Each of 24 mistakes made in turn
   in the two 10-bit kernels fails a test.
 - Known to fail: on the Radeon built into a desktop Ryzen (RDNA2, driver 32.0.21045.35002) a P010
-  picture of 1920x1080 comes out wrong, alike every time. The first 2 MiB of its luma plane, a 4 MiB
-  buffer, hold what belongs 2 MiB further on, as if both parts were one piece of memory. Smaller
-  pictures are right there.
+  picture of 1920x1080 comes out wrong, the first 2 MiB of its luma plane holding what belongs 2 MiB
+  further on. It is not the kernel: plain copies through buffers of 3 to 8 MiB come back wrong there
+  too, two parts of a buffer being one piece of memory. 1080p pictures were right on that GPU with
+  the driver before.
 
 ## 2026-12-22 - M6.6: a cached CUDA graph no longer outlives what it names
 

@@ -27,8 +27,8 @@ static const uint THREADS = BIT_DEPTH > 8 ? 128 : 64;
 // The region: up to 8 + 64 rows of 8 + 64 samples.
 static const uint REGION = 72;
 // The most words of a region a thread moves, (72 / 4) x 72 over the workgroup's threads. A word is
-// four samples side by side: at 10 bits FOUR_WORDS, two, 32-bit words, moved together, the other
-// one in second[]. With a row and a column for each, an Arc A380 took 1.9 times the 8-bit time.
+// four samples side by side: at 10 bits FOUR_WORDS, two, 32-bit words, moved together. With a row
+// and a column for each, an Arc A380 took 1.9 times the 8-bit time.
 static const uint THREAD_WORDS = (REGION / 4 * REGION + THREADS - 1) / THREADS;
 static const uint FOUR_WORDS = 4 / WORD_SAMPLES;
 static groupshared int g_s[72 * 72];
@@ -212,29 +212,30 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
         rows[j] = rows[j - 1] + THREADS / words + carry;
     }
     uint base = (y0 - top) * (stride / WORD_SAMPLES) + (x0 - left) / WORD_SAMPLES;
-    uint loaded[THREAD_WORDS];
-    uint second[THREAD_WORDS];
+    uint loaded[THREAD_WORDS * FOUR_WORDS];
     [ForceUnroll]
     for (uint j = 0; j < THREAD_WORDS; j++)
     {
         bool inside = t + THREADS * j < count;
         uint r = inside ? rows[j] : top + size - 1;
         uint c = inside ? columns[j] : words - 1;
-        loaded[j] = samples[base + r * (stride / WORD_SAMPLES) + c * FOUR_WORDS];
-        if (FOUR_WORDS == 2)
-            second[j] = samples[base + r * (stride / WORD_SAMPLES) + c * FOUR_WORDS + 1];
+        [ForceUnroll]
+        for (uint w = 0; w < FOUR_WORDS; w++)
+            loaded[j * FOUR_WORDS + w] =
+                samples[base + r * (stride / WORD_SAMPLES) + c * FOUR_WORDS + w];
     }
     [ForceUnroll]
     for (uint j = 0; j < THREAD_WORDS; j++)
     {
         if (t + THREADS * j < count)
         {
+            // Not unrolled, its words read out of the array: with either undone, Vulkan on an RTX
+            // 5060 took 17% longer over the whole filter (D331).
             for (uint b = 0; b < 4; b++)
             {
-                uint word = FOUR_WORDS == 1 || b < 2 ? loaded[j] : second[j];
-                uint half = FOUR_WORDS == 1 ? b : b % 2;
+                uint word = loaded[j * FOUR_WORDS + b / WORD_SAMPLES];
                 g_s[rows[j] * REGION + columns[j] * 4 + b] =
-                    int((word >> (half * SAMPLE_BITS)) & SAMPLE_MASK);
+                    int((word >> (b % WORD_SAMPLES * SAMPLE_BITS)) & SAMPLE_MASK);
             }
         }
     }
@@ -268,34 +269,33 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
     GroupMemoryBarrierWithGroupSync();
 
     // Back likewise: the samples all first, then the stores.
-    uint packed[THREAD_WORDS];
+    uint packed[THREAD_WORDS * FOUR_WORDS];
     [ForceUnroll]
     for (uint j = 0; j < THREAD_WORDS; j++)
     {
         bool inside = t + THREADS * j < count;
         uint r = inside ? rows[j] : top + size - 1;
         uint c = inside ? columns[j] : words - 1;
-        packed[j] = 0;
-        for (uint b = 0; b < WORD_SAMPLES; b++)
-            packed[j] |= uint(g_s[r * REGION + c * 4 + b]) << (b * SAMPLE_BITS);
-    }
-    [ForceUnroll]
-    for (uint j = 0; FOUR_WORDS == 2 && j < THREAD_WORDS; j++)
-    {
-        bool inside = t + THREADS * j < count;
-        uint r = inside ? rows[j] : top + size - 1;
-        uint c = inside ? columns[j] : words - 1;
-        second[j] = uint(g_s[r * REGION + c * 4 + 2]) | uint(g_s[r * REGION + c * 4 + 3]) << 16;
+        [ForceUnroll]
+        for (uint w = 0; w < FOUR_WORDS; w++)
+        {
+            uint word = 0;
+            // Unrolled, which took an Arc A380 3 to 4% less time at 8 bits.
+            [ForceUnroll]
+            for (uint b = 0; b < WORD_SAMPLES; b++)
+                word |= uint(g_s[r * REGION + c * 4 + w * WORD_SAMPLES + b]) << (b * SAMPLE_BITS);
+            packed[j * FOUR_WORDS + w] = word;
+        }
     }
     [ForceUnroll]
     for (uint j = 0; j < THREAD_WORDS; j++)
     {
         if (t + THREADS * j < count)
         {
-            samples[base + rows[j] * (stride / WORD_SAMPLES) + columns[j] * FOUR_WORDS] = packed[j];
-            if (FOUR_WORDS == 2)
-                samples[base + rows[j] * (stride / WORD_SAMPLES) + columns[j] * FOUR_WORDS + 1] =
-                    second[j];
+            [ForceUnroll]
+            for (uint w = 0; w < FOUR_WORDS; w++)
+                samples[base + rows[j] * (stride / WORD_SAMPLES) + columns[j] * FOUR_WORDS + w] =
+                    packed[j * FOUR_WORDS + w];
         }
     }
 }
