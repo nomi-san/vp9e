@@ -2,6 +2,24 @@
 
 Working log, newest first.
 
+## 2026-12-22 - M6.8: on Arc A-series GPUs a session runs on the graphics queue
+
+- Intel's Arc A-series (DG2) never runs its compute engine beside its graphics engine: the firmware
+  gives them turns, to work around the hardware, as Intel's Linux driver says. Under Windows, on an
+  Arc A380, a graphics engine kept busy held its turn for about 64 ms, whatever the compute queue's
+  priority or the process's class: beside such a load a session took 149 ms a frame where it takes
+  22 alone, every stage at its idle speed but the one running when a turn ended.
+- On those GPUs, known by their PCI IDs, the Vulkan runtime now takes the graphics family's queue,
+  at HIGH as before. Every other GPU keeps its compute-only queue.
+- Arc A380, 1080p pictures back to back at q 100, beside a synthetic load of 7 ms a pass, two runs
+  of each build in turn, p50 / p95: 149 / 149 -> 29 / 42 ms; idle 21.7 / 23.2 -> 21.6 / 23.0. The
+  load pays: 120 -> 66 passes a second. Given a picture every 33 ms the session codes 21 a second
+  where it coded 6, and the load runs 85 to 95 against 122.
+- `docs/gpu-priority.md` has the Arc's numbers. Not tried: a real game, another Arc GPU, Windows 11.
+- Checks: streams are byte for byte the previous build's on an Arc A380 and a Radeon 780M (60 frames
+  of a game and of a desktop), the 780M's times are as they were, and the GPU tests pass on both. A
+  unit test says which PCI IDs take the graphics queue.
+
 ## 2026-12-22 - M6.8: the priority guide says how to leave the capture copy out
 
 - Beside a game on AMD's GPUs a frame waits for one thing still, the capture's own Direct3D 11 copy.

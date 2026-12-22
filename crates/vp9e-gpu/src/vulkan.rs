@@ -137,7 +137,8 @@ impl VulkanInstance {
     }
 
     /// Opens `physical` with one compute queue: a compute-only family where the device has one,
-    /// which runs beside graphics work, and any compute family otherwise.
+    /// which runs beside graphics work, and any compute family otherwise. On Intel's Arc A-series,
+    /// whose engines take turns, the graphics family.
     pub fn open(&self, physical: vk::PhysicalDevice) -> Result<VulkanDevice, Error> {
         Device::open(&self.instance, physical).map(|device| VulkanDevice {
             device: Arc::new(device),
@@ -208,6 +209,15 @@ impl Drop for Device {
     }
 }
 
+/// Whether the GPU never runs its compute engine beside its graphics engine, by its PCI IDs:
+/// Intel's Arc A-series and the Flex cards of the same generation (DG2). The firmware gives the two
+/// turns, to work around the hardware (Linux commit 1e88da4f6d89), and on an Arc A380 under Windows
+/// a busy graphics engine keeps its turn for about 64 ms, whatever the compute queue's priority.
+/// Compute on the graphics engine waits a few milliseconds instead (D323).
+const fn engines_take_turns(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == 0x8086 && matches!(device_id, 0x5690..=0x56c2)
+}
+
 impl Device {
     fn open(instance: &Arc<Instance>, physical: vk::PhysicalDevice) -> Result<Self, Error> {
         let vk = &instance.instance;
@@ -262,14 +272,15 @@ impl Device {
             })
             .collect();
         drop(families);
-        let compute_only = |(f, _): &(vk::QueueFlags, u32)| {
-            f.contains(vk::QueueFlags::COMPUTE) && !f.contains(vk::QueueFlags::GRAPHICS)
+        let compute_with = |graphics: bool| {
+            flags.iter().position(|(f, _)| {
+                f.contains(vk::QueueFlags::COMPUTE)
+                    && f.contains(vk::QueueFlags::GRAPHICS) == graphics
+            })
         };
-        let compute = |(f, _): &(vk::QueueFlags, u32)| f.contains(vk::QueueFlags::COMPUTE);
-        let index = flags
-            .iter()
-            .position(compute_only)
-            .or_else(|| flags.iter().position(compute))
+        let graphics = engines_take_turns(properties.vendor_id, properties.device_id);
+        let index = compute_with(graphics)
+            .or_else(|| compute_with(!graphics))
             .ok_or(Error::NoDevice)?;
         let family = u32::try_from(index).map_err(|_| Error::NoDevice)?;
         let timestamp_bits = flags[index].1;
@@ -1492,4 +1503,22 @@ impl Gpu for VulkanDevice {
 )]
 fn ticks_to_ns(ticks: u64, tick_ns: f64) -> u64 {
     (ticks as f64 * tick_ns).round().max(0.0) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn engines_take_turns_on_the_arc_a_series_alone() {
+        // The first and the last ID of the generation, an A770, an A380 and a Flex 140.
+        for id in [0x5690, 0x56a0, 0x56a5, 0x56c1, 0x56c2] {
+            assert!(engines_take_turns(0x8086, id), "{id:#x}");
+        }
+        // An Arc B580, an Iris Xe Max, Alder Lake's and Meteor Lake's GPUs; another maker's.
+        for id in [0xe20b, 0x4905, 0x46a6, 0x7d55] {
+            assert!(!engines_take_turns(0x8086, id), "{id:#x}");
+        }
+        assert!(!engines_take_turns(0x1002, 0x56a5));
+    }
 }

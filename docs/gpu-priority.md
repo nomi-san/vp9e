@@ -3,7 +3,8 @@
 When vp9e streams a game, the game and the encoder share one GPU. A game that keeps the GPU busy
 also keeps the encoder waiting: on an RTX 5060 beside a game at 1080p, a frame's latency rose from
 about 3 ms to 17-18 ms at the median. This guide says what vp9e does about it by default, what an
-application can add, and what each choice cost the game, as measured on two GPUs.
+application can add, and what each choice cost the game, as measured on two GPUs beside a game and
+on an Intel one beside a synthetic load.
 
 ## What vp9e does by default
 
@@ -12,7 +13,9 @@ application can add, and what each choice cost the game, as measured on two GPUs
   game, an AMD REALTIME queue ran the encoder at 2 to 2.5 times its idle time where a HIGH queue
   kept it at its idle time. NVIDIA grants HIGH only to a process whose GPU scheduling class is HIGH
   or REALTIME, so on NVIDIA the queue runs at MEDIUM unless the application raises the class. On
-  NVIDIA a session also raises its compute occupancy priority, which orders its own work only.
+  NVIDIA a session also raises its compute occupancy priority, which orders its own work only. On
+  Intel's Arc A-series the queue is the graphics family's: those GPUs run their compute and graphics
+  engines in turns ([Arc A380](#arc-a380)).
 - **CUDA:** a session's stream runs at the context's greatest stream priority, which orders work
   within the process only.
 - **The process's GPU scheduling class** is never changed by vp9e. Windows schedules every GPU
@@ -81,6 +84,25 @@ Idle: about 3.8 / 5.0. The game kept this GPU 100% busy.
   completion to the bitstream the encoder took 3.1-3.3 ms at the median and 4.3-6.6 ms at the 99th
   percentile.
 
+### Arc A380
+
+Measured beside a synthetic load only: full-screen passes of 7 ms each when alone, a session coding
+1080p pictures back to back at a constant quantizer (p50 / p95, ms).
+
+| Queue | Latency beside the load | The load's passes a second |
+|---|---|---|
+| compute, HIGH (vp9e before 2026-12-22) | 149 / 149 | 120 |
+| graphics, HIGH (vp9e now) | **29 / 42** | 66 |
+
+- Idle, a frame takes 21.7 / 23.1 ms on either queue.
+- The Arc A-series never runs its compute engine beside its graphics engine: the firmware gives them
+  turns. A graphics engine kept busy held its turn for about 64 ms, whatever the compute queue's
+  priority or the process's class, and a frame waited out two of them. On the graphics engine's
+  own queue it waits a few milliseconds at a time.
+- The load pays for it, most of all here, where the encoder never rests and codes five times as many
+  frames as before. Given a picture every 33 ms, the session coded 21 a second where it had coded
+  6, and the load ran 85 to 95 passes a second against 122.
+
 ## The capture copy on AMD
 
 A capture application copies each duplicated desktop image into the texture it gives vp9e. That
@@ -138,6 +160,7 @@ What it asks of the application:
 | Streaming beside a game on NVIDIA | Ask for the recommended class, REALTIME. Without it the latency is about 6 times idle's; with it the game gives up 6-8% more of its frame rate than at the normal class |
 | Streaming beside a game on AMD | Nothing to set: the HIGH queue is vp9e's default. Expect about 5 ms at the median beside a GPU-bound game, about 2 ms of it the capture copy |
 | The same, on a virtual display of the application's own driver | Give the session the driver's buffers and leave the copy out |
+| Streaming beside a game on an Arc A-series GPU | Nothing to set: the graphics queue is vp9e's default there. Expect about 1.3 times the idle latency at the median and 1.8 times at the 95th percentile, and the game to give up more than on the other GPUs |
 | The game's frame rate matters more than latency, on NVIDIA | Leave the class at normal |
 | No game on the GPU | Nothing to set: the latency is the idle latency |
 
@@ -152,9 +175,15 @@ textures at Medium, sound off): its game mode for the latency captures, a fresh 
 capture, and its benchmark for the frame rate, the captures following one another for its whole
 run. Arms ran in alternating order, and the latency captures' streams decoded identically in
 libvpx and FFmpeg. The synthetic load, measured first, was a full-screen pass of 4.8 or 7.7 ms a
-frame, drawn in 200 strips. Other GPUs, drivers and Windows versions were not measured.
+frame, drawn in 200 strips.
 
 The driver's buffers were measured later, beside the synthetic load only, with the RX 9060 XT's
 driver at 32.0.32031.5009, by a test build of `vp9e-cli capture` taking turns with the plain one.
 The two were not given the same pictures: duplication handed over 77 a second, at the pace of a
 faster main monitor, the driver 59, each with more change in it (9 and 16 KB a frame).
+
+The Arc A380 (driver 32.0.101.9175) was measured on Windows 10 22H2 (build 19045), its pictures in
+Direct3D 11 textures and nothing captured, the load drawn offscreen in 200 strips with three passes
+in flight; no game was run beside it.
+
+Other GPUs, drivers and Windows versions were not measured.
