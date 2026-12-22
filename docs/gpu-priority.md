@@ -89,7 +89,47 @@ it waited behind the game's frames: from the image's arrival to the copy's compl
 2.4 ms at the median beside the game (2.7 and 3.7 ms beside the synthetic loads), against 0.18 ms
 idle. Neither the process's class nor `IDXGIDevice::SetGPUThreadPriority(7)` on the
 capturing device changed it. The library cannot move this copy, which is done before the frame
-reaches a session; `vp9e-cli capture` makes it the same way.
+reaches a session; `vp9e-cli capture` makes it the same way. An application whose own driver makes
+the display can leave it out.
+
+## Leaving the copy out
+
+Windows hands an indirect display driver (IddCx) the composed desktop in the buffers of a
+swapchain. An application that captures such a display of its own can give a session those buffers
+as they are:
+
+1. The driver shares each buffer once by an NT handle (`IDXGIResource1::CreateSharedHandle`), and a
+   fence, created shared, that it signals after each buffer it acquires.
+2. The application opens them on its Direct3D 11 device (`OpenSharedResource1`, `OpenSharedFence`),
+   makes the session with that fence (`d3d11_fence`) and registers each buffer
+   (`vp9e_register_input`).
+3. It encodes each picture with the value the driver signalled for it (`wait_value`), and the
+   session waits for that on its own queue.
+
+Measured on the RX 9060 XT beside the 7.7 ms synthetic load, from the application having a picture
+to its bitstream being ready (p50 / p95 / p99, ms), two captures an arm:
+
+| Source | Latency | The load's frame rate |
+|---|---|---|
+| Desktop Duplication and the copy | 6.4 / 7.8 / 8.3 | 96 |
+| The driver's buffers | **3.4 / 4.1 / 5.4** | 106 |
+
+The copy was done 3.8 ms after the desktop's present at the median, where the driver's buffer was
+written by the present. On the RTX 5060 at class REALTIME the copy hardly waits and the sources came
+out alike: 3.6 and 3.5 ms at the median (CUDA), 3.9 and 3.6 (Vulkan).
+
+What it asks of the application:
+
+- The driver's own display, not turned, its buffers BGRA8: a session refuses an HDR display's.
+- The right to take the handles out of the driver's process, which the system account has, and an
+  elevated administrator with the debugging privilege.
+- A look at the driver's count once a frame is done. Windows used three buffers in turn, so it may
+  write a picture's buffer again once the driver has acquired two newer ones: a frame that took that
+  long may have read part of the next picture.
+- A new session for each swapchain, as after a change of mode, since a session keeps one fence for
+  its life. Or it waits for the fence on the processor and passes a `wait_value` of 0: the same
+  median on the RX 9060 XT, 0.3 ms more under CUDA.
+- The copy as a fallback: the buffers could be shared on Windows 11 24H2, the only version tried.
 
 ## Choosing
 
@@ -97,6 +137,7 @@ reaches a session; `vp9e-cli capture` makes it the same way.
 |---|---|
 | Streaming beside a game on NVIDIA | Ask for the recommended class, REALTIME. Without it the latency is about 6 times idle's; with it the game gives up 6-8% more of its frame rate than at the normal class |
 | Streaming beside a game on AMD | Nothing to set: the HIGH queue is vp9e's default. Expect about 5 ms at the median beside a GPU-bound game, about 2 ms of it the capture copy |
+| The same, on a virtual display of the application's own driver | Give the session the driver's buffers and leave the copy out |
 | The game's frame rate matters more than latency, on NVIDIA | Leave the class at normal |
 | No game on the GPU | Nothing to set: the latency is the idle latency |
 
@@ -112,3 +153,8 @@ capture, and its benchmark for the frame rate, the captures following one anothe
 run. Arms ran in alternating order, and the latency captures' streams decoded identically in
 libvpx and FFmpeg. The synthetic load, measured first, was a full-screen pass of 4.8 or 7.7 ms a
 frame, drawn in 200 strips. Other GPUs, drivers and Windows versions were not measured.
+
+The driver's buffers were measured later, beside the synthetic load only, with the RX 9060 XT's
+driver at 32.0.32031.5009, by a test build of `vp9e-cli capture` taking turns with the plain one.
+The two were not given the same pictures: duplication handed over 77 a second, at the pace of a
+faster main monitor, the driver 59, each with more change in it (9 and 16 KB a frame).

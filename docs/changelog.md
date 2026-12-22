@@ -2,6 +2,32 @@
 
 Working log, newest first.
 
+## 2026-12-22 - M6.8: the priority guide says how to leave the capture copy out
+
+- Beside a game on AMD's GPUs a frame waits for one thing still, the capture's own Direct3D 11 copy.
+  An application whose own indirect display driver makes the display can leave it out: the driver
+  shares its swapchain's buffers and a fence by NT handles, and a session takes them as they are
+  (`vp9e_register_input`, `d3d11_fence`). `docs/gpu-priority.md` says how, and what that asks of the
+  application. No code changed.
+- Live on a 1080p 60 Hz virtual display at 10 Mbps, beside a synthetic load of 7.7 ms a frame, two
+  captures of 900 frames an arm, from having the picture to its bitstream p50 / p95 / p99, ms:
+
+  | GPU | Desktop Duplication | The driver's buffers |
+  |---|---|---|
+  | RX 9060 XT | 6.4 / 7.8 / 8.3 | 3.4 / 4.1 / 5.4 |
+  | RTX 5060, CUDA, class REALTIME | 3.6 / 4.3 / 4.9 | 3.5 / 4.2 / 6.7 |
+  | RTX 5060, Vulkan, class REALTIME | 3.9 / 5.4 / 6.1 | 3.6 / 4.6 / 6.1 |
+
+  The load ran no slower beside the driver's: 106 frames a second against 96 on the RX 9060 XT, 89
+  against 82 and 99 against 88 on the RTX 5060. On the RX 9060 XT the copy was done 3.8 ms after the
+  desktop's present at the median, and the driver's buffer written 0.3 ms before the present.
+- Idle, the driver's frames took 0.2 to 0.3 ms longer at the median. It hands over the display's own
+  60 pictures a second, where duplication handed over 87 to 93 at the pace of a faster main
+  monitor, each with less change in it.
+- Checks: from the buffers of a stand-in driver, shared by another process, 150 frames are byte for
+  byte those the same pictures give from host memory, on a Radeon 780M and an Arc A380. The 32 live
+  streams decode identically in libvpx and FFmpeg.
+
 ## 2026-12-21 - M6.11: the bool coder's runs merge once they reach the same range
 
 - The parallel bool coder ran each chunk of a tile's symbols from all 128 ranges the coder can
