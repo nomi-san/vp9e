@@ -22,7 +22,7 @@ use vp9e::statics::StaticMap;
 use vp9e_core::bool_coder::BoolWriter;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
-use vp9e_core::header::{FrameHeader, TileLayout};
+use vp9e_core::header::{FrameHeader, Profile, TileLayout};
 use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
 use vp9e_core::rate::History;
@@ -340,8 +340,8 @@ fn code_on_gpu<G: Gpu>(
     map: Option<&MapWords>,
 ) -> Coded {
     let (width, height) = (frame.width, frame.height);
-    let blocks = FrameOutput::new(gpu, width, height).unwrap();
-    let prev = FrameOutput::new(gpu, width, height).unwrap();
+    let blocks = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
+    let prev = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
     let statics = map.map(|_| StaticMap::new(gpu, frame.width, frame.height).unwrap());
     let maps = frame_nonzero_maps(frame);
     let mut batch = gpu.batch().unwrap();

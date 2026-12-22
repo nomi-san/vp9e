@@ -17,7 +17,7 @@ use vp9e::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use vp9e::source::GpuPicture;
 use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap};
 use vp9e_core::block::{BlockSize, TxSize};
-use vp9e_core::header::InterpFilter;
+use vp9e_core::header::{InterpFilter, Profile};
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
@@ -163,7 +163,8 @@ fn find<G: Gpu>(
     let search = MotionSearch::new(gpu).unwrap();
     let statics = StaticMap::new(gpu, width, height).unwrap();
     let outputs = [0, 1].map(|_| MotionOutput::new(gpu, width, height).unwrap());
-    let pictures = [source, prev, last].map(|_| GpuPicture::new(gpu, width, height).unwrap());
+    let pictures =
+        [source, prev, last].map(|_| GpuPicture::new(gpu, width, height, Profile::Zero).unwrap());
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     for (picture, to) in [source, prev, last].iter().zip(&pictures) {
@@ -174,7 +175,7 @@ fn find<G: Gpu>(
             keep.push(host);
         }
     }
-    let prev_frame = FrameOutput::new(gpu, width, height).unwrap();
+    let prev_frame = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
     let cells: Vec<u8> = grid
         .iter()
         .flat_map(|b| cell_words(b)[0].to_le_bytes())

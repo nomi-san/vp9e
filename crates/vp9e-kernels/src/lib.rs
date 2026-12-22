@@ -6,6 +6,9 @@
 //! parameter on CUDA. Buffers inside it are device addresses, so neither runtime manages
 //! descriptors. Each struct is declared here with `#[repr(C)]`, field for field with its Slang
 //! declaration.
+//!
+//! Kernels read and write 8-bit pictures. A module's `KERNEL_10` is its kernel compiled for 10-bit
+//! ones (`kernels/lib/depth.slang`), with the same parameters.
 
 use core::ffi::CStr;
 
@@ -45,13 +48,16 @@ pub fn param_bytes<P: KernelParams>(params: &P) -> &[u8] {
 
 macro_rules! kernel {
     ($name:literal, group = $group:expr) => {
+        kernel!($name, file = $name, group = $group)
+    };
+    ($name:literal, file = $file:literal, group = $group:expr) => {
         Kernel {
             name: match CStr::from_bytes_with_nul(concat!($name, "\0").as_bytes()) {
                 Ok(name) => name,
                 Err(_) => panic!("kernel names contain no NUL"),
             },
-            spirv: include_bytes!(concat!("../compiled/", $name, ".spv")),
-            ptx: concat!(include_str!(concat!("../compiled/", $name, ".ptx")), "\0").as_bytes(),
+            spirv: include_bytes!(concat!("../compiled/", $file, ".spv")),
+            ptx: concat!(include_str!(concat!("../compiled/", $file, ".ptx")), "\0").as_bytes(),
             group: $group,
         }
     };
@@ -140,6 +146,17 @@ pub mod convert_nv12 {
     // the Slang struct.
     unsafe impl KernelParams for Params {}
     const _: () = assert!(size_of::<Params>() == 72);
+}
+
+/// `kernels/convert_p010.slang`: P010 to the encoder's planar source picture of 10-bit samples. One
+/// thread per 8x2 luma samples.
+pub mod convert_p010 {
+    use super::{CStr, Kernel};
+
+    pub const KERNEL: Kernel = kernel!("convert_p010", group = [8, 8, 1]);
+
+    /// `ConvertP010Params`, `ConvertNv12Params`'s fields.
+    pub use super::convert_nv12::Params;
 }
 
 /// `kernels/scale_down.slang`: a plane of 1, 2 or 4 interleaved bytes a sample scaled down by area
@@ -538,6 +555,8 @@ pub mod loop_filter {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("loop_filter", group = [64, 1, 1]);
+    pub const KERNEL_10: Kernel =
+        kernel!("loop_filter", file = "loop_filter_10", group = [128, 1, 1]);
 
     /// Words of [`Frame::edges`] per superblock: `lib/filter`'s `EDGE_WORDS`.
     pub const EDGE_WORDS: usize = 97;

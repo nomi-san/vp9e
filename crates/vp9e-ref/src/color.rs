@@ -1,6 +1,7 @@
 //! Colour conversion into the encoder's source picture: BGRA8 or NV12 to planar 4:2:0 with
-//! BT.709 limited-range values, its planes padded to 64 luma samples by repeating the last
-//! visible column and row. The GPU conversion kernels must produce exactly these samples.
+//! BT.709 limited-range values, or P010 to 10-bit planar 4:2:0, its planes padded to 64 luma
+//! samples by repeating the last visible column and row. The GPU conversion kernels must produce
+//! exactly these samples.
 //!
 //! The arithmetic is integer fixed point, so that every backend agrees bit for bit. Each chroma
 //! sample averages the four pixels it covers (libyuv's box filter, chroma centred between them);
@@ -9,6 +10,7 @@
 //! A picture larger than the frame is first scaled down to it by area averaging ([`scale_down`]).
 
 use crate::encoder::Picture;
+use crate::sample::Sample;
 
 /// BT.709 luma weights scaled to the 219 codes of limited range, in 16-bit fixed point.
 const Y: [i32; 3] = [11966, 40254, 4064];
@@ -129,24 +131,54 @@ pub fn nv12_to_picture(
     width: usize,
     height: usize,
 ) -> Picture {
-    let mut picture = Picture::new(width, height, 0);
+    let sample = |row: &[u8], i: usize| row[i];
+    copy_planes(luma_plane, y_pitch, uv, uv_pitch, width, height, sample)
+}
+
+/// Copies a P010 picture, laid out as [`nv12_to_picture`]'s: each sample the top 10 bits of a
+/// little-endian 16-bit word.
+pub fn p010_to_picture(
+    luma_plane: &[u8],
+    y_pitch: usize,
+    uv: &[u8],
+    uv_pitch: usize,
+    width: usize,
+    height: usize,
+) -> Picture<u16> {
+    let sample = |row: &[u8], i: usize| u16::from_le_bytes([row[2 * i], row[2 * i + 1]]) >> 6;
+    copy_planes(luma_plane, y_pitch, uv, uv_pitch, width, height, sample)
+}
+
+/// Copies a picture of a luma plane and one of interleaved U and V, rows `y_pitch` and `uv_pitch`
+/// bytes apart, `sample(row, i)` sample `i` of a row.
+fn copy_planes<S: Sample>(
+    luma_plane: &[u8],
+    y_pitch: usize,
+    uv: &[u8],
+    uv_pitch: usize,
+    width: usize,
+    height: usize,
+    sample: impl Fn(&[u8], usize) -> S,
+) -> Picture<S> {
+    let mut picture = Picture::new(width, height, S::default());
     let (stride, rows) = (
         picture.strides[0],
         picture.planes[0].len() / picture.strides[0],
     );
     for y in 0..rows {
+        let row = &luma_plane[y.min(height - 1) * y_pitch..];
         for x in 0..stride {
-            picture.planes[0][y * stride + x] =
-                luma_plane[y.min(height - 1) * y_pitch + x.min(width - 1)];
+            picture.planes[0][y * stride + x] = sample(row, x.min(width - 1));
         }
     }
     let (chroma_width, chroma_height) = picture.plane_size(1);
     let stride = picture.strides[1];
     for cy in 0..rows / 2 {
+        let row = &uv[cy.min(chroma_height - 1) * uv_pitch..];
         for cx in 0..stride {
-            let at = cy.min(chroma_height - 1) * uv_pitch + 2 * cx.min(chroma_width - 1);
-            picture.planes[1][cy * stride + cx] = uv[at];
-            picture.planes[2][cy * stride + cx] = uv[at + 1];
+            let i = 2 * cx.min(chroma_width - 1);
+            picture.planes[1][cy * stride + cx] = sample(row, i);
+            picture.planes[2][cy * stride + cx] = sample(row, i + 1);
         }
     }
     picture
@@ -230,6 +262,25 @@ mod tests {
         assert_eq!(picture.visible(0)[..5], [0, 3, 6, 9, 12]);
         assert_eq!(picture.visible(1), [100, 102, 104, 108, 110, 112]);
         assert_eq!(picture.visible(2), [101, 103, 105, 109, 111, 113]);
+        let mut extended = picture.clone();
+        extended.extend_edges();
+        assert!(picture == extended);
+    }
+
+    #[test]
+    fn p010_planes_keep_the_top_ten_bits() {
+        let (width, height) = (3, 2);
+        // The low 6 bits, not all 0 as P010's should be, are dropped.
+        let bytes = |samples: &[u16]| -> Vec<u8> {
+            let words = samples.iter().map(|s| s << 6 | (s & 63));
+            words.flat_map(u16::to_le_bytes).collect()
+        };
+        let luma_plane = bytes(&[0, 1, 1023, 9, 512, 65, 7, 9]);
+        let uv = bytes(&[256, 513, 1022, 3]);
+        let picture = p010_to_picture(&luma_plane, 8, &uv, 8, width, height);
+        assert_eq!(picture.visible(0), [0, 1, 1023, 512, 65, 7]);
+        assert_eq!(picture.visible(1), [256, 1022]);
+        assert_eq!(picture.visible(2), [513, 3]);
         let mut extended = picture.clone();
         extended.extend_edges();
         assert!(picture == extended);

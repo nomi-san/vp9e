@@ -13,7 +13,7 @@ use vp9e::source::GpuPicture;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
-use vp9e_core::header::{Quantization, TileLayout, tile_cols_log2_range};
+use vp9e_core::header::{Profile, Quantization, TileLayout, tile_cols_log2_range};
 use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
 use vp9e_gpu::cuda::CudaDevice;
@@ -64,8 +64,8 @@ fn code_on_gpu<G: Gpu>(
     params: &IntraFrameParams<'_, G::Buffer>,
 ) -> Coded {
     let (width, height) = (source.width, source.height);
-    let gpu_source = GpuPicture::new(gpu, width, height).unwrap();
-    let out = FrameOutput::new(gpu, width, height).unwrap();
+    let gpu_source = GpuPicture::new(gpu, width, height, Profile::Zero).unwrap();
+    let out = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
     let tiles = 1 << (params.tiles.log2_cols + params.tiles.log2_rows);
     // Any tile fits in the frame's size at 16 bytes a pixel.
     let entropy_out =

@@ -24,7 +24,7 @@ use vp9e::statics::{REFRESH_SEGMENT, SETTLE_FRAMES, static_block};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
-use vp9e_core::header::{FrameHeader, FrameType};
+use vp9e_core::header::{FrameHeader, FrameType, Profile};
 use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::BlockInfo;
 use vp9e_core::probs::FrameContext;
@@ -539,7 +539,7 @@ impl<G: Gpu> Coders<G> {
         Ok(Self {
             intra: IntraCoder::new(&gpu).map_err(gpu_error)?,
             inter: InterCoder::new(&gpu).map_err(gpu_error)?,
-            filter: FrameFilter::new(&gpu).map_err(gpu_error)?,
+            filter: FrameFilter::new(&gpu, Profile::Zero).map_err(gpu_error)?,
             entropy: EntropyCoder::new(&gpu).map_err(gpu_error)?,
             gpu,
         })
@@ -559,8 +559,8 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             ..layout
         };
         let outputs = [
-            FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
-            FrameOutput::new(&self.gpu, width, height).map_err(gpu_error)?,
+            FrameOutput::new(&self.gpu, width, height, Profile::Zero).map_err(gpu_error)?,
+            FrameOutput::new(&self.gpu, width, height, Profile::Zero).map_err(gpu_error)?,
         ];
 
         let source = synthetic_picture(width, height, &mut rng);
@@ -698,7 +698,7 @@ impl<G: Gpu> Coders<G> {
     ) -> Result<Coded, String> {
         let gpu = &self.gpu;
         let (width, height) = (source.width, source.height);
-        let gpu_source = GpuPicture::new(gpu, width, height).map_err(gpu_error)?;
+        let gpu_source = GpuPicture::new(gpu, width, height, Profile::Zero).map_err(gpu_error)?;
         let tiles = 1 << (header.tiles.log2_cols + header.tiles.log2_rows);
         // Twice a tile's share of the frame at 16 bytes a pixel, which no tile comes near.
         let capacity = (1 << 16) + 32 * width * height / tiles;

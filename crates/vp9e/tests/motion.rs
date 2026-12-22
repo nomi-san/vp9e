@@ -9,7 +9,7 @@ use vp9e::frame::{FrameOutput, cell_words};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use vp9e::source::GpuPicture;
 use vp9e_core::block::{BlockSize, TxSize};
-use vp9e_core::header::InterpFilter;
+use vp9e_core::header::{InterpFilter, Profile};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -30,7 +30,8 @@ fn search<G: Gpu>(
 ) -> Vec<Mv> {
     let (width, height) = (source.width, source.height);
     let out = MotionOutput::new(gpu, width, height).unwrap();
-    let pictures = [source, last].map(|_| GpuPicture::new(gpu, width, height).unwrap());
+    let pictures =
+        [source, last].map(|_| GpuPicture::new(gpu, width, height, Profile::Zero).unwrap());
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     for (picture, to) in [source, last].iter().zip(&pictures) {
@@ -43,7 +44,7 @@ fn search<G: Gpu>(
     }
     let mut prev_frame = None;
     if let Some(blocks) = prev {
-        let frame = FrameOutput::new(gpu, width, height).unwrap();
+        let frame = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
         let words: Vec<[u32; 2]> = blocks.iter().map(cell_words).collect();
         for (i, to) in [&frame.grid, &frame.mvs].into_iter().enumerate() {
             let bytes: Vec<u8> = words.iter().flat_map(|w| w[i].to_le_bytes()).collect();

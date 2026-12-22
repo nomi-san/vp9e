@@ -8,14 +8,15 @@ use vp9e::frame::FrameOutput;
 use vp9e::recovery::Kept;
 use vp9e::source::GpuPicture;
 use vp9e::statics::StaticMap;
+use vp9e_core::header::Profile;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 
 fn a_kept_frame_comes_back<G: Gpu>(gpu: &G) {
     let (width, height) = (200, 130);
-    let source = GpuPicture::new(gpu, width, height).unwrap();
-    let out = FrameOutput::new(gpu, width, height).unwrap();
+    let source = GpuPicture::new(gpu, width, height, Profile::Zero).unwrap();
+    let out = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
     let statics = StaticMap::new(gpu, width, height).unwrap();
     let kept = [(); 2].map(|()| Kept::new(gpu, width, height).unwrap());
     let [y, u, v] = &source.planes;

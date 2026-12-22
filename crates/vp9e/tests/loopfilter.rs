@@ -16,6 +16,7 @@ use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 use vp9e_ref::encoder::{Layout, Picture, blocks_in_order};
 use vp9e_ref::loopfilter::loop_filter;
+use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{
     Rng, STREAM_TX_MODES, random_inter_grid, random_loop_filter, synthetic_picture,
 };
@@ -37,29 +38,27 @@ const SIZES: [(usize, usize); 11] = [
 ];
 
 /// `picture` filtered on the GPU, by `grid`'s blocks.
-fn filter_on_gpu<G: Gpu>(
+fn filter_on_gpu<S: Sample, G: Gpu>(
     gpu: &G,
     filter: &FrameFilter<G::Kernel>,
-    picture: &Picture,
+    picture: &Picture<S>,
     grid: &[BlockInfo],
     params: &FilterParams,
-) -> Picture {
-    let out = FrameOutput::new(gpu, picture.width, picture.height).unwrap();
+) -> Picture<S> {
+    let out = FrameOutput::new(gpu, picture.width, picture.height, S::PROFILE).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
     let cells: Vec<u8> = grid
         .iter()
         .flat_map(|b| cell_words(b)[0].to_le_bytes())
         .collect();
-    for (data, dst) in picture
+    let planes = picture
         .planes
         .iter()
-        .map(Vec::as_slice)
-        .zip(&out.recon.planes)
-        .chain([(cells.as_slice(), &out.grid)])
-    {
+        .map(|plane| plane.iter().flat_map(|s| s.bytes()).collect::<Vec<u8>>());
+    for (data, dst) in planes.zip(&out.recon.planes).chain([(cells, &out.grid)]) {
         let host = gpu.alloc(data.len(), Memory::Host).unwrap();
-        host.write(0, data).unwrap();
+        host.write(0, &data).unwrap();
         gpu.copy(&mut batch, &host, 0, dst, 0, data.len()).unwrap();
         keep.push(host);
     }
@@ -76,9 +75,11 @@ fn filter_on_gpu<G: Gpu>(
         })
         .collect();
     gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
-    let mut filtered = Picture::new(picture.width, picture.height, 0);
+    let mut filtered = Picture::new(picture.width, picture.height, S::default());
     for (plane, host) in filtered.planes.iter_mut().zip(&back) {
-        host.read(0, plane).unwrap();
+        let mut bytes = vec![0; host.size()];
+        host.read(0, &mut bytes).unwrap();
+        *plane = S::read(&bytes);
     }
     filtered
 }
@@ -86,7 +87,9 @@ fn filter_on_gpu<G: Gpu>(
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_filters_as_the_reference() {
-    filters_as_the_reference(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    filters_as_the_reference::<u8, _>(&gpu);
+    filters_as_the_reference::<u16, _>(&gpu);
 }
 
 #[test]
@@ -94,19 +97,21 @@ fn cuda_filters_as_the_reference() {
 fn vulkan_filters_as_the_reference() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        filters_as_the_reference(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        filters_as_the_reference::<u8, _>(&gpu);
+        filters_as_the_reference::<u16, _>(&gpu);
     }
 }
 
-fn filters_as_the_reference<G: Gpu>(gpu: &G) {
-    let filter = FrameFilter::new(gpu).unwrap();
+fn filters_as_the_reference<S: Sample, G: Gpu>(gpu: &G) {
+    let filter = FrameFilter::new(gpu, S::PROFILE).unwrap();
     let mut rng = Rng::new(0x6c6f_6f70);
     // Frames whose static superblocks filter nothing while others filter.
     let mut beside = 0;
     for (width, height) in SIZES {
         for tx_mode in STREAM_TX_MODES {
             let layout = Layout::new(width, height, 0, tx_mode);
-            let picture = synthetic_picture(width, height, &mut rng);
+            let picture: Picture<S> = synthetic_picture(width, height, &mut rng);
             let mut grid = random_inter_grid(&layout, &mut rng);
             // A third of the blocks skipped, in random segments, every cell of a block alike; a
             // skipped inter block in the size its mode implies.
@@ -193,7 +198,9 @@ fn filters_as_the_reference<G: Gpu>(gpu: &G) {
                         .position(|(a, b)| a != b);
                     assert!(
                         first.is_none(),
-                        "{width}x{height} {tx_mode:?} {lf:?} on {}: plane {p} differs first at {:?}",
+                        "{:?} {width}x{height} {tx_mode:?} {lf:?} on {}: plane {p} differs first at \
+                         {:?}",
+                        S::PROFILE,
                         gpu.name(),
                         first.map(|i| (i % stride, i / stride)),
                     );

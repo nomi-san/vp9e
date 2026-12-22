@@ -125,7 +125,7 @@ fn code_on_gpu<G: Gpu>(
     out: &FrameOutput<G::Buffer>,
 ) -> Coded {
     let (width, height) = (source.width, source.height);
-    let gpu_source = GpuPicture::new(gpu, width, height).unwrap();
+    let gpu_source = GpuPicture::new(gpu, width, height, Profile::Zero).unwrap();
     let tiles = 1 << (header.tiles.log2_cols + header.tiles.log2_rows);
     // Any tile fits in the frame's size at 16 bytes a pixel, and its symbols at 16 a pixel; those
     // of the smallest frames, coded past their edges, take more a pixel.
@@ -134,7 +134,7 @@ fn code_on_gpu<G: Gpu>(
     let entropy_out = EntropyOutput::with_room(gpu, width, height, tiles, capacity, room).unwrap();
     let mut batch = gpu.batch().unwrap();
     let mut keep = Vec::new();
-    let prev_gpu = GpuPicture::new(gpu, width, height).unwrap();
+    let prev_gpu = GpuPicture::new(gpu, width, height, Profile::Zero).unwrap();
     for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
         let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
         host.write(0, plane).unwrap();
@@ -380,7 +380,8 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 "{width}x{height} {tx_mode:?} q {base_q_idx} {tiles:?} on {}",
                 gpu.name()
             );
-            let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height).unwrap());
+            let outputs =
+                [0, 1].map(|_| FrameOutput::new(gpu, width, height, Profile::Zero).unwrap());
             let motion = MotionOutput::new(gpu, width, height).unwrap();
 
             // The key frame, which the GPU's intra coder decides.
@@ -668,7 +669,7 @@ fn merged_blocks_follow_the_search<G: Gpu>(gpu: &G) {
             "{width}x{height} {tx_mode:?} q {base_q_idx} {tiles:?} on {}",
             gpu.name()
         );
-        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height).unwrap());
+        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, Profile::Zero).unwrap());
         let motion = MotionOutput::new(gpu, width, height).unwrap();
         let source = if flat {
             Picture::new(width, height, 128)
@@ -873,7 +874,7 @@ fn decided_frames<G: Gpu>(
         delta_q_uv_ac: 0,
     };
     let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
-    let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height).unwrap());
+    let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, Profile::Zero).unwrap());
     let motion = MotionOutput::new(gpu, width, height).unwrap();
     let header = key_header(width, height, tiles, base_q_idx);
     let params = IntraFrameParams {
@@ -1435,7 +1436,7 @@ fn static_superblocks_are_coded_static<G: Gpu>(gpu: &G) {
         };
         let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
         let what = format!("{width}x{height} {tiles:?} on {}", gpu.name());
-        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height).unwrap());
+        let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, Profile::Zero).unwrap());
         let motion = MotionOutput::new(gpu, width, height).unwrap();
         let statics = StaticMap::new(gpu, width, height).unwrap();
         // The key frame restarts the superblocks' counts of unchanged frames.

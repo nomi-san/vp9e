@@ -3,11 +3,13 @@
 //! 2 row + column at a time, as `kernels/loop_filter.slang` explains.
 
 use vp9e_core::compressed::TxMode;
+use vp9e_core::header::Profile;
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
 use vp9e_kernels::{loop_filter, loop_filter_edges, param_bytes};
 
 use crate::frame::FrameOutput;
 use crate::intra::word;
+use crate::source::check_profile;
 
 /// How a frame is filtered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,18 +23,25 @@ pub struct FilterParams {
     pub tx_mode: TxMode,
 }
 
-/// The loop filter kernels, loaded.
+/// The loop filter kernels, loaded, for frames of one bit depth.
 #[derive(Debug)]
 pub struct FrameFilter<K> {
     edges: K,
     kernel: K,
+    profile: Profile,
 }
 
 impl<K> FrameFilter<K> {
-    pub fn new<G: Gpu<Kernel = K>>(gpu: &G) -> Result<Self, Error> {
+    /// Loads the kernels for frames of `profile`.
+    pub fn new<G: Gpu<Kernel = K>>(gpu: &G, profile: Profile) -> Result<Self, Error> {
+        let kernel = match profile {
+            Profile::Zero => &loop_filter::KERNEL,
+            Profile::Two => &loop_filter::KERNEL_10,
+        };
         Ok(Self {
             edges: gpu.load(&loop_filter_edges::KERNEL)?,
-            kernel: gpu.load(&loop_filter::KERNEL)?,
+            kernel: gpu.load(kernel)?,
+            profile,
         })
     }
 
@@ -61,6 +70,7 @@ impl<K> FrameFilter<K> {
         params: &FilterParams,
         levels: Option<u64>,
     ) -> Result<(), Error> {
+        check_profile(&out.recon, self.profile)?;
         if levels.is_none() && params.levels.iter().flatten().flatten().all(|&l| l == 0) {
             return Ok(());
         }

@@ -7,8 +7,8 @@
 // the upper-right superblock's vertical edges. So a superblock follows its left and upper-right
 // neighbours, and here superblocks go in diagonals of 2 row + column, a dispatch per diagonal.
 // The superblocks of one diagonal touch samples 128 columns apart. No plane's filters touch
-// another plane, so each superblock's three planes are filtered side by side, a 64-thread
-// workgroup each (the workgroup's y).
+// another plane, so each superblock's three planes are filtered side by side, a workgroup each (the
+// workgroup's y).
 //
 // Every edge point's level and filter size come from loop_filter_edges, which decides them for
 // all the superblocks at once first; a superblock where none filters leaves its samples as they
@@ -16,14 +16,21 @@
 // come into groupshared memory. Each thread filters one row across the vertical edges, left to
 // right, then, after a barrier, one column across the horizontal edges, top to bottom: a vertical
 // edge's filter reads and writes only its own row, a horizontal edge's only its own column. Then
-// the samples go back.
+// the samples go back. Built for 8-bit and for 10-bit pictures (lib/depth).
 
+import depth;
 import filter;
 
+// The threads of a workgroup. The first 64 filter; at 10 bits, whose region is twice the 32-bit
+// words, 64 more help to move it, which took an RTX 5060 8 to 10% less time.
+static const uint THREADS = BIT_DEPTH > 8 ? 128 : 64;
 // The region: up to 8 + 64 rows of 8 + 64 samples.
 static const uint REGION = 72;
-// The most words of a region a thread moves, (72 / 4) x 72 over 64 threads.
-static const uint THREAD_WORDS = (REGION / 4 * REGION + 63) / 64;
+// The most words of a region a thread moves, (72 / 4) x 72 over the workgroup's threads. A word is
+// four samples side by side: at 10 bits FOUR_WORDS, two, 32-bit words, moved together, the other
+// one in second[]. With a row and a column for each, an Arc A380 took 1.9 times the 8-bit time.
+static const uint THREAD_WORDS = (REGION / 4 * REGION + THREADS - 1) / THREADS;
+static const uint FOUR_WORDS = 4 / WORD_SAMPLES;
 static groupshared int g_s[72 * 72];
 // The superblock's decisions, lib/filter's bytes.
 static groupshared uint g_edges[EDGE_WORDS - 1];
@@ -40,10 +47,13 @@ uint edge_point(uint plane, bool vertical, uint unit, uint edge)
     return (g_edges[i >> 2] >> ((i & 3) * 8)) & 0xff;
 }
 
-// filter4_clamp: a signed 8-bit value.
+// The middle of the samples' range.
+static const int MIDDLE = 128 << DEPTH_SHIFT;
+
+// filter4_clamp: a signed value of a sample's bits.
 int clamp4(int v)
 {
-    return clamp(v, -128, 127);
+    return clamp(v, -MIDDLE, MIDDLE - 1);
 }
 
 // 8.8.5: the masks, then the narrow filter, or the wide filter over 8 or 16 samples, across the
@@ -56,8 +66,11 @@ void filter_line(uint at, int step, uint lvl, uint sharpness, uint size)
     int l = int(lvl);
     uint shift = sharpness > 4 ? 2 : (sharpness > 0 ? 1 : 0);
     int limit = sharpness > 0 ? clamp(l >> shift, 1, 9 - int(sharpness)) : max(l >> shift, 1);
-    int blimit = 2 * (l + 2) + limit;
-    int thresh = l >> 4;
+    int blimit = (2 * (l + 2) + limit) << DEPTH_SHIFT;
+    int thresh = (l >> 4) << DEPTH_SHIFT;
+    limit <<= DEPTH_SHIFT;
+    // The most samples in a flat region differ.
+    int near = 1 << DEPTH_SHIFT;
 
     int a = int(at);
     int q0 = g_s[a];
@@ -74,27 +87,27 @@ void filter_line(uint at, int step, uint lvl, uint sharpness, uint size)
                   && abs(p0 - q0) * 2 + abs(p1 - q1) / 2 <= blimit;
     if (!filter)
         return;
-    bool flat = size >= 1 && abs(p1 - p0) <= 1 && abs(q1 - q0) <= 1 && abs(p2 - p0) <= 1
-                && abs(q2 - q0) <= 1 && abs(p3 - p0) <= 1 && abs(q3 - q0) <= 1;
+    bool flat = size >= 1 && abs(p1 - p0) <= near && abs(q1 - q0) <= near && abs(p2 - p0) <= near
+                && abs(q2 - q0) <= near && abs(p3 - p0) <= near && abs(q3 - q0) <= near;
 
     if (!flat)
     {
         // 8.8.5.2.
-        int ps1 = p1 - 128;
-        int ps0 = p0 - 128;
-        int qs0 = q0 - 128;
-        int qs1 = q1 - 128;
+        int ps1 = p1 - MIDDLE;
+        int ps0 = p0 - MIDDLE;
+        int qs0 = q0 - MIDDLE;
+        int qs1 = q1 - MIDDLE;
         int f = hev ? clamp4(ps1 - qs1) : 0;
         f = clamp4(f + 3 * (qs0 - ps0));
         int filter1 = clamp4(f + 4) >> 3;
         int filter2 = clamp4(f + 3) >> 3;
-        g_s[a] = clamp4(qs0 - filter1) + 128;
-        g_s[a - step] = clamp4(ps0 + filter2) + 128;
+        g_s[a] = clamp4(qs0 - filter1) + MIDDLE;
+        g_s[a - step] = clamp4(ps0 + filter2) + MIDDLE;
         if (!hev)
         {
             int outer = (filter1 + 1) >> 1;
-            g_s[a + step] = clamp4(qs1 - outer) + 128;
-            g_s[a - 2 * step] = clamp4(ps1 + outer) + 128;
+            g_s[a + step] = clamp4(qs1 - outer) + MIDDLE;
+            g_s[a - 2 * step] = clamp4(ps1 + outer) + MIDDLE;
         }
         return;
     }
@@ -110,8 +123,8 @@ void filter_line(uint at, int step, uint lvl, uint sharpness, uint size)
         int p5 = g_s[a - 6 * step];
         int p6 = g_s[a - 7 * step];
         int p7 = g_s[a - 8 * step];
-        if (abs(p4 - p0) <= 1 && abs(q4 - q0) <= 1 && abs(p5 - p0) <= 1 && abs(q5 - q0) <= 1
-            && abs(p6 - p0) <= 1 && abs(q6 - q0) <= 1 && abs(p7 - p0) <= 1 && abs(q7 - q0) <= 1)
+        if (abs(p4 - p0) <= near && abs(q4 - q0) <= near && abs(p5 - p0) <= near && abs(q5 - q0) <= near
+            && abs(p6 - p0) <= near && abs(q6 - q0) <= near && abs(p7 - p0) <= near && abs(q7 - q0) <= near)
         {
             g_s[a - 7 * step] = (7 * p7 + 2 * p6 + p5 + p4 + p3 + p2 + p1 + p0 + q0 + 8) >> 4;
             g_s[a - 6 * step] = (6 * p7 + p6 + 2 * p5 + p4 + p3 + p2 + p1 + p0 + q0 + q1 + 8) >> 4;
@@ -151,7 +164,7 @@ void filter_line(uint at, int step, uint lvl, uint sharpness, uint size)
 }
 
 [shader("compute")]
-[numthreads(64, 1, 1)]
+[numthreads(THREADS, 1, 1)]
 void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform FilterParams p)
 {
     // Read through the pointer at every use (see entropy_modes).
@@ -165,7 +178,7 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
     uint at = (sb_row * f.sb_cols + sb_col) * EDGE_WORDS;
     if (f.edges[at + EDGE_WORDS - 1] == 0)
         return;
-    for (uint k = t; k < EDGE_WORDS - 1; k += 64)
+    for (uint k = t; k < EDGE_WORDS - 1; k += THREADS)
         g_edges[k] = f.edges[at + k];
 
     uint plane = group.y;
@@ -180,10 +193,10 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
 
     // The region, a word at a time: a thread's loads all first, then their samples, so that the
     // loads wait together rather than each for the one before, which took the RX 9060 XT 2.5 times
-    // the RTX 5060's time (D208). Thread t moves words t, t + 64, ...: their rows and word columns,
-    // `rows` and `columns`, step by 64 words from one division, as a division a word cost NVIDIA
-    // GPUs more than the batching saved (D209). Past the region's last word a thread loads that
-    // word again and keeps nothing of it.
+    // the RTX 5060's time (D208). Thread t moves words t, t + THREADS, ...: their rows and word
+    // columns, `rows` and `columns`, step by THREADS words from one division, as a division a word
+    // cost NVIDIA GPUs more than the batching saved (D209). Past the region's last word a thread
+    // loads that word again and keeps nothing of it.
     uint words = (left + size) / 4;
     uint count = words * (top + size);
     uint rows[THREAD_WORDS];
@@ -193,28 +206,36 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
     [ForceUnroll]
     for (uint j = 1; j < THREAD_WORDS; j++)
     {
-        uint c = columns[j - 1] + 64 % words;
+        uint c = columns[j - 1] + THREADS % words;
         uint carry = c >= words ? 1 : 0;
         columns[j] = c - carry * words;
-        rows[j] = rows[j - 1] + 64 / words + carry;
+        rows[j] = rows[j - 1] + THREADS / words + carry;
     }
-    uint base = (y0 - top) * (stride / 4) + (x0 - left) / 4;
+    uint base = (y0 - top) * (stride / WORD_SAMPLES) + (x0 - left) / WORD_SAMPLES;
     uint loaded[THREAD_WORDS];
+    uint second[THREAD_WORDS];
     [ForceUnroll]
     for (uint j = 0; j < THREAD_WORDS; j++)
     {
-        bool inside = t + 64 * j < count;
+        bool inside = t + THREADS * j < count;
         uint r = inside ? rows[j] : top + size - 1;
         uint c = inside ? columns[j] : words - 1;
-        loaded[j] = samples[base + r * (stride / 4) + c];
+        loaded[j] = samples[base + r * (stride / WORD_SAMPLES) + c * FOUR_WORDS];
+        if (FOUR_WORDS == 2)
+            second[j] = samples[base + r * (stride / WORD_SAMPLES) + c * FOUR_WORDS + 1];
     }
     [ForceUnroll]
     for (uint j = 0; j < THREAD_WORDS; j++)
     {
-        if (t + 64 * j < count)
+        if (t + THREADS * j < count)
         {
             for (uint b = 0; b < 4; b++)
-                g_s[rows[j] * REGION + columns[j] * 4 + b] = int((loaded[j] >> (b * 8)) & 0xff);
+            {
+                uint word = FOUR_WORDS == 1 || b < 2 ? loaded[j] : second[j];
+                uint half = FOUR_WORDS == 1 ? b : b % 2;
+                g_s[rows[j] * REGION + columns[j] * 4 + b] =
+                    int((word >> (half * SAMPLE_BITS)) & SAMPLE_MASK);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -251,17 +272,30 @@ void loop_filter(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform
     [ForceUnroll]
     for (uint j = 0; j < THREAD_WORDS; j++)
     {
-        bool inside = t + 64 * j < count;
+        bool inside = t + THREADS * j < count;
         uint r = inside ? rows[j] : top + size - 1;
         uint c = inside ? columns[j] : words - 1;
         packed[j] = 0;
-        for (uint b = 0; b < 4; b++)
-            packed[j] |= uint(g_s[r * REGION + c * 4 + b]) << (b * 8);
+        for (uint b = 0; b < WORD_SAMPLES; b++)
+            packed[j] |= uint(g_s[r * REGION + c * 4 + b]) << (b * SAMPLE_BITS);
+    }
+    [ForceUnroll]
+    for (uint j = 0; FOUR_WORDS == 2 && j < THREAD_WORDS; j++)
+    {
+        bool inside = t + THREADS * j < count;
+        uint r = inside ? rows[j] : top + size - 1;
+        uint c = inside ? columns[j] : words - 1;
+        second[j] = uint(g_s[r * REGION + c * 4 + 2]) | uint(g_s[r * REGION + c * 4 + 3]) << 16;
     }
     [ForceUnroll]
     for (uint j = 0; j < THREAD_WORDS; j++)
     {
-        if (t + 64 * j < count)
-            samples[base + rows[j] * (stride / 4) + columns[j]] = packed[j];
+        if (t + THREADS * j < count)
+        {
+            samples[base + rows[j] * (stride / WORD_SAMPLES) + columns[j] * FOUR_WORDS] = packed[j];
+            if (FOUR_WORDS == 2)
+                samples[base + rows[j] * (stride / WORD_SAMPLES) + columns[j] * FOUR_WORDS + 1] =
+                    second[j];
+        }
     }
 }

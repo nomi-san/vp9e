@@ -13,6 +13,9 @@
 # **One entry point per file, named after the file**: kernels/smoke.slang defines `smoke`, and
 # both outputs keep that name. Shared code goes in modules under kernels/lib/, which kernels import
 # and which are not compiled on their own.
+#
+# Kernels read and write 8-bit pictures (lib/depth). Those in `ten_bit` below are compiled a second
+# time for 10-bit ones, with lib/depth10 linked in, as NAME_10, the entry point's name unchanged.
 
 set -euo pipefail
 
@@ -29,21 +32,35 @@ else
 fi
 
 mkdir -p "$out"
-for kernel in "$src"/*.slang; do
-    name="$(basename "$kernel" .slang)"
+
+ten_bit=(loop_filter)
+
+# compile NAME OUTPUT [MODULE...]: kernels/NAME.slang to OUTPUT.spv and OUTPUT.ptx, the modules
+# linked in.
+compile() {
+    local name="$1" output="$out/$2"
+    shift 2
     # SPIR-V 1.5 with physical storage buffer pointers: every kernel takes its buffers as device
     # addresses in one push-constant struct, the same struct CUDA receives as its parameter.
-    # Warning 31010 says arrays sized by link-time constants (lib/sizes32, lib/sizes8) are a
-    # work in progress for the reflection API, which nothing here uses.
-    "$slangc" "$kernel" -I "$src/lib" -entry "$name" -stage compute -O2 \
+    # Warning 31010 says arrays sized by link-time constants (lib/sizes32, lib/sizes8, lib/depth)
+    # are a work in progress for the reflection API, which nothing here uses.
+    "$slangc" "$src/$name.slang" "$@" -I "$src/lib" -entry "$name" -stage compute -O2 \
         -target spirv -profile spirv_1_5 -fvk-use-entrypoint-name -warnings-disable 31010 \
-        -o "$out/$name.spv"
-    "$spirv_val" --target-env vulkan1.3 "$out/$name.spv"
+        -o "$output.spv"
+    "$spirv_val" --target-env vulkan1.3 "$output.spv"
     # Warning 41012 says a workgroup barrier "upgrades" the profile to cuda_sm_6_0. It is Slang's
     # capability bookkeeping only: NVRTC still compiles for compute_50, the barrier is
     # `bar.sync`, which sm_50 has, and a test checks that every PTX module targets sm_50.
-    "$slangc" "$kernel" -I "$src/lib" -entry "$name" -stage compute -O2 \
+    "$slangc" "$src/$name.slang" "$@" -I "$src/lib" -entry "$name" -stage compute -O2 \
         -target ptx -capability cuda_sm_5_0 -nvrtc-path "$nvrtc" -warnings-disable 41012,31010 \
-        -o "$out/$name.ptx"
-    echo "built $name"
+        -o "$output.ptx"
+    echo "built $(basename "$output")"
+}
+
+for kernel in "$src"/*.slang; do
+    name="$(basename "$kernel" .slang)"
+    compile "$name" "$name"
+    if [[ " ${ten_bit[*]} " == *" $name "* ]]; then
+        compile "$name" "${name}_10" "$src/lib/depth10.slang"
+    fi
 done

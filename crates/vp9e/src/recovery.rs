@@ -18,6 +18,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use vp9e_core::header::Profile;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 
 use crate::frame::FrameOutput;
@@ -58,8 +59,8 @@ impl<B: GpuBuffer> Kept<B> {
         let cells = 4 * width.div_ceil(8) * height.div_ceil(8);
         let superblocks = 4 * width.div_ceil(64) * height.div_ceil(64);
         Ok(Self {
-            source: GpuPicture::new(gpu, width, height)?,
-            recon: GpuPicture::new(gpu, width, height)?,
+            source: GpuPicture::new(gpu, width, height, Profile::Zero)?,
+            recon: GpuPicture::new(gpu, width, height, Profile::Zero)?,
             grid: gpu.alloc(cells, Memory::Device)?,
             mvs: gpu.alloc(cells, Memory::Device)?,
             ages: gpu.alloc(superblocks, Memory::Device)?,

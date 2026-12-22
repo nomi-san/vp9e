@@ -947,7 +947,7 @@ impl<G: Gpu> Session<G> {
             motion: MotionSearch::new(&gpu)?,
             changes: ChangeDetector::new(&gpu)?,
             estimate: SceneEstimate::new(&gpu)?,
-            filter: FrameFilter::new(&gpu)?,
+            filter: FrameFilter::new(&gpu, Profile::Zero)?,
             entropy: EntropyCoder::new(&gpu)?,
             pick: QuantizerPick::new(&gpu, &p_frame_table(q_range))?,
             replace: FrameReplace::new(&gpu)?,
@@ -957,7 +957,7 @@ impl<G: Gpu> Session<G> {
         let capacity = tile_capacity(width, height, tiles);
         let slots = (0..frames_in_flight)
             .map(|_| {
-                let out = FrameOutput::new(&gpu, width, height)?;
+                let out = FrameOutput::new(&gpu, width, height, Profile::Zero)?;
                 let readback = if readback {
                     let host = |b: &G::Buffer| gpu.alloc(b.size(), Memory::Host);
                     Some(ReadbackBuffers {
@@ -985,7 +985,7 @@ impl<G: Gpu> Session<G> {
                 Ok(Slot {
                     upload: gpu.alloc(upload_bytes, Memory::Host)?,
                     texture_upload,
-                    source: GpuPicture::new(&gpu, width, height)?,
+                    source: GpuPicture::new(&gpu, width, height, Profile::Zero)?,
                     motion: MotionOutput::new(&gpu, width, height)?,
                     entropy: EntropyOutput::new(&gpu, width, height, tile_count, capacity)?,
                     pick: PickOutput::new(&gpu)?,

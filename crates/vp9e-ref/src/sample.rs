@@ -16,8 +16,12 @@ pub trait Sample: Copy + Debug + Default + Eq {
 
     fn value(self) -> i32;
 
-    /// The bytes decoders write it as: at 10 bits, a little-endian 16-bit word.
+    /// The bytes decoders write it as, and the GPU keeps it as: at 10 bits, a little-endian 16-bit
+    /// word.
     fn bytes(self) -> impl Iterator<Item = u8>;
+
+    /// The samples of which `bytes` holds the bytes.
+    fn read(bytes: &[u8]) -> Vec<Self>;
 }
 
 impl Sample for u8 {
@@ -35,6 +39,10 @@ impl Sample for u8 {
     fn bytes(self) -> impl Iterator<Item = u8> {
         std::iter::once(self)
     }
+
+    fn read(bytes: &[u8]) -> Vec<Self> {
+        bytes.to_vec()
+    }
 }
 
 impl Sample for u16 {
@@ -51,5 +59,10 @@ impl Sample for u16 {
 
     fn bytes(self) -> impl Iterator<Item = u8> {
         self.to_le_bytes().into_iter()
+    }
+
+    fn read(bytes: &[u8]) -> Vec<Self> {
+        let words = bytes.as_chunks::<2>().0;
+        words.iter().map(|&b| Self::from_le_bytes(b)).collect()
     }
 }

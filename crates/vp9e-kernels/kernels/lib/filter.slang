@@ -12,7 +12,7 @@ module filter;
 
 public struct FilterFrame
 {
-    // The reconstruction, 8-bit, four samples to a word.
+    // The reconstruction, WORD_SAMPLES samples to a word (lib/depth.slang).
     public uint* recon_y;
     public uint* recon_u;
     public uint* recon_v;

@@ -1,32 +1,60 @@
 //! The source picture on the GPU, and its conversion from the input formats.
 
+use vp9e_core::header::Profile;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{convert_bgra, convert_nv12, scale_down};
+use vp9e_kernels::{convert_bgra, convert_nv12, convert_p010, scale_down};
 
-/// The encoder's source picture on the GPU: planar 4:2:0, 8 bits per sample, each plane padded
-/// to 64 luma samples by repeating its last visible column and row. Plane `p` holds
-/// `strides()[p]` samples per row.
+/// The encoder's source picture on the GPU: planar 4:2:0, each plane padded to 64 luma samples by
+/// repeating its last visible column and row. Plane `p` holds `strides()[p]` samples per row, a
+/// byte each at 8 bits, a 16-bit word at 10.
 #[derive(Debug)]
 pub struct GpuPicture<B> {
     pub planes: [B; 3],
     /// The visible size in luma samples.
     pub width: usize,
     pub height: usize,
+    /// The bitstream profile of its samples' bit depth.
+    pub profile: Profile,
+}
+
+/// The bytes of a sample in a picture of `profile`.
+fn sample_bytes(profile: Profile) -> usize {
+    match profile {
+        Profile::Zero => 1,
+        Profile::Two => 2,
+    }
 }
 
 impl<B: GpuBuffer> GpuPicture<B> {
-    /// Allocates the planes of a `width` by `height` picture in device memory.
-    pub fn new<G: Gpu<Buffer = B>>(gpu: &G, width: usize, height: usize) -> Result<Self, Error> {
+    /// Allocates the planes of a `width` by `height` picture of `profile` in device memory.
+    pub fn new<G: Gpu<Buffer = B>>(
+        gpu: &G,
+        width: usize,
+        height: usize,
+        profile: Profile,
+    ) -> Result<Self, Error> {
         let (w, h) = (width.next_multiple_of(64), height.next_multiple_of(64));
+        let luma = w * h * sample_bytes(profile);
         Ok(Self {
             planes: [
-                gpu.alloc(w * h, Memory::Device)?,
-                gpu.alloc(w * h / 4, Memory::Device)?,
-                gpu.alloc(w * h / 4, Memory::Device)?,
+                gpu.alloc(luma, Memory::Device)?,
+                gpu.alloc(luma / 4, Memory::Device)?,
+                gpu.alloc(luma / 4, Memory::Device)?,
             ],
             width,
             height,
+            profile,
         })
+    }
+
+    /// The samples of plane `p`, padding included.
+    pub(crate) fn samples(&self, p: usize) -> usize {
+        self.planes[p].size() / sample_bytes(self.profile)
+    }
+
+    /// 32-bit words per row of each plane.
+    fn word_strides(&self) -> [usize; 3] {
+        self.strides().map(|s| s * sample_bytes(self.profile) / 4)
     }
 
     /// Samples per row of each plane.
@@ -48,7 +76,7 @@ impl<B: GpuBuffer> GpuPicture<B> {
     }
 }
 
-/// Where an NV12 picture's planes lie in its buffer.
+/// Where an NV12 or P010 picture's planes lie in its buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Nv12Layout {
     pub luma_offset: usize,
@@ -113,6 +141,15 @@ fn word(value: usize) -> Result<u32, Error> {
     u32::try_from(value).map_err(|_| Error::OutOfBounds)
 }
 
+/// Checks that `picture` is one of `profile`, whose kernels would write past a picture of another.
+pub(crate) fn check_profile<B>(picture: &GpuPicture<B>, profile: Profile) -> Result<(), Error> {
+    if picture.profile == profile {
+        Ok(())
+    } else {
+        Err(Error::OutOfBounds)
+    }
+}
+
 /// Checks that rows of `pitch` bytes, `bytes_per_row` used, fit `rows` times in `buffer` from
 /// `offset`.
 fn check_plane<B: GpuBuffer>(
@@ -161,7 +198,7 @@ impl<K, B: GpuBuffer> Converter<K, B> {
     }
 
     /// Records the conversion of a BGRA8 picture, rows `pitch` bytes apart in `input`, into
-    /// `picture`, of the frame size: a larger picture is first scaled down to it.
+    /// `picture`, of 8 bits and the frame size: a larger picture is first scaled down to it.
     pub fn bgra<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
@@ -171,6 +208,7 @@ impl<K, B: GpuBuffer> Converter<K, B> {
         picture: &GpuPicture<B>,
     ) -> Result<(), Error> {
         let (width, height) = self.input;
+        check_profile(picture, Profile::Zero)?;
         check_plane(input, 0, pitch, height, width * 4)?;
         let (input, pitch) = match &self.scaled {
             Some(scaled) => {
@@ -181,7 +219,7 @@ impl<K, B: GpuBuffer> Converter<K, B> {
             }
             None => (input, pitch),
         };
-        let strides = picture.strides();
+        let strides = picture.word_strides();
         let params = convert_bgra::Params {
             bgra: input.address(),
             y: picture.planes[0].address(),
@@ -190,16 +228,16 @@ impl<K, B: GpuBuffer> Converter<K, B> {
             width: word(picture.width)?,
             height: word(picture.height)?,
             pitch: word(pitch / 4)?,
-            y_stride: word(strides[0] / 4)?,
-            uv_stride: word(strides[1] / 4)?,
+            y_stride: word(strides[0])?,
+            uv_stride: word(strides[1])?,
             rows: word(picture.rows())?,
         };
         gpu.dispatch(batch, &self.bgra, picture.groups(), &params)
     }
 
     /// Records the conversion of an NV12 picture, laid out in `input` as `layout` says, into
-    /// `picture`, of the frame size: a larger picture is first scaled down to it, luma and chroma
-    /// planes apart.
+    /// `picture`, of 8 bits and the frame size: a larger picture is first scaled down to it, luma
+    /// and chroma planes apart.
     pub fn nv12<G: Gpu<Kernel = K, Buffer = B>>(
         &self,
         gpu: &G,
@@ -210,6 +248,7 @@ impl<K, B: GpuBuffer> Converter<K, B> {
     ) -> Result<(), Error> {
         let (width, height) = self.input;
         let chroma = (width.div_ceil(2), height.div_ceil(2));
+        check_profile(picture, Profile::Zero)?;
         check_plane(input, layout.luma_offset, layout.luma_pitch, height, width)?;
         check_plane(
             input,
@@ -233,7 +272,7 @@ impl<K, B: GpuBuffer> Converter<K, B> {
             }
             None => (input, layout),
         };
-        let strides = picture.strides();
+        let strides = picture.word_strides();
         let base = input.address();
         let params = convert_nv12::Params {
             luma: base + layout.luma_offset as u64,
@@ -245,8 +284,8 @@ impl<K, B: GpuBuffer> Converter<K, B> {
             height: word(picture.height)?,
             luma_pitch: word(layout.luma_pitch / 4)?,
             uv_pitch: word(layout.uv_pitch / 4)?,
-            y_stride: word(strides[0] / 4)?,
-            uv_stride: word(strides[1] / 4)?,
+            y_stride: word(strides[0])?,
+            uv_stride: word(strides[1])?,
             rows: word(picture.rows())?,
             pad: 0,
         };
@@ -282,13 +321,74 @@ impl<K, B: GpuBuffer> Converter<K, B> {
     }
 }
 
+/// The kernel that converts P010 pictures into 10-bit ones, loaded.
+#[derive(Debug)]
+pub struct P010Converter<K> {
+    kernel: K,
+}
+
+impl<K> P010Converter<K> {
+    pub fn new<G: Gpu<Kernel = K>>(gpu: &G) -> Result<Self, Error> {
+        Ok(Self {
+            kernel: gpu.load(&convert_p010::KERNEL)?,
+        })
+    }
+
+    /// Records the conversion of a P010 picture, laid out in `input` as `layout` says, into
+    /// `picture`, of 10 bits and the same size.
+    pub fn record<G: Gpu<Kernel = K>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+        input: &G::Buffer,
+        layout: Nv12Layout,
+        picture: &GpuPicture<G::Buffer>,
+    ) -> Result<(), Error> {
+        let (width, height) = (picture.width, picture.height);
+        check_profile(picture, Profile::Two)?;
+        check_plane(
+            input,
+            layout.luma_offset,
+            layout.luma_pitch,
+            height,
+            2 * width,
+        )?;
+        check_plane(
+            input,
+            layout.uv_offset,
+            layout.uv_pitch,
+            height.div_ceil(2),
+            4 * width.div_ceil(2),
+        )?;
+        let strides = picture.word_strides();
+        let base = input.address();
+        let params = convert_p010::Params {
+            luma: base + layout.luma_offset as u64,
+            uv: base + layout.uv_offset as u64,
+            y: picture.planes[0].address(),
+            u: picture.planes[1].address(),
+            v: picture.planes[2].address(),
+            width: word(width)?,
+            height: word(height)?,
+            luma_pitch: word(layout.luma_pitch / 4)?,
+            uv_pitch: word(layout.uv_pitch / 4)?,
+            y_stride: word(strides[0])?,
+            uv_stride: word(strides[1])?,
+            rows: word(picture.rows())?,
+            pad: 0,
+        };
+        gpu.dispatch(batch, &self.kernel, picture.groups(), &params)
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
     use vp9e_gpu::cuda::CudaDevice;
     use vp9e_gpu::vulkan::VulkanInstance;
-    use vp9e_ref::color::{bgra_to_picture, nv12_to_picture, scale_down};
+    use vp9e_ref::color::{bgra_to_picture, nv12_to_picture, p010_to_picture, scale_down};
     use vp9e_ref::encoder::Picture;
+    use vp9e_ref::sample::Sample;
     use vp9e_ref::streams::Rng;
 
     const SIZES: [(usize, usize); 8] = [
@@ -329,16 +429,16 @@ mod tests {
     }
 
     /// Uploads `input`, records `convert`, and reads the planes back as a picture.
-    fn convert<G: Gpu>(
+    fn convert<S: Sample, G: Gpu>(
         gpu: &G,
         input: &[u8],
         width: usize,
         height: usize,
         convert: impl FnOnce(&G, &mut G::Batch, &G::Buffer, &GpuPicture<G::Buffer>) -> Result<(), Error>,
-    ) -> Picture {
+    ) -> Picture<S> {
         let host = gpu.alloc(input.len(), Memory::Host).unwrap();
         host.write(0, input).unwrap();
-        let picture = GpuPicture::new(gpu, width, height).unwrap();
+        let picture = GpuPicture::new(gpu, width, height, S::PROFILE).unwrap();
         let mut batch = gpu.batch().unwrap();
         convert(gpu, &mut batch, &host, &picture).unwrap();
         let readback: Vec<_> = picture
@@ -352,9 +452,11 @@ mod tests {
             })
             .collect();
         gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
-        let mut result = Picture::new(width, height, 0);
+        let mut result = Picture::new(width, height, S::default());
         for (plane, out) in result.planes.iter_mut().zip(&readback) {
-            out.read(0, plane).unwrap();
+            let mut bytes = vec![0; out.size()];
+            out.read(0, &mut bytes).unwrap();
+            *plane = S::read(&bytes);
         }
         result
     }
@@ -414,6 +516,28 @@ mod tests {
             assert!(
                 got == expected,
                 "NV12 {in_width}x{in_height} to {width}x{height} on {}",
+                gpu.name()
+            );
+        }
+        let p010 = P010Converter::new(gpu).unwrap();
+        for (width, height) in SIZES {
+            let luma_pitch = (2 * width).next_multiple_of(4) + 4 * rng.below(3) as usize;
+            let uv_pitch = 4 * width.div_ceil(2) + 4 * rng.below(3) as usize;
+            let uv_offset = luma_pitch * height;
+            let input = random_bytes(uv_offset + uv_pitch * height.div_ceil(2), &mut rng);
+            let layout = Nv12Layout {
+                luma_offset: 0,
+                luma_pitch,
+                uv_offset,
+                uv_pitch,
+            };
+            let got = convert(gpu, &input, width, height, |gpu, batch, buffer, picture| {
+                p010.record(gpu, batch, buffer, layout, picture)
+            });
+            let uv = &input[uv_offset..];
+            assert!(
+                got == p010_to_picture(&input, luma_pitch, uv, uv_pitch, width, height),
+                "P010 {width}x{height} on {}",
                 gpu.name()
             );
         }

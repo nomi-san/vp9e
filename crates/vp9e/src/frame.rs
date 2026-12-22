@@ -3,6 +3,7 @@
 
 use vp9e_core::block::{BlockSize, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
+use vp9e_core::header::Profile;
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
 use vp9e_core::tokens::scan;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
@@ -119,18 +120,24 @@ pub struct FrameOutput<B> {
 }
 
 impl<B: GpuBuffer> FrameOutput<B> {
-    pub fn new<G: Gpu<Buffer = B>>(gpu: &G, width: usize, height: usize) -> Result<Self, Error> {
-        let recon = GpuPicture::new(gpu, width, height)?;
+    /// What a frame of `width` by `height` samples of `profile`'s bit depth is coded into.
+    pub fn new<G: Gpu<Buffer = B>>(
+        gpu: &G,
+        width: usize,
+        height: usize,
+        profile: Profile,
+    ) -> Result<Self, Error> {
+        let recon = GpuPicture::new(gpu, width, height, profile)?;
         let levels = [
-            gpu.alloc(recon.planes[0].size() * 4, Memory::Device)?,
-            gpu.alloc(recon.planes[1].size() * 4, Memory::Device)?,
-            gpu.alloc(recon.planes[2].size() * 4, Memory::Device)?,
+            gpu.alloc(recon.samples(0) * 4, Memory::Device)?,
+            gpu.alloc(recon.samples(1) * 4, Memory::Device)?,
+            gpu.alloc(recon.samples(2) * 4, Memory::Device)?,
         ];
         // One 4-byte word per 16 samples.
         let nonzero = [
-            gpu.alloc(recon.planes[0].size() / 4, Memory::Device)?,
-            gpu.alloc(recon.planes[1].size() / 4, Memory::Device)?,
-            gpu.alloc(recon.planes[2].size() / 4, Memory::Device)?,
+            gpu.alloc(recon.samples(0) / 4, Memory::Device)?,
+            gpu.alloc(recon.samples(1) / 4, Memory::Device)?,
+            gpu.alloc(recon.samples(2) / 4, Memory::Device)?,
         ];
         let cells = width.div_ceil(8) * height.div_ceil(8);
         let params = size_of::<intra_sb::Frame>().max(size_of::<inter_sb::Frame>());

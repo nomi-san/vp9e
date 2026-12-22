@@ -2,6 +2,35 @@
 
 Working log, newest first.
 
+## 2026-12-22 - M8.3: 10-bit pictures on the GPU, P010 input and the loop filter
+
+- Pictures on the GPU hold 10-bit samples too, two to a 32-bit word where 8-bit ones lie four to a
+  word. A kernel's bit depth is a constant set when it is linked, 8 unless said: the build script
+  compiles the kernels it lists a second time for 10 bits, from the same source (`NAME_10`). Every
+  8-bit kernel is byte for byte the previous build's.
+- The loop filter is the first kernel at both depths. At 10 bits it moves four samples at a time, as
+  at 8, and its workgroups have 128 threads, half of which only help to move the superblock. Ported
+  line by line it took 230 registers on an RTX 5060, against 79 now and 128 at 8 bits, and 1.9 times
+  the 8-bit filter's time on an Arc A380. A 1080p frame of a game at q 100, p50:
+
+  | GPU | 8 bits | 10 bits |
+  |---|---|---|
+  | RTX 5060, CUDA | 0.42 ms | 0.39 ms |
+  | RTX 5060, Vulkan | 0.43 ms | 0.42 ms |
+  | Radeon 780M | 0.95 ms | 1.06 ms |
+  | Arc A380 | 1.09 ms | 1.20 ms |
+
+- P010 pictures in host memory convert to 10-bit pictures: the samples copied, the chroma split, the
+  edges repeated. A picture larger than the frame is not scaled down yet.
+- No session codes 10 bits yet.
+- Tests: the loop filter at both depths and the conversions match the CPU reference on an RTX 5060,
+  on CUDA and Vulkan, an RX 9060 XT, a Radeon 780M and an Arc A380. Each of 24 mistakes made in turn
+  in the two 10-bit kernels fails a test.
+- Known to fail: on the Radeon built into a desktop Ryzen (RDNA2, driver 32.0.21045.35002) a P010
+  picture of 1920x1080 comes out wrong, alike every time. The first 2 MiB of its luma plane, a 4 MiB
+  buffer, hold what belongs 2 MiB further on, as if both parts were one piece of memory. Smaller
+  pictures are right there.
+
 ## 2026-12-22 - M6.6: a cached CUDA graph no longer outlives what it names
 
 - The CUDA runtime keeps an executable graph for each shape of batch and updates it to the next

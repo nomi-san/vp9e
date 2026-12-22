@@ -11,6 +11,7 @@
 use vp9e::estimate::{BINS, SceneEstimate, superblock_histograms};
 use vp9e::source::GpuPicture;
 use vp9e::statics::StaticMap;
+use vp9e_core::header::Profile;
 use vp9e_core::rate::{Scene, detect_scene};
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -34,7 +35,7 @@ fn vulkan_measures_as_the_host_does() {
 }
 
 fn upload<G: Gpu>(gpu: &G, picture: &Picture) -> GpuPicture<G::Buffer> {
-    let to = GpuPicture::new(gpu, picture.width, picture.height).unwrap();
+    let to = GpuPicture::new(gpu, picture.width, picture.height, Profile::Zero).unwrap();
     for (plane, dst) in picture.planes.iter().zip(&to.planes) {
         let host = gpu.alloc(plane.len(), Memory::Host).unwrap();
         host.write(0, plane).unwrap();
