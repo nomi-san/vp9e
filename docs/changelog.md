@@ -2,6 +2,20 @@
 
 Working log, newest first.
 
+## 2026-12-22 - M6.6: a cached CUDA graph no longer outlives what it names
+
+- The CUDA runtime keeps an executable graph for each shape of batch and updates it to the next
+  batch of that shape. It kept them after the kernels, textures and fences they name were destroyed.
+  CUDA may give a destroyed object's handle to the next one made, which an update cannot tell from
+  it, so a batch could run a kernel that was no longer there. Dropping a kernel, a texture or a
+  fence now destroys the kept graphs first, and the next batch of each shape makes its own.
+- A session loads its kernels once, so only one that registers a texture after unregistering another
+  could meet this. The conversion test, which loads its kernels again for every case, did: 2 of 8
+  runs failed on an RTX 5060, each with an error in the display driver's log. With the change 20 of
+  20 pass, with none, though in 13 of them a kernel got the handle of another that was gone.
+- Tests: no graph is left once a kernel is dropped, and textures imported one after another, each in
+  the last one's place, are each copied themselves.
+
 ## 2026-12-22 - M8.2: the CPU reference codes 10-bit pictures
 
 - The CPU reference encoder, which the GPU's kernels are checked against, codes 10-bit 4:2:0

@@ -6,7 +6,8 @@
 //! waiter sees, and its copy is the new picture, byte for byte: had it not waited, it would hold
 //! the texture's first picture. Each fence has one signaller: a shared fence refuses a value below
 //! one another device has queued. Copies a buffer cannot take are refused, and so is a second
-//! fence for a batch to signal.
+//! fence for a batch to signal. Textures imported one after another, each in the last one's place,
+//! are each copied themselves.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -28,6 +29,25 @@ fn d3d11_on(d3d11: &D3d11, luid: [u8; 8]) -> (Com<ID3D11Device>, Com<ID3D11Devic
         .find(|(_, info)| luid_bytes(info.luid) == luid)
         .expect("the device's adapter");
     d3d11.create_device(&adapter).unwrap()
+}
+
+/// A BGRA8 texture that other devices can open.
+fn shared_desc(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED) as u32,
+    }
 }
 
 /// Bytes that differ, at every position, between two seeds.
@@ -75,23 +95,8 @@ fn shares_textures_and_fences<G: Gpu>(gpu: &G, luid: [u8; 8]) {
         // D3D11's pictures, rows `pitch` bytes apart.
         let pitch = row_bytes.next_multiple_of(256);
         let (first, second) = (pattern(pitch * rows, 1), pattern(pitch * rows, 2));
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_SHADER_RESOURCE as u32,
-            CPUAccessFlags: 0,
-            MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED) as u32,
-        };
         let texture = device
-            .create_texture(&desc, Some((&first, pitch as u32)))
+            .create_texture(&shared_desc(width, height), Some((&first, pitch as u32)))
             .unwrap();
         let handle = texture.shared_handle().unwrap();
         // SAFETY: the handle is a D3D11 texture's of that size and format, on this adapter.
@@ -188,6 +193,30 @@ fn shares_textures_and_fences<G: Gpu>(gpu: &G, luid: [u8; 8]) {
             Some(Error::Unaligned),
             "{what}"
         );
+    }
+    // Each texture may get the handle of the one before it, dropped by then, and is copied to the
+    // same place: the copy must be its own picture.
+    let buffer = gpu.alloc(64 * 256, Memory::Host).unwrap();
+    for seed in 3..11 {
+        let picture = pattern(64 * 256, seed);
+        let texture = device
+            .create_texture(&shared_desc(64, 64), Some((&picture, 256)))
+            .unwrap();
+        let handle = texture.shared_handle().unwrap();
+        // SAFETY: as above.
+        let imported =
+            unsafe { gpu.import_texture(handle.as_raw(), 64, 64, TextureFormat::Bgra8) }.unwrap();
+        value += 1;
+        context.signal(&ready, value).unwrap();
+        context.flush().unwrap();
+        let mut batch = gpu.batch().unwrap();
+        gpu.wait_fence(&mut batch, &ready_in, value).unwrap();
+        gpu.copy_texture(&mut batch, &imported, &buffer, 0, 256)
+            .unwrap();
+        gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+        let mut copied = vec![0u8; picture.len()];
+        buffer.read(0, &mut copied).unwrap();
+        assert!(copied == picture, "{name}: texture {seed} differs");
     }
     // A batch that waits for one fence takes no second.
     let mut batch = gpu.batch().unwrap();

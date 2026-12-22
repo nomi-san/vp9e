@@ -200,6 +200,21 @@ impl Context {
         })
     }
 
+    /// Destroys the executable graphs kept, before a kernel, a texture or a fence that they may
+    /// name goes: the driver may give its handle to the next one made, which an update could not
+    /// tell from it.
+    fn forget_graphs(&self) {
+        let mut graphs = self.graphs.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = self.run(|api| {
+            for (_, exec) in graphs.drain(..) {
+                // SAFETY: `executable` made it, and it is destroyed once; a launch in flight frees
+                // it when it ends.
+                unsafe { (api.graph_exec_destroy)(exec) };
+            }
+            Ok(())
+        });
+    }
+
     /// Runs `f` with the context current on this thread, then restores the previous one.
     fn run<R>(&self, f: impl FnOnce(&Api) -> Result<R, CudaError>) -> Result<R, Error> {
         let api = &self.cuda.api;
@@ -513,6 +528,7 @@ unsafe impl Sync for CudaKernel {}
 
 impl Drop for CudaKernel {
     fn drop(&mut self) {
+        self.cx.forget_graphs();
         let module = self.module;
         let _ = self.cx.run(|api| {
             // SAFETY: the module came from `load` and is unloaded once, in its context.
@@ -648,6 +664,7 @@ unsafe impl Sync for CudaTexture {}
 
 impl Drop for CudaTexture {
     fn drop(&mut self) {
+        self.cx.forget_graphs();
         let (memory, mipmap, stream) = (self.memory, self.mipmap, self.cx.stream);
         let _ = self.cx.run(|api| {
             // SAFETY: the stream belongs to the current context; work queued so far may read the
@@ -682,6 +699,7 @@ unsafe impl Sync for CudaFence {}
 
 impl Drop for CudaFence {
     fn drop(&mut self) {
+        self.cx.forget_graphs();
         let (semaphore, stream) = (self.semaphore, self.cx.stream);
         let _ = self.cx.run(|api| {
             // SAFETY: as for a texture: work queued so far may wait for or signal the fence.
@@ -1256,5 +1274,9 @@ mod tests {
             run(fills, fills);
         }
         assert_eq!(graphs().len(), GRAPHS);
+        // None outlives a kernel it may run: the next one loaded may get its handle.
+        drop(gpu.load(&smoke::KERNEL).unwrap());
+        assert!(graphs().is_empty());
+        run(1, 1);
     }
 }
