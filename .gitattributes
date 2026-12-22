@@ -1,3 +1,7 @@
+# Text files are LF everywhere, committed and checked out. Without this a Windows checkout with
+# core.autocrlf rewrites them with CRLF, which rustfmt then keeps.
+* text=auto eol=lf
+
 # Shell scripts keep LF everywhere: Git Bash rejects a script with CRLF line endings, and a
 # Windows checkout with core.autocrlf would otherwise convert them.
 *.sh text eol=lf
