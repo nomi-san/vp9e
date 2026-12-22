@@ -206,7 +206,14 @@ fn frame_nonzero_maps(frame: &RandomFrame) -> [Vec<u32>; 3] {
         frame.header.tiles.log2_cols,
         frame.tx_mode,
     );
-    nonzero_maps(&layout, &frame.grid, &frame.levels, frame.strides, 1)
+    nonzero_maps(
+        &layout,
+        &frame.grid,
+        &frame.levels,
+        frame.strides,
+        1,
+        Profile::Zero,
+    )
 }
 
 /// A static map's words as a frame's entropy coding finds them: each superblock's kind after the
@@ -483,7 +490,7 @@ fn vulkan_tiles_match_the_cpu_writer_on_random_frames() {
 }
 
 fn tiles_match_the_cpu_writer_on_random_frames<G: Gpu>(gpu: &G) {
-    let coder = EntropyCoder::new(gpu).unwrap();
+    let coder = EntropyCoder::new(gpu, Profile::Zero).unwrap();
     let mut rng = Rng::new(0x0065_6e74_726f_7079);
     for (width, height) in SIZES {
         // Any tile fits in the frame's size at 16 bytes a pixel.
@@ -594,7 +601,7 @@ fn vulkan_tiles_that_overflow_their_slots_are_reported() {
 }
 
 fn tiles_that_overflow_their_slots_are_reported<G: Gpu>(gpu: &G) {
-    let coder = EntropyCoder::new(gpu).unwrap();
+    let coder = EntropyCoder::new(gpu, Profile::Zero).unwrap();
     let mut rng = Rng::new(0x6f76_6572);
     let mut frame = random_frame(64, 64, 40, false, Ids::Off, None, &mut rng);
     let tiles = frame.header.tiles;
@@ -636,7 +643,7 @@ fn vulkan_a_frame_of_256_superblocks_codes_alike() {
 /// A frame of exactly 256 superblocks, in one row: the entropy scan's threads take one each, and
 /// the last tile ends where the last thread's superblock does.
 fn a_frame_of_256_superblocks_codes_alike<G: Gpu>(gpu: &G) {
-    let coder = EntropyCoder::new(gpu).unwrap();
+    let coder = EntropyCoder::new(gpu, Profile::Zero).unwrap();
     let mut rng = Rng::new(0x0100);
     // The fewest tile columns 256 superblock columns take.
     let tiles = TileLayout {

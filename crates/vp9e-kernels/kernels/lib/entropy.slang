@@ -14,6 +14,7 @@
 //
 // Key frames, and inter frames whose inter blocks predict from LAST, in the cells of lib/mvref.
 
+import depth;
 import mvref;
 import tokens;
 
@@ -32,7 +33,8 @@ public struct EntropyTables
     public uint band4[16];
     public uint band8plus[1024];
     public uint pareto[255][8];
-    // DCT_VAL_CATEGORY1 to 6, one after the other: 1, 2, 3, 4, 5 and 14 probabilities.
+    // DCT_VAL_CATEGORY1 to 6, one after the other: 1, 2, 3, 4, 5 and 14 probabilities, those of an
+    // 8-bit frame.
     public uint cat_probs[29];
     public uint energy_class[12];
     public uint kf_y_mode[10][10][9];
@@ -672,8 +674,11 @@ public bool write_tokens<W : ISymbols>(inout W w, EntropyFrame* f, uint plane, u
             uint cat = token - 5;
             uint extra = magnitude - CAT_BASE[cat];
             uint bits = CAT_BITS[cat];
+            // Category 6's two more at 10 bits, of probability 255 both.
+            uint more = BIT_DEPTH > 8 && cat == 5 ? 2 : 0;
             for (uint e = 0; e < bits; e++)
-                w.put(((extra >> (bits - 1 - e)) & 1) != 0, t.cat_probs[CAT_OFFSET[cat] + e]);
+                w.put(((extra >> (bits - 1 - e)) & 1) != 0,
+                      BIT_DEPTH > 8 && e < more ? 255 : t.cat_probs[CAT_OFFSET[cat] + e - more]);
         }
         w.put(level < 0, 128);
         check_eob = true;

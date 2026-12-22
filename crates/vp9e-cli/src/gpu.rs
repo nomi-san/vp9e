@@ -537,10 +537,10 @@ impl Checker {
 impl<G: Gpu> Coders<G> {
     fn new(gpu: G) -> Result<Self, String> {
         Ok(Self {
-            intra: IntraCoder::new(&gpu).map_err(gpu_error)?,
+            intra: IntraCoder::new(&gpu, Profile::Zero).map_err(gpu_error)?,
             inter: InterCoder::new(&gpu).map_err(gpu_error)?,
             filter: FrameFilter::new(&gpu, Profile::Zero).map_err(gpu_error)?,
-            entropy: EntropyCoder::new(&gpu).map_err(gpu_error)?,
+            entropy: EntropyCoder::new(&gpu, Profile::Zero).map_err(gpu_error)?,
             gpu,
         })
     }

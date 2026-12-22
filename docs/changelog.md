@@ -2,6 +2,36 @@
 
 Working log, newest first.
 
+## 2026-12-22 - M8.4: key frames code at 10 bits on the GPU
+
+- The key frame kernel and the entropy coder's token kernel are built for 10-bit pictures too, from
+  the same source: the samples predicted from where there are none (511 and 513 around 512), the
+  clips to 1023, the 18 bits a coefficient must fit in, the quantizer without its 16-bit clamp, and
+  the 16 extra bits of the largest tokens. Every 8-bit kernel is byte for byte the previous build's.
+- At 10 bits the inverse transforms' sums of products need more than 32 bits, and so do those of the
+  forward 32x32's rows. The kernels keep such a sum in two 32-bit parts, which is exact, and not in
+  64 bits: Intel's Vulkan driver has miscompiled shifts of 64-bit products, and the key frame kernel
+  takes 166 registers on an RTX 5060 this way, 178 with 64-bit sums and 164 at 8 bits.
+- A 1080p key frame of a game at q 100, the same content at both depths in turn, p50 of its coding:
+
+  | GPU | 8 bits | 10 bits |
+  |---|---|---|
+  | RTX 5060, CUDA | 12.7 ms | 13.8 ms |
+  | RTX 5060, Vulkan | 9.1 ms | 9.8 ms |
+  | RX 9060 XT | 14.6 ms | 15.5 ms |
+  | Radeon 780M | 15.8 ms | 16.8 ms |
+  | Arc A380 | 34.2 ms | 35.4 ms |
+
+- The quantizer stays libvpx's. A finer reciprocal, closer to the division at 10 bits, took 0.2%
+  fewer bits for the same luma PSNR and 1.9% more for the same chroma PSNR over 16 key frames.
+- No session codes 10 bits yet: inter frames come next.
+- Tests: at both depths the transforms match the CPU reference on random residuals, on those that
+  make each coefficient as large as it gets (130,942 at 10 bits), and on levels up to and past the
+  range a decoder takes. 129 key frames a depth, one with a level only 10 bits can code, match its
+  levels, reconstruction and bytes, and decode bit-exact in rusty_vp9. On an RTX 5060 on CUDA and
+  Vulkan, an RX 9060 XT, a Radeon 780M and an Arc A380. Each of 31 mistakes made in turn in the
+  10-bit code fails a test.
+
 ## 2026-12-22 - M8.3: the loop filter takes 15% less time through Vulkan on an RTX 5060
 
 - The words a thread loads go through one array, read inside a small loop that is left a loop, and

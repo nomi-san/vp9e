@@ -513,7 +513,7 @@ pub fn tx_blocks(
 /// Where a nonzero map word's token symbols start, above its end of block (see [`nonzero_maps`]).
 pub const SYMBOLS_SHIFT: u32 = 11;
 
-/// The nonzero maps the frame coding kernels, which code 8 bits, write for blocks `grid` with
+/// The nonzero maps the frame coding kernels write in a frame of `profile` for blocks `grid` with
 /// levels `levels` (one value per sample, `strides` apart): per 4x4 unit of each plane, the word
 /// of the transform block covering it, 0 where the block keeps no nonzero level, otherwise its end
 /// of block in bits 0-10 and the bool symbols its tokens take ([`token_symbols`]) from bit
@@ -525,6 +525,7 @@ pub fn nonzero_maps(
     levels: &[Vec<i32>; 3],
     strides: [usize; 3],
     uncovered: u32,
+    profile: Profile,
 ) -> [Vec<u32>; 3] {
     let mut maps: [Vec<u32>; 3] = std::array::from_fn(|p| vec![uncovered; levels[p].len() / 16]);
     for at in blocks_in_order(grid, layout) {
@@ -545,7 +546,7 @@ pub fn nonzero_maps(
             let word = if eob == 0 {
                 0
             } else {
-                let symbols = token_symbols(tx.size, tx_type, &block_levels, Profile::Zero);
+                let symbols = token_symbols(tx.size, tx_type, &block_levels, profile);
                 u32::try_from(eob | (symbols << SYMBOLS_SHIFT)).unwrap_or(u32::MAX)
             };
             let units = n / 4;

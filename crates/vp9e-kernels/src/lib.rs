@@ -196,6 +196,11 @@ pub mod test_transform {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("test_transform", group = [32, 1, 1]);
+    pub const KERNEL_10: Kernel = kernel!(
+        "test_transform",
+        file = "test_transform_10",
+        group = [32, 1, 1]
+    );
 
     /// `TestTransformParams`.
     #[repr(C)]
@@ -230,6 +235,7 @@ pub mod intra_sb {
     use super::{CStr, Kernel, KernelParams};
 
     pub const KERNEL: Kernel = kernel!("intra_sb", group = [32, 1, 1]);
+    pub const KERNEL_10: Kernel = kernel!("intra_sb", file = "intra_sb_10", group = [32, 1, 1]);
 
     /// `IntraParams`.
     #[repr(C)]
@@ -1129,6 +1135,11 @@ pub mod entropy_tokens {
     use super::{CStr, Kernel};
 
     pub const KERNEL: Kernel = kernel!("entropy_tokens", group = [64, 1, 1]);
+    pub const KERNEL_10: Kernel = kernel!(
+        "entropy_tokens",
+        file = "entropy_tokens_10",
+        group = [64, 1, 1]
+    );
 }
 
 /// `kernels/entropy_spec.slang` and `kernels/entropy_spec4.slang`: the parallel bool coder's

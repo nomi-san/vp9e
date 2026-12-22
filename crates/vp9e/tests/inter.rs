@@ -58,11 +58,11 @@ struct Coders<G: Gpu> {
 impl<G: Gpu> Coders<G> {
     fn new(gpu: &G) -> Self {
         Self {
-            intra: IntraCoder::new(gpu).unwrap(),
+            intra: IntraCoder::new(gpu, Profile::Zero).unwrap(),
             inter: InterCoder::new(gpu).unwrap(),
             motion: MotionSearch::new(gpu).unwrap(),
             changes: ChangeDetector::new(gpu).unwrap(),
-            entropy: EntropyCoder::new(gpu).unwrap(),
+            entropy: EntropyCoder::new(gpu, Profile::Zero).unwrap(),
         }
     }
 }
@@ -513,7 +513,14 @@ fn inter_frames_match_the_reference_encoder<G: Gpu>(gpu: &G) {
                 assert!(cpu.levels == gpu_coded.levels, "{what}: levels differ");
                 assert!(
                     gpu_coded.nonzero
-                        == nonzero_maps(&layout, &grid, &cpu.levels, cpu.recon.strides, 0),
+                        == nonzero_maps(
+                            &layout,
+                            &grid,
+                            &cpu.levels,
+                            cpu.recon.strides,
+                            0,
+                            Profile::Zero
+                        ),
                     "{what}: nonzero maps differ"
                 );
                 assert!(
@@ -1311,7 +1318,14 @@ fn average_colours_are_corrected<G: Gpu>(gpu: &G) {
                         &tints,
                         &[],
                     );
-                    let nonzero = nonzero_maps(&layout, &grid, &cpu.levels, cpu.recon.strides, 0);
+                    let nonzero = nonzero_maps(
+                        &layout,
+                        &grid,
+                        &cpu.levels,
+                        cpu.recon.strides,
+                        0,
+                        Profile::Zero,
+                    );
                     assert!(
                         grid == coded.grid
                             && cpu.levels == coded.levels

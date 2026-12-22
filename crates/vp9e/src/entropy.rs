@@ -18,7 +18,7 @@
 
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost::PROB_COST;
-use vp9e_core::header::{FrameHeader, FrameType, SegmentFeatures, Segmentation};
+use vp9e_core::header::{FrameHeader, FrameType, Profile, SegmentFeatures, Segmentation};
 use vp9e_core::probs::{FrameContext, Table, slot};
 use vp9e_core::tables::{mode, scan, token};
 use vp9e_core::updates::{MAP_TABLE, UPDATE_BITS};
@@ -475,9 +475,11 @@ impl<B: GpuBuffer> EntropyOutput<B> {
     }
 }
 
-/// The entropy coding kernels, loaded, and the tables they read, in device memory.
+/// The entropy coding kernels, loaded, for frames of one bit depth, and the tables they read, in
+/// device memory.
 #[derive(Debug)]
 pub struct EntropyCoder<K, B> {
+    profile: Profile,
     modes: K,
     scan: K,
     tokens: K,
@@ -501,8 +503,8 @@ pub struct EntropyCoder<K, B> {
 }
 
 impl<K, B: GpuBuffer> EntropyCoder<K, B> {
-    /// Loads the kernels and uploads their tables, waiting for the upload.
-    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
+    /// Loads the kernels for frames of `profile` and uploads their tables, waiting for the upload.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G, profile: Profile) -> Result<Self, Error> {
         let tables = tables();
         let defaults = default_probs();
         let tables = param_bytes(&*tables);
@@ -515,10 +517,15 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
             Vendor::Amd => (&entropy_spec::KERNEL4, entropy_spec::KERNEL4_CHUNKS),
             _ => (&entropy_spec::KERNEL, entropy_spec::KERNEL_CHUNKS),
         };
+        let tokens = match profile {
+            Profile::Zero => &entropy_tokens::KERNEL,
+            Profile::Two => &entropy_tokens::KERNEL_10,
+        };
         let coder = Self {
+            profile,
             modes: gpu.load(&entropy_modes::KERNEL)?,
             scan: gpu.load(&entropy_scan::KERNEL)?,
-            tokens: gpu.load(&entropy_tokens::KERNEL)?,
+            tokens: gpu.load(tokens)?,
             count: gpu.load(&entropy_count::KERNEL)?,
             choose: gpu.load(&entropy_choose::KERNEL)?,
             header: gpu.load(&entropy_header::KERNEL)?,
@@ -575,7 +582,8 @@ impl<K, B: GpuBuffer> EntropyCoder<K, B> {
         let tiles = frame.header.tiles;
         let count = 1usize << (tiles.log2_cols + tiles.log2_rows);
         let blocks = frame.blocks;
-        if count != out.tiles
+        if frame.header.profile != self.profile
+            || count != out.tiles
             || blocks.recon.height.div_ceil(8) != out.mi_rows
             || blocks.recon.width.div_ceil(8) != out.mi_cols
         {
@@ -804,7 +812,7 @@ mod tests {
     /// costed, as a dense frame's are. The frame's table is the CPU's choice, on a key frame and on
     /// inter frames with and without high-precision vectors, and the counts are cleared.
     fn choices_from_large_counts_are_the_cpu_choices<G: Gpu>(gpu: &G) {
-        let coder = EntropyCoder::new(gpu).unwrap();
+        let coder = EntropyCoder::new(gpu, Profile::Zero).unwrap();
         let mut rng = Rng::new(0x0063_686f_6f73_6531);
         let words = 4 * slot::COUNT;
         let frame_bytes = size_of::<entropy::Frame>();

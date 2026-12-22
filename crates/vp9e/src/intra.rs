@@ -10,7 +10,7 @@ use vp9e_kernels::{intra_sb, param_bytes};
 
 use crate::frame::{Decisions, FrameOutput, scans};
 use crate::inter::upload;
-use crate::source::GpuPicture;
+use crate::source::{GpuPicture, check_profile};
 
 /// What one key frame is coded with.
 #[derive(Debug)]
@@ -78,19 +78,26 @@ pub(crate) fn kernel_quantizer(q: Quantizer) -> intra_sb::Quantizer {
     }
 }
 
-/// The intra coding kernel, loaded, and the scans it reads, in device memory.
+/// The intra coding kernel, loaded, for frames of one bit depth, and the scans it reads, in device
+/// memory.
 #[derive(Debug)]
 pub struct IntraCoder<K, B> {
     kernel: K,
     scans: B,
+    profile: Profile,
 }
 
 impl<K, B: GpuBuffer> IntraCoder<K, B> {
-    /// Loads the kernel and uploads its table, waiting for the upload.
-    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G) -> Result<Self, Error> {
+    /// Loads the kernel for frames of `profile` and uploads its table, waiting for the upload.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G, profile: Profile) -> Result<Self, Error> {
+        let kernel = match profile {
+            Profile::Zero => &intra_sb::KERNEL,
+            Profile::Two => &intra_sb::KERNEL_10,
+        };
         Ok(Self {
-            kernel: gpu.load(&intra_sb::KERNEL)?,
+            kernel: gpu.load(kernel)?,
             scans: upload(gpu, &scans())?,
+            profile,
         })
     }
 
@@ -113,6 +120,8 @@ impl<K, B: GpuBuffer> IntraCoder<K, B> {
             tiles,
             quantization,
         } = *params;
+        check_profile(source, self.profile)?;
+        check_profile(&out.recon, self.profile)?;
         let (width, height) = (source.width, source.height);
         if (out.recon.width, out.recon.height) != (width, height)
             || (partition.width, partition.height) != (width, height)
@@ -142,8 +151,8 @@ impl<K, B: GpuBuffer> IntraCoder<K, B> {
             sb_cols: word(sb_cols)?,
             tile_cols_log2: u32::from(tiles.log2_cols),
             tx_mode: (tx_mode.largest() as u32).min(3),
-            quant_y: kernel_quantizer(quantizer(&quantization, 0, Profile::Zero)),
-            quant_uv: kernel_quantizer(quantizer(&quantization, 1, Profile::Zero)),
+            quant_y: kernel_quantizer(quantizer(&quantization, 0, self.profile)),
+            quant_uv: kernel_quantizer(quantizer(&quantization, 1, self.profile)),
         };
         let frame_bytes = param_bytes(&frame);
         out.staging.write(0, frame_bytes)?;

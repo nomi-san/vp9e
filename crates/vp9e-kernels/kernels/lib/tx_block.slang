@@ -1,13 +1,15 @@
 // One transform block of a frame being coded, shared by the frame coding kernels: the intra
 // predictors the GPU uses, DC, V, H and TM, by the specification's edge rules (8.5.1), and the
 // residual of a prediction: libvpx's forward transform and realtime quantizer, the
-// specification's reconstruction, with levels that would break its 16-bit range halved until they
+// specification's reconstruction, with levels that would break its range halved until they
 // conform. vp9e-ref's encoder computes exactly the same. For mode decision, residual_gain measures
 // what coding a residual would gain and cost, without coding it.
 //
-// Samples are 8-bit, four to a 32-bit word. Every thread of a 32-thread workgroup calls these
-// functions together.
+// Samples are lib/depth's, but in the functions only inter frames call, which take 8-bit ones:
+// residual_gain, store_prediction, code_dc and those for batches of 4x4 blocks. Every thread of a
+// 32-thread workgroup calls these functions together.
 
+import depth;
 import transform;
 import tokens;
 
@@ -32,13 +34,18 @@ static const uint FORWARD_SCANS = 2032;
 static groupshared int g_above[65];
 static groupshared int g_left[64];
 
-// The 8-bit sample at (x, y) of a plane with `stride` samples per row.
+// The middle of the samples' range, and the largest sample.
+static const int MIDDLE = 128 << DEPTH_SHIFT;
+static const int LARGEST = (256 << DEPTH_SHIFT) - 1;
+
+// The sample at (x, y) of a plane with `stride` samples per row.
 public int sample(uint* plane, uint stride, uint x, uint y)
 {
-    return int((plane[y * (stride / 4) + x / 4] >> ((x % 4) * 8)) & 0xff);
+    return int((plane[y * (stride / WORD_SAMPLES) + x / WORD_SAMPLES]
+                >> ((x % WORD_SAMPLES) * SAMPLE_BITS)) & SAMPLE_MASK);
 }
 
-// The 8-bit sample at (x, y), read atomically with SHARED: a coherent read of a word another
+// The sample at (x, y), read atomically with SHARED: a coherent read of a word another
 // workgroup of the same dispatch wrote (lib/inter_sb's INTRA pass), which a plain load can find
 // stale in a cache that has not seen that write.
 int edge_sample<let SHARED : bool>(uint* plane, uint stride, uint x, uint y)
@@ -46,8 +53,8 @@ int edge_sample<let SHARED : bool>(uint* plane, uint stride, uint x, uint y)
     if (!SHARED)
         return sample(plane, stride, x, y);
     uint word;
-    InterlockedOr(plane[y * (stride / 4) + x / 4], 0u, word);
-    return int((word >> ((x % 4) * 8)) & 0xff);
+    InterlockedOr(plane[y * (stride / WORD_SAMPLES) + x / WORD_SAMPLES], 0u, word);
+    return int((word >> ((x % WORD_SAMPLES) * SAMPLE_BITS)) & SAMPLE_MASK);
 }
 
 void load_edges_of<let SHARED : bool>(uint* recon, uint stride, uint x, uint y, uint size,
@@ -57,22 +64,23 @@ void load_edges_of<let SHARED : bool>(uint* recon, uint stride, uint x, uint y, 
     for (uint i = t; i < size; i += 32)
     {
         g_above[1 + i] =
-            have_above ? edge_sample<SHARED>(recon, stride, min(max_x, x + i), y - 1) : 127;
-        g_left[i] = have_left ? edge_sample<SHARED>(recon, stride, x - 1, min(max_y, y + i)) : 129;
+            have_above ? edge_sample<SHARED>(recon, stride, min(max_x, x + i), y - 1) : MIDDLE - 1;
+        g_left[i] =
+            have_left ? edge_sample<SHARED>(recon, stride, x - 1, min(max_y, y + i)) : MIDDLE + 1;
     }
     if (t == 0)
     {
         if (have_above && have_left)
             g_above[0] = edge_sample<SHARED>(recon, stride, min(max_x, x - 1), y - 1);
         else
-            g_above[0] = have_above ? 129 : 127;
+            g_above[0] = have_above ? MIDDLE + 1 : MIDDLE - 1;
     }
     GroupMemoryBarrierWithGroupSync();
 }
 
 // Loads the edges of a size x size square at (x, y) of a plane into g_above and g_left, by the
-// specification's rules: 127 above and 129 to the left where there is nothing, positions past
-// the mode-info-aligned frame clamped to its last column and row.
+// specification's rules: 127 above and 129 to the left where there is nothing (at 10 bits 511 and
+// 513), positions past the mode-info-aligned frame clamped to its last column and row.
 public void load_edges(uint* recon, uint stride, uint x, uint y, uint size, bool have_above,
                        bool have_left, uint max_x, uint max_y, uint t)
 {
@@ -103,7 +111,7 @@ public int dc_value(uint size, bool have_above, bool have_left)
         return (left + (1 << (log2 - 1))) >> log2;
     if (have_above)
         return (above + (1 << (log2 - 1))) >> log2;
-    return 128;
+    return MIDDLE;
 }
 
 // The prediction of sample (i, j), row i, of a square from the loaded edges.
@@ -114,7 +122,7 @@ public int predict(uint mode, uint i, uint j, int dc)
     if (mode == H_PRED)
         return g_left[i];
     if (mode == TM_PRED)
-        return clamp(g_above[1 + j] + g_left[i] - g_above[0], 0, 255);
+        return clamp(g_above[1 + j] + g_left[i] - g_above[0], 0, LARGEST);
     return dc;
 }
 
@@ -624,19 +632,19 @@ public bool code_residual(uint* source, uint* recon, int* levels, uint* nonzero,
     for (uint k = t; k < units * units; k += 32)
         nonzero[(y / 4 + k / units) * (stride / 4) + x / 4 + k % units] = word;
     // Rows of 4-aligned transform blocks are whole words of the reconstruction.
-    uint words = size / 4;
+    uint words = size / WORD_SAMPLES;
     for (uint k = t; k < size * words; k += 32)
     {
         uint i = k / words;
         uint w = k % words;
         uint packed = 0;
-        for (uint b = 0; b < 4; b++)
+        for (uint b = 0; b < WORD_SAMPLES; b++)
         {
-            uint at = i * size + w * 4 + b;
+            uint at = i * size + w * WORD_SAMPLES + b;
             int value = g_pred[at] + (any ? g_block[at] : 0);
-            packed |= uint(clamp(value, 0, 255)) << (b * 8);
+            packed |= uint(clamp(value, 0, LARGEST)) << (b * SAMPLE_BITS);
         }
-        recon[(y + i) * (stride / 4) + x / 4 + w] = packed;
+        recon[(y + i) * (stride / WORD_SAMPLES) + x / WORD_SAMPLES + w] = packed;
     }
     AllMemoryBarrierWithGroupSync();
     return any;

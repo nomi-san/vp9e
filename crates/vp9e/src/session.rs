@@ -942,13 +942,13 @@ impl<G: Gpu> Session<G> {
         let key_blocks = Decisions::partition(&gpu, width, height, BlockSize::B16x16)?;
         let coders = Coders {
             converter: Converter::new(&gpu, (width, height), (input_width, input_height))?,
-            intra: IntraCoder::new(&gpu)?,
+            intra: IntraCoder::new(&gpu, Profile::Zero)?,
             inter: InterCoder::new(&gpu)?,
             motion: MotionSearch::new(&gpu)?,
             changes: ChangeDetector::new(&gpu)?,
             estimate: SceneEstimate::new(&gpu)?,
             filter: FrameFilter::new(&gpu, Profile::Zero)?,
-            entropy: EntropyCoder::new(&gpu)?,
+            entropy: EntropyCoder::new(&gpu, Profile::Zero)?,
             pick: QuantizerPick::new(&gpu, &p_frame_table(q_range))?,
             replace: FrameReplace::new(&gpu)?,
         };
