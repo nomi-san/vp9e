@@ -2106,3 +2106,39 @@ fn hdr_pictures_code_as_converted<G: Gpu>(open: impl Fn() -> G) {
         decodes_as_coded::<u16>(&frames, &what);
     }
 }
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_hdr_sessions_start_finer() {
+    hdr_sessions_start_finer(|| CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_hdr_sessions_start_finer() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        hdr_sessions_start_finer(|| instance.open(device).unwrap());
+    }
+}
+
+/// At a bitrate an HDR session starts from HDR's smaller sizes (D335): given the same samples, its
+/// first key frame takes a finer quantizer than a 10-bit SDR session's.
+fn hdr_sessions_start_finer<G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (130, 70);
+    let mut rng = Rng::new(0x6864_7271);
+    let mut samples = |n| -> Vec<u16> { (0..n).map(|_| rng.below(1024) as u16).collect() };
+    let (luma, uv) = (samples(width * height), samples(width * height / 2));
+    let [sdr, hdr] = [Color::Bt709, Color::Bt2020Pq].map(|color| {
+        let params = SessionParams {
+            profile: Profile::Two,
+            color,
+            ..SessionParams::new(width, height, Rate::cbr(500_000, (60, 1)))
+        };
+        let session = Session::new(open(), params).unwrap();
+        let ticket = encode_planes(&session, (&luma, &uv), 0, false).unwrap();
+        let output = session.lock(ticket, Duration::MAX).unwrap();
+        output.info().base_q_idx
+    });
+    assert!(hdr + 20 < sdr, "SDR at {sdr}, HDR at {hdr}");
+}

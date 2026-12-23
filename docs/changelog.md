@@ -2,6 +2,22 @@
 
 Working log, newest first.
 
+## 2026-12-23 - M8.6: HDR streams start with the bits SDR ones do
+
+- At a bitrate, an HDR stream started soft: its first key frame took half of the bits of the same
+  clip's in 10-bit SDR, and the three frames after it 0.7 to 0.8 of theirs. PQ gives the same
+  picture a narrower range of signals, so HDR's frames take about half of SDR's bits at a quantizer,
+  while the rate control started from SDR's sizes and from the coarsest quantizer.
+- In HDR its correction factors now start at 0.55 instead of 1, and its quantizer averages where
+  frames of that size take what SDR's take at the coarsest quantizer. Measured on eight clips at 10,
+  20 and 50 Mbps with SDR white at 240 nits, the first key frame takes 0.84 to 0.98 of SDR's bits
+  and the next three frames 0.93 to 0.97. With white at 100 or 480 nits, or highlights near 1,000,
+  the first takes 0.74 to 1.23. A link of the bitrate falls about as far behind as in SDR.
+- In displayed light (mean dE_ITP) the first frame is 24 to 29% nearer its source than before, and
+  the next seven 9 to 25%.
+- SDR streams are byte for byte as before. An HDR stream at a very fine constant quantizer starts
+  nearer to it: at 24, 1080p's first key frame takes 28 where the cap on frame size held it at 46.
+
 ## 2026-12-23 - M8.6: HDR textures and HDR desktops
 
 - An HDR session on a Direct3D 11 device takes half-float (`DXGI_FORMAT_R16G16B16A16_FLOAT`) and

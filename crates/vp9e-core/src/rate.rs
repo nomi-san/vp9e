@@ -45,6 +45,11 @@
 //!   steps of a refinement came in at half to three quarters of their price and cut the factor by
 //!   up to a fifth each, and the next whole screen's refinement then came out a fifth to a third
 //!   over.
+//! - HDR's sizes start lower (D335). PQ gives the same picture a narrower range of signals, so its
+//!   frames take about half of SDR's bits at a quantizer ([`HDR_SIZE`]). Started as SDR is, the
+//!   first key frame came out at half of SDR's size, and the frames after it stayed small until
+//!   the quantizer averages, which start at the worst, had come down. The correction factors
+//!   start at that share, and the averages where it takes what SDR takes at the worst.
 //! - Frames may be in flight: a planned frame is charged its target at once, and its size
 //!   corrects the buffer when it is known ([`RateControl::update`]).
 //! - The buffer is a VBV: a frame's target never exceeds what the buffer holds after its fill.
@@ -153,6 +158,11 @@ const UNDERSHOOT_PCT: i64 = 50;
 const OVERSHOOT_PCT: i64 = 50;
 /// The frames from the first whose ambient quantizer also weighs the key frame's.
 const KEY_WEIGHT_FRAMES: u64 = 5;
+/// What HDR's frames take of SDR's bits, about, where the correction factors start (D335): with it
+/// the first key frames of eight clips came as near their targets in HDR, with SDR white at 240
+/// nits, as in 10-bit SDR, and within a third of that at 100 and 480 nits and with highlights near
+/// 1000.
+const HDR_SIZE: f64 = 0.55;
 /// The most a P frame's quantizer index drops below the last frame's, for screen content
 /// (`vp9_cyclic_refresh_limit_q`).
 const MAX_Q_DROP: u8 = 8;
@@ -220,6 +230,8 @@ pub struct Config {
     /// Screen content: a full buffer lowers the quantizer less, and a P frame's quantizer drops
     /// at most 8 indices a frame (libvpx's `VP9E_CONTENT_SCREEN`).
     pub screen: bool,
+    /// HDR: samples in PQ, whose frames take fewer bits than SDR's at a quantizer.
+    pub hdr: bool,
     /// The largest frame, in bytes.
     pub cap: u64,
 }
@@ -641,6 +653,12 @@ impl RateControl {
         }
         let (vbv, vbv_initial) = config.buffer()?;
         let mbs = macroblocks(config.width, config.height);
+        // Where frames of HDR's size take what libvpx's model gives the worst; for SDR, the worst.
+        let size = if config.hdr { HDR_SIZE } else { 1.0 };
+        let per_mb = |q, factor| bits_per_mb(false, q, factor, config.profile);
+        let average = (best..=worst)
+            .find(|&q| per_mb(q, size) <= per_mb(worst, 1.0))
+            .unwrap_or(worst);
         let mut rc = Self {
             config,
             mbs,
@@ -656,12 +674,12 @@ impl RateControl {
             bits_off_target: vbv_initial,
             queue: 0,
             avg_q: PerKind {
-                key: worst,
-                inter: worst,
+                key: average,
+                inter: average,
             },
             factors: PerKind {
-                key: 1.0,
-                inter: 1.0,
+                key: size,
+                inter: size,
             },
             damped: false,
             refinement: 1.0,
@@ -2353,6 +2371,7 @@ mod tests {
             vbv_initial: frame,
             q_range: (1, 255),
             screen: true,
+            hdr: false,
             cap: u64::from(width) * u64::from(height) * 3 / 2 * 3 / 4,
         }
     }
@@ -5212,6 +5231,62 @@ mod tests {
             "{} from {factor}",
             rc.refinement_factor()
         );
+    }
+
+    /// Frames of HDR's size start a stream with the bits SDR's do (D335): each frame comes out at
+    /// what the model gives its quantizer, in HDR at [`HDR_SIZE`] of it, and the first frames of
+    /// both take as much.
+    #[test]
+    fn hdr_starts_from_its_own_sizes() {
+        for mbps in [12, 20, 50, 100] {
+            let starts = [false, true].map(|hdr| {
+                let mut rc = RateControl::new(Config {
+                    profile: Profile::Two,
+                    q_range: (24, 255),
+                    screen: false,
+                    hdr,
+                    ..cbr(1920, 1080, mbps * 1_000_000, 60)
+                })
+                .unwrap();
+                let size = if hdr { HDR_SIZE } else { 1.0 };
+                [0..1, 1..4, 4..12].map(|frames| {
+                    let bits = frames.map(|n| {
+                        let key = n == 0;
+                        let plan = rc.plan(key, 0);
+                        let q = pick_q(&plan.pick, 8160);
+                        let per_mb = i64::from(bits_per_mb(key, q, size, Profile::Two));
+                        let bytes =
+                            u64::try_from((per_mb * 8160) >> BPER_MB_NORMBITS >> 3).unwrap();
+                        rc.update(&Coded {
+                            key,
+                            q,
+                            effective_mbs: 8160 << 8,
+                            parts: None,
+                            coded_bytes: bytes,
+                            sent_bytes: bytes,
+                            target: plan.target,
+                        });
+                        bytes
+                    });
+                    bits.sum::<u64>() as f64
+                })
+            });
+            for (sdr, hdr) in starts[0].iter().zip(&starts[1]) {
+                assert!((hdr / sdr - 1.0).abs() < 0.1, "{mbps} Mbps: {starts:?}");
+            }
+        }
+        // SDR's averages start at the worst, wherever it is.
+        for profile in [Profile::Zero, Profile::Two] {
+            for worst in 1..=255 {
+                let rc = RateControl::new(Config {
+                    profile,
+                    q_range: (1, worst),
+                    ..cbr(1920, 1080, 20_000_000, 60)
+                })
+                .unwrap();
+                assert_eq!((rc.avg_q.key, rc.avg_q.inter), (worst, worst));
+            }
+        }
     }
 
     #[test]

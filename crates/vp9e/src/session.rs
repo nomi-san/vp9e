@@ -986,7 +986,13 @@ impl<G: Gpu> Session<G> {
         let mut replacements = replacements.get(..repeat).unwrap_or(&[]).to_vec();
         replacements.extend_from_slice(&grey_bytes);
         let mut config = rate
-            .config(width, height, profile, content == Content::Screen)
+            .config(
+                width,
+                height,
+                profile,
+                content == Content::Screen,
+                color == Color::Bt2020Pq,
+            )
             .ok_or(Error::InvalidParams)?;
         // A cap a frame could not fit under at all would replace every frame: on the tiniest
         // frames, the raw picture is smaller than a frame's headers.
@@ -2007,7 +2013,7 @@ mod tests {
         for (table, best, profile) in [(&eight, 40, Profile::Zero), (&ten, 46, Profile::Two)] {
             let mut rate = Rate::cbr(4_000_000, (60, 1));
             rate.q_range = (best, 255);
-            let config = rate.config(1920, 1080, profile, true).unwrap();
+            let config = rate.config(1920, 1080, profile, true, false).unwrap();
             let pick = RateControl::new(config).unwrap().plan(false, 0).pick;
             assert!(
                 pick.refresh_q

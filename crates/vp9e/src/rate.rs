@@ -147,13 +147,15 @@ impl Rate {
     }
 
     /// The rate control's configuration for frames of `width` by `height` in `profile`, of screen
-    /// content if `screen`; `None` when a size overflows or the cap is none at all.
+    /// content if `screen` and in HDR if `hdr`; `None` when a size overflows or the cap is none at
+    /// all.
     pub(crate) fn config(
         &self,
         width: usize,
         height: usize,
         profile: Profile,
         screen: bool,
+        hdr: bool,
     ) -> Option<Config> {
         if self.max_frame_percent == 0 || self.max_frame_bytes == 0 {
             return None;
@@ -180,6 +182,7 @@ impl Rate {
             vbv_initial,
             q_range: self.q_range,
             screen,
+            hdr,
             cap: (raw.checked_mul(self.max_frame_percent.into())? / 100).min(self.max_frame_bytes),
         })
     }
@@ -192,7 +195,7 @@ mod tests {
     #[test]
     fn the_cap_is_the_smaller_of_its_two_limits() {
         let rate = Rate::cbr(10_000_000, (60, 1));
-        let cap = |w, h| rate.config(w, h, Profile::Zero, false).unwrap().cap;
+        let cap = |w, h| rate.config(w, h, Profile::Zero, false, false).unwrap().cap;
         // 75% of 1080p's raw 3,110,400 bytes; 4K's 75% is over 6 MB.
         assert_eq!(cap(1920, 1080), 2_332_800);
         assert_eq!(cap(3840, 2160), 6_000_000);
@@ -200,7 +203,7 @@ mod tests {
         assert_eq!(cap(3, 3), (9 + 2 * 4) * 75 / 100);
         // Samples count a byte each at 10 bits too: the entropy coder's room and the decoders'
         // limits do not grow with the depth.
-        let ten = rate.config(1920, 1080, Profile::Two, false).unwrap();
+        let ten = rate.config(1920, 1080, Profile::Two, false, false).unwrap();
         assert_eq!((ten.profile, ten.cap), (Profile::Two, 2_332_800));
         for zero in [
             Rate {
@@ -212,7 +215,10 @@ mod tests {
                 ..rate
             },
         ] {
-            assert!(zero.config(1920, 1080, Profile::Zero, false).is_none());
+            assert!(
+                zero.config(1920, 1080, Profile::Zero, false, false)
+                    .is_none()
+            );
         }
     }
 
