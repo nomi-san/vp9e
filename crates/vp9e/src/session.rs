@@ -666,9 +666,7 @@ pub struct Session<G: Gpu> {
     gpu: G,
     params: SessionParams,
     tiles: TileLayout,
-    /// The blocks frames are coded from: the key frames' 16x16 squares, and the P frames' 16x16
-    /// blocks, whose modes the GPU decides.
-    key_blocks: Decisions<G::Buffer>,
+    /// The 16x16 blocks P frames are coded from, whose modes the GPU decides.
     blocks: Decisions<G::Buffer>,
     coders: Coders<G>,
     statics: StaticMap<G::Buffer>,
@@ -1023,7 +1021,6 @@ impl<G: Gpu> Session<G> {
             })
             .collect();
         let blocks = Decisions::new(&gpu, width, height, &blocks)?;
-        let key_blocks = Decisions::partition(&gpu, width, height, BlockSize::B16x16)?;
         let conversion = match (profile, color) {
             (Profile::Zero, _) => Conversion::Eight(Converter::new(&gpu, frame, input)?),
             (Profile::Two, Color::Bt709) => Conversion::Ten(P010Converter::new(&gpu)?),
@@ -1149,7 +1146,6 @@ impl<G: Gpu> Session<G> {
             gpu,
             params,
             tiles,
-            key_blocks,
             blocks,
             coders,
             slots,
@@ -1635,8 +1631,6 @@ impl<G: Gpu> Session<G> {
             gpu.timestamp(&mut batch)?;
             gpu.timestamp(&mut batch)?;
             let params = IntraFrameParams {
-                partition: &self.key_blocks,
-                tx_mode: tx_mode(key),
                 tiles: self.tiles,
                 quantization,
             };

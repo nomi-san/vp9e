@@ -44,7 +44,7 @@ use vp9e_ref::inter::{predict_inter, translate};
 use vp9e_ref::quant::quantize;
 use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{
-    Rng, STREAM_TX_MODES, inter_header, key_header, key_tx_mode, last_only, random_gpu_inter_grid,
+    Rng, STREAM_TX_MODES, inter_header, key_header, last_only, random_gpu_inter_grid,
     random_inter_params, random_tiles, synthetic_picture, textured_picture,
 };
 use vp9e_ref::transform::reconstruct;
@@ -94,11 +94,10 @@ fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
         .map(|w| u32::from_le_bytes(*w))
 }
 
-/// What a frame is: a key frame and its partition policy, or an inter frame and its decisions,
-/// predicting from the previous frame; with `Searched`, the motion search's vectors given instead
-/// of searched.
+/// What a frame is: a key frame, or an inter frame and its decisions, predicting from the previous
+/// frame; with `Searched`, the motion search's vectors given instead of searched.
 enum Kind<'a, B> {
-    Key(IntraFrameParams<'a, B>),
+    Key(IntraFrameParams),
     Inter(InterFrameParams<'a, B>),
     Searched(InterFrameParams<'a, B>, &'a [u32]),
 }
@@ -390,7 +389,7 @@ fn inter_frames_match_the_reference_encoder<S: Sample, G: Gpu>(gpu: &G) {
             };
             let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
             let key_layout = Layout {
-                tx_mode: key_tx_mode(tx_mode),
+                tx_mode: vp9e::session::tx_mode(true),
                 ..layout
             };
             let what = format!(
@@ -403,15 +402,7 @@ fn inter_frames_match_the_reference_encoder<S: Sample, G: Gpu>(gpu: &G) {
             // The key frame, which the GPU's intra coder decides.
             let source: Picture<S> = synthetic_picture(width, height, &mut rng);
             let header = key_header(width, height, tiles, base_q_idx);
-            let block = rng.pick(&[
-                BlockSize::B8x8,
-                BlockSize::B16x16,
-                BlockSize::B32x32,
-                BlockSize::B64x64,
-            ]);
             let params = IntraFrameParams {
-                partition: &Decisions::partition(gpu, width, height, block).unwrap(),
-                tx_mode: key_layout.tx_mode,
                 tiles,
                 quantization,
             };
@@ -705,8 +696,6 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
         };
         let header = key_header(width, height, tiles, base_q_idx);
         let params = IntraFrameParams {
-            partition: &Decisions::partition(gpu, width, height, BlockSize::B16x16).unwrap(),
-            tx_mode: key_tx_mode(tx_mode),
             tiles,
             quantization,
         };
@@ -716,7 +705,7 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
             &source,
             None,
             &header,
-            key_tx_mode(tx_mode),
+            vp9e::session::tx_mode(true),
             &Kind::Key(params),
             &outputs[0],
         );
@@ -877,9 +866,9 @@ fn clear_of_the_edges(bx: usize, by: usize, mv: Mv, width: usize, height: usize)
         && inside(by * 16, mv.row, height)
 }
 
-/// A key frame of `key` in blocks of `size` at quantizer `base_q_idx`, then P frames of the pictures
-/// `sources` makes of its reconstruction, each predicting from the key frame in such blocks, which
-/// the GPU merges by `merge` and whose modes it decides: every frame as the GPU coded it.
+/// A key frame of `key` at quantizer `base_q_idx`, then P frames of the pictures `sources` makes of
+/// its reconstruction, each predicting from the key frame in blocks of `size`, which the GPU merges
+/// by `merge` and whose modes it decides: every frame as the GPU coded it.
 fn decided_frames<S: Sample, G: Gpu>(
     gpu: &G,
     coders: &Coders<G>,
@@ -906,8 +895,6 @@ fn decided_frames<S: Sample, G: Gpu>(
     let motion = MotionOutput::new(gpu, width, height).unwrap();
     let header = key_header(width, height, tiles, base_q_idx);
     let params = IntraFrameParams {
-        partition: &Decisions::partition(gpu, width, height, size).unwrap(),
-        tx_mode: key_mode,
         tiles,
         quantization,
     };
@@ -1629,8 +1616,6 @@ fn static_superblocks_are_coded_static<S: Sample, G: Gpu>(gpu: &G) {
         let mut ages = vec![0; width.div_ceil(64) * height.div_ceil(64)];
         let header = key_header(width, height, tiles, quantization.base_q_idx);
         let params = IntraFrameParams {
-            partition: &Decisions::partition(gpu, width, height, BlockSize::B16x16).unwrap(),
-            tx_mode: key_mode,
             tiles,
             quantization,
         };

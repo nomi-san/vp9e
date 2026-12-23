@@ -9,7 +9,6 @@ use vp9e_core::tokens::scan;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::{inter_sb, intra_sb, loop_filter, tx_block};
 
-use crate::intra::partition;
 use crate::source::GpuPicture;
 
 /// A frame's blocks before coding, in device memory: one mode-info cell and one motion vector per
@@ -54,30 +53,6 @@ impl<B: GpuBuffer> Decisions<B> {
         gpu.copy(&mut batch, &staging, bytes, &decisions.mvs, 0, bytes)?;
         gpu.wait(&gpu.submit(batch)?)?;
         Ok(decisions)
-    }
-
-    /// A key frame's blocks: squares of `block` where they can be coded whole, smaller ones at
-    /// the frame's edges ([`partition`]), for the kernel to decide.
-    pub fn partition<G: Gpu<Buffer = B>>(
-        gpu: &G,
-        width: usize,
-        height: usize,
-        block: BlockSize,
-    ) -> Result<Self, Error> {
-        let blocks: Vec<BlockInfo> = partition(height.div_ceil(8), width.div_ceil(8), block)
-            .into_iter()
-            .map(|size| BlockInfo {
-                size,
-                skip: false,
-                segment_id: 0,
-                prediction: Prediction::Intra {
-                    y: IntraMode::Dc,
-                    uv: IntraMode::Dc,
-                },
-                tx_size: size.max_tx_size(),
-            })
-            .collect();
-        Self::new(gpu, width, height, &blocks)
     }
 }
 

@@ -13,9 +13,9 @@
 // workgroup calls them; thread `i` transforms row `i`, then column `i`.
 //
 // The groupshared arrays' sizes, and the largest transform, are link-time constants: each kernel
-// that imports this module imports lib/sizes32, lib/sizes8 or lib/sizes_decide, which give them.
-// A kernel whose transforms go up to 8x8 holds a quarter of the memory, so more of its workgroups
-// fit at once.
+// that imports this module imports lib/sizes32, lib/sizes16, lib/sizes8 or lib/sizes_decide, which
+// give them. A kernel whose transforms are smaller holds less memory, so more of its workgroups fit
+// at once.
 module transform;
 
 import depth;
@@ -1605,7 +1605,7 @@ public struct Quantizer
 
 // libvpx clamps a magnitude to 16 bits at 8 bits only. Without it nothing needs more than 32:
 // 10-bit residuals give coefficients of up to 130,942, and `quant` is at most 7,281 (quantizer
-// index 1).
+// index 1), or 16,384 for DC with an index below the frame's.
 int limited(int magnitude)
 {
     return BIT_DEPTH > 8 ? magnitude : clamp(magnitude, -32768, 32767);

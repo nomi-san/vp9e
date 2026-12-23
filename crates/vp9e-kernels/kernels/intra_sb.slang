@@ -1,16 +1,19 @@
-// Intra coding of a key frame, one superblock per workgroup. A dispatch codes one anti-diagonal of
-// superblocks: every superblock's upper and left neighbours belong to earlier diagonals, which is
-// all intra prediction reads, so the frame is coded in wavefront order.
+// Intra coding of a key frame, in squares of 16x16 luma samples. A square is one 16x16 block, or
+// 8x8 blocks where it reaches past the frame's edge, each in its largest transforms. One workgroup
+// codes a square's luma and another its chroma: neither reads what the other writes.
 //
-// The partition is the host's: each block's size is in the mode-info grid. For each block the
-// kernel picks the luma mode and the chroma mode among DC, V, H and TM by the sum of absolute
-// differences of predicting the whole block from its edges, then codes every transform block in
-// the residual syntax's order (lib/tx_block). vp9e-ref's encode_key_frame, given the modes chosen
-// here, computes exactly the same levels and reconstruction.
+// A dispatch codes one anti-diagonal of squares of every tile column at once. The squares above, to
+// the left and above left, all that intra prediction reads, belong to earlier diagonals of the tile
+// column: nothing is predicted across a tile column's left edge.
+//
+// For each block the kernel picks the luma mode and the chroma mode among DC, V, H and TM by the
+// sum of absolute differences of predicting the whole block from its edges, then codes its
+// transform blocks (lib/tx_block). vp9e-ref's encode_key_frame, given the modes chosen here,
+// computes exactly the same levels and reconstruction.
 //
 // Built for 8-bit and for 10-bit pictures (lib/depth). Mode-info cells are 32-bit words: block size
-// in bits 0-3 (the host's), skip in bit 4, the luma mode in bits 8-11 and the chroma mode in bits
-// 12-15; the segment id, in bits 16-18, is 0: key frames here have no segmentation.
+// in bits 0-3, skip in bit 4, the luma mode in bits 8-11 and the chroma mode in bits 12-15; the
+// segment id, in bits 16-18, is 0: key frames here have no segmentation.
 //
 // For the entropy coder, the kernel also writes a nonzero map: one 32-bit word per 4x4 unit of
 // each plane, the word of the transform block covering the unit (lib/tokens), 0 where it keeps no
@@ -19,7 +22,7 @@
 
 import transform;
 import tx_block;
-import sizes32;
+import sizes16;
 
 struct IntraFrame
 {
@@ -38,7 +41,7 @@ struct IntraFrame
     uint* nonzero_y;
     uint* nonzero_u;
     uint* nonzero_v;
-    // `mi_rows` rows of `mi_cols` cells.
+    // `mi_rows` rows of `mi_cols` cells, each marked as skipped (bit 4) and nothing else before.
     uint* grid;
     // The scans (lib/tx_block's inverse_scan_at).
     uint* scans;
@@ -46,10 +49,7 @@ struct IntraFrame
     uint stride_y;
     uint mi_rows;
     uint mi_cols;
-    uint sb_cols;
     uint tile_cols_log2;
-    // ONLY_4X4 0 to ALLOW_32X32 3.
-    uint tx_mode;
     Quantizer quant_y;
     Quantizer quant_uv;
 };
@@ -57,9 +57,10 @@ struct IntraFrame
 struct IntraParams
 {
     IntraFrame* frame;
-    // The anti-diagonal of superblocks this dispatch codes: row + column.
-    uint diagonal;
-    uint pad;
+    // The anti-diagonal of squares this dispatch codes, row + column in the tile column, and its
+    // first row.
+    uint step;
+    uint first_row;
 };
 
 static groupshared uint g_cost[8];
@@ -145,79 +146,69 @@ bool code_tx_block(IntraFrame* f, uint plane, uint x, uint y, uint tx_log2, uint
                          tx_type_of(plane, tx_log2, mode), t);
 }
 
-// The size of a block from its mode-info cell, in 8x8 units, and its largest transform as a
-// base-2 logarithm, for the square sizes the host's partitions use.
-uint square_mi(uint size)
+// Codes the luma, or with `CHROMA` both chroma planes, of the block of MI by MI mode-info cells at
+// (mi_row, mi_col): decides its mode, one for both chroma planes, and codes its transform blocks.
+void code_block<let MI : int, let CHROMA : bool>(IntraFrame* f, uint mi_row, uint mi_col,
+                                                 uint tile_start, uint t)
 {
-    // BLOCK_8X8 3, BLOCK_16X16 6, BLOCK_32X32 9, BLOCK_64X64 12.
-    return 1u << ((size - 3) / 3);
-}
-
-void code_block(IntraFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start, uint t)
-{
-    uint size = mi_size * 8;
+    uint size = uint(MI) * (CHROMA ? 4 : 8);
+    uint x = mi_col * (CHROMA ? 4 : 8);
+    uint y = mi_row * (CHROMA ? 4 : 8);
+    uint max_x = f.mi_cols * (CHROMA ? 4 : 8) - 1;
+    uint max_y = f.mi_rows * (CHROMA ? 4 : 8) - 1;
     bool have_above = mi_row > 0;
     bool have_left = mi_col > tile_start;
+    uint first_plane = CHROMA ? 1 : 0;
+    uint last_plane = CHROMA ? 2 : 0;
 
-    // Modes: luma from the luma plane, chroma from both chroma planes.
     clear_costs(t);
-    add_costs(f, 0, mi_col * 8, mi_row * 8, size, have_above, have_left, f.mi_cols * 8 - 1,
-              f.mi_rows * 8 - 1, t);
-    uint y_mode = best_mode();
-    clear_costs(t);
-    for (uint plane = 1; plane < 3; plane++)
-        add_costs(f, plane, mi_col * 4, mi_row * 4, size / 2, have_above, have_left,
-                  f.mi_cols * 4 - 1, f.mi_rows * 4 - 1, t);
-    uint uv_mode = best_mode();
+    for (uint plane = first_plane; plane <= last_plane; plane++)
+        add_costs(f, plane, x, y, size, have_above, have_left, max_x, max_y, t);
+    uint mode = best_mode();
 
-    // Transform sizes: the largest the block and the transform mode allow; chroma's fits the
-    // chroma block.
-    uint luma_log2 = min(min(firstbithigh(size), 5u), f.tx_mode + 2);
-    uint chroma_log2 = min(luma_log2, min(firstbithigh(size / 2), 5u));
-
+    uint tx_log2 = (MI == 2 ? 4 : 3) - (CHROMA ? 1 : 0);
     bool nonzero = false;
-    for (uint plane = 0; plane < 3; plane++)
+    for (uint plane = first_plane; plane <= last_plane; plane++)
     {
-        uint shift = plane == 0 ? 0 : 1;
-        uint tx_log2 = plane == 0 ? luma_log2 : chroma_log2;
-        uint step = 1u << tx_log2;
-        uint extent = size >> shift;
-        uint base_x = (mi_col * 8) >> shift;
-        uint base_y = (mi_row * 8) >> shift;
-        uint limit_x = (f.mi_cols * 8) >> shift;
-        uint limit_y = (f.mi_rows * 8) >> shift;
-        for (uint ty = 0; ty < extent; ty += step)
-        {
-            for (uint tx = 0; tx < extent; tx += step)
-            {
-                uint x = base_x + tx;
-                uint y = base_y + ty;
-                if (x < limit_x && y < limit_y)
-                {
-                    bool any = code_tx_block(f, plane, x, y, tx_log2, plane == 0 ? y_mode : uv_mode,
-                                             have_above || ty > 0, have_left || tx > 0, limit_x - 1,
-                                             limit_y - 1, t);
-                    nonzero = nonzero || any;
-                }
-            }
-        }
+        bool any = code_tx_block(f, plane, x, y, tx_log2, mode, have_above, have_left, max_x, max_y,
+                                 t);
+        nonzero = nonzero || any;
     }
 
-    // The block's decisions, into every cell it covers inside the frame.
-    for (uint k = t; k < mi_size * mi_size; k += 32)
+    // The block's cells: the luma's workgroup gives the size and the luma mode, the chroma's the
+    // chroma mode, and either clears the skip flag if it keeps a nonzero level.
+    if (t < uint(MI * MI))
     {
-        uint r = mi_row + k / mi_size;
-        uint c = mi_col + k % mi_size;
-        if (r < f.mi_rows && c < f.mi_cols)
-        {
-            uint at = r * f.mi_cols + c;
-            uint cell = f.grid[at] & 0xf;
-            f.grid[at] = cell | (nonzero ? 0 : 0x10) | (y_mode << 8) | (uv_mode << 12);
-        }
+        uint at = (mi_row + t / uint(MI)) * f.mi_cols + mi_col + t % uint(MI);
+        InterlockedOr(f.grid[at], CHROMA ? mode << 12 : (mode << 8) | (MI == 2 ? 6 : 3));
+        if (nonzero)
+            InterlockedAnd(f.grid[at], ~0x10u);
     }
-    AllMemoryBarrierWithGroupSync();
 }
 
+// Codes the luma or the chroma of the 16x16 square at (mi_row, mi_col).
+void code_square<let CHROMA : bool>(IntraFrame* f, uint mi_row, uint mi_col, uint tile_start,
+                                    uint t)
+{
+    uint mi_rows = f.mi_rows;
+    uint mi_cols = f.mi_cols;
+    // The bitstream cannot code a 16x16 block of which half lies outside the frame.
+    if (mi_row + 1 < mi_rows && mi_col + 1 < mi_cols)
+    {
+        code_block<2, CHROMA>(f, mi_row, mi_col, tile_start, t);
+        return;
+    }
+    for (uint i = 0; i < 4; i++)
+    {
+        uint r = mi_row + i / 2;
+        uint c = mi_col + i % 2;
+        if (r < mi_rows && c < mi_cols)
+            code_block<1, CHROMA>(f, r, c, tile_start, t);
+    }
+}
+
+// group.x is the square's row from the step's first, group.y its tile column; group.z 0 codes its
+// luma, 1 its chroma.
 [shader("compute")]
 [numthreads(32, 1, 1)]
 void intra_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform IntraParams p)
@@ -225,31 +216,16 @@ void intra_sb(uint3 group: SV_GroupID, uint3 local: SV_GroupThreadID, uniform In
     // Read through the pointer at every use (see entropy_modes).
     IntraFrame* f = p.frame;
     uint t = local.x;
-    uint first_row = p.diagonal >= f.sb_cols ? p.diagonal - (f.sb_cols - 1) : 0;
-    uint sb_row = first_row + group.x;
-    uint sb_col = p.diagonal - sb_row;
-
-    // The first mi column of the superblock's tile (libvpx's get_tile_offset).
-    uint tile_start = 0;
-    for (uint tile = 0; tile < (1u << f.tile_cols_log2); tile++)
-    {
-        uint start = min(((tile * f.sb_cols) >> f.tile_cols_log2) * 8, f.mi_cols);
-        if (start <= sb_col * 8)
-            tile_start = start;
-    }
-
-    // The superblock's cells in Z order: a block's first cell comes before every cell of the
-    // blocks after it in decoding order.
-    for (uint z = 0; z < 64; z++)
-    {
-        uint dc = (z & 1) | ((z >> 1) & 2) | ((z >> 2) & 4);
-        uint dr = ((z >> 1) & 1) | ((z >> 2) & 2) | ((z >> 3) & 4);
-        uint mi_row = sb_row * 8 + dr;
-        uint mi_col = sb_col * 8 + dc;
-        if (mi_row >= f.mi_rows || mi_col >= f.mi_cols)
-            continue;
-        uint mi_size = square_mi(f.grid[mi_row * f.mi_cols + mi_col] & 0xf);
-        if (mi_row % mi_size == 0 && mi_col % mi_size == 0)
-            code_block(f, mi_row, mi_col, mi_size, tile_start, t);
-    }
+    // The mode-info columns of the tile column (libvpx's get_tile_offset).
+    uint sb_cols = (f.mi_cols + 7) / 8;
+    uint tile_start = ((group.y * sb_cols) >> f.tile_cols_log2) * 8;
+    uint tile_end = min((((group.y + 1) * sb_cols) >> f.tile_cols_log2) * 8, f.mi_cols);
+    uint row = p.first_row + group.x;
+    uint mi_col = tile_start + (p.step - row) * 2;
+    if (mi_col >= tile_end)
+        return;
+    if (group.z == 0)
+        code_square<false>(f, row * 2, mi_col, tile_start, t);
+    else
+        code_square<true>(f, row * 2, mi_col, tile_start, t);
 }

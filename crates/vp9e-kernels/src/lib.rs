@@ -315,8 +315,9 @@ pub mod test_transform {
     const _: () = assert!(size_of::<Params>() == 48);
 }
 
-/// `kernels/intra_sb.slang`: intra coding of a key frame, one superblock per workgroup, one
-/// anti-diagonal of superblocks per dispatch.
+/// `kernels/intra_sb.slang`: intra coding of a key frame in 16x16 squares, a workgroup for a
+/// square's luma and one for its chroma, one anti-diagonal of squares of every tile column per
+/// dispatch.
 pub mod intra_sb {
     use super::{CStr, Kernel, KernelParams};
 
@@ -329,9 +330,10 @@ pub mod intra_sb {
     pub struct Params {
         /// Device address of the frame's [`Frame`].
         pub frame: u64,
-        /// Superblock row plus column of every superblock this dispatch codes.
-        pub diagonal: u32,
-        pub pad: u32,
+        /// Row plus column, in its tile column, of every 16x16 square this dispatch codes.
+        pub step: u32,
+        /// The first of their rows.
+        pub first_row: u32,
     }
 
     // SAFETY: repr(C), an 8-byte address then two 4-byte words, no padding, the order of the
@@ -378,18 +380,15 @@ pub mod intra_sb {
         pub stride_y: u32,
         pub mi_rows: u32,
         pub mi_cols: u32,
-        pub sb_cols: u32,
         pub tile_cols_log2: u32,
-        /// ONLY_4X4 0 to ALLOW_32X32 3.
-        pub tx_mode: u32,
         pub quant_y: Quantizer,
         pub quant_uv: Quantizer,
     }
 
-    // SAFETY: repr(C), fourteen 8-byte addresses, six 4-byte words and two structs of six 4-byte
+    // SAFETY: repr(C), fourteen 8-byte addresses, four 4-byte words and two structs of six 4-byte
     // words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 184);
+    const _: () = assert!(size_of::<Frame>() == 176);
 }
 
 /// `kernels/lib/tx_block.slang`'s scans, read from a buffer, from which the frame coding kernels

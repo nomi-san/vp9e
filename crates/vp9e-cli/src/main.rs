@@ -20,7 +20,6 @@ use std::process::{Command, ExitCode, Stdio};
 use vp9e::rate::{DEFAULT_MIN_Q, DEFAULT_MIN_Q_10, DEFAULT_MIN_Q_HDR, Rate, Vbv};
 #[cfg(windows)]
 use vp9e::session::{Color, Content};
-use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::header::{Profile, TileLayout, tile_cols_log2_range};
 use vp9e_core::ivf;
@@ -132,13 +131,6 @@ const SIZES: [(usize, usize); 11] = [
     (520, 72),
     (1100, 40),
     (1920, 1080),
-];
-/// The GPU's block sizes, a different one for each stream in turn.
-const GPU_BLOCKS: [BlockSize; 4] = [
-    BlockSize::B8x8,
-    BlockSize::B16x16,
-    BlockSize::B32x32,
-    BlockSize::B64x64,
 ];
 const QUANTIZERS: [u8; 5] = [0, 1, 40, 120, 255];
 const INTER_FRAMES: usize = 3;
@@ -350,25 +342,19 @@ fn oracle(options: &Options) -> Result<bool, String> {
                     inter_frames: INTER_FRAMES,
                     seed: rng.next_u64(),
                 };
-                let block = GPU_BLOCKS[streams % GPU_BLOCKS.len()];
                 #[cfg(windows)]
                 let stream = match &gpu {
-                    Some((coders, _)) => coders.stream(&config, block),
+                    Some((coders, _)) => coders.stream(&config),
                     None => cpu_stream(&config, options.profile),
                 };
                 #[cfg(not(windows))]
                 let stream = cpu_stream(&config, options.profile);
                 let stream = stream.map_err(|e| format!("{config:?}: {e}"))?;
                 let what = format!(
-                    "{width}x{height} q {base_q_idx} {:?} tiles {}x{}{}",
+                    "{width}x{height} q {base_q_idx} {:?} tiles {}x{}",
                     config.tx_mode,
                     1 << config.tiles.log2_cols,
                     1 << config.tiles.log2_rows,
-                    if options.gpu.is_some() {
-                        format!(" GPU {block:?}")
-                    } else {
-                        String::new()
-                    }
                 );
                 let depth = if options.profile == Profile::Two {
                     "_10bit"

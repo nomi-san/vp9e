@@ -1,6 +1,6 @@
 // The groupshared sizes of a kernel whose transforms go up to 32x32: the link-time constants
 // lib/transform, lib/tx_block and lib/inter_sb declare. Every kernel that imports one of those
-// modules imports this, lib/sizes8 or lib/sizes_decide.
+// modules imports this, lib/sizes16, lib/sizes8 or lib/sizes_decide.
 
 module sizes32;
 

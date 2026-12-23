@@ -2,6 +2,47 @@
 
 Working log, newest first.
 
+## 2026-12-23 - M6.12: key frames take a quarter to half of the time
+
+- A key frame is coded in 16x16 squares, one anti-diagonal of squares of every tile column at a
+  time, a workgroup for each square's luma and another for its chroma. Before, the diagonals were of
+  superblocks and ran over the whole frame, and one workgroup coded a superblock's blocks one after
+  another: 46 diagonals at 1080p with at most 17 workgroups at once, so that a diagonal of one
+  superblock took as long as one of 17. Intra prediction reads only what lies above, to the left and
+  above left, and nothing across a tile column's left edge, so 99 steps of up to 240 workgroups do.
+- Whole 1080p key frames, handed in to having their bytes, p50, at q 100, before -> after:
+
+  | GPU | Game, 8 bits | Desktop, 8 bits | Game, 10 bits | Desktop, 10 bits |
+  |---|---|---|---|---|
+  | RTX 5060, CUDA | 14.7 -> 3.2 ms | 15.3 -> 3.6 ms | 16.7 -> 3.7 ms | 17.3 -> 4.0 ms |
+  | RTX 5060, Vulkan | 13.1 -> 3.3 ms | 13.8 -> 3.8 ms | 14.5 -> 3.9 ms | 14.8 -> 4.3 ms |
+  | RX 9060 XT | 18.4 -> 4.4 ms | 18.3 -> 4.9 ms | 19.6 -> 5.1 ms | 19.5 -> 5.7 ms |
+  | Radeon 780M | 24.3 -> 11.8 ms | 25.9 -> 13.1 ms | 26.5 -> 13.5 ms | 27.9 -> 15.3 ms |
+  | Arc A380 | 43.1 -> 10.5 ms | 44.4 -> 12.0 ms | 45.3 -> 11.7 ms | 46.4 -> 12.9 ms |
+
+  Their coding stage alone, the game at 8 bits: RTX 5060 12.5 -> 1.1 ms through CUDA and 10.5 -> 1.0
+  through Vulkan, RX 9060 XT 15.0 -> 1.2, Radeon 780M 16.0 -> 3.7, Arc A380 35.4 -> 2.8. P frames
+  take the time they took.
+- Beside a stand-in for a game that kept the GPU about 70% busy, the game clip's key frames, coded
+  at 60 frames a second: RTX 5060 14.8 -> 3.7 ms through CUDA and 13.3 -> 3.6 through Vulkan, both
+  in the REALTIME class, and RX 9060 XT 17.1 -> 4.5.
+- Streams are byte for byte as before: 13 clips at q 100 at both depths and three at three bitrates
+  on an RTX 5060 through CUDA, and two clips at both depths on each GPU of the table.
+- Key frames have 16x16 blocks, and 8x8 ones where a 16x16 one would reach past the frame's edge,
+  each in its largest transforms: what sessions have always coded. The kernel took other partitions
+  and transform sizes too, for tests alone, and no longer does. It finds the blocks from the
+  frame's size, so sessions upload no partition for key frames, and it needs 3.6 KB of workgroup
+  memory where it took 12.9.
+- The times that the entry on 10-bit key frames (M8.4) gave for Vulkan on an RTX 5060 were too short
+  and are corrected there. NVIDIA's Vulkan driver writes a timestamp before the work ahead of it has
+  ended, unless a memory barrier comes first, so 1.6 ms of each key frame counted in the stage after
+  it.
+- Tests: 129 key frames a depth match the CPU reference's levels, reconstruction and bytes and
+  decode bit-exact in rusty_vp9, one of them with a level that only 10 bits can code, on an RTX 5060
+  on CUDA and Vulkan, an RX 9060 XT, a Radeon 780M and an Arc A380. The oracle's 44 GPU-coded
+  streams a depth decode bit-exact in libvpx, FFmpeg and rusty_vp9. Of 20 mistakes made in turn in
+  the new code, 18 fail a test, and the other two change no output.
+
 ## 2026-12-23 - M8.7: HDR live in Chrome
 
 - `vp9e-cli capture --hdr --serve PORT` serves an HDR stream to the live page; before, `--serve`
@@ -206,7 +247,7 @@ Working log, newest first.
   | GPU | 8 bits | 10 bits |
   |---|---|---|
   | RTX 5060, CUDA | 12.7 ms | 13.8 ms |
-  | RTX 5060, Vulkan | 9.1 ms | 9.8 ms |
+  | RTX 5060, Vulkan | 10.5 ms | 11.4 ms |
   | RX 9060 XT | 14.6 ms | 15.5 ms |
   | Radeon 780M | 15.8 ms | 16.8 ms |
   | Arc A380 | 34.2 ms | 35.4 ms |

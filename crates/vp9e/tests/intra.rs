@@ -6,12 +6,10 @@
 #![allow(clippy::cast_possible_truncation)]
 
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, SymbolRoom};
-use vp9e::frame::Decisions;
 use vp9e::frame::{FrameOutput, block_info};
 use vp9e::intra::{IntraCoder, IntraFrameParams};
+use vp9e::session::tx_mode;
 use vp9e::source::GpuPicture;
-use vp9e_core::block::BlockSize;
-use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
 use vp9e_core::header::{FrameHeader, Profile, Quantization, TileLayout, tile_cols_log2_range};
 use vp9e_core::modes::BlockInfo;
@@ -58,19 +56,27 @@ fn words(bytes: &[u8]) -> impl Iterator<Item = [u8; 4]> + '_ {
     bytes.as_chunks::<4>().0.iter().copied()
 }
 
+/// The header of the key frame that `params` codes.
+fn header<S: Sample>(width: usize, height: usize, params: &IntraFrameParams) -> FrameHeader {
+    FrameHeader {
+        profile: S::PROFILE,
+        quantization: params.quantization,
+        ..key_header(width, height, params.tiles, params.quantization.base_q_idx)
+    }
+}
+
 /// Uploads `source`, codes it on the GPU and reads everything back.
 fn code_on_gpu<S: Sample, G: Gpu>(
     gpu: &G,
     coders: &Coders<G>,
     source: &Picture<S>,
-    params: &IntraFrameParams<'_, G::Buffer>,
+    params: &IntraFrameParams,
 ) -> Coded<S> {
     let (width, height) = (source.width, source.height);
     let gpu_source = GpuPicture::new(gpu, width, height, S::PROFILE).unwrap();
     let out = FrameOutput::new(gpu, width, height, S::PROFILE).unwrap();
     let tiles = 1 << (params.tiles.log2_cols + params.tiles.log2_rows);
-    // Any tile fits in the frame's size at 16 bytes a pixel, and its symbols at 40 a pixel: noise in
-    // 32x32 transforms takes up to 36 at the finest quantizers at 10 bits, 25 at 8.
+    // Any tile fits in the frame's size at 16 bytes a pixel, and its symbols at 40 a pixel.
     let capacity = 4096 + 16 * width * height;
     let room = SymbolRoom::new((40 * width * height).max(1 << 20));
     let entropy_out = EntropyOutput::with_room(gpu, width, height, tiles, capacity, room).unwrap();
@@ -87,13 +93,10 @@ fn code_on_gpu<S: Sample, G: Gpu>(
         .intra
         .record(gpu, &mut batch, &gpu_source, &out, params)
         .unwrap();
-    let header = FrameHeader {
-        profile: S::PROFILE,
-        ..key_header(width, height, params.tiles, params.quantization.base_q_idx)
-    };
+    let header = header::<S>(width, height, params);
     let entropy = EntropyFrame {
         header: &header,
-        tx_mode: params.tx_mode,
+        tx_mode: tx_mode(true),
         blocks: &out,
         prev: None,
         map: None,
@@ -142,7 +145,7 @@ fn code_on_gpu<S: Sample, G: Gpu>(
         grid: words(&bytes_of::<G>(&grid))
             .zip(words(&bytes_of::<G>(&mvs)))
             .map(|(c, v)| {
-                block_info(u32::from_le_bytes(c), u32::from_le_bytes(v), params.tx_mode).unwrap()
+                block_info(u32::from_le_bytes(c), u32::from_le_bytes(v), tx_mode(true)).unwrap()
             })
             .collect(),
         frame,
@@ -202,45 +205,49 @@ fn key_frames_match_the_reference_encoder<S: Sample, G: Gpu>(gpu: &G) {
     let coders = Coders::new(gpu, S::PROFILE);
     let mut rng = Rng::new(0x0069_6e74_7261);
     for (width, height) in SIZES {
-        for block in [
-            BlockSize::B8x8,
-            BlockSize::B16x16,
-            BlockSize::B32x32,
-            BlockSize::B64x64,
-        ] {
-            for tx_mode in [
-                TxMode::Only4x4,
-                TxMode::Allow8x8,
-                TxMode::Allow16x16,
-                TxMode::Allow32x32,
-            ] {
-                let (min, max) = tile_cols_log2_range(width as u32);
-                let tiles = TileLayout {
-                    log2_cols: min + rng.below(u64::from(max - min) + 1) as u8,
-                    log2_rows: rng.below(3) as u8,
-                };
+        for _ in 0..16 {
+            let (min, max) = tile_cols_log2_range(width as u32);
+            let tiles = TileLayout {
+                log2_cols: min + rng.below(u64::from(max - min) + 1) as u8,
+                log2_rows: rng.below(3) as u8,
+            };
+            let quantization = Quantization {
                 // Lossless frames take the Walsh-Hadamard transform, which the GPU does not.
-                let base_q_idx = 1 + rng.below(255) as u8;
-                let source: Picture<S> = synthetic_picture(width, height, &mut rng);
-                check(gpu, &coders, &source, block, tx_mode, tiles, base_q_idx);
-            }
+                base_q_idx: 1 + rng.below(255) as u8,
+                delta_q_y_dc: 0,
+                delta_q_uv_dc: 0,
+                delta_q_uv_ac: 0,
+            };
+            let source: Picture<S> = synthetic_picture(width, height, &mut rng);
+            let params = IntraFrameParams {
+                tiles,
+                quantization,
+            };
+            check(gpu, &coders, &source, &params);
         }
     }
 
-    // Black predicted from white on every side, at the finest quantizer: the largest level there
-    // is, which at 10 bits takes category 6's two more extra bits.
+    // Black predicted from white on every side, in the finest DC steps there are: the largest level
+    // there is, which at 10 bits takes category 6's two more extra bits.
     let mut source = Picture::new(64, 64, S::clip(i64::MAX));
     for (plane, n) in source.planes.iter_mut().zip([64, 32, 32]) {
         for row in n / 2..n {
             plane[row * n + n / 2..(row + 1) * n].fill(S::default());
         }
     }
-    let (block, tx_mode) = (BlockSize::B32x32, TxMode::Allow32x32);
-    let tiles = TileLayout {
-        log2_cols: 0,
-        log2_rows: 0,
+    let params = IntraFrameParams {
+        tiles: TileLayout {
+            log2_cols: 0,
+            log2_rows: 0,
+        },
+        quantization: Quantization {
+            base_q_idx: 1,
+            delta_q_y_dc: -1,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        },
     };
-    let largest = check(gpu, &coders, &source, block, tx_mode, tiles, 1);
+    let largest = check(gpu, &coders, &source, &params);
     assert_eq!(
         largest > max_level(Profile::Zero),
         S::PROFILE == Profile::Two,
@@ -248,37 +255,22 @@ fn key_frames_match_the_reference_encoder<S: Sample, G: Gpu>(gpu: &G) {
     );
 }
 
-/// Codes `source` on the GPU in blocks of `block`, and checks it all against the reference and the
+/// Codes `source` on the GPU as `params` say, and checks it all against the reference and the
 /// decoder. Returns the largest magnitude of its levels.
 fn check<S: Sample, G: Gpu>(
     gpu: &G,
     coders: &Coders<G>,
     source: &Picture<S>,
-    block: BlockSize,
-    tx_mode: TxMode,
-    tiles: TileLayout,
-    base_q_idx: u8,
+    params: &IntraFrameParams,
 ) -> u32 {
     let (width, height) = (source.width, source.height);
-    let quantization = Quantization {
-        base_q_idx,
-        delta_q_y_dc: 0,
-        delta_q_uv_dc: 0,
-        delta_q_uv_ac: 0,
-    };
-    let params = IntraFrameParams {
-        partition: &Decisions::partition(gpu, width, height, block).unwrap(),
-        tx_mode,
-        tiles,
-        quantization,
-    };
-    let gpu_coded = code_on_gpu(gpu, coders, source, &params);
+    let gpu_coded = code_on_gpu(gpu, coders, source, params);
 
-    let layout = Layout::new(width, height, tiles.log2_cols, tx_mode);
+    let layout = Layout::new(width, height, params.tiles.log2_cols, tx_mode(true));
     let mut grid = gpu_coded.grid.clone();
-    let cpu = encode_key_frame(source, &mut grid, &layout, &quantization);
+    let cpu = encode_key_frame(source, &mut grid, &layout, &params.quantization);
     let what = format!(
-        "{:?} {width}x{height} {block:?} {tx_mode:?} q {base_q_idx} {tiles:?} on {}",
+        "{:?} {width}x{height} {params:?} on {}",
         S::PROFILE,
         gpu.name()
     );
@@ -300,11 +292,8 @@ fn check<S: Sample, G: Gpu>(
     });
     let mut out = vec![0; (1 << 16) + 16 * width * height];
     let len = Frame {
-        header: FrameHeader {
-            profile: S::PROFILE,
-            ..key_header(width, height, tiles, base_q_idx)
-        },
-        tx_mode,
+        header: header::<S>(width, height, params),
+        tx_mode: tx_mode(true),
         probs: &FrameContext::DEFAULT,
         updates: true,
         blocks: &gpu_coded.grid,

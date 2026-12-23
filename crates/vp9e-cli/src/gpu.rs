@@ -40,8 +40,8 @@ use vp9e_ref::loopfilter::loop_filter;
 use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{
     DecoderState, GPU_INTRA_MODES, Rng, StreamConfig, TestStream, assign_segments, copy_frame,
-    inter_header, key_header, key_tx_mode, random_gpu_inter_grid, random_gpu_segmentation,
-    random_inter_params, random_loop_filter, synthetic_picture,
+    inter_header, key_header, random_gpu_inter_grid, random_gpu_segmentation, random_inter_params,
+    random_loop_filter, synthetic_picture,
 };
 
 use crate::OracleStream;
@@ -84,8 +84,8 @@ fn grey_md5<S: Sample>(width: usize, height: usize) -> [u8; 16] {
 
 /// The GPU's coders on one device.
 pub(crate) trait GpuCoders {
-    /// The test stream of `config`, its key frame in squares of `block`.
-    fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<OracleStream, String>;
+    /// The test stream of `config`.
+    fn stream(&self, config: &StreamConfig) -> Result<OracleStream, String>;
 }
 
 /// The coders of `profile`'s frames on `runtime`, `cuda` or `vulkan:N` for the loader's Nth Vulkan
@@ -127,9 +127,9 @@ struct Coders<G: Gpu> {
     entropy: EntropyCoder<G::Kernel, G::Buffer>,
 }
 
-/// A key frame and its partition policy, or an inter frame and its decisions.
+/// A key frame, or an inter frame and its decisions.
 enum Kind<'a, B> {
-    Key(IntraFrameParams<'a, B>),
+    Key(IntraFrameParams),
     Inter(InterFrameParams<'a, B>),
 }
 
@@ -589,28 +589,24 @@ impl<G: Gpu> Coders<G> {
 }
 
 impl<G: Gpu> GpuCoders for Coders<G> {
-    fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<OracleStream, String> {
+    fn stream(&self, config: &StreamConfig) -> Result<OracleStream, String> {
         match self.profile {
-            Profile::Zero => self.stream_of::<u8>(config, block).map(OracleStream::from),
-            Profile::Two => self.stream_of::<u16>(config, block).map(OracleStream::from),
+            Profile::Zero => self.stream_of::<u8>(config).map(OracleStream::from),
+            Profile::Two => self.stream_of::<u16>(config).map(OracleStream::from),
         }
     }
 }
 
 impl<G: Gpu> Coders<G> {
-    /// The test stream of `config`: its key frame coded by the GPU in squares of `block`, its P
-    /// frames on the GPU for decisions of [`random_gpu_inter_grid`], each checked against the CPU
-    /// reference, then the CPU's repeat P frame. Under `Select` the key frame takes `Allow32x32`.
-    fn stream_of<S: Sample>(
-        &self,
-        config: &StreamConfig,
-        block: BlockSize,
-    ) -> Result<TestStream<S>, String> {
+    /// The test stream of `config`: its key frame coded by the GPU as a session's, its P frames on
+    /// the GPU for decisions of [`random_gpu_inter_grid`], each checked against the CPU reference,
+    /// then the CPU's repeat P frame.
+    fn stream_of<S: Sample>(&self, config: &StreamConfig) -> Result<TestStream<S>, String> {
         let (width, height, tx_mode) = (config.width, config.height, config.tx_mode);
         let mut rng = Rng::new(config.seed);
         let layout = Layout::new(width, height, config.tiles.log2_cols, tx_mode);
         let key_layout = Layout {
-            tx_mode: key_tx_mode(tx_mode),
+            tx_mode: vp9e::session::tx_mode(true),
             ..layout
         };
         let outputs = [
@@ -627,10 +623,7 @@ impl<G: Gpu> Coders<G> {
         let mut state = DecoderState::reset(layout.mi_rows * layout.mi_cols);
         let filter = filter_params(&header, &mut state.deltas, key_layout.tx_mode);
         let quantization = header.quantization;
-        let partition = Decisions::partition(&self.gpu, width, height, block).map_err(gpu_error)?;
         let params = IntraFrameParams {
-            partition: &partition,
-            tx_mode: key_layout.tx_mode,
             tiles: config.tiles,
             quantization,
         };

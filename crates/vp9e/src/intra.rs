@@ -1,25 +1,20 @@
 //! Intra coding of key frames on the GPU: a fixed partition policy, and the kernel that picks
-//! each block's modes and codes it, one anti-diagonal of superblocks at a time.
+//! each block's modes and codes it, one anti-diagonal of 16x16 squares at a time.
 
 use vp9e_core::block::BlockSize;
-use vp9e_core::compressed::TxMode;
 use vp9e_core::header::{Profile, Quantization, TileLayout};
 use vp9e_core::quant::{Quantizer, quantizer};
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
 use vp9e_kernels::{intra_sb, param_bytes};
 
-use crate::frame::{Decisions, FrameOutput, scans};
+use crate::frame::{FrameOutput, scans};
 use crate::inter::upload;
 use crate::source::{GpuPicture, check_profile};
 
-/// What one key frame is coded with.
-#[derive(Debug)]
-pub struct IntraFrameParams<'a, B> {
-    /// The blocks: squares of 8x8 to 64x64 ([`Decisions::partition`]), whose modes the kernel
-    /// decides.
-    pub partition: &'a Decisions<B>,
-    /// The largest transform. Each block uses the largest its size and this allow.
-    pub tx_mode: TxMode,
+/// What one key frame is coded with. Its blocks are [`partition`]'s of 16x16 squares, whose modes
+/// the kernel decides, each in its largest transforms.
+#[derive(Debug, Clone, Copy)]
+pub struct IntraFrameParams {
     /// Prediction does not cross a tile's left edge, and the entropy coder codes each tile on
     /// its own.
     pub tiles: TileLayout,
@@ -112,24 +107,19 @@ impl<K, B: GpuBuffer> IntraCoder<K, B> {
         batch: &mut G::Batch,
         source: &GpuPicture<B>,
         out: &FrameOutput<B>,
-        params: &IntraFrameParams<'_, B>,
+        params: &IntraFrameParams,
     ) -> Result<(), Error> {
         let IntraFrameParams {
-            partition,
-            tx_mode,
             tiles,
             quantization,
         } = *params;
         check_profile(source, self.profile)?;
         check_profile(&out.recon, self.profile)?;
         let (width, height) = (source.width, source.height);
-        if (out.recon.width, out.recon.height) != (width, height)
-            || (partition.width, partition.height) != (width, height)
-        {
+        if (out.recon.width, out.recon.height) != (width, height) {
             return Err(Error::OutOfBounds);
         }
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
-        let (sb_rows, sb_cols) = (mi_rows.div_ceil(8), mi_cols.div_ceil(8));
         let frame = intra_sb::Frame {
             source_y: source.planes[0].address(),
             source_u: source.planes[1].address(),
@@ -148,17 +138,15 @@ impl<K, B: GpuBuffer> IntraCoder<K, B> {
             stride_y: word(source.strides()[0])?,
             mi_rows: word(mi_rows)?,
             mi_cols: word(mi_cols)?,
-            sb_cols: word(sb_cols)?,
             tile_cols_log2: u32::from(tiles.log2_cols),
-            tx_mode: (tx_mode.largest() as u32).min(3),
             quant_y: kernel_quantizer(quantizer(&quantization, 0, self.profile)),
             quant_uv: kernel_quantizer(quantizer(&quantization, 1, self.profile)),
         };
         let frame_bytes = param_bytes(&frame);
         out.staging.write(0, frame_bytes)?;
         gpu.copy(batch, &out.staging, 0, &out.frame, 0, frame_bytes.len())?;
-        let cells = partition.cells.size().min(out.grid.size());
-        gpu.copy(batch, &partition.cells, 0, &out.grid, 0, cells)?;
+        // Every block is skipped until it keeps a level.
+        gpu.fill(batch, &out.grid, 0, out.grid.size(), 0x10)?;
         for plane in out
             .recon
             .planes
@@ -169,18 +157,23 @@ impl<K, B: GpuBuffer> IntraCoder<K, B> {
         {
             gpu.fill(batch, plane, 0, plane.size(), 0)?;
         }
-        for diagonal in 0..sb_rows + sb_cols - 1 {
-            let first = diagonal.saturating_sub(sb_cols - 1);
-            let last = diagonal.min(sb_rows - 1);
+        // The widest tile column's squares: in a narrower one, and past the frame's right edge,
+        // some of a step's workgroups have nothing to do.
+        let tile_cols = 1 << tiles.log2_cols;
+        let rows = mi_rows.div_ceil(2);
+        let cols = (mi_cols.div_ceil(8).div_ceil(tile_cols) * 4).min(mi_cols.div_ceil(2));
+        for step in 0..rows + cols - 1 {
+            let first = step.saturating_sub(cols - 1);
+            let last = step.min(rows - 1);
             let params = intra_sb::Params {
                 frame: out.frame.address(),
-                diagonal: word(diagonal)?,
-                pad: 0,
+                step: word(step)?,
+                first_row: word(first)?,
             };
             gpu.dispatch(
                 batch,
                 &self.kernel,
-                [word(last - first + 1)?, 1, 1],
+                [word(last - first + 1)?, word(tile_cols)?, 2],
                 &params,
             )?;
         }
