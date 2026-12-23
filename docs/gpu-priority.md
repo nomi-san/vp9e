@@ -142,7 +142,8 @@ out alike: 3.6 and 3.5 ms at the median (CUDA), 3.9 and 3.6 (Vulkan).
 
 What it asks of the application:
 
-- The driver's own display, not turned, its buffers BGRA8: a session refuses an HDR display's.
+- The driver's own display, not turned, its buffers BGRA8. An HDR display's are half floats, which
+  only a session in HDR takes (`Color::Bt2020Pq` in the Rust API).
 - The right to take the handles out of the driver's process, which the system account has, and an
   elevated administrator with the debugging privilege.
 - A look at the driver's count once a frame is done. Windows used three buffers in turn, so it may

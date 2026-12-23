@@ -6,8 +6,10 @@
 //! event is set, finds the frame done. What a session does not take is refused: an NV12 texture,
 //! textures of another size or not shareable, inputs not registered or no longer, a wait in a
 //! session without the application's fence, textures in a session not made on a D3D11 device or of
-//! 10-bit frames (D333). A session that scales larger pictures down takes textures of their size,
-//! and codes them as it codes the same pictures from host memory (D315).
+//! 10-bit frames in SDR (D333). A session that scales larger pictures down takes textures of their
+//! size, and codes them as it codes the same pictures from host memory (D315). An HDR session takes
+//! half-float and HDR10 textures likewise, and no BGRA8 ones, as other sessions take none of its
+//! own (D334).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -15,7 +17,7 @@
 use std::time::Duration;
 
 use vp9e::rate::Rate;
-use vp9e::session::{Error, Input, InputId, Picture, Session, SessionParams, Ticket};
+use vp9e::session::{Color, Error, Input, InputId, Picture, Session, SessionParams, Ticket};
 use vp9e_core::header::Profile;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
@@ -61,6 +63,14 @@ fn texture_desc(width: usize, height: usize, nv12: bool, shared: bool) -> D3D11_
         } else {
             0
         },
+    }
+}
+
+/// A shareable texture's description, in `format`.
+fn hdr_desc(width: usize, height: usize, format: DXGI_FORMAT) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
+        Format: format,
+        ..texture_desc(width, height, false, true)
     }
 }
 
@@ -439,5 +449,136 @@ fn sessions_take_d3d11_textures<G: Gpu>(open: impl Fn() -> G, luid: [u8; 8]) {
             output.bytes() == from_texture.as_slice(),
             "{name}: scaled frame {n} differs"
         );
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_hdr_sessions_take_d3d11_textures() {
+    let luid = CudaDevice::devices().unwrap()[0].luid.unwrap();
+    hdr_sessions_take_d3d11_textures(|| CudaDevice::open(0).unwrap(), luid);
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_hdr_sessions_take_d3d11_textures() {
+    let instance = VulkanInstance::new().unwrap();
+    for physical in instance.physical_devices().unwrap() {
+        let luid = instance.device_info(physical).luid.unwrap();
+        hdr_sessions_take_d3d11_textures(|| instance.open(physical).unwrap(), luid);
+    }
+}
+
+/// Half-float and HDR10 textures in turn, of the frame size and larger, code to the bytes the same
+/// pictures give from host memory.
+fn hdr_sessions_take_d3d11_textures<G: Gpu>(open: impl Fn() -> G, luid: [u8; 8]) {
+    let d3d11 = D3d11::load().unwrap();
+    let (device, context) = d3d11_on(&d3d11, luid);
+    let fence = device.create_shared_fence(0).unwrap();
+    let mut value = 0;
+    for ((width, height), frame) in [((333, 199), (333, 199)), ((640, 360), (426, 240))] {
+        let params = SessionParams {
+            profile: Profile::Two,
+            color: Color::Bt2020Pq,
+            input_size: Some((width, height)),
+            ..SessionParams::new(frame.0, frame.1, Rate::constant_q(60))
+        };
+        // SAFETY: the device and the fence are on the GPU's adapter, the fence created shared.
+        let session = unsafe {
+            Session::with_d3d11(
+                open(),
+                params,
+                device.as_ptr().cast(),
+                fence.as_ptr().cast(),
+            )
+        }
+        .unwrap();
+        let reference = Session::new(open(), params).unwrap();
+        let name = session.gpu().name().to_owned();
+        let formats = [
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 8),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, 4),
+        ];
+        let textures = formats.map(|(format, _)| {
+            let desc = hdr_desc(width, height, format);
+            device.create_texture(&desc, None).unwrap()
+        });
+        let register = |session: &Session<G>, texture: &Com<ID3D11Texture2D>| {
+            // SAFETY: the texture is on the session's adapter.
+            unsafe { session.register_input(texture.as_ptr().cast()) }
+        };
+        let ids = [0, 1].map(|k| register(&session, &textures[k]).unwrap());
+        for n in 0..4 {
+            let bytes = formats[n % 2].1;
+            // Bytes that make light a screen shows as half floats, and any colour in 10 bits.
+            let pixels: Vec<u8> = picture(width * bytes / 4, height, n)
+                .chunks(2)
+                .flat_map(|h| [h[0], if bytes == 8 { 0x34 + h[1] % 16 } else { h[1] }])
+                .collect();
+            let pitch = bytes * width;
+            value += 1;
+            let input = |picture| Input {
+                picture,
+                timestamp: n as u64,
+                force_key: false,
+            };
+            let ticket = session
+                .encode(&input(Picture::Texture {
+                    input: ids[n % 2],
+                    wait: value,
+                }))
+                .unwrap();
+            // Drawn after the frame is submitted, which waits for the fence.
+            context
+                .update_texture(&textures[n % 2], &pixels, pitch as u32)
+                .unwrap();
+            context.signal(&fence, value).unwrap();
+            context.flush().unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
+            let pixels = &pixels[..];
+            let host = if bytes == 8 {
+                Picture::Rgba16f { pixels, pitch }
+            } else {
+                Picture::Rgb10a2 { pixels, pitch }
+            };
+            let ticket = reference.encode(&input(host)).unwrap();
+            let expected = reference.lock(ticket, Duration::MAX).unwrap();
+            assert!(
+                output.bytes() == expected.bytes(),
+                "{name}: {width}x{height}, frame {n} differs"
+            );
+        }
+        if frame != (width, height) {
+            continue;
+        }
+        // Each kind of session takes its own textures alone.
+        let bgra = device
+            .create_texture(&texture_desc(width, height, false, true), None)
+            .unwrap();
+        assert_eq!(register(&session, &bgra), Err(Error::Unsupported), "{name}");
+        for (profile, taken) in [(Profile::Zero, true), (Profile::Two, false)] {
+            let params = SessionParams {
+                profile,
+                ..SessionParams::new(width, height, Rate::constant_q(60))
+            };
+            // SAFETY: as above, without a fence.
+            let sdr = unsafe {
+                Session::with_d3d11(
+                    open(),
+                    params,
+                    device.as_ptr().cast(),
+                    core::ptr::null_mut(),
+                )
+            }
+            .unwrap();
+            assert_eq!(register(&sdr, &bgra).is_ok(), taken, "{name}");
+            for texture in &textures {
+                assert_eq!(
+                    register(&sdr, texture),
+                    Err(Error::Unsupported),
+                    "{name}, {profile:?}"
+                );
+            }
+        }
     }
 }

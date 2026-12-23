@@ -36,8 +36,8 @@ const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
        vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--bit-depth N] [--hdr] [--frames N]
                        [--check] [--gpu-priority CLASS] INPUT OUTPUT.ivf
-       vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--frames N] [--serve PORT]
-                        [--gpu-priority CLASS] OUTPUT.ivf
+       vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--hdr] [--frames N]
+                        [--serve PORT] [--gpu-priority CLASS] OUTPUT.ivf
        vp9e-cli browsers [--chrome PATH] [--firefox PATH] [--only BROWSER] STREAM.ivf...
 
 Codes test streams at sizes from 1x1 to 1920x1080 and quantizers from lossless to 255, and checks
@@ -102,11 +102,12 @@ adapter, with `cuda` or `vulkan`, each frame as soon as the desktop changes, --f
 (default 600); while the last frame leaves refinement pending, it codes that frame again whenever
 a frame interval passes without a new one. It prints each frame's GPU time and its latency from
 the desktop to the bitstream, p50, p95 and p99, the desktop frames it skipped and the frames it
-coded again. --serve PORT serves the stream live on that
-port of 127.0.0.1 to pages opened at http://127.0.0.1:PORT/?live: a page that joins gets a key
-frame, then every frame, which it decodes and draws. Each page's latency from the desktop to the
-bitstream, to the frame's arrival, to its decoded output and to its drawing is printed at the end,
-in the performance counter's clock, which each page maps its own to by pings.
+coded again. --hdr codes the desktop of an HDR display as it is, in 10-bit frames in BT.2020 with
+PQ; without it Windows hands that desktop over in 8 bits, its highlights cut. --serve PORT serves an
+8-bit stream live on that port of 127.0.0.1 to pages opened at http://127.0.0.1:PORT/?live: a page
+that joins gets a key frame, then every frame, which it decodes and draws. Each page's latency from
+the desktop to the bitstream, to the frame's arrival, to its decoded output and to its drawing is
+printed at the end, in the performance counter's clock, which each page maps its own to by pings.
 
 Both print the stream's bitrate, its largest frame against the VBV, the frames replaced, and
 its quantizers.
@@ -787,6 +788,7 @@ fn encode(_: &[String]) -> Result<bool, String> {
 fn capture(args: &[String]) -> Result<bool, String> {
     let (mut output, mut runtime, mut frames, mut serve) = (None, None, 600usize, None);
     let mut priority = None;
+    let (mut profile, mut color) = (Profile::Zero, Color::Bt709);
     let mut rate = RateArgs::default();
     let mut paths = Vec::new();
     let mut args = args.iter();
@@ -803,6 +805,7 @@ fn capture(args: &[String]) -> Result<bool, String> {
         }
         match arg.as_str() {
             "--output" => output = Some(value()?),
+            "--hdr" => (profile, color) = (Profile::Two, Color::Bt2020Pq),
             "--gpu" => runtime = Some(value()?),
             "--gpu-priority" => priority = Some(value()?),
             "--frames" => {
@@ -836,6 +839,9 @@ fn capture(args: &[String]) -> Result<bool, String> {
     let (Some(output), Some(runtime), [path]) = (output, runtime, &paths[..]) else {
         return Err(USAGE.to_owned());
     };
+    if color == Color::Bt2020Pq && serve.is_some() {
+        return Err("--serve serves 8-bit streams, not --hdr's".to_owned());
+    }
     let runtime = match runtime.as_str() {
         "cuda" => vp9e::runtime::Runtime::Cuda,
         "vulkan" => vp9e::runtime::Runtime::Vulkan,
@@ -847,7 +853,9 @@ fn capture(args: &[String]) -> Result<bool, String> {
     let settings = capture::CaptureSettings {
         output,
         runtime,
-        rate: rate.rate(Profile::Zero, Color::Bt709),
+        rate: rate.rate(profile, color),
+        profile,
+        color,
         content: rate.content(),
         frames,
         serve,

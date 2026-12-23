@@ -8,8 +8,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use vp9e_gpu::{Gpu, TextureFormat};
 use vp9e_sys::d3d11::{Com, HresultError};
 use vp9e_sys::ffi::windows::d3d11::{
-    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, DXGI_FORMAT_B8G8R8A8_UNORM, ID3D11Device, ID3D11Fence,
-    ID3D11Texture2D,
+    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, ID3D11Device, ID3D11Fence, ID3D11Texture2D,
 };
 
 use crate::session::{Error, InputId, Ticket};
@@ -29,6 +29,9 @@ unsafe impl Send for Fence {}
 // SAFETY: as above.
 unsafe impl Sync for Fence {}
 
+/// A texture registered with a session, and its format.
+pub(crate) type Registered<G> = (<G as Gpu>::Texture, TextureFormat);
+
 /// What a session on an application's Direct3D 11 device keeps.
 pub(crate) struct Link<G: Gpu> {
     /// The application's fence, which it signals once a texture holds its picture.
@@ -38,7 +41,7 @@ pub(crate) struct Link<G: Gpu> {
     completion: Fence,
     pub(crate) completion_in: G::Fence,
     /// The textures registered, by input; `None` once unregistered.
-    textures: Mutex<Vec<Option<G::Texture>>>,
+    textures: Mutex<Vec<Option<Registered<G>>>>,
 }
 
 impl<G: Gpu> Link<G> {
@@ -78,12 +81,12 @@ impl<G: Gpu> Link<G> {
     }
 
     /// The textures registered, locked.
-    pub(crate) fn textures(&self) -> MutexGuard<'_, Vec<Option<G::Texture>>> {
+    pub(crate) fn textures(&self) -> MutexGuard<'_, Vec<Option<Registered<G>>>> {
         self.textures.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registers `texture`, which must be a BGRA8 texture of `width` by `height`, created
-    /// shareable by NT handle.
+    /// Registers `texture`, which must be of `width` by `height`, created shareable by NT handle
+    /// and BGRA8 or, if `hdr`, RGBA16F or R10G10B10A2.
     ///
     /// # Safety
     ///
@@ -92,16 +95,19 @@ impl<G: Gpu> Link<G> {
         &self,
         gpu: &G,
         texture: *mut c_void,
-        width: usize,
-        height: usize,
+        (width, height): (usize, usize),
+        hdr: bool,
     ) -> Result<InputId, Error> {
         // SAFETY: as the caller promises.
         let texture = unsafe { Com::from_borrowed(texture.cast::<ID3D11Texture2D>()) }
             .ok_or(Error::InvalidInput)?;
         let desc = texture.desc()?;
-        if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
-            return Err(Error::Unsupported);
-        }
+        let format = match desc.Format {
+            DXGI_FORMAT_B8G8R8A8_UNORM if !hdr => TextureFormat::Bgra8,
+            DXGI_FORMAT_R16G16B16A16_FLOAT if hdr => TextureFormat::Rgba16f,
+            DXGI_FORMAT_R10G10B10A2_UNORM if hdr => TextureFormat::Rgb10a2,
+            _ => return Err(Error::Unsupported),
+        };
         let shareable = desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE as u32 != 0;
         let size = (usize::try_from(desc.Width), usize::try_from(desc.Height));
         if size != (Ok(width), Ok(height))
@@ -111,15 +117,9 @@ impl<G: Gpu> Link<G> {
             return Err(Error::InvalidInput);
         }
         let handle = texture.shared_handle()?;
-        // SAFETY: the handle is a BGRA8 texture's of that size, on `gpu`'s adapter.
-        let imported = unsafe {
-            gpu.import_texture(
-                handle.as_raw(),
-                desc.Width,
-                desc.Height,
-                TextureFormat::Bgra8,
-            )
-        }?;
+        // SAFETY: the handle is a texture's of that size and format, on `gpu`'s adapter.
+        let imported =
+            unsafe { gpu.import_texture(handle.as_raw(), desc.Width, desc.Height, format) }?;
         let mut textures = self.textures();
         let index = match textures.iter().position(Option::is_none) {
             Some(free) => free,
@@ -130,7 +130,7 @@ impl<G: Gpu> Link<G> {
         };
         let id = InputId(u32::try_from(index).map_err(|_| Error::InvalidInput)?);
         if let Some(entry) = textures.get_mut(index) {
-            *entry = Some(imported);
+            *entry = Some((imported, format));
         }
         Ok(id)
     }

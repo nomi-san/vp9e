@@ -1080,10 +1080,12 @@ impl Gpu for CudaDevice {
                 unsafe { core::mem::zeroed() };
             array.arrayDesc.Width = w;
             array.arrayDesc.Height = h;
-            array.arrayDesc.Format = match format {
-                TextureFormat::Bgra8 => CU_AD_FORMAT_UNSIGNED_INT8,
+            (array.arrayDesc.Format, array.arrayDesc.NumChannels) = match format {
+                TextureFormat::Bgra8 => (CU_AD_FORMAT_UNSIGNED_INT8, 4),
+                // CUDA 12.0 has no array of 10-bit channels: a texel is one word.
+                TextureFormat::Rgb10a2 => (CU_AD_FORMAT_UNSIGNED_INT32, 1),
+                TextureFormat::Rgba16f => (CU_AD_FORMAT_HALF, 4),
             };
-            array.arrayDesc.NumChannels = 4;
             array.numLevels = 1;
             // SAFETY: the description is the texture's (the caller's contract).
             check(unsafe {

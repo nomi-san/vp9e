@@ -59,13 +59,18 @@ impl Vendor {
 pub enum TextureFormat {
     /// 8-bit blue, green, red and alpha.
     Bgra8,
+    /// 10-bit red, green and blue from the lowest bits up, then 2 bits of alpha.
+    Rgb10a2,
+    /// Half floats of red, green, blue and alpha.
+    Rgba16f,
 }
 
 impl TextureFormat {
     /// The bytes of each texel.
     pub const fn texel_bytes(self) -> usize {
         match self {
-            Self::Bgra8 => 4,
+            Self::Bgra8 | Self::Rgb10a2 => 4,
+            Self::Rgba16f => 8,
         }
     }
 }

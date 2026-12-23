@@ -42,12 +42,14 @@ Pre-alpha. This works today:
 ### Input and output
 
 - Pictures come from host memory (NV12 or BGRA) or from Direct3D 11 textures (BGRA), which never
-  pass through the host.
+  pass through the host. In the Rust API a session can also code HDR, from pictures or textures in
+  half-float scRGB, the format of an HDR desktop, or in HDR10's R10G10B10A2.
 - A session can code a smaller size than its pictures: it scales them down on the GPU by area
   averaging. From 1080p to 720p, scaling and colour conversion take 0.16 ms (NV12) or 0.36 ms
   (BGRA) on an RTX 5060.
 - There is a Rust API and a C ABI, in `include/vp9e.h`. Several frames can be in flight.
-- `vp9e-cli capture` codes a display live, through Desktop Duplication.
+- `vp9e-cli capture` codes a display live, through Desktop Duplication, and with `--hdr` an HDR
+  display in HDR.
 - Each frame says whether refinement is still pending. A capture that codes only changed frames
   can then code the last one again until it is done.
 
@@ -160,8 +162,8 @@ cargo run --release -p vp9e-cli -- encode --gpu cuda --size 1920x1080 --check in
 
 `--bit-depth 10` codes a 10-bit one (yuv420p10le), and `--hdr` one in BT.2020 with PQ. In the Rust
 API a session's profile chooses its bit depth, and its colour SDR or HDR. 10-bit sessions take P010
-pictures, those in HDR also half-float scRGB, an HDR desktop's format, and HDR10's R10G10B10A2, all
-in host memory; the C API codes 8 bits.
+pictures in host memory, those in HDR also half-float scRGB and R10G10B10A2, in host memory or
+Direct3D 11 textures; the C API codes 8 bits.
 
 Regenerating the committed artifacts:
 

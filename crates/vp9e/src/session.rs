@@ -41,9 +41,10 @@
 //! ([`crate::replace`]).
 //!
 //! A session made on an application's Direct3D 11 device ([`Session::with_d3d11`]) also takes
-//! BGRA8 textures of its adapter, registered once ([`Session::register_input`]): each frame copies
-//! its texture into device memory, after waiting on the GPU for the application's fence, and sets
-//! a fence of the session's on the device once done ([`Session::completion_event`]).
+//! textures of its adapter, registered once ([`Session::register_input`]), BGRA8 ones or, in HDR,
+//! half-float and HDR10 ones: each frame copies its texture into device memory, after waiting on
+//! the GPU for the application's fence, and sets a fence of the session's on the device once done
+//! ([`Session::completion_event`]).
 
 #[cfg(windows)]
 use core::ffi::c_void;
@@ -69,7 +70,7 @@ use vp9e_core::quant::quantizer;
 use vp9e_core::rate::{
     Choice, Coded, FramePick, History, Parts, Pick, RateControl, Scene, pick_q, refresh_q,
 };
-use vp9e_gpu::{Gpu, GpuBuffer, Memory};
+use vp9e_gpu::{Gpu, GpuBuffer, Memory, TextureFormat};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
 
@@ -155,8 +156,8 @@ pub enum Error {
     /// The frame was not done within the time given; it may be locked again.
     Timeout,
     /// The session does not take this input: a picture of another bit depth or colour than its
-    /// frames, a P010 picture to scale down, a texture other than BGRA8, or a texture in a session
-    /// not made on a Direct3D 11 device.
+    /// frames, a P010 picture to scale down, a texture of a format it has no pictures of, or a
+    /// texture in a session not made on a Direct3D 11 device.
     Unsupported,
     /// The input is not a texture registered with the session.
     UnknownInput,
@@ -217,8 +218,8 @@ pub struct SessionParams {
     pub height: usize,
     /// The bitstream profile, by the frames' bit depth: [`Profile::Zero`] of 8 bits, coded from
     /// NV12 and BGRA8 pictures, or [`Profile::Two`] of 10, coded from P010 pictures of the frame
-    /// size and, in HDR, from those of [`Color::Bt2020Pq`], all in host memory. A bitrate's finest
-    /// quantizer index should then be [`crate::rate::DEFAULT_MIN_Q_10`] or coarser, in HDR
+    /// size and, in HDR, from those of [`Color::Bt2020Pq`]. A bitrate's finest quantizer index
+    /// should then be [`crate::rate::DEFAULT_MIN_Q_10`] or coarser, in HDR
     /// [`crate::rate::DEFAULT_MIN_Q_HDR`].
     pub profile: Profile,
     pub color: Color,
@@ -372,9 +373,10 @@ pub enum Picture<'a> {
     /// HDR10's pixels (`DXGI_FORMAT_R10G10B10A2_UNORM`), `pitch` bytes per row: PQ in BT.2020's
     /// primaries, full range. Converted to [`Color::Bt2020Pq`].
     Rgb10a2 { pixels: &'a [u8], pitch: usize },
-    /// A BGRA8 texture registered with the session ([`Session::register_input`]), converted like
-    /// `Bgra`. The session waits on the GPU for the application's fence to reach `wait` before
-    /// reading it; zero waits for nothing. The texture stays in use until the frame is done.
+    /// A texture registered with the session ([`Session::register_input`]), converted like the
+    /// picture of its format: `Bgra`, `Rgba16f` or `Rgb10a2`. The session waits on the GPU for the
+    /// application's fence to reach `wait` before reading it; zero waits for nothing. The texture
+    /// stays in use until the frame is done.
     Texture { input: InputId, wait: u64 },
 }
 
@@ -916,8 +918,8 @@ impl<G: Gpu> Session<G> {
         Self::create(gpu, params, false)
     }
 
-    /// A session on `gpu` that also takes BGRA8 textures of its adapter, from any Direct3D 11
-    /// device on it ([`Picture::Texture`]). Each frame sets a fence of the session's on `device`
+    /// A session on `gpu` that also takes textures of its adapter, from any Direct3D 11 device
+    /// on it ([`Picture::Texture`]). Each frame sets a fence of the session's on `device`
     /// once done ([`Session::completion_event`]). `fence`, if not null, is the application's,
     /// which it signals once a texture holds its picture.
     ///
@@ -1064,10 +1066,18 @@ impl<G: Gpu> Session<G> {
                 } else {
                     None
                 };
-                let texture_upload = if textures && profile == Profile::Zero {
-                    Some(gpu.alloc(4 * input_width * input_height, Memory::Device)?)
-                } else {
-                    None
+                // The largest texture the session takes; 10-bit frames in SDR take none.
+                let largest = match (profile, color) {
+                    (Profile::Zero, _) => Some(TextureFormat::Bgra8),
+                    (Profile::Two, Color::Bt2020Pq) => Some(TextureFormat::Rgba16f),
+                    (Profile::Two, Color::Bt709) => None,
+                };
+                let texture_upload = match largest {
+                    Some(format) if textures => {
+                        let bytes = format.texel_bytes() * input_width * input_height;
+                        Some(gpu.alloc(bytes, Memory::Device)?)
+                    }
+                    _ => None,
                 };
                 Ok(Slot {
                     upload: gpu.alloc(upload_bytes, Memory::Host)?,
@@ -1154,10 +1164,11 @@ impl<G: Gpu> Session<G> {
         })
     }
 
-    /// Registers `texture` as an input ([`Picture::Texture`]): a BGRA8 texture of the session's
-    /// input size ([`SessionParams::input`]), created shareable by NT handle, on the session's
-    /// adapter. Other formats are [`Error::Unsupported`], and so is any texture in a session of
-    /// 10-bit frames or one not made on a Direct3D 11 device.
+    /// Registers `texture` as an input ([`Picture::Texture`]): a texture of the session's input
+    /// size ([`SessionParams::input`]), created shareable by NT handle, on the session's adapter,
+    /// and BGRA8 or, in HDR, `DXGI_FORMAT_R16G16B16A16_FLOAT` or `DXGI_FORMAT_R10G10B10A2_UNORM`.
+    /// Other formats are [`Error::Unsupported`], and so is any texture in a session of 10-bit
+    /// frames in SDR or one not made on a Direct3D 11 device.
     ///
     /// # Safety
     ///
@@ -1165,12 +1176,12 @@ impl<G: Gpu> Session<G> {
     #[cfg(windows)]
     pub unsafe fn register_input(&self, texture: *mut c_void) -> Result<InputId, Error> {
         let link = self.d3d11.as_ref().ok_or(Error::Unsupported)?;
-        if self.params.profile != Profile::Zero {
+        let hdr = self.params.color == Color::Bt2020Pq;
+        if self.params.profile == Profile::Two && !hdr {
             return Err(Error::Unsupported);
         }
-        let (width, height) = self.params.input();
         // SAFETY: as the caller promises.
-        unsafe { link.register(&self.gpu, texture, width, height) }
+        unsafe { link.register(&self.gpu, texture, self.params.input(), hdr) }
     }
 
     /// Unregisters an input, once the frames already submitted are done with it.
@@ -1239,14 +1250,14 @@ impl<G: Gpu> Session<G> {
         let (width, height) = self.params.input();
         let to = &slot.upload;
         let ten = self.params.profile == Profile::Two;
+        let hdr = self.params.color == Color::Bt2020Pq;
         let taken = match picture {
-            Picture::Nv12 { .. } | Picture::Bgra { .. } | Picture::Texture { .. } => !ten,
+            Picture::Nv12 { .. } | Picture::Bgra { .. } => !ten,
+            Picture::Texture { .. } => !ten || hdr,
             Picture::P010 { .. } => {
                 ten && (width, height) == (self.params.width, self.params.height)
             }
-            Picture::Rgba16f { .. } | Picture::Rgb10a2 { .. } => {
-                self.params.color == Color::Bt2020Pq
-            }
+            Picture::Rgba16f { .. } | Picture::Rgb10a2 { .. } => hdr,
         };
         if !taken {
             return Err(Error::Unsupported);
@@ -1291,7 +1302,7 @@ impl<G: Gpu> Session<G> {
         &self,
         batch: &mut G::Batch,
         picture: &Picture<'_>,
-        texture: Option<&G::Texture>,
+        texture: Option<&(G::Texture, TextureFormat)>,
         slot: &Slot<G>,
     ) -> Result<(), Error> {
         let (width, height) = self.params.input();
@@ -1316,11 +1327,24 @@ impl<G: Gpu> Session<G> {
             (Picture::Bgra { .. }, Conversion::Eight(converter)) => {
                 converter.bgra(gpu, batch, &slot.upload, 4 * width, &slot.source)?;
             }
-            (Picture::Texture { .. }, Conversion::Eight(converter)) => {
-                let texture = texture.ok_or(Error::UnknownInput)?;
+            (Picture::Texture { .. }, conversion) => {
+                let (texture, format) = texture.ok_or(Error::UnknownInput)?;
                 let upload = slot.texture_upload.as_ref().ok_or(Error::Unsupported)?;
-                gpu.copy_texture(batch, texture, upload, 0, 4 * width)?;
-                converter.bgra(gpu, batch, upload, 4 * width, &slot.source)?;
+                let pitch = format.texel_bytes() * width;
+                gpu.copy_texture(batch, texture, upload, 0, pitch)?;
+                let to = &slot.source;
+                match (conversion, format) {
+                    (Conversion::Eight(converter), TextureFormat::Bgra8) => {
+                        converter.bgra(gpu, batch, upload, pitch, to)?;
+                    }
+                    (Conversion::Hdr(_, converter), TextureFormat::Rgba16f) => {
+                        converter.record(gpu, batch, HdrFormat::Rgba16f, upload, pitch, to)?;
+                    }
+                    (Conversion::Hdr(_, converter), TextureFormat::Rgb10a2) => {
+                        converter.record(gpu, batch, HdrFormat::Rgb10a2, upload, pitch, to)?;
+                    }
+                    _ => return Err(Error::Unsupported),
+                }
             }
             _ => return Err(Error::Unsupported),
         }
@@ -1527,7 +1551,7 @@ impl<G: Gpu> Session<G> {
             _ => None,
         };
         #[cfg(not(windows))]
-        let texture: Option<&G::Texture> = match input.picture {
+        let texture: Option<&(G::Texture, TextureFormat)> = match input.picture {
             Picture::Texture { .. } => return Err(Error::Unsupported),
             _ => None,
         };

@@ -1,5 +1,5 @@
-//! Direct3D 11 shares BGRA8 textures and fences with every runtime. On each device, a D3D11
-//! device on the same adapter makes textures at odd sizes and at 1080p. A batch that copies one
+//! Direct3D 11 shares textures and fences with every runtime. On each device, a D3D11 device on
+//! the same adapter makes textures of each format, at odd sizes and at 1080p. A batch that copies one
 //! into a buffer, at an offset and pitch of its own, is submitted waiting for a value of a fence
 //! D3D11 signals, which it has not reached; only then does D3D11 write a new picture into the
 //! texture and signal. The batch signals a second fence once its work is done, which a D3D11
@@ -31,14 +31,18 @@ fn d3d11_on(d3d11: &D3d11, luid: [u8; 8]) -> (Com<ID3D11Device>, Com<ID3D11Devic
     d3d11.create_device(&adapter).unwrap()
 }
 
-/// A BGRA8 texture that other devices can open.
-fn shared_desc(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
+/// A texture that other devices can open.
+fn shared_desc(width: u32, height: u32, format: TextureFormat) -> D3D11_TEXTURE2D_DESC {
     D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: match format {
+            TextureFormat::Bgra8 => DXGI_FORMAT_B8G8R8A8_UNORM,
+            TextureFormat::Rgb10a2 => DXGI_FORMAT_R10G10B10A2_UNORM,
+            TextureFormat::Rgba16f => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        },
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -89,24 +93,33 @@ fn shares_textures_and_fences<G: Gpu>(gpu: &G, luid: [u8; 8]) {
         )
     };
     let mut value = 0;
-    for (width, height) in [(333u32, 199u32), (1, 1), (1920, 1080)] {
-        let what = format!("{name}: {width}x{height}");
-        let (row_bytes, rows) = (width as usize * 4, height as usize);
+    let formats = [
+        TextureFormat::Bgra8,
+        TextureFormat::Rgb10a2,
+        TextureFormat::Rgba16f,
+    ];
+    let sizes = [(333u32, 199u32), (1, 1), (1920, 1080)];
+    for (format, (width, height)) in formats.into_iter().flat_map(|f| sizes.map(|s| (f, s))) {
+        let what = format!("{name}: {format:?} {width}x{height}");
+        let texel = format.texel_bytes();
+        let (row_bytes, rows) = (width as usize * texel, height as usize);
         // D3D11's pictures, rows `pitch` bytes apart.
         let pitch = row_bytes.next_multiple_of(256);
         let (first, second) = (pattern(pitch * rows, 1), pattern(pitch * rows, 2));
         let texture = device
-            .create_texture(&shared_desc(width, height), Some((&first, pitch as u32)))
+            .create_texture(
+                &shared_desc(width, height, format),
+                Some((&first, pitch as u32)),
+            )
             .unwrap();
         let handle = texture.shared_handle().unwrap();
         // SAFETY: the handle is a D3D11 texture's of that size and format, on this adapter.
-        let imported =
-            unsafe { gpu.import_texture(handle.as_raw(), width, height, TextureFormat::Bgra8) }
-                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        let imported = unsafe { gpu.import_texture(handle.as_raw(), width, height, format) }
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         // The import holds the texture: the handle may close at once.
         drop(handle);
         // The copy's own offset and pitch, each row a little longer than the texture's.
-        let (offset, copy_pitch) = (16, row_bytes + 20);
+        let (offset, copy_pitch) = (16, row_bytes + 5 * texel);
         let bytes = offset + copy_pitch * rows + 36;
         let buffer = gpu.alloc(bytes, Memory::Host).unwrap();
 
@@ -174,22 +187,22 @@ fn shares_textures_and_fences<G: Gpu>(gpu: &G, luid: [u8; 8]) {
                 .err()
         };
         assert_eq!(
-            refuse(offset, row_bytes - 4),
+            refuse(offset, row_bytes - texel),
             Some(Error::OutOfBounds),
             "{what}"
         );
         assert_eq!(
-            refuse(bytes, copy_pitch),
+            refuse(bytes.next_multiple_of(texel), copy_pitch),
             Some(Error::OutOfBounds),
             "{what}"
         );
         assert_eq!(
-            refuse(offset + 2, copy_pitch),
+            refuse(offset + texel / 2, copy_pitch),
             Some(Error::Unaligned),
             "{what}"
         );
         assert_eq!(
-            refuse(offset, copy_pitch + 2),
+            refuse(offset, copy_pitch + texel / 2),
             Some(Error::Unaligned),
             "{what}"
         );
@@ -200,7 +213,10 @@ fn shares_textures_and_fences<G: Gpu>(gpu: &G, luid: [u8; 8]) {
     for seed in 3..11 {
         let picture = pattern(64 * 256, seed);
         let texture = device
-            .create_texture(&shared_desc(64, 64), Some((&picture, 256)))
+            .create_texture(
+                &shared_desc(64, 64, TextureFormat::Bgra8),
+                Some((&picture, 256)),
+            )
             .unwrap();
         let handle = texture.shared_handle().unwrap();
         // SAFETY: as above.

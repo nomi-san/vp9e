@@ -263,7 +263,7 @@ mod tests {
                 assert!(off < 0.54, "{halves:x?}: {got}, not {exact}");
             }
             // Outside BT.709 the components may cancel to next to no light, whose signal an error
-            // far under a half float's own moves by codes: the light itself is what is close.
+            // under a half float's own moves by codes: the light itself is what is close.
             let outside = halves.map(|h| if rng.below(2) == 0 { h } else { h | 0x8000 });
             let light = outside.map(light_of);
             let most: f64 = light.iter().map(|&v| f64::from(v).abs()).sum();

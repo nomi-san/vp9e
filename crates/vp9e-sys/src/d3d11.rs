@@ -231,6 +231,7 @@ interfaces! {
     IDXGIDevice = IID_IDXGIDevice,
     IDXGIFactory2 = IID_IDXGIFactory2,
     IDXGIOutput1 = IID_IDXGIOutput1,
+    IDXGIOutput5 = IID_IDXGIOutput5,
     IDXGIResource1 = IID_IDXGIResource1,
     IDXGISwapChain1 = IID_IDXGISwapChain1,
 }
@@ -389,6 +390,35 @@ impl Com<IDXGIOutput1> {
         // SAFETY: as above.
         unsafe { Com::from_raw(duplication) }.ok_or(HresultError(E_NOINTERFACE))
     }
+
+    /// [`Self::duplicate`], whose frames are BGRA8 whatever the desktop is, an HDR one cut to SDR,
+    /// with frames in one of `formats` instead: the desktop's own where it is among them. Windows
+    /// refuses it with `DXGI_ERROR_UNSUPPORTED` to a process that is not per-monitor DPI aware.
+    pub fn duplicate_in(
+        &self,
+        device: &Com<ID3D11Device>,
+        formats: &[DXGI_FORMAT],
+    ) -> Result<Com<IDXGIOutputDuplication>, HresultError> {
+        let output = self.query::<IDXGIOutput5>()?;
+        let count = u32::try_from(formats.len()).map_err(|_| HresultError(E_INVALIDARG))?;
+        // SAFETY: the table belongs to a live object.
+        let duplicate = method(unsafe { (*(*output.as_ptr()).lpVtbl).DuplicateOutput1 })?;
+        let mut duplication: *mut IDXGIOutputDuplication = null_mut();
+        // SAFETY: the device is live and the formats outlive the call; the duplication is written
+        // on success, with one reference.
+        check(unsafe {
+            duplicate(
+                output.as_ptr(),
+                device.as_ptr().cast(),
+                0,
+                count,
+                formats.as_ptr(),
+                &mut duplication,
+            )
+        })?;
+        // SAFETY: as above.
+        unsafe { Com::from_raw(duplication) }.ok_or(HresultError(E_NOINTERFACE))
+    }
 }
 
 impl Com<IDXGIOutputDuplication> {
@@ -423,9 +453,15 @@ impl Com<IDXGIOutputDuplication> {
     }
 }
 
-/// The bytes a BGRA8 texture's contents take at `pitch` bytes a row. `None` for other formats.
+/// The bytes a texture's contents take at `pitch` bytes a row: of the formats here, whose rows are
+/// no longer than that. `None` for others.
 fn texture_bytes(desc: &D3D11_TEXTURE2D_DESC, pitch: u32) -> Option<usize> {
-    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+    let texel = match desc.Format {
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => 4,
+        DXGI_FORMAT_R16G16B16A16_FLOAT => 8,
+        _ => return None,
+    };
+    if u64::from(desc.Width) * texel > u64::from(pitch) {
         return None;
     }
     usize::try_from(u64::from(pitch) * u64::from(desc.Height)).ok()
@@ -452,8 +488,8 @@ impl Com<ID3D11Device> {
         Ok(luid_bytes(desc.AdapterLuid))
     }
 
-    /// Creates a texture, filled from `initial` if given: rows `pitch` bytes apart. Only BGRA8
-    /// textures take initial contents here.
+    /// Creates a texture, filled from `initial` if given: rows `pitch` bytes apart. Only textures
+    /// of BGRA8, R10G10B10A2 and RGBA16F take initial contents here.
     pub fn create_texture(
         &self,
         desc: &D3D11_TEXTURE2D_DESC,
@@ -660,6 +696,28 @@ mod tests {
                 .create_device(adapter)
                 .unwrap_or_else(|e| panic!("{}: {e:?}", info.name()));
         }
+    }
+
+    #[test]
+    fn texture_contents_have_whole_rows() {
+        // SAFETY: plain data, valid as zeroes.
+        let mut desc: D3D11_TEXTURE2D_DESC = unsafe { core::mem::zeroed() };
+        (desc.Width, desc.Height) = (64, 32);
+        for (format, row) in [
+            (DXGI_FORMAT_B8G8R8A8_UNORM, 256),
+            (DXGI_FORMAT_R10G10B10A2_UNORM, 256),
+            (DXGI_FORMAT_R16G16B16A16_FLOAT, 512),
+        ] {
+            desc.Format = format;
+            assert_eq!(texture_bytes(&desc, row), Some(row as usize * 32));
+            assert_eq!(
+                texture_bytes(&desc, row + 16),
+                Some((row as usize + 16) * 32)
+            );
+            assert_eq!(texture_bytes(&desc, row - 4), None, "rows too short");
+        }
+        desc.Format = DXGI_FORMAT_NV12;
+        assert_eq!(texture_bytes(&desc, 256), None, "a format of two planes");
     }
 
     /// On every hardware adapter: its outputs list with their display names, the device names

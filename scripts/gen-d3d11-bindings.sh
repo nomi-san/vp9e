@@ -93,7 +93,7 @@ bindgen "$work/d3d11.h" \
     --allowlist-type 'IDXGI(Factory1|Factory6|Adapter1|Device|Resource|Resource1|KeyedMutex)' \
     --allowlist-type 'DXGI_(ADAPTER_DESC1|GPU_PREFERENCE|FORMAT|ADAPTER_FLAG)' \
     `# Desktop duplication: an output's description, and the frames of its duplication.` \
-    --allowlist-type 'IDXGI(Output1|OutputDuplication)' \
+    --allowlist-type 'IDXGI(Output1|Output5|OutputDuplication)' \
     --allowlist-type 'DXGI_(OUTPUT_DESC|OUTDUPL_DESC|OUTDUPL_FRAME_INFO)' \
     --allowlist-var 'DXGI_SHARED_RESOURCE_(READ|WRITE)' \
     `# The player's window: a flip-model swap chain, and the video processor that blits decoded` \
@@ -142,6 +142,7 @@ interfaces = {
                       "IDXGIKeyedMutex"],
     "shared/dxgi1_2.h": ["IDXGIResource1", "IDXGIOutput1", "IDXGIOutputDuplication",
                          "IDXGIFactory2", "IDXGISwapChain1"],
+    "shared/dxgi1_5.h": ["IDXGIOutput5"],
     "shared/dxgi1_6.h": ["IDXGIFactory6"],
 }
 

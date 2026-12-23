@@ -418,6 +418,34 @@ const _: () = {
     ["Offset of field: DXGI_SAMPLE_DESC::Quality"]
         [::std::mem::offset_of!(DXGI_SAMPLE_DESC, Quality) - 4usize];
 };
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709: DXGI_COLOR_SPACE_TYPE = 0;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709: DXGI_COLOR_SPACE_TYPE = 1;
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709: DXGI_COLOR_SPACE_TYPE = 2;
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020: DXGI_COLOR_SPACE_TYPE = 3;
+pub const DXGI_COLOR_SPACE_RESERVED: DXGI_COLOR_SPACE_TYPE = 4;
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_G22_NONE_P709_X601: DXGI_COLOR_SPACE_TYPE = 5;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601: DXGI_COLOR_SPACE_TYPE = 6;
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601: DXGI_COLOR_SPACE_TYPE = 7;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709: DXGI_COLOR_SPACE_TYPE = 8;
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709: DXGI_COLOR_SPACE_TYPE = 9;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020: DXGI_COLOR_SPACE_TYPE = 10;
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020: DXGI_COLOR_SPACE_TYPE = 11;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020: DXGI_COLOR_SPACE_TYPE = 12;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020: DXGI_COLOR_SPACE_TYPE = 13;
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020: DXGI_COLOR_SPACE_TYPE = 14;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_TOPLEFT_P2020: DXGI_COLOR_SPACE_TYPE = 15;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020: DXGI_COLOR_SPACE_TYPE = 16;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020: DXGI_COLOR_SPACE_TYPE = 17;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020: DXGI_COLOR_SPACE_TYPE = 18;
+pub const DXGI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020: DXGI_COLOR_SPACE_TYPE = 19;
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P709: DXGI_COLOR_SPACE_TYPE = 20;
+pub const DXGI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P2020: DXGI_COLOR_SPACE_TYPE = 21;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G24_LEFT_P709: DXGI_COLOR_SPACE_TYPE = 22;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G24_LEFT_P2020: DXGI_COLOR_SPACE_TYPE = 23;
+pub const DXGI_COLOR_SPACE_YCBCR_STUDIO_G24_TOPLEFT_P2020: DXGI_COLOR_SPACE_TYPE = 24;
+pub const DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P2020: DXGI_COLOR_SPACE_TYPE = 25;
+pub const DXGI_COLOR_SPACE_CUSTOM: DXGI_COLOR_SPACE_TYPE = -1;
+pub type DXGI_COLOR_SPACE_TYPE = ::std::os::raw::c_int;
 pub const DXGI_FORMAT_UNKNOWN: DXGI_FORMAT = 0;
 pub const DXGI_FORMAT_R32G32B32A32_TYPELESS: DXGI_FORMAT = 1;
 pub const DXGI_FORMAT_R32G32B32A32_FLOAT: DXGI_FORMAT = 2;
@@ -2661,6 +2689,233 @@ const _: () = {
     ["Alignment of IDXGIOutput1"][::std::mem::align_of::<IDXGIOutput1>() - 8usize];
     ["Offset of field: IDXGIOutput1::lpVtbl"]
         [::std::mem::offset_of!(IDXGIOutput1, lpVtbl) - 0usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGIOutput5Vtbl {
+    pub QueryInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            riid: *const IID,
+            ppvObject: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub AddRef: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput5) -> ULONG>,
+    pub Release: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput5) -> ULONG>,
+    pub SetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            Name: *const GUID,
+            DataSize: UINT,
+            pData: *const ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub SetPrivateDataInterface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            Name: *const GUID,
+            pUnknown: *const IUnknown,
+        ) -> HRESULT,
+    >,
+    pub GetPrivateData: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            Name: *const GUID,
+            pDataSize: *mut UINT,
+            pData: *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetParent: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            riid: *const IID,
+            ppParent: *mut *mut ::std::os::raw::c_void,
+        ) -> HRESULT,
+    >,
+    pub GetDesc: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput5, pDesc: *mut DXGI_OUTPUT_DESC) -> HRESULT,
+    >,
+    pub GetDisplayModeList: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            EnumFormat: DXGI_FORMAT,
+            Flags: UINT,
+            pNumModes: *mut UINT,
+            pDesc: *mut DXGI_MODE_DESC,
+        ) -> HRESULT,
+    >,
+    pub FindClosestMatchingMode: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            pModeToMatch: *const DXGI_MODE_DESC,
+            pClosestMatch: *mut DXGI_MODE_DESC,
+            pConcernedDevice: *mut IUnknown,
+        ) -> HRESULT,
+    >,
+    pub WaitForVBlank:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput5) -> HRESULT>,
+    pub TakeOwnership: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            pDevice: *mut IUnknown,
+            Exclusive: BOOL,
+        ) -> HRESULT,
+    >,
+    pub ReleaseOwnership: ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput5)>,
+    pub GetGammaControlCapabilities: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            pGammaCaps: *mut DXGI_GAMMA_CONTROL_CAPABILITIES,
+        ) -> HRESULT,
+    >,
+    pub SetGammaControl: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput5, pArray: *const DXGI_GAMMA_CONTROL) -> HRESULT,
+    >,
+    pub GetGammaControl: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput5, pArray: *mut DXGI_GAMMA_CONTROL) -> HRESULT,
+    >,
+    pub SetDisplaySurface: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            pScanoutSurface: *mut IDXGISurface,
+        ) -> HRESULT,
+    >,
+    pub GetDisplaySurfaceData: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput5, pDestination: *mut IDXGISurface) -> HRESULT,
+    >,
+    pub GetFrameStatistics: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            pStats: *mut DXGI_FRAME_STATISTICS,
+        ) -> HRESULT,
+    >,
+    pub GetDisplayModeList1: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            EnumFormat: DXGI_FORMAT,
+            Flags: UINT,
+            pNumModes: *mut UINT,
+            pDesc: *mut DXGI_MODE_DESC1,
+        ) -> HRESULT,
+    >,
+    pub FindClosestMatchingMode1: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            pModeToMatch: *const DXGI_MODE_DESC1,
+            pClosestMatch: *mut DXGI_MODE_DESC1,
+            pConcernedDevice: *mut IUnknown,
+        ) -> HRESULT,
+    >,
+    pub GetDisplaySurfaceData1: ::std::option::Option<
+        unsafe extern "C" fn(This: *mut IDXGIOutput5, pDestination: *mut IDXGIResource) -> HRESULT,
+    >,
+    pub DuplicateOutput: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            pDevice: *mut IUnknown,
+            ppOutputDuplication: *mut *mut IDXGIOutputDuplication,
+        ) -> HRESULT,
+    >,
+    pub SupportsOverlays:
+        ::std::option::Option<unsafe extern "C" fn(This: *mut IDXGIOutput5) -> BOOL>,
+    pub CheckOverlaySupport: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            EnumFormat: DXGI_FORMAT,
+            pConcernedDevice: *mut IUnknown,
+            pFlags: *mut UINT,
+        ) -> HRESULT,
+    >,
+    pub CheckOverlayColorSpaceSupport: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            Format: DXGI_FORMAT,
+            ColorSpace: DXGI_COLOR_SPACE_TYPE,
+            pConcernedDevice: *mut IUnknown,
+            pFlags: *mut UINT,
+        ) -> HRESULT,
+    >,
+    pub DuplicateOutput1: ::std::option::Option<
+        unsafe extern "C" fn(
+            This: *mut IDXGIOutput5,
+            pDevice: *mut IUnknown,
+            Flags: UINT,
+            SupportedFormatsCount: UINT,
+            pSupportedFormats: *const DXGI_FORMAT,
+            ppOutputDuplication: *mut *mut IDXGIOutputDuplication,
+        ) -> HRESULT,
+    >,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGIOutput5Vtbl"][::std::mem::size_of::<IDXGIOutput5Vtbl>() - 216usize];
+    ["Alignment of IDXGIOutput5Vtbl"][::std::mem::align_of::<IDXGIOutput5Vtbl>() - 8usize];
+    ["Offset of field: IDXGIOutput5Vtbl::QueryInterface"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, QueryInterface) - 0usize];
+    ["Offset of field: IDXGIOutput5Vtbl::AddRef"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, AddRef) - 8usize];
+    ["Offset of field: IDXGIOutput5Vtbl::Release"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, Release) - 16usize];
+    ["Offset of field: IDXGIOutput5Vtbl::SetPrivateData"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, SetPrivateData) - 24usize];
+    ["Offset of field: IDXGIOutput5Vtbl::SetPrivateDataInterface"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, SetPrivateDataInterface) - 32usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetPrivateData"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetPrivateData) - 40usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetParent"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetParent) - 48usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetDesc"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetDesc) - 56usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetDisplayModeList"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetDisplayModeList) - 64usize];
+    ["Offset of field: IDXGIOutput5Vtbl::FindClosestMatchingMode"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, FindClosestMatchingMode) - 72usize];
+    ["Offset of field: IDXGIOutput5Vtbl::WaitForVBlank"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, WaitForVBlank) - 80usize];
+    ["Offset of field: IDXGIOutput5Vtbl::TakeOwnership"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, TakeOwnership) - 88usize];
+    ["Offset of field: IDXGIOutput5Vtbl::ReleaseOwnership"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, ReleaseOwnership) - 96usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetGammaControlCapabilities"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetGammaControlCapabilities) - 104usize];
+    ["Offset of field: IDXGIOutput5Vtbl::SetGammaControl"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, SetGammaControl) - 112usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetGammaControl"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetGammaControl) - 120usize];
+    ["Offset of field: IDXGIOutput5Vtbl::SetDisplaySurface"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, SetDisplaySurface) - 128usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetDisplaySurfaceData"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetDisplaySurfaceData) - 136usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetFrameStatistics"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetFrameStatistics) - 144usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetDisplayModeList1"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetDisplayModeList1) - 152usize];
+    ["Offset of field: IDXGIOutput5Vtbl::FindClosestMatchingMode1"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, FindClosestMatchingMode1) - 160usize];
+    ["Offset of field: IDXGIOutput5Vtbl::GetDisplaySurfaceData1"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, GetDisplaySurfaceData1) - 168usize];
+    ["Offset of field: IDXGIOutput5Vtbl::DuplicateOutput"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, DuplicateOutput) - 176usize];
+    ["Offset of field: IDXGIOutput5Vtbl::SupportsOverlays"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, SupportsOverlays) - 184usize];
+    ["Offset of field: IDXGIOutput5Vtbl::CheckOverlaySupport"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, CheckOverlaySupport) - 192usize];
+    ["Offset of field: IDXGIOutput5Vtbl::CheckOverlayColorSpaceSupport"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, CheckOverlayColorSpaceSupport) - 200usize];
+    ["Offset of field: IDXGIOutput5Vtbl::DuplicateOutput1"]
+        [::std::mem::offset_of!(IDXGIOutput5Vtbl, DuplicateOutput1) - 208usize];
+};
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct IDXGIOutput5 {
+    pub lpVtbl: *mut IDXGIOutput5Vtbl,
+}
+#[allow(clippy::unnecessary_operation, clippy::identity_op)]
+const _: () = {
+    ["Size of IDXGIOutput5"][::std::mem::size_of::<IDXGIOutput5>() - 8usize];
+    ["Alignment of IDXGIOutput5"][::std::mem::align_of::<IDXGIOutput5>() - 8usize];
+    ["Offset of field: IDXGIOutput5::lpVtbl"]
+        [::std::mem::offset_of!(IDXGIOutput5, lpVtbl) - 0usize];
 };
 pub const DXGI_FEATURE_PRESENT_ALLOW_TEARING: DXGI_FEATURE = 0;
 pub type DXGI_FEATURE = ::std::os::raw::c_int;

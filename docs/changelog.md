@@ -2,6 +2,24 @@
 
 Working log, newest first.
 
+## 2026-12-23 - M8.6: HDR textures and HDR desktops
+
+- An HDR session on a Direct3D 11 device takes half-float (`DXGI_FORMAT_R16G16B16A16_FLOAT`) and
+  HDR10 (`DXGI_FORMAT_R10G10B10A2_UNORM`) textures, of the frame size or larger, registered and
+  waited for as BGRA8 ones are in an SDR session. Each kind of session refuses the other's textures.
+  P010 textures are not taken, as NV12 ones are not: drivers misread the second plane of a shared
+  texture.
+- `vp9e-cli capture --hdr` codes the desktop of an HDR display in HDR. It asks Desktop Duplication
+  for half floats (`IDXGIOutput5::DuplicateOutput1`), which Windows gives only to a process that is
+  per-monitor DPI aware. An SDR desktop comes with its white at 80 nits. `--serve` stays 8-bit.
+- Checked on an HDR virtual display through CUDA and Vulkan on an RTX 5060, at a fine quantizer: 32
+  patches of known colours, from black to 10,000 nits and out to BT.2020's primaries, all came out
+  of the decoded stream with exactly the codes the conversion defines.
+- Copying a 1080p texture into device memory and converting it, p50 in ms, a half-float one in HDR
+  against a BGRA8 one at 8 bits: RTX 5060 0.19 against 0.07 through CUDA and 0.12 against 0.03
+  through Vulkan, RX 9060 XT 0.13 against 0.05, Radeon 780M 0.81 against 0.38, Arc A380 0.81 against
+  0.36.
+
 ## 2026-12-23 - M8.6: sessions code HDR pictures
 
 - `SessionParams::color` chooses the colour of a session's frames: SDR in BT.709, the default, or

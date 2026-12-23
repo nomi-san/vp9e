@@ -166,7 +166,8 @@ fn frames_allocate_nothing<G: Gpu>(gpu: G, profile: Profile) {
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_texture_frames_allocate_nothing() {
     let luid = CudaDevice::devices().unwrap()[0].luid.unwrap();
-    texture_frames_allocate_nothing(CudaDevice::open(0).unwrap(), luid);
+    texture_frames_allocate_nothing(CudaDevice::open(0).unwrap(), luid, Color::Bt709);
+    texture_frames_allocate_nothing(CudaDevice::open(0).unwrap(), luid, Color::Bt2020Pq);
 }
 
 #[test]
@@ -175,13 +176,16 @@ fn vulkan_texture_frames_allocate_nothing() {
     let instance = VulkanInstance::new().unwrap();
     for physical in instance.physical_devices().unwrap() {
         let luid = instance.device_info(physical).luid.unwrap();
-        texture_frames_allocate_nothing(instance.open(physical).unwrap(), luid);
+        for color in [Color::Bt709, Color::Bt2020Pq] {
+            texture_frames_allocate_nothing(instance.open(physical).unwrap(), luid, color);
+        }
     }
 }
 
 /// Frames from Direct3D 11 textures: three registered, two frames in flight, each frame submitted
-/// waiting for the application's fence, then drawn and signalled, with a completion event.
-fn texture_frames_allocate_nothing<G: Gpu>(gpu: G, luid: [u8; 8]) {
+/// waiting for the application's fence, then drawn and signalled, with a completion event. BGRA8
+/// ones in SDR, half-float ones in HDR.
+fn texture_frames_allocate_nothing<G: Gpu>(gpu: G, luid: [u8; 8], color: Color) {
     let (width, height) = (352, 288);
     let d3d11 = D3d11::load().unwrap();
     let (adapter, _) = d3d11
@@ -192,7 +196,15 @@ fn texture_frames_allocate_nothing<G: Gpu>(gpu: G, luid: [u8; 8]) {
         .expect("the device's adapter");
     let (device, context) = d3d11.create_device(&adapter).unwrap();
     let fence = device.create_shared_fence(0).unwrap();
-    let params = SessionParams::new(width, height, Rate::constant_q(100));
+    let (profile, format, bytes) = match color {
+        Color::Bt2020Pq => (Profile::Two, DXGI_FORMAT_R16G16B16A16_FLOAT, 8),
+        _ => (Profile::Zero, DXGI_FORMAT_B8G8R8A8_UNORM, 4),
+    };
+    let params = SessionParams {
+        profile,
+        color,
+        ..SessionParams::new(width, height, Rate::constant_q(100))
+    };
     // SAFETY: the device and the fence are on the GPU's adapter, the fence created shared.
     let session =
         unsafe { Session::with_d3d11(gpu, params, device.as_ptr().cast(), fence.as_ptr().cast()) }
@@ -203,7 +215,7 @@ fn texture_frames_allocate_nothing<G: Gpu>(gpu: G, luid: [u8; 8]) {
         Height: height as u32,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -221,7 +233,7 @@ fn texture_frames_allocate_nothing<G: Gpu>(gpu: G, luid: [u8; 8]) {
         .iter()
         .map(|t| unsafe { session.register_input(t.as_ptr().cast()) }.unwrap())
         .collect();
-    let pixels: Vec<u8> = (0..4 * width * height)
+    let pixels: Vec<u8> = (0..bytes * width * height)
         .map(|i| (i * 5 % 239) as u8)
         .collect();
     // SAFETY: a manual-reset event without a name or security attributes, which the handle owns.
@@ -242,7 +254,7 @@ fn texture_frames_allocate_nothing<G: Gpu>(gpu: G, luid: [u8; 8]) {
             // SAFETY: the event outlives the session.
             unsafe { session.completion_event(ticket, done.as_raw()) }.unwrap();
             context
-                .update_texture(&textures[n % 3], &pixels, 4 * width as u32)
+                .update_texture(&textures[n % 3], &pixels, (bytes * width) as u32)
                 .unwrap();
             context.signal(&fence, n as u64 + 1).unwrap();
             context.flush().unwrap();
@@ -262,6 +274,6 @@ fn texture_frames_allocate_nothing<G: Gpu>(gpu: G, luid: [u8; 8]) {
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     assert_eq!(
         allocations, 0,
-        "{name}: 8 texture frames allocated {allocations} times"
+        "{name}: 8 texture frames in {color:?} allocated {allocations} times"
     );
 }

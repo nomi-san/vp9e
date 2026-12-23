@@ -7,6 +7,7 @@
 //! only when the desktop changes: while the last frame leaves refinement pending, the capture
 //! codes that desktop frame again whenever a frame interval passes without a new one, so a still
 //! desktop is refined within the bitrate (D11, D41). With `serve`, pages follow the stream live.
+//! In HDR the desktop is taken in half floats, as Windows composes an HDR one.
 
 use std::time::{Duration, Instant};
 
@@ -14,12 +15,13 @@ use crate::live::Live;
 
 use vp9e::rate::Rate;
 use vp9e::runtime::{AnySession, Runtime};
-use vp9e::session::{Content, Input, InputId, Picture, SessionParams};
+use vp9e::session::{Color, Content, Input, InputId, Picture, SessionParams};
+use vp9e_core::header::Profile;
 use vp9e_sys::d3d11::{Com, D3d11};
 use vp9e_sys::ffi::windows::d3d11::{
     D3D11_BIND_SHADER_RESOURCE, D3D11_RESOURCE_MISC_SHARED, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-    ID3D11Texture2D,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC, ID3D11Texture2D,
 };
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
@@ -27,6 +29,9 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessInformation, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
     ProcessPowerThrottling, SetProcessInformation,
+};
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 
 /// What to capture and how to code it.
@@ -36,6 +41,8 @@ pub(crate) struct CaptureSettings {
     pub runtime: Runtime,
     /// The rate control; its ticks are the performance counter's.
     pub rate: Rate,
+    pub profile: Profile,
+    pub color: Color,
     pub content: Content,
     pub frames: usize,
     /// The port of 127.0.0.1 to serve the stream on.
@@ -156,7 +163,17 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         ));
     };
     let (device, context) = d3d11.create_device(&adapter).map_err(d3d)?;
-    let duplication = output.duplicate(&device).map_err(d3d)?;
+    let (format, duplication) = if settings.color == Color::Bt2020Pq {
+        // Windows hands a desktop over in a format asked for only to a process that says it is
+        // per-monitor DPI aware.
+        // SAFETY: the process has no window whose scaling this could change.
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        (format, output.duplicate_in(&device, &[format]))
+    } else {
+        (DXGI_FORMAT_B8G8R8A8_UNORM, output.duplicate(&device))
+    };
+    let duplication = duplication.map_err(d3d)?;
     let fence = device.create_shared_fence(0).map_err(d3d)?;
 
     // The next desktop frame; none once the desktop has not changed for three seconds. A frame
@@ -208,6 +225,8 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         .map(|port| Live::start(port, frequency, width, height))
         .transpose()?;
     let params = SessionParams {
+        profile: settings.profile,
+        color: settings.color,
         content: settings.content,
         ..SessionParams::new(width, height, rate)
     };
@@ -226,7 +245,7 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         Height: desc.Height,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,

@@ -1279,6 +1279,8 @@ impl Gpu for VulkanDevice {
             .image_type(vk::ImageType::TYPE_2D)
             .format(match format {
                 TextureFormat::Bgra8 => vk::Format::B8G8R8A8_UNORM,
+                TextureFormat::Rgb10a2 => vk::Format::A2B10G10R10_UNORM_PACK32,
+                TextureFormat::Rgba16f => vk::Format::R16G16B16A16_SFLOAT,
             })
             .extent(vk::Extent3D {
                 width,
