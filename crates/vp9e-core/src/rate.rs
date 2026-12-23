@@ -129,7 +129,7 @@ use core::fmt;
 
 use crate::cost;
 use crate::header::Profile;
-use crate::tables::quant::AC_QLOOKUP;
+use crate::quant::{lookup as step_at, steps};
 
 /// libvpx's floor under a frame's estimated size (`FRAME_OVERHEAD_BITS`).
 const FRAME_OVERHEAD_BITS: i64 = 200;
@@ -205,6 +205,8 @@ pub struct Config {
     /// The frame size, in pixels.
     pub width: u32,
     pub height: u32,
+    /// The frames' profile, whose bit depth sets the quantizers' steps.
+    pub profile: Profile,
     /// The frame rate to start from, in frames per second: `frame_rate.0 / frame_rate.1`.
     pub frame_rate: (u32, u32),
     /// Ticks per second of the frames' timestamps, or zero when they carry no time and the frame
@@ -334,6 +336,8 @@ pub struct Pick {
     /// The weights of a P frame under a bitrate at the coarsest quantizer it may take, heavier the
     /// further the link is behind (D290). At every other quantizer they are libvpx's.
     pub coarsest: Weights,
+    /// The frame's profile, whose samples [`Superblock::sse`] is of.
+    pub profile: Profile,
 }
 
 impl Pick {
@@ -640,9 +644,9 @@ impl RateControl {
         let mut rc = Self {
             config,
             mbs,
-            kf_low_minq: minq_table(0.000001, -0.0004, 0.150),
-            kf_high_minq: minq_table(0.0000021, -0.00125, 0.45),
-            rtc_minq: minq_table(0.00000271, -0.00113, 0.70),
+            kf_low_minq: minq_table([0.000001, -0.0004, 0.150], config.profile),
+            kf_high_minq: minq_table([0.0000021, -0.00125, 0.45], config.profile),
+            rtc_minq: minq_table([0.00000271, -0.00113, 0.70], config.profile),
             frame_rate: 0.0,
             avg_frame_bandwidth: 0,
             max_frame_bandwidth: (i64::from(mbs) * MAX_MB_RATE).max(MAXRATE_1080P),
@@ -672,7 +676,12 @@ impl RateControl {
             finer_bits: 0,
             attempt: None,
             refresh_q: core::array::from_fn(|q| {
-                refresh_q(u8::try_from(q).unwrap_or(u8::MAX), best, worst)
+                refresh_q(
+                    u8::try_from(q).unwrap_or(u8::MAX),
+                    best,
+                    worst,
+                    config.profile,
+                )
             }),
             refresh_share: 0.0,
             refresh_now: None,
@@ -752,7 +761,7 @@ impl RateControl {
     /// [`RateControl::update`] has its size.
     pub fn plan(&mut self, key: bool, timestamp: u64) -> Plan {
         self.follow(timestamp);
-        let mut bits_per_mb = table(key, self.factor(key));
+        let mut bits_per_mb = table(key, self.factor(key), self.config.profile);
         // vp9_cyclic_refresh_rc_bits_per_mb: the last frame's refreshed share at the refresh
         // quantizer (D137).
         if !key && self.refresh_share > 0.0 {
@@ -849,6 +858,7 @@ impl RateControl {
                 refresh_q: self.refresh_q,
                 scene,
                 coarsest: self.coarsest(),
+                profile: self.config.profile,
             },
         }
     }
@@ -871,7 +881,7 @@ impl RateControl {
         self.rc_2 = 0;
         self.finer_bits = 0;
         let per_mb = (self.avg_frame_bandwidth << BPER_MB_NORMBITS) / i64::from(self.mbs.max(1));
-        let q = q_value(q);
+        let q = q_value(q, self.config.profile);
         let enumerator = 1_800_000 + (trunc(1_800_000.0 * q) >> 12);
         #[expect(
             clippy::cast_precision_loss,
@@ -920,9 +930,10 @@ impl RateControl {
             clippy::cast_precision_loss,
             reason = "a macroblock's bits are far under 2^53"
         )]
-        let factor = wanted as f64 / f64::from(bits_per_mb(false, q, 1.0).max(1));
+        let factor =
+            wanted as f64 / f64::from(bits_per_mb(false, q, 1.0, self.config.profile).max(1));
         Some(Pick {
-            bits_per_mb: table(false, factor),
+            bits_per_mb: table(false, factor, self.config.profile),
             refinement_scale: self.refinement_scale(),
             target,
             choice: Choice::Regulate {
@@ -937,6 +948,7 @@ impl RateControl {
             refresh_q: self.refresh_q,
             scene: Scene::Off,
             coarsest: self.coarsest(),
+            profile: self.config.profile,
         })
     }
 
@@ -958,7 +970,7 @@ impl RateControl {
             at_a + (at_b - at_a) * along / (i64::from(b) - i64::from(a))
         };
         let fall = |(from, bits): (u8, i64), q: u8| {
-            let per_mb = |q: u8| f64::from(bits_per_mb(false, q, 1.0));
+            let per_mb = |q: u8| f64::from(bits_per_mb(false, q, 1.0, self.config.profile));
             let ratio = per_mb(q) / per_mb(from);
             #[expect(
                 clippy::cast_precision_loss,
@@ -1113,11 +1125,17 @@ impl RateControl {
             0
         };
         let behind = u32::try_from(behind.clamp(0, MOST_BEHIND.into())).unwrap_or(0);
+        // In 64 bits: a 10-bit error's weight passes 32 before the division.
+        let times = |weight: u32, sixteenths: u32| {
+            u32::try_from(u64::from(weight) * u64::from(sixteenths) / 16).unwrap_or(u32::MAX)
+        };
+        let profile = self.config.profile;
         Weights {
-            sad_per_bit: cost::sad_per_bit(worst, Profile::Zero) * (16 + SAD_STEP * behind) / 16,
-            rdmult: cost::rdmult(worst, Profile::Zero)
-                * (16 + ERROR_STEP * behind.saturating_sub(SAD_ALONE))
-                / 16,
+            sad_per_bit: times(cost::sad_per_bit(worst, profile), 16 + SAD_STEP * behind),
+            rdmult: times(
+                cost::rdmult(worst, profile),
+                16 + ERROR_STEP * behind.saturating_sub(SAD_ALONE),
+            ),
         }
     }
 
@@ -1275,8 +1293,9 @@ impl RateControl {
                     } else {
                         1.0
                     };
-                let q = q_value(best);
-                i64::from(best) + i64::from(compute_qdelta(best_q, worst_q, q, q * factor))
+                let profile = self.config.profile;
+                let q = q_value(best, profile);
+                i64::from(best) + i64::from(compute_qdelta(best_q, worst_q, q, q * factor, profile))
             } else {
                 i64::from(best_q)
             }
@@ -1321,7 +1340,8 @@ impl RateControl {
             }
             if !self.config.screen {
                 let share = self.avg_frame_bandwidth.max(1);
-                let per_mb = |q: u8| i64::from(bits_per_mb(false, q, 1.0));
+                let profile = self.config.profile;
+                let per_mb = |q: u8| i64::from(bits_per_mb(false, q, 1.0, profile));
                 let most = per_mb(clamp_q(ambient))
                     .saturating_mul(share.saturating_add(level - self.optimal))
                     / share;
@@ -1348,11 +1368,12 @@ impl RateControl {
     /// of the projection, which libvpx's guard against resonance reads.
     fn update_factor(&mut self, key: bool, q: u8, mbs: u32, bits: i64) -> i64 {
         let factor = self.factor(key);
-        let per_mb = i64::from(bits_per_mb(key, q, factor).max(0));
+        let profile = self.config.profile;
+        let per_mb = i64::from(bits_per_mb(key, q, factor, profile).max(0));
         // vp9_cyclic_refresh_estimate_bits_at_q: the frame's refreshed share at its quantizer.
         let per_mb = match self.refresh_now.take() {
             Some((share, rq)) if !key => {
-                let at = i64::from(bits_per_mb(key, rq, factor).max(0));
+                let at = i64::from(bits_per_mb(key, rq, factor, profile).max(0));
                 #[expect(
                     clippy::cast_precision_loss,
                     reason = "libvpx weighs bits per macroblock as doubles; they are under 2^31"
@@ -1495,11 +1516,10 @@ pub fn pick_q(pick: &Pick, coded_mbs: u32) -> u8 {
 /// `max_qdelta_perc` 60, the first index from `best` with at most twice q's bits per macroblock
 /// (`vp9_compute_qdelta_by_rate`, `worst` if none), at most 60% of q finer. Not finer than `q`
 /// where `q` has nothing finer to go to.
-pub fn refresh_q(q: u8, best: u8, worst: u8) -> u8 {
-    let goal = REFRESH_RATE_RATIO * i64::from(bits_per_mb(false, q, 1.0));
-    let found = (best..worst)
-        .find(|&i| i64::from(bits_per_mb(false, i, 1.0)) <= goal)
-        .unwrap_or(worst);
+pub fn refresh_q(q: u8, best: u8, worst: u8, profile: Profile) -> u8 {
+    let per_mb = |q: u8| i64::from(bits_per_mb(false, q, 1.0, profile));
+    let goal = REFRESH_RATE_RATIO * per_mb(q);
+    let found = (best..worst).find(|&i| per_mb(i) <= goal).unwrap_or(worst);
     let most = REFRESH_MAX_DELTA_PERCENT * i32::from(q) / 100;
     let delta = (i32::from(found) - i32::from(q)).max(-most);
     clamp_q(i64::from(i32::from(q) + delta))
@@ -1561,7 +1581,7 @@ fn scaled_refinement(pick: &Pick, bits: u32) -> u32 {
 /// the re-coding of its macroblocks.
 pub fn refinement_cost(pick: &Pick, sb: &Superblock, q: u8) -> u32 {
     let scaled = scaled_refinement(pick, refinement_bits(pick, sb, q));
-    scaled.max(residual_price(sb, q)) + recode_bits(sb.mbs)
+    scaled.max(residual_price(sb, q, pick.profile)) + recode_bits(sb.mbs)
 }
 
 /// libvpx's Laplacian rate model (`vp9_model_rd_from_var_lapndz`, `vp9/encoder/vp9_rd.c`): the
@@ -1594,8 +1614,9 @@ pub const RESIDUAL_WEIGHT: u32 = 27_525;
 /// The quantizer step the residual model takes at index `q`: libvpx's AC quantizer over 8 for
 /// 8-bit samples, at least 1.
 #[must_use]
-pub fn residual_step(q: u8) -> u32 {
-    let ac = AC_QLOOKUP.get(usize::from(q)).copied().unwrap_or(0);
+pub fn residual_step(q: u8, profile: Profile) -> u32 {
+    let [_, ac_steps] = steps(profile);
+    let ac = step_at(ac_steps, usize::from(q));
     u32::try_from(ac >> 3).unwrap_or(0).max(1)
 }
 
@@ -1626,8 +1647,8 @@ fn residual_rate(sse: u32, n_log2: u32, qstep: u32) -> u64 {
 /// The residual model's bits for refining `sb` at quantizer index `q` (D163): libvpx's Laplacian
 /// model of its luma's squared error and of each chroma plane's, over their visible samples.
 #[must_use]
-pub fn residual_bits(sb: &Superblock, q: u8) -> u32 {
-    let step = residual_step(q);
+pub fn residual_bits(sb: &Superblock, q: u8, profile: Profile) -> u32 {
+    let step = residual_step(q, profile);
     let luma = (sb.cells.max(1) * 64).ilog2();
     let chroma = (sb.cells.max(1) * 16).ilog2();
     let [y, u, v] = sb.sse;
@@ -1641,11 +1662,11 @@ pub fn residual_bits(sb: &Superblock, q: u8) -> u32 {
 /// factor (D163): its [`residual_bits`] at [`RESIDUAL_WEIGHT`], at most [`MAX_SUPERBLOCK_BITS`];
 /// nothing for a re-coding at its own quantizer, which codes what is left.
 #[must_use]
-pub fn residual_price(sb: &Superblock, q: u8) -> u32 {
+pub fn residual_price(sb: &Superblock, q: u8, profile: Profile) -> u32 {
     if sb.last_q <= q {
         return 0;
     }
-    let price = (u64::from(residual_bits(sb, q)) * u64::from(RESIDUAL_WEIGHT)) >> 16;
+    let price = (u64::from(residual_bits(sb, q, profile)) * u64::from(RESIDUAL_WEIGHT)) >> 16;
     u32::try_from(price.min(u64::from(MAX_SUPERBLOCK_BITS))).unwrap_or(MAX_SUPERBLOCK_BITS)
 }
 
@@ -1905,7 +1926,7 @@ pub fn pick_frame(
             pick_out.refined += 1;
             // The history part and the model part apart (D163).
             let bits = refinement_bits(pick, sb, q);
-            let model = residual_price(sb, q);
+            let model = residual_price(sb, q, pick.profile);
             if scaled_refinement(pick, bits) >= model {
                 pick_out.refinement_bits = pick_out.refinement_bits.saturating_add(bits);
             } else {
@@ -1962,14 +1983,16 @@ pub fn pick_frame(
     pick_out
 }
 
-/// libvpx's `vp9_convert_qindex_to_q` at 8 bits.
-fn q_value(q: u8) -> f64 {
-    f64::from(AC_QLOOKUP.get(usize::from(q)).copied().unwrap_or(4)) / 4.0
+/// libvpx's `vp9_convert_qindex_to_q`: the AC step in 8-bit samples, over 4.
+fn q_value(q: u8, profile: Profile) -> f64 {
+    let [_, ac_steps] = steps(profile);
+    let scale = 4 << (profile.bit_depth() - 8);
+    f64::from(step_at(ac_steps, usize::from(q))) / f64::from(scale)
 }
 
 /// libvpx's `vp9_rc_bits_per_mb`.
-fn bits_per_mb(key: bool, q: u8, factor: f64) -> i32 {
-    let q = q_value(q);
+fn bits_per_mb(key: bool, q: u8, factor: f64, profile: Profile) -> i32 {
+    let q = q_value(q, profile);
     let mut enumerator: i64 = if key { 2_700_000 } else { 1_800_000 };
     #[expect(
         clippy::cast_precision_loss,
@@ -1985,11 +2008,11 @@ fn bits_per_mb(key: bool, q: u8, factor: f64) -> i32 {
     saturate_i32(bits)
 }
 
-/// Bits per macroblock at every quantizer index, for one kind of frame at `factor`.
-fn table(key: bool, factor: f64) -> [i32; 256] {
+/// Bits per macroblock at every quantizer index, for one kind of frame of `profile` at `factor`.
+fn table(key: bool, factor: f64, profile: Profile) -> [i32; 256] {
     let mut table = [0; 256];
     for (q, bits) in (0..=u8::MAX).zip(table.iter_mut()) {
-        *bits = bits_per_mb(key, q, factor);
+        *bits = bits_per_mb(key, q, factor, profile);
     }
     table
 }
@@ -1997,27 +2020,27 @@ fn table(key: bool, factor: f64) -> [i32; 256] {
 /// libvpx's `vp9_estimate_bits_at_q`.
 #[cfg(test)]
 fn estimate_bits(key: bool, q: u8, mbs: u32, factor: f64) -> i64 {
-    let per_mb = i64::from(bits_per_mb(key, q, factor).max(0));
+    let per_mb = i64::from(bits_per_mb(key, q, factor, Profile::Zero).max(0));
     ((per_mb * i64::from(mbs)) >> BPER_MB_NORMBITS).max(FRAME_OVERHEAD_BITS)
 }
 
 /// libvpx's `get_minq_index`: the best quantizer index for a worst quantizer `maxq`, by a cubic.
-fn minq_index(maxq: f64, x3: f64, x2: f64, x1: f64) -> u8 {
+fn minq_index(maxq: f64, [x3, x2, x1]: [f64; 3], profile: Profile) -> u8 {
     let target = (((x3 * maxq + x2) * maxq + x1) * maxq).min(maxq);
     // The step from q 2.0 down to lossless, q 1.0.
     if target <= 2.0 {
         return 0;
     }
     (0..=u8::MAX)
-        .find(|&i| target <= q_value(i))
+        .find(|&i| target <= q_value(i, profile))
         .unwrap_or(u8::MAX)
 }
 
 /// One of libvpx's minimum quantizer tables (`init_minq_luts`), by worst quantizer index.
-fn minq_table(x3: f64, x2: f64, x1: f64) -> [u8; 256] {
+fn minq_table(cubic: [f64; 3], profile: Profile) -> [u8; 256] {
     let mut table = [0; 256];
     for (q, minq) in (0..=u8::MAX).zip(table.iter_mut()) {
-        *minq = minq_index(q_value(q), x3, x2, x1);
+        *minq = minq_index(q_value(q, profile), cubic, profile);
     }
     table
 }
@@ -2049,12 +2072,12 @@ fn active_quality(
 
 /// libvpx's `vp9_compute_qdelta`: the index step from quantizer `start` to `target`, searched in
 /// `best..worst`.
-fn compute_qdelta(best: u8, worst: u8, start: f64, target: f64) -> i32 {
+fn compute_qdelta(best: u8, worst: u8, start: f64, target: f64, profile: Profile) -> i32 {
     let index = |value: f64| {
         let mut index = worst;
         for i in best..worst {
             index = i;
-            if q_value(i) >= value {
+            if q_value(i, profile) >= value {
                 break;
             }
         }
@@ -2167,68 +2190,102 @@ mod tests {
 
     #[test]
     fn minimum_quantizer_tables_match_libvpx() {
-        let rc = RateControl::new(cbr(1920, 1080, 10_000_000, 60)).unwrap();
-        assert_eq!(
-            sampled(&rc.kf_low_minq),
-            (vec![0, 0, 0, 2, 9, 26, 65, 163], 1_930_204)
-        );
-        assert_eq!(
-            sampled(&rc.kf_high_minq),
-            (vec![0, 0, 4, 18, 40, 90, 135, 195], 3_580_600)
-        );
-        assert_eq!(
-            sampled(&rc.rtc_minq),
-            (vec![0, 2, 10, 33, 69, 124, 172, 241], 4_755_971)
-        );
-        let mut kf_active = [0u8; 256];
-        for (q, best) in (0..=255).zip(kf_active.iter_mut()) {
-            *best = active_quality(
-                q,
-                KF_BOOST,
-                KF_LOW,
-                KF_HIGH,
-                &rc.kf_low_minq,
-                &rc.kf_high_minq,
-            );
+        let expected = [
+            (
+                Profile::Zero,
+                [
+                    (vec![0, 0, 0, 2, 9, 26, 65, 163], 1_930_204),
+                    (vec![0, 0, 4, 18, 40, 90, 135, 195], 3_580_600),
+                    (vec![0, 2, 10, 33, 69, 124, 172, 241], 4_755_971),
+                    (vec![0, 0, 2, 12, 28, 66, 109, 183], 2_956_745),
+                ],
+            ),
+            (
+                Profile::Two,
+                [
+                    (vec![0, 0, 0, 0, 18, 34, 69, 163], 2_087_079),
+                    (vec![0, 0, 0, 25, 46, 92, 135, 195], 3_641_469),
+                    (vec![0, 0, 13, 36, 71, 124, 172, 241], 4_779_225),
+                    (vec![0, 0, 0, 16, 35, 70, 110, 183], 3_053_606),
+                ],
+            ),
+        ];
+        for (profile, expected) in expected {
+            let rc = RateControl::new(Config {
+                profile,
+                ..cbr(1920, 1080, 10_000_000, 60)
+            })
+            .unwrap();
+            let mut kf_active = [0u8; 256];
+            for (q, best) in (0..=255).zip(kf_active.iter_mut()) {
+                *best = active_quality(
+                    q,
+                    KF_BOOST,
+                    KF_LOW,
+                    KF_HIGH,
+                    &rc.kf_low_minq,
+                    &rc.kf_high_minq,
+                );
+            }
+            let tables = [&rc.kf_low_minq, &rc.kf_high_minq, &rc.rtc_minq, &kf_active];
+            assert_eq!(tables.map(sampled), expected, "{profile:?}");
         }
-        assert_eq!(
-            sampled(&kf_active),
-            (vec![0, 0, 2, 12, 28, 66, 109, 183], 2_956_745)
-        );
     }
 
     #[test]
     fn bits_per_macroblock_match_libvpx() {
-        assert_eq!(
-            sampled(&table(true, 1.0)),
+        for (profile, key, factor, samples, sum) in [
             (
-                vec![2700659, 900659, 450659, 190132, 97087, 43012, 17560, 6567],
-                1_700_275_899
-            )
-        );
-        assert_eq!(
-            sampled(&table(false, 1.0)),
+                Profile::Zero,
+                true,
+                1.0,
+                [2700659, 900659, 450659, 190132, 97087, 43012, 17560, 6567],
+                1_700_275_899,
+            ),
             (
-                vec![1800439, 600439, 300439, 126755, 64725, 28674, 11707, 4378],
-                1_133_510_906
-            )
-        );
-        assert_eq!(
-            sampled(&table(false, 0.37)),
+                Profile::Zero,
+                false,
+                1.0,
+                [1800439, 600439, 300439, 126755, 64725, 28674, 11707, 4378],
+                1_133_510_906,
+            ),
             (
-                vec![666162, 222162, 111162, 46899, 23948, 10609, 4331, 1619],
-                419_388_896
-            )
-        );
-        assert_eq!(
-            sampled(&table(true, 7.5)),
+                Profile::Zero,
+                false,
+                0.37,
+                [666162, 222162, 111162, 46899, 23948, 10609, 4331, 1619],
+                419_388_896,
+            ),
             (
-                vec![
-                    20254942, 6754942, 3379943, 1425996, 728158, 322590, 131704, 49254
+                Profile::Zero,
+                true,
+                7.5,
+                [
+                    20254942, 6754942, 3379943, 1425996, 728158, 322590, 131704, 49254,
                 ],
-                12_752_173_314
-            )
-        );
+                12_752_173_314,
+            ),
+            (
+                Profile::Two,
+                true,
+                1.0,
+                [10800656, 2400658, 732862, 212423, 98618, 43095, 17567, 6567],
+                1_942_117_345,
+            ),
+            (
+                Profile::Two,
+                false,
+                0.37,
+                [2664161, 592162, 180772, 52397, 24325, 10630, 4333, 1619],
+                479_042_386,
+            ),
+        ] {
+            assert_eq!(
+                sampled(&table(key, factor, profile)),
+                (samples.to_vec(), sum),
+                "{profile:?} {key} {factor}"
+            );
+        }
         let mut estimate = [0i64; 256];
         for (q, bits) in (0..=255).zip(estimate.iter_mut()) {
             *bits = estimate_bits(false, q, 8160, 1.0);
@@ -2247,19 +2304,21 @@ mod tests {
 
     #[test]
     fn small_format_key_delta_matches_libvpx() {
-        let mut delta = [0i32; 256];
-        for (q, d) in (0..=255).zip(delta.iter_mut()) {
-            let value = q_value(q);
-            *d = compute_qdelta(1, 255, value, value * 0.75);
+        for (profile, samples, sum) in [
+            (
+                Profile::Zero,
+                [0, -3, -6, -14, -23, -16, -15, -13],
+                -522_175,
+            ),
+            (Profile::Two, [0, -1, -3, -11, -21, -16, -15, -13], -504_711),
+        ] {
+            let mut delta = [0i32; 256];
+            for (q, d) in (0..=255).zip(delta.iter_mut()) {
+                let value = q_value(q, profile);
+                *d = compute_qdelta(1, 255, value, value * 0.75, profile);
+            }
+            assert_eq!(sampled(&delta), (samples.to_vec(), sum), "{profile:?}");
         }
-        let sampled = [0, 5, 17, 50, 100, 150, 200, 255].map(|i| delta[i]);
-        let sum: i64 = delta
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (i as i64 + 1) * i64::from(v))
-            .sum();
-        assert_eq!(sampled, [0, -3, -6, -14, -23, -16, -15, -13]);
-        assert_eq!(sum, -522_175);
     }
 
     #[test]
@@ -2287,6 +2346,7 @@ mod tests {
             mode: Mode::Cbr { bitrate },
             width,
             height,
+            profile: Profile::Zero,
             frame_rate: (fps, 1),
             ticks_per_second: 0,
             vbv: frame,
@@ -2366,13 +2426,18 @@ mod tests {
 
     #[test]
     fn a_closed_loop_holds_its_bitrate() {
-        let formats = [(1920, 1080, 60), (1280, 720, 30)];
+        let formats = [
+            (1920, 1080, 60, Profile::Zero),
+            (1280, 720, 30, Profile::Zero),
+            (1920, 1080, 60, Profile::Two),
+        ];
         let mut held = 0;
-        for (width, height, fps) in formats {
+        for (width, height, fps, profile) in formats {
             for bitrate in [2_000_000u64, 10_000_000, 50_000_000, 100_000_000] {
                 for vbv_frames in [1, 60] {
                     for scale in [0.5, 2.0, 6.0] {
                         let mut config = cbr(width, height, bitrate, fps);
+                        config.profile = profile;
                         config.vbv *= vbv_frames;
                         config.vbv_initial = config.vbv;
                         let mut rc = RateControl::new(config).unwrap();
@@ -2401,8 +2466,8 @@ mod tests {
                         }
                         let rate = bits as f64 / 20.0;
                         let what = std::format!(
-                            "{width}x{height}@{fps} {bitrate} bps, vbv {vbv_frames}, \
-                             scale {scale}: {rate:.0} bps"
+                            "{width}x{height}@{fps} {profile:?} {bitrate} bps, vbv \
+                             {vbv_frames}, scale {scale}: {rate:.0} bps"
                         );
                         if vbv_frames == 1 {
                             // A one-frame VBV aims its P frames near 3/4 of the share, at
@@ -2418,7 +2483,7 @@ mod tests {
                 }
             }
         }
-        assert!(held >= 24, "{held}");
+        assert!(held >= 36, "{held}");
     }
 
     #[test]
@@ -2616,6 +2681,7 @@ mod tests {
             refresh_q: [0; 256],
             scene: Scene::Off,
             coarsest: Weights::default(),
+            profile: Profile::Zero,
         };
         // 1000 macroblocks. libvpx takes the first q whose bits per macroblock meet the target,
         // or the one before it when that one misses by less: 69_900 a macroblock is met first at
@@ -2686,7 +2752,7 @@ mod tests {
 
     #[test]
     fn refinement_is_priced_from_the_last_coding() {
-        let bits = table(false, 1.0);
+        let bits = table(false, 1.0, Profile::Zero);
         let at = |q: u8| i64::from(bits[usize::from(q)]);
         let pick = Pick {
             bits_per_mb: bits,
@@ -2698,6 +2764,7 @@ mod tests {
             refresh_q: [0; 256],
             scene: Scene::Off,
             coarsest: Weights::default(),
+            profile: Profile::Zero,
         };
         let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
         // After fresh content, the step's bits over the bits at the last quantizer; after a
@@ -2737,7 +2804,7 @@ mod tests {
         // macroblocks, too few to regulate (D169). The frame takes the quantizer a frame with
         // nothing changed takes, not the bounds' 40 to 46, and the change's prediction at it
         // comes off refinement's budget first.
-        let bits = table(false, 1.0);
+        let bits = table(false, 1.0, Profile::Zero);
         let at = |q: u8| i64::from(bits[usize::from(q)]);
         let mut pick = Pick {
             bits_per_mb: bits,
@@ -2755,6 +2822,7 @@ mod tests {
             refresh_q: [0; 256],
             scene: Scene::Off,
             coarsest: Weights::default(),
+            profile: Profile::Zero,
         };
         assert!(few_changed(16, 1616) && !few_changed(16, 1600) && !few_changed(0, 1616));
         let mut superblocks = vec![superblock(Change::Settled, 200, 4080, 0); 101];
@@ -2854,7 +2922,7 @@ mod tests {
 
     #[test]
     fn refinement_goes_coarsest_first_within_the_budget() {
-        let bits = table(false, 1.0);
+        let bits = table(false, 1.0, Profile::Zero);
         let at = |q: u8| i64::from(bits[usize::from(q)]);
         let regulate = |q: u8| Choice::Regulate {
             best: q,
@@ -2873,6 +2941,7 @@ mod tests {
             refresh_q: [0; 256],
             scene: Scene::Off,
             coarsest: Weights::default(),
+            profile: Profile::Zero,
         };
         let superblocks = [
             superblock(Change::Changed, 30, 0, 0),
@@ -3014,7 +3083,7 @@ mod tests {
         // macroblocks take their quantizer from the target less refinement's demand at it, every
         // superblock the frame may refine at its price, at most three quarters of the target;
         // twice, from the quantizer the whole target gives. Refinement spends what is left.
-        let bits = table(false, 1.0);
+        let bits = table(false, 1.0, Profile::Zero);
         let at = |q: u8| i64::from(bits[usize::from(q)]);
         let mut pick = Pick {
             bits_per_mb: bits,
@@ -3032,6 +3101,7 @@ mod tests {
             refresh_q: [0; 256],
             scene: Scene::Off,
             coarsest: Weights::default(),
+            profile: Profile::Zero,
         };
         let changed = superblock(Change::Changed, 30, 0, 0);
         let at_floor = superblock(Change::Settled, 1, 4080, 0);
@@ -3135,7 +3205,7 @@ mod tests {
         // A history from a refinement of a few indices (255 -> 253) would price the next step
         // over that one, at many times its bits; its step counts as at least half a fresh
         // coding's (D97), so it prices at twice a fresh history of the same bits.
-        let bits = table(false, 1.0);
+        let bits = table(false, 1.0, Profile::Zero);
         let at = |q: u8| i64::from(bits[usize::from(q)]);
         let pick = Pick {
             bits_per_mb: bits,
@@ -3147,6 +3217,7 @@ mod tests {
             refresh_q: [0; 256],
             scene: Scene::Off,
             coarsest: Weights::default(),
+            profile: Profile::Zero,
         };
         let price = |sb: &Superblock, q: u8| i64::from(refinement_bits(&pick, sb, q));
         let small = superblock(Change::Settled, 253, 1080, 255);
@@ -3178,7 +3249,7 @@ mod tests {
             scale: 0.5,
             state: 11,
         };
-        let model = table(false, 1.0);
+        let model = table(false, 1.0, Profile::Zero);
         let mbs = rc.mbs();
         let plan = rc.plan(true, 0);
         let key_q = pick_q(&plan.pick, mbs);
@@ -3295,7 +3366,8 @@ mod tests {
         assert_eq!(plan.pick.target, plan.target);
         let (q, changed_mbs) = (150u8, 100u32);
         let projected = |factor: f64, mbs: u32| {
-            (i64::from(bits_per_mb(false, q, factor)) * i64::from(mbs)) >> (BPER_MB_NORMBITS + 8)
+            (i64::from(bits_per_mb(false, q, factor, Profile::Zero)) * i64::from(mbs))
+                >> (BPER_MB_NORMBITS + 8)
         };
         // A frame that only changed, coded as predicted, refines nothing.
         let fresh = Parts {
@@ -3356,7 +3428,10 @@ mod tests {
         let plan = rc.plan(false, 0);
         assert_eq!(plan.pick.target, plan.target - overhead);
         // The table at the P factor, and the refinement's scale at its own.
-        assert_eq!(plan.pick.bits_per_mb, table(false, rc.factor(false)));
+        assert_eq!(
+            plan.pick.bits_per_mb,
+            table(false, rc.factor(false), Profile::Zero)
+        );
         assert_eq!(plan.pick.refinement_scale, 10 << 16);
         // A frame that refines just as that factor predicts leaves it: the prediction is priced
         // again at the factor held now.
@@ -3446,7 +3521,7 @@ mod tests {
             scale: 2.0,
             state: 13,
         };
-        let model = table(false, 1.0);
+        let model = table(false, 1.0, Profile::Zero);
         let count = 510usize;
         let mbs = rc.mbs();
         let plan = rc.plan(true, 0);
@@ -3680,7 +3755,7 @@ mod tests {
         // to 170, as it does from a second's VBV, and screen content's eighth to 224.
         let rc = settled(1, 240, false);
         let worst = rc.active_worst(rc.maximum);
-        let per_mb = |q: i64| i64::from(bits_per_mb(false, clamp_q(q), 1.0));
+        let per_mb = |q: i64| i64::from(bits_per_mb(false, clamp_q(q), 1.0, Profile::Zero));
         assert!(
             (225..240).contains(&worst),
             "{worst} for a game at a one-frame VBV"
@@ -3929,26 +4004,24 @@ mod tests {
     #[test]
     fn refresh_quantizers_match_libvpx() {
         // compute_deltaq at rate_ratio_qdelta 2 and max_qdelta_perc 60: a replica of libvpx's
-        // vp9_compute_qdelta_by_rate over its own ac_qlookup gave these. Below 41 nothing is finer
-        // than the session's best, 40.
-        for (q, rq) in [
-            (30, 40),
-            (60, 40),
-            (100, 49),
-            (150, 108),
-            (180, 141),
-            (200, 162),
-            (230, 192),
-            (255, 217),
+        // vp9_compute_qdelta_by_rate over its own ac_qlookup and ac_qlookup_10 gave these. At the
+        // finest indices nothing is finer than the session's best.
+        for (profile, best, expected) in [
+            (Profile::Zero, 40, [40, 40, 49, 108, 141, 162, 192, 217]),
+            (Profile::Two, 46, [46, 46, 54, 108, 141, 162, 192, 217]),
         ] {
-            assert_eq!(refresh_q(q, 40, 255), rq, "{q}");
+            let found =
+                [30, 60, 100, 150, 180, 200, 230, 255].map(|q| refresh_q(q, best, 255, profile));
+            assert_eq!(found, expected, "{profile:?}");
         }
-        // At most 60% finer.
-        for (q, rq) in [(30, 12), (41, 17), (60, 27)] {
-            assert_eq!(refresh_q(q, 1, 255), rq, "{q}");
+        // At most 60% finer. Fine 10-bit steps shrink faster with the index, and reach twice the
+        // bits before that.
+        for (profile, expected) in [(Profile::Zero, [12, 17, 27]), (Profile::Two, [17, 23, 33])] {
+            let found = [30, 41, 60].map(|q| refresh_q(q, 1, 255, profile));
+            assert_eq!(found, expected, "{profile:?}");
         }
         // Nothing in best..worst has twice the bits: worst.
-        assert_eq!(refresh_q(255, 40, 200), 200);
+        assert_eq!(refresh_q(255, 40, 200, Profile::Zero), 200);
     }
 
     /// A P frame at quantizer `q` under a bitrate whose target pays for everything, of `count`
@@ -3956,7 +4029,7 @@ mod tests {
     /// at 30 indices below any quantizer.
     fn refreshing(q: u8, count: usize, last: u8, quota: u32) -> (Pick, Vec<Superblock>) {
         let pick = Pick {
-            bits_per_mb: table(false, 1.0),
+            bits_per_mb: table(false, 1.0, Profile::Zero),
             refinement_scale: 1 << 16,
             target: i64::MAX / 8,
             choice: Choice::Regulate {
@@ -3971,6 +4044,7 @@ mod tests {
             refresh_q: core::array::from_fn(|i| u8::try_from(i).unwrap().saturating_sub(30)),
             scene: Scene::Off,
             coarsest: Weights::default(),
+            profile: Profile::Zero,
         };
         (pick, vec![superblock(Change::Changed, last, 0, 0); count])
     }
@@ -4071,7 +4145,7 @@ mod tests {
         // Each quantizer's refresh quantizer, from the session's range.
         assert_eq!(
             rc.plan(false, 0).pick.refresh_q[180],
-            refresh_q(180, 1, 255)
+            refresh_q(180, 1, 255, Profile::Zero)
         );
     }
 
@@ -4093,7 +4167,7 @@ mod tests {
         // (vp9_cyclic_refresh_estimate_bits_at_q): a frame of the weighted size leaves the
         // factor; one plain projection would read it as an overshoot.
         let factor = rc.factor(false);
-        let per_mb = |q: u8| f64::from(bits_per_mb(false, q, factor));
+        let per_mb = |q: u8| f64::from(bits_per_mb(false, q, factor, Profile::Zero));
         let all = rc.mbs();
         let projected = (round(0.75 * per_mb(120) + 0.25 * per_mb(90)) * i64::from(all)) >> 9;
         let bytes = u64::try_from(projected / 8).unwrap();
@@ -4249,7 +4323,7 @@ mod tests {
         // Whatever the target and the window would give, but for the size cap; a constant
         // quantizer stays.
         let pick = Pick {
-            bits_per_mb: table(false, 1.0),
+            bits_per_mb: table(false, 1.0, Profile::Zero),
             refinement_scale: 1 << 16,
             target: 10_000_000,
             choice: Choice::Regulate {
@@ -4268,6 +4342,7 @@ mod tests {
             refresh_q: [0; 256],
             scene: Scene::Detect,
             coarsest: Weights::default(),
+            profile: Profile::Zero,
         };
         let superblocks = [superblock(Change::Changed, 100, 0, 0); 4];
         let mut coded = [false; 4];
@@ -4408,7 +4483,7 @@ mod tests {
 
     /// `bits` at quantizer `from`, at `q` as the square of the model's bits has them.
     fn square(bits: i64, from: u8, q: u8) -> i64 {
-        let per_mb = |q: u8| f64::from(bits_per_mb(false, q, 1.0));
+        let per_mb = |q: u8| f64::from(bits_per_mb(false, q, 1.0, Profile::Zero));
         let ratio = per_mb(q) / per_mb(from);
         round(bits as f64 * ratio * ratio)
     }
@@ -4742,33 +4817,40 @@ mod tests {
     }
 
     /// libvpx's weights at quantizer `q` for a link `behind` sixteenths of a share behind.
-    fn weighed(q: u8, behind: u32) -> Weights {
-        let error = behind.saturating_sub(11);
+    fn weighed(q: u8, behind: u32, profile: Profile) -> Weights {
+        let error = u64::from(cost::rdmult(q, profile)) * u64::from(16 + behind.saturating_sub(11));
         Weights {
-            sad_per_bit: cost::sad_per_bit(q, Profile::Zero) * (16 + 4 * behind) / 16,
-            rdmult: cost::rdmult(q, Profile::Zero) * (16 + error) / 16,
+            sad_per_bit: cost::sad_per_bit(q, profile) * (16 + 4 * behind) / 16,
+            rdmult: u32::try_from(error / 16).unwrap(),
         }
     }
 
     #[test]
     fn a_bit_weighs_more_the_further_the_link_is_behind() {
+        let zero = |behind| weighed(255, behind, Profile::Zero);
+        assert_eq!(zero(0).sad_per_bit, 21);
+        assert_eq!(zero(12).sad_per_bit, 84);
+        assert_eq!(zero(11).rdmult, cost::rdmult(255, Profile::Zero));
+        assert_eq!(zero(27).rdmult, 2 * cost::rdmult(255, Profile::Zero));
+        // The heaviest at 10 bits, which the kernels take in 32.
+        let heaviest = weighed(255, 96, Profile::Two);
+        assert_eq!((heaviest.sad_per_bit, heaviest.rdmult), (2100, 795_000_990));
+        weights_follow_the_link(Profile::Zero);
+        weights_follow_the_link(Profile::Two);
+    }
+
+    fn weights_follow_the_link(profile: Profile) {
+        let weighed = |q, behind| weighed(q, behind, profile);
+        let base = Config {
+            profile,
+            ..cbr(1920, 1080, 24_000_000, 60)
+        };
         // A one-frame VBV's share is 400,000 bits. After a frame at the coarsest quantizer, a link
         // that has sent all but half a share of the frames before by the next one keeps libvpx's
         // weights, games' and screens' alike; each sixteenth of a share more adds its step, up to
         // six shares. After a finer frame, they stay libvpx's however far behind the link is.
-        assert_eq!(weighed(255, 0).sad_per_bit, 21);
-        assert_eq!(weighed(255, 12).sad_per_bit, 84);
-        assert_eq!(weighed(255, 11).rdmult, cost::rdmult(255, Profile::Zero));
-        assert_eq!(
-            weighed(255, 27).rdmult,
-            2 * cost::rdmult(255, Profile::Zero)
-        );
         for screen in [false, true] {
-            let mut rc = RateControl::new(Config {
-                screen,
-                ..cbr(1920, 1080, 24_000_000, 60)
-            })
-            .unwrap();
+            let mut rc = RateControl::new(Config { screen, ..base }).unwrap();
             rc.q_1 = 255;
             for waiting in [-1_000_000, 0, 1000, 200_000, 224_999] {
                 rc.queue = GAME_VBV + waiting;
@@ -4791,7 +4873,7 @@ mod tests {
         let mut rc = RateControl::new(Config {
             vbv: 3 * 400_000,
             q_range: (4, 200),
-            ..cbr(1920, 1080, 24_000_000, 60)
+            ..base
         })
         .unwrap();
         rc.q_1 = 200;
@@ -4799,7 +4881,7 @@ mod tests {
         assert_eq!(rc.coarsest(), weighed(200, 0));
         rc.queue += 1;
         assert_eq!(rc.coarsest(), weighed(200, 1));
-        let mut rc = RateControl::new(cbr(1920, 1080, 24_000_000, 60)).unwrap();
+        let mut rc = RateControl::new(base).unwrap();
         rc.q_1 = 255;
         rc.queue = GAME_VBV + 200_000;
         assert_eq!(rc.coarsest(), weighed(255, 0));
@@ -4808,7 +4890,7 @@ mod tests {
         assert_eq!(rc.coarsest(), weighed(255, 24));
         let mut rc = RateControl::new(Config {
             mode: Mode::ConstantQ(255),
-            ..cbr(1920, 1080, 24_000_000, 60)
+            ..base
         })
         .unwrap();
         take(&mut rc, true, 255, 1 << 30);
@@ -4859,7 +4941,9 @@ mod tests {
                 take(&mut rc, true, 255, 70_000);
                 for frame in 0..600 {
                     let weights = rc.plan(false, 0).pick.coarsest;
-                    let behind = (0..=96).find(|&b| weighed(255, b) == weights).unwrap();
+                    let behind = (0..=96)
+                        .find(|&b| weighed(255, b, Profile::Zero) == weights)
+                        .unwrap();
                     let bits = (0..behind).fold(38_833, |bits, _| bits * 31 / 32);
                     take(&mut rc, false, 255, bits);
                     if frame >= 300 {
@@ -4873,11 +4957,101 @@ mod tests {
     }
 
     #[test]
+    fn a_10_bit_streams_rules_read_10_bit_steps() {
+        // At fine indices a 10-bit step is under four 8-bit ones, so the model puts a frame at 50
+        // 12% higher. A rule on the other depth's steps would still hold a bitrate, by a factor
+        // wrong everywhere else.
+        let model = |key: bool, q: u8| f64::from(bits_per_mb(key, q, 1.0, Profile::Two));
+        let shares = model(false, 50) / f64::from(bits_per_mb(false, 50, 1.0, Profile::Zero));
+        assert!((1.10..1.13).contains(&shares), "{shares}");
+        let config = Config {
+            profile: Profile::Two,
+            q_range: (46, 255),
+            ..cbr(1920, 1080, 200_000_000, 60)
+        };
+        let mut rc = RateControl::new(config).unwrap();
+        let frame = |per_mb: f64| round(per_mb * 8160.0) >> BPER_MB_NORMBITS;
+        // Frames of the model's own size leave the factors, a refreshed part weighed in.
+        take(&mut rc, true, 50, frame(model(true, 50)));
+        take(&mut rc, false, 50, frame(model(false, 50)));
+        rc.refreshed(6120, 8160, 46);
+        let weighed_in = 0.25 * model(false, 50) + 0.75 * model(false, 46);
+        take(&mut rc, false, 50, frame(weighed_in));
+        for key in [true, false] {
+            assert!((rc.factor(key) - 1.0).abs() < 1e-12, "{}", rc.factor(key));
+        }
+        // What the pick reads.
+        rc.refreshed(0, 0, 0);
+        let pick = rc.plan(false, 0).pick;
+        assert_eq!(pick.profile, Profile::Two);
+        assert_eq!(pick.bits_per_mb, table(false, 1.0, Profile::Two));
+        assert_eq!(pick.refresh_q[100], refresh_q(100, 46, 255, Profile::Two));
+        assert_eq!(
+            pick.coarsest,
+            Weights {
+                sad_per_bit: cost::sad_per_bit(255, Profile::Two),
+                rdmult: cost::rdmult(255, Profile::Two),
+            }
+        );
+        // After a scene change at 50, the factor predicts a frame's share there.
+        rc.factors.set(false, 0.75);
+        rc.scene_changed(0, 50);
+        let wanted = rc.avg_frame_bandwidth as f64 / frame(model(false, 50)) as f64;
+        let factor = rc.factor(false);
+        assert!((factor / wanted - 1.0).abs() < 0.01, "{factor} {wanted}");
+        // A frame coded again falls with the square of the model's bits, to the finest quantizer
+        // that fits, whose own prices put its changed macroblocks at the target.
+        let took = took(4 * rc.maximum, 0);
+        rc.q_1 = 46;
+        let again = rc
+            .next_attempt(rc.maximum, &attempt(50, 8160), &took)
+            .unwrap();
+        let next = pick_q(&again, 8160);
+        let at = |q: u8| 4.0 * (model(false, q) / model(false, 50)).powi(2);
+        assert!(at(next) <= 1.0 && at(next - 1) > 1.0, "{next}");
+        assert_eq!(again.profile, Profile::Two);
+        let price = |q: u8| f64::from(again.bits_per_mb[usize::from(q)]);
+        assert!((price(50) / price(next) - model(false, 50) / model(false, next)).abs() < 1e-3);
+        assert!((frame(price(next)) - again.target).abs() <= again.target / 1000);
+        // A game's full buffer pays for a seventh sixth of the ambient quantizer's bits.
+        for ambient in 50..=100 {
+            let mut game = RateControl::new(Config {
+                screen: false,
+                ..config
+            })
+            .unwrap();
+            game.avg_q.set(false, ambient);
+            game.frames = 100;
+            let worst = clamp_q(game.active_worst(game.maximum));
+            let paid = 7.0 / 6.0 * model(false, ambient);
+            assert!(
+                model(false, worst) <= paid && model(false, worst - 1) > paid - 1.0,
+                "{ambient} {worst}"
+            );
+        }
+        // A small format's key frame goes to three quarters of its quantizer's step.
+        let mut small = RateControl::new(Config {
+            profile: Profile::Two,
+            q_range: (1, 255),
+            ..cbr(352, 288, 1_000_000, 30)
+        })
+        .unwrap();
+        take(&mut small, true, 150, 1000);
+        small.avg_q.set(true, 150);
+        let ac = |q: u8| step_at(steps(Profile::Two)[1], usize::from(q));
+        let (best, _) = small.bounds(true, small.optimal);
+        assert!(
+            4 * ac(best) >= 3 * ac(70) && 4 * ac(best - 1) < 3 * ac(70),
+            "{best}"
+        );
+    }
+
+    #[test]
     fn a_frame_coded_again_keeps_its_weights() {
         let (mut rc, plan) = game(255);
         rc.queue = 2 * GAME_VBV;
         let weights = rc.plan(false, 0).pick.coarsest;
-        assert_eq!(weights, weighed(255, 8));
+        assert_eq!(weights, weighed(255, 8, Profile::Zero));
         let again = rc.next_attempt(plan.target, &attempt(180, 8160), &took(4 * GAME_VBV, 0));
         assert_eq!(again.unwrap().coarsest, weights);
     }
@@ -4895,28 +5069,43 @@ mod tests {
         assert!(residual_rate(1 << 22, 12, 20) > residual_rate(1 << 20, 12, 20));
         assert_eq!(residual_rate(1, 12, 228), 0);
         // libvpx's step: the AC quantizer over 8, at least 1.
-        assert_eq!(residual_step(255), 228);
-        assert_eq!(residual_step(0), 1);
+        assert_eq!(residual_step(255, Profile::Zero), 228);
+        assert_eq!(residual_step(0, Profile::Zero), 1);
+        assert_eq!(residual_step(255, Profile::Two), 914);
+        assert_eq!(residual_step(0, Profile::Two), 1);
         // A superblock's bits: luma over its cells x 64 samples and each chroma plane over cells
         // x 16, in bits.
         let sb = Superblock {
             sse: [4096 * 4, 0, 0],
             ..superblock(Change::Settled, 200, 0, 0)
         };
-        let expected = residual_rate(4096 * 4, 12, residual_step(100)) / 512;
-        assert_eq!(u64::from(residual_bits(&sb, 100)), expected);
+        let expected = residual_rate(4096 * 4, 12, residual_step(100, Profile::Zero)) / 512;
+        assert_eq!(u64::from(residual_bits(&sb, 100, Profile::Zero)), expected);
         let half = Superblock { cells: 32, ..sb };
-        let expected = residual_rate(4096 * 4, 11, residual_step(100)) / 512;
-        assert_eq!(u64::from(residual_bits(&half, 100)), expected);
+        let expected = residual_rate(4096 * 4, 11, residual_step(100, Profile::Zero)) / 512;
+        assert_eq!(
+            u64::from(residual_bits(&half, 100, Profile::Zero)),
+            expected
+        );
     }
 
     #[test]
     fn a_refinement_costs_at_least_its_residual_model() {
+        // The same content prices alike at both depths, its squared errors 16 times as large at 10
+        // bits.
+        let eight = residual_model_prices(Profile::Zero, 1);
+        let ten = residual_model_prices(Profile::Two, 16);
+        assert!(ten.abs_diff(eight) * 50 < eight, "{eight} {ten}");
+    }
+
+    /// Checks the refinement of superblocks of `profile` whose squared errors are `errors` times
+    /// 8-bit ones, and returns the model's price of one.
+    fn residual_model_prices(profile: Profile, errors: u32) -> u32 {
         // A history that coded nothing prices a refinement at its re-coding alone; the residual's
         // model, weighted and outside the factor, sets the least it costs. A re-coding at its own
         // quantizer keeps its price, and so does a superblock whose history prices more.
         let pick = Pick {
-            bits_per_mb: table(false, 1.0),
+            bits_per_mb: table(false, 1.0, profile),
             refinement_scale: 1 << 15,
             target: 0,
             choice: Choice::Regulate {
@@ -4931,20 +5120,21 @@ mod tests {
             refresh_q: [0; 256],
             scene: Scene::Off,
             coarsest: Weights::default(),
+            profile,
         };
         let tiny = Superblock {
-            sse: [3_000_000, 200_000, 200_000],
+            sse: [3_000_000, 200_000, 200_000].map(|sse| sse * errors),
             ..superblock(Change::Settled, 200, 40, 0)
         };
-        let model = residual_price(&tiny, 120);
+        let model = residual_price(&tiny, 120, profile);
         assert!(model > 100, "{model}");
         assert_eq!(
             model,
-            u32::try_from((u64::from(residual_bits(&tiny, 120)) * 27_525) >> 16).unwrap()
+            u32::try_from((u64::from(residual_bits(&tiny, 120, profile)) * 27_525) >> 16).unwrap()
         );
         assert_eq!(refinement_bits(&pick, &tiny, 120), 0);
         assert_eq!(refinement_cost(&pick, &tiny, 120), model + 80);
-        assert_eq!(residual_price(&tiny, 200), 0);
+        assert_eq!(residual_price(&tiny, 200, profile), 0);
         let rich = Superblock {
             history: History {
                 bits: 200_000,
@@ -4964,11 +5154,12 @@ mod tests {
         };
         let picked = pick_frame(&unbounded, &superblocks, 0, &mut coded);
         assert!(coded[0] && coded[1], "{coded:?}");
-        assert_eq!(picked.model_bits, residual_price(&tiny, picked.q));
+        assert_eq!(picked.model_bits, residual_price(&tiny, picked.q, profile));
         assert_eq!(
             picked.refinement_bits,
             refinement_bits(&pick, &rich, picked.q)
         );
+        model
     }
 
     #[test]

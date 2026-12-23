@@ -136,7 +136,7 @@ The oracle checks that rusty_vp9 (in process), FFmpeg's native VP9 decoder and l
 FFmpeg, found on `PATH` or through `VP9E_FFMPEG`) all output exactly the encoder's
 reconstruction, frame by frame. With `--gpu cuda` or `--gpu vulkan:N` the streams are coded on
 the GPU, each frame checked against the CPU reference encoder first. With `--bit-depth 10` they
-are 10-bit (profile 2), which only the CPU reference codes so far.
+are 10-bit (profile 2).
 
 Hardware decoders are checked with `vp9e-play`, on streams the oracle keeps with the checksum
 of each reconstructed frame beside them:
@@ -157,6 +157,9 @@ CPU reference encoder:
 ```
 cargo run --release -p vp9e-cli -- encode --gpu cuda --size 1920x1080 --check input.yuv out.ivf
 ```
+
+`--bit-depth 10` codes a 10-bit one (yuv420p10le). In the Rust API a session's profile chooses its
+bit depth, and 10-bit sessions take P010 pictures in host memory; the C API codes 8 bits.
 
 Regenerating the committed artifacts:
 

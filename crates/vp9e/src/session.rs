@@ -6,6 +6,8 @@
 //! slot stays taken, until the [`Output`] is dropped. A session has a fixed number of slots, the
 //! frames in flight: encoding while every slot is taken fails with [`Error::Busy`].
 //!
+//! Frames are of 8 bits a sample or, in profile 2, of 10 ([`SessionParams::profile`]), coded alike.
+//!
 //! Encoding and locking may run on different threads. Each slot owns everything its frame writes:
 //! its upload, source picture, coded blocks, motion search, coded tiles and the staging memory
 //! their parameters go through. A frame reads only the previous slot's source, reconstruction and
@@ -82,8 +84,10 @@ use crate::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use crate::pick::{PickOutput, QuantizerPick, Table};
 use crate::rate::{Rate, RateChange, RateMode};
 use crate::recovery::{Base, Chain, KEPT, Kept, Sent};
-use crate::replace::{FrameReplace, GREY, Restore, copy, fill};
-use crate::source::{Converter, GpuPicture, nv12_layout, packed_bytes};
+use crate::replace::{FrameReplace, Restore, copy, fill, grey};
+use crate::source::{
+    Converter, GpuPicture, P010Converter, nv12_layout, p010_layout, packed_bytes, sample_bytes,
+};
 use crate::statics::{
     ChangeDetector, PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, StaticMap, segmentation,
 };
@@ -148,8 +152,8 @@ pub enum Error {
     UnknownTicket,
     /// The frame was not done within the time given; it may be locked again.
     Timeout,
-    /// The session does not take this input: a texture other than BGRA8, or a texture in a
-    /// session not made on a Direct3D 11 device.
+    /// The session does not take this input: a picture of another bit depth than its frames, a
+    /// texture other than BGRA8, or a texture in a session not made on a Direct3D 11 device.
     Unsupported,
     /// The input is not a texture registered with the session.
     UnknownInput,
@@ -208,6 +212,11 @@ pub struct SessionParams {
     /// The frame size, 1 to [`MAX_DIMENSION`] each way.
     pub width: usize,
     pub height: usize,
+    /// The bitstream profile, by the frames' bit depth: [`Profile::Zero`] of 8 bits, coded from
+    /// NV12 and BGRA8 pictures, or [`Profile::Two`] of 10, coded from P010 pictures in host memory
+    /// of the frame size. A bitrate's finest quantizer index should then be
+    /// [`crate::rate::DEFAULT_MIN_Q_10`] or coarser.
+    pub profile: Profile,
     /// The size of the pictures [`Session::encode`] takes, where larger than the frame size, up
     /// to [`MAX_DIMENSION`] each way: each is scaled down to the frame size on the GPU before it
     /// is converted, by area averaging (each pixel the mean of the input's over the area it
@@ -227,12 +236,13 @@ pub struct SessionParams {
 }
 
 impl SessionParams {
-    /// Frames of `width` by `height` at `rate`, with the default preset, tuning and content, two
-    /// frames in flight and nothing read back.
+    /// Frames of `width` by `height` at `rate`, of 8 bits, with the default preset, tuning and
+    /// content, two frames in flight and nothing read back.
     pub fn new(width: usize, height: usize, rate: Rate) -> Self {
         Self {
             width,
             height,
+            profile: Profile::Zero,
             input_size: None,
             rate,
             preset: Preset::default(),
@@ -319,6 +329,14 @@ pub enum Picture<'a> {
     /// one pair per two luma samples, `uv_pitch` bytes apart. The last row of each need only be
     /// as long as its samples.
     Nv12 {
+        luma: &'a [u8],
+        luma_pitch: usize,
+        uv: &'a [u8],
+        uv_pitch: usize,
+    },
+    /// P010: NV12's planes with samples of 16 bits, little-endian, whose upper ten bits count.
+    /// Pitches are in bytes.
+    P010 {
         luma: &'a [u8],
         luma_pitch: usize,
         uv: &'a [u8],
@@ -412,7 +430,7 @@ pub struct Readback<'a> {
     /// The frame's header.
     pub header: FrameHeader,
     /// The loop filtered reconstruction's planes, padded to 64 luma samples, `strides[p]` bytes
-    /// a row.
+    /// a row: a byte a sample, or at 10 bits a little-endian 16-bit word.
     pub recon: [&'a [u8]; 3],
     pub strides: [usize; 3],
     /// Each plane's coefficient levels, a little-endian 32-bit integer per sample position.
@@ -479,7 +497,11 @@ impl<G: Gpu> Output<'_, G> {
                 view(&buffers.recon[1])?,
                 view(&buffers.recon[2])?,
             ],
-            strides: slot.out.recon.strides(),
+            strides: slot
+                .out
+                .recon
+                .strides()
+                .map(|samples| samples * sample_bytes(header.profile)),
             levels: [
                 view(&buffers.levels[0])?,
                 view(&buffers.levels[1])?,
@@ -577,9 +599,15 @@ impl<G: Gpu> Slot<G> {
     }
 }
 
+/// The conversion of a session's pictures into frames of its profile.
+enum Conversion<G: Gpu> {
+    Eight(Converter<G::Kernel, G::Buffer>),
+    Ten(P010Converter<G::Kernel>),
+}
+
 /// The kernels and their tables.
 struct Coders<G: Gpu> {
-    converter: Converter<G::Kernel, G::Buffer>,
+    conversion: Conversion<G>,
     intra: IntraCoder<G::Kernel, G::Buffer>,
     inter: InterCoder<G::Kernel, G::Buffer>,
     motion: MotionSearch<G::Kernel, G::Buffer>,
@@ -649,11 +677,11 @@ impl<G: Gpu> std::fmt::Debug for Session<G> {
     }
 }
 
-/// A frame's loop filter at quantizer `base_q_idx`: libvpx's realtime level for it, with the
-/// default adjustments.
-fn loop_filter(base_q_idx: u8, key: bool) -> LoopFilter {
+/// The loop filter of a frame of `profile` at quantizer `base_q_idx`: libvpx's realtime level for
+/// it, with the default adjustments.
+fn loop_filter(base_q_idx: u8, key: bool, profile: Profile) -> LoopFilter {
     LoopFilter {
-        level: cost::filter_level(base_q_idx, key),
+        level: cost::filter_level(base_q_idx, key, profile),
         sharpness: 0,
         deltas: Some(LoopFilterDeltas::default()),
     }
@@ -671,24 +699,25 @@ fn quantization(base_q_idx: u8) -> Quantization {
 /// The loop filter adjustments every P frame codes with: the defaults, which no frame changes.
 fn p_frame_deltas() -> Deltas {
     let mut deltas = Deltas::DEFAULT;
-    deltas.update(&loop_filter(0, false));
+    deltas.update(&loop_filter(0, false, Profile::Zero));
     deltas
 }
 
-/// What depends on a P frame's quantizer, at each index, for the GPU's choice of it: the
-/// quantizers, rate costs and loop filter levels the host would give the kernels at that index.
-fn p_frame_table((best, worst): (u8, u8)) -> Box<Table> {
+/// What depends on the quantizer of a P frame of `profile`, at each index, for the GPU's choice of
+/// it: the quantizers, rate costs and loop filter levels the host would give the kernels at that
+/// index.
+fn p_frame_table((best, worst): (u8, u8), profile: Profile) -> Box<Table> {
     let deltas = p_frame_deltas();
     let seg = segmentation();
     let entry = |q: u8| {
-        let lf = loop_filter(q, false);
+        let lf = loop_filter(q, false, profile);
         let quantization = quantization(q);
         Picked {
-            quant_y: kernel_quantizer(quantizer(&quantization, 0, Profile::Zero)),
-            quant_uv: kernel_quantizer(quantizer(&quantization, 1, Profile::Zero)),
-            sad_per_bit: cost::sad_per_bit(q, Profile::Zero),
-            rdmult: cost::rdmult(q, Profile::Zero),
-            refresh_q: u32::from(refresh_q(q, best, worst)),
+            quant_y: kernel_quantizer(quantizer(&quantization, 0, profile)),
+            quant_uv: kernel_quantizer(quantizer(&quantization, 1, profile)),
+            sad_per_bit: cost::sad_per_bit(q, profile),
+            rdmult: cost::rdmult(q, profile),
+            refresh_q: u32::from(refresh_q(q, best, worst, profile)),
             pad: 0,
             levels: Levels {
                 lvl: levels(&lf, &deltas, seg.data.as_ref().filter(|_| seg.enabled))
@@ -703,7 +732,7 @@ fn p_frame_table((best, worst): (u8, u8)) -> Box<Table> {
     Box::new(Table { picked })
 }
 
-/// The header of a frame of `width` by `height` in `tiles` at quantizer `base_q_idx`: profile 0
+/// The header of a frame of `width` by `height` of `profile` in `tiles` at quantizer `base_q_idx`:
 /// in BT.709 studio range, shown, coded with the default probabilities and refreshing none, loop
 /// filtered at libvpx's realtime level for the quantizer with the default adjustments; P frames
 /// predict from LAST, store themselves in its slot, and in the one of their `place` among the
@@ -712,6 +741,7 @@ fn p_frame_table((best, worst): (u8, u8)) -> Box<Table> {
 fn frame_header(
     width: usize,
     height: usize,
+    profile: Profile,
     tiles: TileLayout,
     base: Base,
     place: Option<usize>,
@@ -746,7 +776,7 @@ fn frame_header(
         map.temporal = None;
     }
     FrameHeader {
-        profile: Profile::Zero,
+        profile,
         frame_type,
         show_frame: true,
         error_resilient: recovers,
@@ -761,7 +791,7 @@ fn frame_header(
         refresh_frame_context: false,
         frame_parallel_decoding: true,
         frame_context_idx: 0,
-        loop_filter: loop_filter(base_q_idx, key),
+        loop_filter: loop_filter(base_q_idx, key, profile),
         quantization: quantization(base_q_idx),
         segmentation,
         tiles,
@@ -779,6 +809,7 @@ fn kept_slot(at: usize) -> u8 {
 fn grey_key_frame(
     width: usize,
     height: usize,
+    profile: Profile,
     tiles: TileLayout,
 ) -> Result<(Vec<BlockInfo>, Vec<u8>), Error> {
     let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
@@ -796,7 +827,7 @@ fn grey_key_frame(
         })
         .collect();
     let frame = Frame {
-        header: frame_header(width, height, tiles, Base::Key, None, 255),
+        header: frame_header(width, height, profile, tiles, Base::Key, None, 255),
         tx_mode: tx_mode(true),
         probs: &FrameContext::DEFAULT,
         updates: true,
@@ -878,6 +909,7 @@ impl<G: Gpu> Session<G> {
         let SessionParams {
             width,
             height,
+            profile,
             rate,
             content,
             frames_in_flight,
@@ -890,6 +922,7 @@ impl<G: Gpu> Session<G> {
             || !(width..=MAX_DIMENSION).contains(&input_width)
             || !(height..=MAX_DIMENSION).contains(&input_height)
             || !(2..=MAX_FRAMES_IN_FLIGHT).contains(&frames_in_flight)
+            || (profile == Profile::Two && (input_width, input_height) != (width, height))
         {
             return Err(Error::InvalidParams);
         }
@@ -901,15 +934,15 @@ impl<G: Gpu> Session<G> {
             log2_cols: max_cols.min(2),
             log2_rows: if width * height >= 1 << 20 { 2 } else { 0 },
         };
-        let (grey, grey_bytes) = grey_key_frame(width, height, tiles)?;
+        let (grey_blocks, grey_bytes) = grey_key_frame(width, height, profile, tiles)?;
         let mut replacements = [0u8; 4];
         let mut w = BitWriter::new(&mut replacements);
-        write_show_existing(&mut w, Profile::Zero, 0)?;
+        write_show_existing(&mut w, profile, 0)?;
         let repeat = w.finish().map_err(WriteError::from)?;
         let mut replacements = replacements.get(..repeat).unwrap_or(&[]).to_vec();
         replacements.extend_from_slice(&grey_bytes);
         let mut config = rate
-            .config(width, height, content == Content::Screen)
+            .config(width, height, profile, content == Content::Screen)
             .ok_or(Error::InvalidParams)?;
         // A cap a frame could not fit under at all would replace every frame: on the tiniest
         // frames, the raw picture is smaller than a frame's headers.
@@ -940,24 +973,31 @@ impl<G: Gpu> Session<G> {
             .collect();
         let blocks = Decisions::new(&gpu, width, height, &blocks)?;
         let key_blocks = Decisions::partition(&gpu, width, height, BlockSize::B16x16)?;
+        let conversion = match profile {
+            Profile::Zero => {
+                let input = (input_width, input_height);
+                Conversion::Eight(Converter::new(&gpu, (width, height), input)?)
+            }
+            Profile::Two => Conversion::Ten(P010Converter::new(&gpu)?),
+        };
         let coders = Coders {
-            converter: Converter::new(&gpu, (width, height), (input_width, input_height))?,
-            intra: IntraCoder::new(&gpu, Profile::Zero)?,
-            inter: InterCoder::new(&gpu, Profile::Zero)?,
-            motion: MotionSearch::new(&gpu, Profile::Zero)?,
-            changes: ChangeDetector::new(&gpu, Profile::Zero)?,
-            estimate: SceneEstimate::new(&gpu, Profile::Zero)?,
-            filter: FrameFilter::new(&gpu, Profile::Zero)?,
-            entropy: EntropyCoder::new(&gpu, Profile::Zero)?,
-            pick: QuantizerPick::new(&gpu, &p_frame_table(q_range))?,
+            conversion,
+            intra: IntraCoder::new(&gpu, profile)?,
+            inter: InterCoder::new(&gpu, profile)?,
+            motion: MotionSearch::new(&gpu, profile)?,
+            changes: ChangeDetector::new(&gpu, profile)?,
+            estimate: SceneEstimate::new(&gpu, profile)?,
+            filter: FrameFilter::new(&gpu, profile)?,
+            entropy: EntropyCoder::new(&gpu, profile)?,
+            pick: QuantizerPick::new(&gpu, &p_frame_table(q_range, profile), profile)?,
             replace: FrameReplace::new(&gpu)?,
         };
-        let upload_bytes = packed_bytes(input_width, input_height);
+        let upload_bytes = packed_bytes(input_width, input_height, profile);
         let tile_count = 1 << (tiles.log2_cols + tiles.log2_rows);
         let capacity = tile_capacity(width, height, tiles);
         let slots = (0..frames_in_flight)
             .map(|_| {
-                let out = FrameOutput::new(&gpu, width, height, Profile::Zero)?;
+                let out = FrameOutput::new(&gpu, width, height, profile)?;
                 let readback = if readback {
                     let host = |b: &G::Buffer| gpu.alloc(b.size(), Memory::Host);
                     Some(ReadbackBuffers {
@@ -977,7 +1017,7 @@ impl<G: Gpu> Session<G> {
                 } else {
                     None
                 };
-                let texture_upload = if textures {
+                let texture_upload = if textures && profile == Profile::Zero {
                     Some(gpu.alloc(4 * input_width * input_height, Memory::Device)?)
                 } else {
                     None
@@ -985,7 +1025,7 @@ impl<G: Gpu> Session<G> {
                 Ok(Slot {
                     upload: gpu.alloc(upload_bytes, Memory::Host)?,
                     texture_upload,
-                    source: GpuPicture::new(&gpu, width, height, Profile::Zero)?,
+                    source: GpuPicture::new(&gpu, width, height, profile)?,
                     motion: MotionOutput::new(&gpu, width, height)?,
                     entropy: EntropyOutput::new(&gpu, width, height, tile_count, capacity)?,
                     pick: PickOutput::new(&gpu)?,
@@ -997,9 +1037,9 @@ impl<G: Gpu> Session<G> {
             .collect::<Result<Vec<_>, Error>>()?;
         let statics = StaticMap::new(&gpu, width, height)?;
         let kept = (0..KEPT)
-            .map(|_| Kept::new(&gpu, width, height))
+            .map(|_| Kept::new(&gpu, width, height, profile))
             .collect::<Result<Vec<_>, _>>()?;
-        let grey_blocks = Decisions::new(&gpu, width, height, &grey)?;
+        let grey_blocks = Decisions::new(&gpu, width, height, &grey_blocks)?;
         let restores = (0..slots.len())
             .map(|index| -> Result<_, Error> {
                 let slot = slots.get(index).ok_or(Error::InvalidParams)?;
@@ -1028,7 +1068,7 @@ impl<G: Gpu> Session<G> {
                 // fresh for next to nothing (a bit: a fill cannot write 0).
                 let mut as_key = Vec::new();
                 for plane in slot.source.planes.iter().chain(&slot.out.recon.planes) {
-                    as_key.push(fill(plane, GREY)?);
+                    as_key.push(fill(plane, grey(profile))?);
                 }
                 as_key.push(copy(&grey_blocks.cells, &slot.out.grid)?);
                 as_key.push(copy(&grey_blocks.mvs, &slot.out.mvs)?);
@@ -1069,8 +1109,8 @@ impl<G: Gpu> Session<G> {
 
     /// Registers `texture` as an input ([`Picture::Texture`]): a BGRA8 texture of the session's
     /// input size ([`SessionParams::input`]), created shareable by NT handle, on the session's
-    /// adapter. Other formats are [`Error::Unsupported`], and so is any texture in a session not
-    /// made on a Direct3D 11 device.
+    /// adapter. Other formats are [`Error::Unsupported`], and so is any texture in a session of
+    /// 10-bit frames or one not made on a Direct3D 11 device.
     ///
     /// # Safety
     ///
@@ -1078,6 +1118,9 @@ impl<G: Gpu> Session<G> {
     #[cfg(windows)]
     pub unsafe fn register_input(&self, texture: *mut c_void) -> Result<InputId, Error> {
         let link = self.d3d11.as_ref().ok_or(Error::Unsupported)?;
+        if self.params.profile != Profile::Zero {
+            return Err(Error::Unsupported);
+        }
         let (width, height) = self.params.input();
         // SAFETY: as the caller promises.
         unsafe { link.register(&self.gpu, texture, width, height) }
@@ -1141,26 +1184,46 @@ impl<G: Gpu> Session<G> {
     /// The header of a frame of the session from `base`, kept at `place`, at quantizer
     /// `base_q_idx` ([`frame_header`]).
     fn header(&self, base: Base, place: Option<usize>, base_q_idx: u8) -> FrameHeader {
-        let SessionParams { width, height, .. } = self.params;
-        frame_header(width, height, self.tiles, base, place, base_q_idx)
+        let SessionParams {
+            width,
+            height,
+            profile,
+            ..
+        } = self.params;
+        frame_header(width, height, profile, self.tiles, base, place, base_q_idx)
     }
 
-    /// Copies `picture` into `slot`'s upload, checking that it fits.
+    /// Copies `picture` into `slot`'s upload, checking that the session takes it and that it fits.
     fn upload(&self, picture: &Picture<'_>, slot: &Slot<G>) -> Result<(), Error> {
         let (width, height) = self.params.input();
         let to = &slot.upload;
+        let ten = self.params.profile == Profile::Two;
+        if ten != matches!(picture, Picture::P010 { .. }) {
+            return Err(Error::Unsupported);
+        }
         match *picture {
             Picture::Nv12 {
                 luma,
                 luma_pitch,
                 uv,
                 uv_pitch,
+            }
+            | Picture::P010 {
+                luma,
+                luma_pitch,
+                uv,
+                uv_pitch,
             } => {
-                let layout = nv12_layout(width, height);
-                copy_rows(to, 0, layout.luma_pitch, luma, luma_pitch, height, width)?;
-                let (rows, row_bytes) = (height.div_ceil(2), 2 * width.div_ceil(2));
+                let (layout, sample) = if ten {
+                    (p010_layout(width, height), 2)
+                } else {
+                    (nv12_layout(width, height), 1)
+                };
+                let row = sample * width;
+                copy_rows(to, 0, layout.luma_pitch, luma, luma_pitch, height, row)?;
+                let (rows, row) = (height.div_ceil(2), 2 * sample * width.div_ceil(2));
                 let at = layout.uv_offset;
-                copy_rows(to, at, layout.uv_pitch, uv, uv_pitch, rows, row_bytes)
+                copy_rows(to, at, layout.uv_pitch, uv, uv_pitch, rows, row)
             }
             Picture::Bgra { pixels, pitch } => {
                 copy_rows(to, 0, 4 * width, pixels, pitch, height, 4 * width)
@@ -1179,21 +1242,26 @@ impl<G: Gpu> Session<G> {
         slot: &Slot<G>,
     ) -> Result<(), Error> {
         let (width, height) = self.params.input();
-        let (gpu, converter) = (&self.gpu, &self.coders.converter);
-        match picture {
-            Picture::Nv12 { .. } => {
+        let gpu = &self.gpu;
+        match (picture, &self.coders.conversion) {
+            (Picture::Nv12 { .. }, Conversion::Eight(converter)) => {
                 let layout = nv12_layout(width, height);
                 converter.nv12(gpu, batch, &slot.upload, layout, &slot.source)?;
             }
-            Picture::Bgra { .. } => {
+            (Picture::P010 { .. }, Conversion::Ten(converter)) => {
+                let layout = p010_layout(width, height);
+                converter.record(gpu, batch, &slot.upload, layout, &slot.source)?;
+            }
+            (Picture::Bgra { .. }, Conversion::Eight(converter)) => {
                 converter.bgra(gpu, batch, &slot.upload, 4 * width, &slot.source)?;
             }
-            Picture::Texture { .. } => {
+            (Picture::Texture { .. }, Conversion::Eight(converter)) => {
                 let texture = texture.ok_or(Error::UnknownInput)?;
                 let upload = slot.texture_upload.as_ref().ok_or(Error::Unsupported)?;
                 gpu.copy_texture(batch, texture, upload, 0, 4 * width)?;
                 converter.bgra(gpu, batch, upload, 4 * width, &slot.source)?;
             }
+            _ => return Err(Error::Unsupported),
         }
         Ok(())
     }
@@ -1742,7 +1810,7 @@ impl<G: Gpu> Session<G> {
             let chosen = slot.pick.result()?;
             info.base_q_idx = chosen.q;
             header.quantization.base_q_idx = chosen.q;
-            header.loop_filter.level = loop_filter(chosen.q, false).level;
+            header.loop_filter.level = loop_filter(chosen.q, false, header.profile).level;
             // The refresh of moved content (D137): its segment's quantizer delta and the tree's
             // probability, both present whether or not the frame refreshes.
             let refreshed = chosen.refreshed_mbs > 0;
@@ -1821,5 +1889,47 @@ impl<G: Gpu> Session<G> {
             raw: raw.then_some(ticket),
         };
         Ok((index, info, bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// From index 100 on a 10-bit step is within 2% of four 8-bit ones: what the kernels take at an
+    /// index is then the 8-bit entry on the scale of 10-bit samples, 4 for a sum of differences and
+    /// 16 for one of squares. An entry on another scale would still code frames that decode.
+    #[test]
+    fn the_p_frames_table_follows_the_depth() {
+        let near = |ten: u32, eight: u32, scale: u32| ten.abs_diff(scale * eight) * 25 <= ten;
+        let [eight, ten] = [(40, Profile::Zero), (46, Profile::Two)]
+            .map(|(best, profile)| p_frame_table((best, 255), profile));
+        for q in 100..256 {
+            let (eight, ten) = (&eight.picked[q], &ten.picked[q]);
+            for (a, b) in [(ten.quant_y, eight.quant_y), (ten.quant_uv, eight.quant_uv)] {
+                let [a, b] = [a.dequant, b.dequant].map(|steps| steps.map(i32::unsigned_abs));
+                assert!(near(a[0], b[0], 4) && near(a[1], b[1], 4), "{q}");
+            }
+            assert!(near(ten.rdmult, eight.rdmult, 16), "{q}");
+            assert_eq!(ten.sad_per_bit, 4 * eight.sad_per_bit, "{q}");
+            let levels = [ten, eight].map(|entry| entry.levels.lvl[0][0][0]);
+            assert!(levels[0].abs_diff(levels[1]) <= 1, "{q}");
+        }
+        // At finer indices, where they part, each depth's own: at 50 a 10-bit step is 11% finer.
+        let step = |table: &Table| table.picked[50].quant_y.dequant[1];
+        assert!(step(&ten) * 10 < 37 * step(&eight));
+        // The refresh quantizers are those the host's rate control picks by.
+        for (table, best, profile) in [(&eight, 40, Profile::Zero), (&ten, 46, Profile::Two)] {
+            let mut rate = Rate::cbr(4_000_000, (60, 1));
+            rate.q_range = (best, 255);
+            let config = rate.config(1920, 1080, profile, true).unwrap();
+            let pick = RateControl::new(config).unwrap().plan(false, 0).pick;
+            assert!(
+                pick.refresh_q
+                    .iter()
+                    .zip(&table.picked)
+                    .all(|(&q, entry)| u32::from(q) == entry.refresh_q)
+            );
+        }
     }
 }

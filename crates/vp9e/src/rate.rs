@@ -1,12 +1,18 @@
 //! A session's rate control settings, and the configuration of the rate control they give
 //! ([`vp9e_core::rate`]).
 
+use vp9e_core::header::Profile;
 use vp9e_core::rate::{Config, Mode};
 
 /// The best quantizer index a bitrate chooses by default, Chromium remoting's (D46): refinement
 /// of a still picture stops there, as finer would spend bandwidth on differences that are hardly
 /// seen, and changed content almost never goes finer at real-time bitrates anyway.
 pub const DEFAULT_MIN_Q: u8 = 40;
+
+/// The same for 10-bit frames, whose steps are finer at the finest indices: the index with
+/// [`DEFAULT_MIN_Q`]'s step. At finer ones a dense key frame may have more to code than the entropy
+/// coder has room for ([`crate::entropy::symbol_room`]).
+pub const DEFAULT_MIN_Q_10: u8 = 46;
 
 /// How a session's frames get their quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,10 +52,12 @@ pub struct Rate {
     pub ticks_per_second: u64,
     pub vbv: Vbv,
     /// The quantizer indices a bitrate may choose from, best first: [`DEFAULT_MIN_Q`] and 255 by
-    /// default. Refinement of unchanged content stops at the best (D45).
+    /// default; 10-bit frames should start from [`DEFAULT_MIN_Q_10`]. Refinement of unchanged
+    /// content stops at the best (D45).
     pub q_range: (u8, u8),
-    /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
-    /// bytes, 75% and 6,000,000 by default, under every hardware decoder's limit found (D39, D42).
+    /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture, a byte a sample
+    /// at 10 bits too, and this many bytes, 75% and 6,000,000 by default, under every hardware
+    /// decoder's limit found (D39, D42).
     /// A frame that would be larger is replaced, and so is one the entropy coder has no room for
     /// ([`crate::entropy::byte_room`]), about 30% of the raw picture from 640x360 up.
     pub max_frame_percent: u32,
@@ -132,9 +140,15 @@ impl Rate {
         Some((bits(size)?, bits(initial)?))
     }
 
-    /// The rate control's configuration for frames of `width` by `height`, of screen content if
-    /// `screen`; `None` when a size overflows or the cap is none at all.
-    pub(crate) fn config(&self, width: usize, height: usize, screen: bool) -> Option<Config> {
+    /// The rate control's configuration for frames of `width` by `height` in `profile`, of screen
+    /// content if `screen`; `None` when a size overflows or the cap is none at all.
+    pub(crate) fn config(
+        &self,
+        width: usize,
+        height: usize,
+        profile: Profile,
+        screen: bool,
+    ) -> Option<Config> {
         if self.max_frame_percent == 0 || self.max_frame_bytes == 0 {
             return None;
         }
@@ -153,6 +167,7 @@ impl Rate {
             mode,
             width: u32::try_from(width).ok()?,
             height: u32::try_from(height).ok()?,
+            profile,
             frame_rate: self.frame_rate,
             ticks_per_second: self.ticks_per_second,
             vbv,
@@ -171,12 +186,16 @@ mod tests {
     #[test]
     fn the_cap_is_the_smaller_of_its_two_limits() {
         let rate = Rate::cbr(10_000_000, (60, 1));
-        let cap = |w, h| rate.config(w, h, false).unwrap().cap;
+        let cap = |w, h| rate.config(w, h, Profile::Zero, false).unwrap().cap;
         // 75% of 1080p's raw 3,110,400 bytes; 4K's 75% is over 6 MB.
         assert_eq!(cap(1920, 1080), 2_332_800);
         assert_eq!(cap(3840, 2160), 6_000_000);
         // Odd sizes count their chroma rounded up.
         assert_eq!(cap(3, 3), (9 + 2 * 4) * 75 / 100);
+        // Samples count a byte each at 10 bits too: the entropy coder's room and the decoders'
+        // limits do not grow with the depth.
+        let ten = rate.config(1920, 1080, Profile::Two, false).unwrap();
+        assert_eq!((ten.profile, ten.cap), (Profile::Two, 2_332_800));
         for zero in [
             Rate {
                 max_frame_percent: 0,
@@ -187,7 +206,7 @@ mod tests {
                 ..rate
             },
         ] {
-            assert!(zero.config(1920, 1080, false).is_none());
+            assert!(zero.config(1920, 1080, Profile::Zero, false).is_none());
         }
     }
 

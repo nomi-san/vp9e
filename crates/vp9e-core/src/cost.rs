@@ -8,7 +8,6 @@ use crate::modes::{
     INTER_MODE_TREE, INTRA_MODE_TREE, MV_CLASS_TREE, MV_FR_TREE, MV_JOINT_TREE, tree_cost,
 };
 use crate::quant::{lookup, steps};
-use crate::tables::quant::AC_QLOOKUP;
 
 /// Costs count `1 << COST_SHIFT` to the bit.
 pub const COST_SHIFT: u32 = 9;
@@ -56,18 +55,21 @@ pub fn sad_per_bit(base_q_idx: u8, profile: Profile) -> u32 {
     (418 * q + 96_428 * scale) / (40_000 * scale) * scale
 }
 
-/// The loop filter level for a frame at `base_q_idx`: libvpx's realtime rule
+/// The loop filter level for a frame of `profile` at `base_q_idx`: libvpx's realtime rule
 /// (`vp9_pick_filter_level`, `LPF_PICK_FROM_Q`), a linear fit of the level its search found to the
 /// AC step, 4 lower on key frames, and three quarters of it on P frames (D307; libvpx's realtime
 /// mode with cyclic refresh takes five eighths). Moving text stays sharper under the lighter
 /// filter and predicts the next frame better: at constant bitrates desktop content took 3.7% fewer
 /// bits for the same quality, panning and scrolling text 17%, games 0.5%; stronger levels lost.
-pub fn filter_level(base_q_idx: u8, key_frame: bool) -> u8 {
-    let step = AC_QLOOKUP
-        .get(usize::from(base_q_idx))
-        .copied()
-        .unwrap_or(0);
-    let guess = (i32::from(step) * 20723 + 1_015_158 + (1 << 17)) >> 18;
+pub fn filter_level(base_q_idx: u8, key_frame: bool, profile: Profile) -> u8 {
+    let [_, ac_steps] = steps(profile);
+    // The fit's offset and its scale by bit depth, as libvpx rounds them.
+    let (offset, shift) = match profile {
+        Profile::Zero => (1_015_158, 18),
+        Profile::Two => (4_060_632, 20),
+    };
+    let step = lookup(ac_steps, usize::from(base_q_idx));
+    let guess = (step * 20723 + offset + (1 << (shift - 1))) >> shift;
     let guess = if key_frame {
         guess - 4
     } else {
@@ -172,11 +174,19 @@ mod tests {
     fn filter_levels_follow_libvpxs_fit() {
         // libvpx's realtime stream at q 100 carried 9 on its key frame and 13 on P frames, of which
         // P frames here take three quarters.
-        assert_eq!(filter_level(100, true), 9);
-        assert_eq!(filter_level(100, false), 9);
-        assert_eq!(filter_level(0, true), 0);
-        assert_eq!(filter_level(0, false), 3);
-        assert_eq!(filter_level(255, false), 63);
+        assert_eq!(filter_level(100, true, Profile::Zero), 9);
+        assert_eq!(filter_level(100, false, Profile::Zero), 9);
+        assert_eq!(filter_level(0, true, Profile::Zero), 0);
+        assert_eq!(filter_level(0, false, Profile::Zero), 3);
+        assert_eq!(filter_level(255, false, Profile::Zero), 63);
+        // libvpx's 10-bit fit: 13 at AC step 441, index 100's. From there up, the 8-bit levels.
+        assert_eq!(filter_level(100, true, Profile::Two), 9);
+        assert_eq!(filter_level(100, false, Profile::Two), 9);
+        assert_eq!(filter_level(255, false, Profile::Two), 63);
+        for q in 100..=255 {
+            let [eight, ten] = [Profile::Zero, Profile::Two].map(|p| filter_level(q, false, p));
+            assert!(ten.abs_diff(eight) <= 1, "{q}: {eight}, {ten}");
+        }
     }
 
     #[test]

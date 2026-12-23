@@ -13,12 +13,12 @@ use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
 
-fn a_kept_frame_comes_back<G: Gpu>(gpu: &G) {
+fn a_kept_frame_comes_back<G: Gpu>(gpu: &G, profile: Profile) {
     let (width, height) = (200, 130);
-    let source = GpuPicture::new(gpu, width, height, Profile::Zero).unwrap();
-    let out = FrameOutput::new(gpu, width, height, Profile::Zero).unwrap();
+    let source = GpuPicture::new(gpu, width, height, profile).unwrap();
+    let out = FrameOutput::new(gpu, width, height, profile).unwrap();
     let statics = StaticMap::new(gpu, width, height).unwrap();
-    let kept = [(); 2].map(|()| Kept::new(gpu, width, height).unwrap());
+    let kept = [(); 2].map(|()| Kept::new(gpu, width, height, profile).unwrap());
     let [y, u, v] = &source.planes;
     let [recon_y, recon_u, recon_v] = &out.recon.planes;
     let state = [
@@ -63,7 +63,7 @@ fn a_kept_frame_comes_back<G: Gpu>(gpu: &G) {
             let words = bytes.as_chunks::<4>().0;
             assert!(
                 words.iter().all(|&w| u32::from_le_bytes(w) == word),
-                "{}: buffer {at} of the frame at {first}",
+                "{}: buffer {at} of the frame at {first} in {profile:?}",
                 gpu.name()
             );
         }
@@ -73,7 +73,9 @@ fn a_kept_frame_comes_back<G: Gpu>(gpu: &G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_a_kept_frame_comes_back() {
-    a_kept_frame_comes_back(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    a_kept_frame_comes_back(&gpu, Profile::Zero);
+    a_kept_frame_comes_back(&gpu, Profile::Two);
 }
 
 #[test]
@@ -81,6 +83,8 @@ fn cuda_a_kept_frame_comes_back() {
 fn vulkan_a_kept_frame_comes_back() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        a_kept_frame_comes_back(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        a_kept_frame_comes_back(&gpu, Profile::Zero);
+        a_kept_frame_comes_back(&gpu, Profile::Two);
     }
 }

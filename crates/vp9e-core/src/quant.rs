@@ -24,7 +24,7 @@ pub(crate) fn lookup(table: &[i16; 256], index: usize) -> i32 {
 }
 
 /// The step sizes by quantizer index at a profile's bit depth, for DC and AC.
-pub(crate) fn steps(profile: Profile) -> [&'static [i16; 256]; 2] {
+pub fn steps(profile: Profile) -> [&'static [i16; 256]; 2] {
     match profile {
         Profile::Zero => [&DC_QLOOKUP, &AC_QLOOKUP],
         Profile::Two => [&DC_QLOOKUP_10, &AC_QLOOKUP_10],

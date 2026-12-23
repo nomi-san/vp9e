@@ -5,12 +5,18 @@
 //! frame before for a P frame, from the grey frame's for a key frame. A frame not marked costs a
 //! dispatch that reads one word.
 
+use vp9e_core::header::Profile;
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
 use vp9e_kernels::param_bytes;
 use vp9e_kernels::replace_frame::{self, Range};
 
-/// 8-bit samples, four to a word, at mid grey.
-pub const GREY: u32 = 0x8080_8080;
+/// A word of samples of `profile` at mid grey.
+pub fn grey(profile: Profile) -> u32 {
+    match profile {
+        Profile::Zero => 0x8080_8080,
+        Profile::Two => 0x0200_0200,
+    }
+}
 
 /// Ranges to restore, in device memory.
 #[derive(Debug)]

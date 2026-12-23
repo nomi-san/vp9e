@@ -15,7 +15,8 @@
 //! and frame rate change between its frames, whose sizes follow, without a key frame (D281). A
 //! stream that passes its bitrate at the coarsest quantizer keeps up all the same (D290). Each
 //! preset codes vectors as fine as its search goes (D292). Pictures larger than the frames are
-//! scaled down to them as vp9e-ref scales them (D315).
+//! scaled down to them as vp9e-ref scales them (D315). Sessions of 10-bit frames do all but the
+//! last alike, from P010 pictures (D333).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -32,47 +33,112 @@ use vp9e::session::{
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, STATIC_SEGMENT};
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::write_uncompressed_header;
-use vp9e_core::header::InterpFilter;
+use vp9e_core::header::{InterpFilter, Profile};
 use vp9e_core::modes::{BlockInfo, Mv, Prediction};
+use vp9e_core::quant::steps;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_ref::color::scale_down;
 use vp9e_ref::inter::translate;
+use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{Rng, textured_picture};
 
-/// A test picture in both input formats: NV12 planes and BGRA pixels.
-struct Source {
-    luma: Vec<u8>,
-    uv: Vec<u8>,
+/// A test picture as sessions take it: the planes of NV12 or, of 10-bit samples, of P010, and the
+/// BGRA pixels of 8-bit ones.
+struct Source<S = u8> {
+    luma: Vec<S>,
+    uv: Vec<S>,
     bgra: Vec<u8>,
 }
 
-/// Random content in flat runs, so that blocks are neither all alike nor all noise.
-fn source(width: usize, height: usize, rng: &mut Rng) -> Source {
-    let mut runs = |len: usize| {
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let value = rng.below(256) as u8;
-            let run = 1 + rng.below(24) as usize;
-            out.extend(std::iter::repeat_n(value, run.min(len - out.len())));
-        }
-        out
-    };
+/// The sample of the level that `y` is at 8 bits.
+fn level<S: Sample>(y: u8) -> S {
+    S::clip(i64::from(y) << (S::BIT_DEPTH - 8))
+}
+
+/// `len` samples of random levels in flat runs, so that blocks are neither all alike nor all noise.
+fn runs<S: Sample>(len: usize, rng: &mut Rng) -> Vec<S> {
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        let value = S::clip(rng.below(1 << S::BIT_DEPTH) as i64);
+        let run = 1 + rng.below(24) as usize;
+        out.extend(std::iter::repeat_n(value, run.min(len - out.len())));
+    }
+    out
+}
+
+/// A picture of random runs.
+fn source<S: Sample>(width: usize, height: usize, rng: &mut Rng) -> Source<S> {
     Source {
-        luma: runs(width * height),
-        uv: runs(2 * width.div_ceil(2) * height.div_ceil(2)),
-        bgra: runs(4 * width * height),
+        luma: runs(width * height, rng),
+        uv: runs(2 * width.div_ceil(2) * height.div_ceil(2), rng),
+        bgra: runs(4 * width * height, rng),
+    }
+}
+
+/// Encodes a picture given as NV12's planes, or as P010's, by its samples' depth. The low six bits
+/// of a P010 sample, which count for nothing, are set.
+fn encode_planes<S: Sample, G: Gpu>(
+    session: &Session<G>,
+    (luma, uv): (&[S], &[S]),
+    timestamp: u64,
+    force_key: bool,
+) -> Result<Ticket, Error> {
+    let bytes = |samples: &[S]| -> Vec<u8> {
+        match S::PROFILE {
+            Profile::Zero => samples.iter().flat_map(|s| s.bytes()).collect(),
+            Profile::Two => samples
+                .iter()
+                .flat_map(|s| (u16::try_from(s.value()).unwrap() << 6 | 63).to_le_bytes())
+                .collect(),
+        }
+    };
+    let (luma, uv) = (&bytes(luma), &bytes(uv));
+    let luma_pitch = session.params().input().0 * size_of::<S>();
+    let uv_pitch = 2 * session.params().input().0.div_ceil(2) * size_of::<S>();
+    let picture = match S::PROFILE {
+        Profile::Zero => Picture::Nv12 {
+            luma,
+            luma_pitch,
+            uv,
+            uv_pitch,
+        },
+        Profile::Two => Picture::P010 {
+            luma,
+            luma_pitch,
+            uv,
+            uv_pitch,
+        },
+    };
+    session.encode(&Input {
+        picture,
+        timestamp,
+        force_key,
+    })
+}
+
+/// Encodes `source` ([`encode_planes`]).
+fn encode<S: Sample, G: Gpu>(
+    session: &Session<G>,
+    source: &Source<S>,
+    timestamp: u64,
+    force_key: bool,
+) -> Result<Ticket, Error> {
+    encode_planes(session, (&source.luma, &source.uv), timestamp, force_key)
+}
+
+fn bgra<S>(source: &Source<S>, width: usize) -> Picture<'_> {
+    Picture::Bgra {
+        pixels: &source.bgra,
+        pitch: 4 * width,
     }
 }
 
 /// Picks NV12 or BGRA for frame `n`.
 fn picture(source: &Source, width: usize, n: usize) -> Picture<'_> {
     if n % 3 == 2 {
-        Picture::Bgra {
-            pixels: &source.bgra,
-            pitch: 4 * width,
-        }
+        bgra(source, width)
     } else {
         Picture::Nv12 {
             luma: &source.luma,
@@ -84,7 +150,7 @@ fn picture(source: &Source, width: usize, n: usize) -> Picture<'_> {
 }
 
 /// Decodes a stream with rusty_vp9 into each frame's visible planes.
-fn decode(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {
+fn decode<S: Sample>(frames: &[Vec<u8>]) -> Vec<[Vec<S>; 3]> {
     let mut decoder = rusty_vp9::Vp9Decoder::new();
     frames
         .iter()
@@ -99,7 +165,7 @@ fn decode(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {
                 (0..ph)
                     .flat_map(|row| {
                         let start = row * frame.strides[p];
-                        frame.planes[p][start..start + pw].iter().copied()
+                        S::read(&frame.planes[p][start..start + pw * size_of::<S>()])
                     })
                     .collect()
             })
@@ -107,8 +173,13 @@ fn decode(frames: &[Vec<u8>]) -> Vec<[Vec<u8>; 3]> {
         .collect()
 }
 
-/// The visible planes of a read-back reconstruction.
-fn visible(recon: [&[u8]; 3], strides: [usize; 3], width: usize, height: usize) -> [Vec<u8>; 3] {
+/// The visible planes of a read-back reconstruction, `strides` bytes a row.
+fn visible<S: Sample>(
+    recon: [&[u8]; 3],
+    strides: [usize; 3],
+    width: usize,
+    height: usize,
+) -> [Vec<S>; 3] {
     let sizes = [
         (width, height),
         (width.div_ceil(2), height.div_ceil(2)),
@@ -117,47 +188,38 @@ fn visible(recon: [&[u8]; 3], strides: [usize; 3], width: usize, height: usize) 
     std::array::from_fn(|p| {
         let (w, h) = sizes[p];
         (0..h)
-            .flat_map(|row| {
-                recon[p][row * strides[p]..row * strides[p] + w]
-                    .iter()
-                    .copied()
-            })
+            .flat_map(|row| S::read(&recon[p][row * strides[p]..][..w * size_of::<S>()]))
             .collect()
     })
 }
 
 /// A picture of noise, which no quantizer codes small.
-fn noise(width: usize, height: usize, rng: &mut Rng) -> Source {
-    let mut bytes = |len: usize| (0..len).map(|_| rng.below(256) as u8).collect::<Vec<_>>();
+fn noise<S: Sample>(width: usize, height: usize, rng: &mut Rng) -> Source<S> {
+    let mut samples = |len: usize| -> Vec<S> {
+        let mut sample = || S::clip(rng.below(1 << S::BIT_DEPTH) as i64);
+        (0..len).map(|_| sample()).collect()
+    };
     Source {
-        luma: bytes(width * height),
-        uv: bytes(2 * width.div_ceil(2) * height.div_ceil(2)),
-        bgra: bytes(4 * width * height),
+        luma: samples(width * height),
+        uv: samples(2 * width.div_ceil(2) * height.div_ceil(2)),
+        bgra: Vec::new(),
     }
 }
 
-/// A flat picture of luma `y`, which every quantizer codes small.
-fn flat(width: usize, height: usize, y: u8) -> Source {
+/// A flat picture of luma `y` at 8 bits, which every quantizer codes small.
+fn flat<S: Sample>(width: usize, height: usize, y: u8) -> Source<S> {
     Source {
-        luma: vec![y; width * height],
-        uv: vec![128; 2 * width.div_ceil(2) * height.div_ceil(2)],
-        bgra: vec![y; 4 * width * height],
-    }
-}
-
-fn nv12<'a>(source: &'a Source, width: usize) -> Picture<'a> {
-    Picture::Nv12 {
-        luma: &source.luma,
-        luma_pitch: width,
-        uv: &source.uv,
-        uv_pitch: 2 * width.div_ceil(2),
+        luma: vec![level(y); width * height],
+        uv: vec![level(128); 2 * width.div_ceil(2) * height.div_ceil(2)],
+        bgra: Vec::new(),
     }
 }
 
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_frames_over_the_cap_are_replaced() {
-    frames_over_the_cap_are_replaced(|| CudaDevice::open(0).unwrap());
+    frames_over_the_cap_are_replaced::<u8, _>(|| CudaDevice::open(0).unwrap());
+    frames_over_the_cap_are_replaced::<u16, _>(|| CudaDevice::open(0).unwrap());
 }
 
 #[test]
@@ -165,26 +227,22 @@ fn cuda_frames_over_the_cap_are_replaced() {
 fn vulkan_frames_over_the_cap_are_replaced() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        frames_over_the_cap_are_replaced(|| instance.open(device).unwrap());
+        frames_over_the_cap_are_replaced::<u8, _>(|| instance.open(device).unwrap());
+        frames_over_the_cap_are_replaced::<u16, _>(|| instance.open(device).unwrap());
     }
 }
 
 /// A frame's bytes, whether it was replaced, and its read-back reconstruction unless it was.
-type Coded = (Vec<u8>, bool, Option<[Vec<u8>; 3]>);
+type Coded<S> = (Vec<u8>, bool, Option<[Vec<S>; 3]>);
 
 /// Codes `order`, each `(picture, force_key)`, one frame at a time.
-fn code<G: Gpu>(session: &Session<G>, order: &[(&Source, bool)]) -> Vec<Coded> {
+fn code<S: Sample, G: Gpu>(session: &Session<G>, order: &[(&Source<S>, bool)]) -> Vec<Coded<S>> {
     let SessionParams { width, height, .. } = *session.params();
     order
         .iter()
         .enumerate()
         .map(|(n, &(source, force_key))| {
-            let input = Input {
-                picture: nv12(source, width),
-                timestamp: n as u64,
-                force_key,
-            };
-            let ticket = session.encode(&input).unwrap();
+            let ticket = encode(session, source, n as u64, force_key).unwrap();
             let output = session.lock(ticket, Duration::MAX).unwrap();
             let replaced = output.info().replaced;
             let recon = output
@@ -199,9 +257,9 @@ fn code<G: Gpu>(session: &Session<G>, order: &[(&Source, bool)]) -> Vec<Coded> {
 
 /// Every frame decodes as its read-back reconstruction, a replaced P frame as the frame before,
 /// and a replaced key frame as flat grey.
-fn decodes_as_coded(frames: &[Coded], what: &str) {
+fn decodes_as_coded<S: Sample>(frames: &[Coded<S>], what: &str) {
     let bytes: Vec<Vec<u8>> = frames.iter().map(|f| f.0.clone()).collect();
-    let decoded = decode(&bytes);
+    let decoded = decode::<S>(&bytes);
     for (n, ((_, replaced, recon), picture)) in frames.iter().zip(&decoded).enumerate() {
         match recon {
             Some(recon) => assert!(picture == recon, "{what}: frame {n} decodes differently"),
@@ -209,7 +267,7 @@ fn decodes_as_coded(frames: &[Coded], what: &str) {
             None => {
                 assert!(*replaced, "{what}: frame {n}");
                 assert!(
-                    picture.iter().flatten().all(|&s| s == 128),
+                    picture.iter().flatten().all(|&s| s == level(128)),
                     "{what}: frame {n} is neither the frame before nor grey"
                 );
             }
@@ -223,29 +281,30 @@ fn decodes_as_coded(frames: &[Coded], what: &str) {
 /// model low, so that the noise overshoots its prediction: one the model predicts comes in under
 /// the cap. No frame is larger than the cap. And all the same with a cap no frame comes near,
 /// for want of room in the entropy coder: the frames have more symbols than it holds.
-fn frames_over_the_cap_are_replaced<G: Gpu>(open: impl Fn() -> G) {
+fn frames_over_the_cap_are_replaced<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     for percent in [5, 1000] {
-        frames_over_a_cap_are_replaced(open(), percent);
+        frames_over_a_cap_are_replaced::<S, _>(open(), percent);
     }
 }
 
-fn frames_over_a_cap_are_replaced<G: Gpu>(gpu: G, percent: u32) {
+fn frames_over_a_cap_are_replaced<S: Sample, G: Gpu>(gpu: G, percent: u32) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x6361_7070_6564);
-    let sources: Vec<Source> = (0..4).map(|_| noise(width, height, &mut rng)).collect();
+    let sources: Vec<Source<S>> = (0..4).map(|_| noise(width, height, &mut rng)).collect();
     let mut rate = Rate::constant_q(1);
     rate.max_frame_percent = percent;
     let session = Session::new(
         gpu,
         SessionParams {
             readback: true,
+            profile: S::PROFILE,
             ..SessionParams::new(width, height, rate)
         },
     )
     .unwrap();
     let what = format!("{width}x{height} at {percent}% on {}", session.gpu().name());
     let still = flat(width, height, 90);
-    let order: Vec<(&Source, bool)> = (0..10)
+    let order: Vec<(&Source<S>, bool)> = (0..10)
         .map(|n| match n {
             5 => (&still, true),
             _ => (&sources[n % sources.len()], n == 6),
@@ -264,22 +323,21 @@ fn frames_over_a_cap_are_replaced<G: Gpu>(gpu: G, percent: u32) {
         frames[0].1 && frames[6].1,
         "{what}: the key frames came out"
     );
-    assert_eq!(frames[1].0, [0x88], "{what}: frame 1 shows LAST again");
+    // The frame marker, the profile, show_existing_frame and slot 0.
+    let last = match S::PROFILE {
+        Profile::Zero => 0x88,
+        Profile::Two => 0x98,
+    };
+    assert_eq!(frames[1].0, [last], "{what}: frame 1 shows LAST again");
     decodes_as_coded(&frames, &what);
 
     // After a grey key frame, a grey picture has nothing to code: every superblock is unchanged
     // and settled, its blocks all skipped, and goes into the static segment.
-    let grey = flat(width, height, 128);
+    let grey = flat::<S>(width, height, 128);
     let after = code(&session, &[(&still, true), (&sources[0], true)]);
     assert!(after[1].1, "{what}: the key frame came out");
-    let input = Input {
-        picture: nv12(&grey, width),
-        timestamp: 99,
-        force_key: false,
-    };
-    let output = session
-        .lock(session.encode(&input).unwrap(), Duration::MAX)
-        .unwrap();
+    let ticket = encode(&session, &grey, 99, false).unwrap();
+    let output = session.lock(ticket, Duration::MAX).unwrap();
     let back = output.readback().unwrap().unwrap();
     let cells = back.cells.as_chunks::<4>().0;
     assert!(
@@ -293,10 +351,14 @@ fn frames_over_a_cap_are_replaced<G: Gpu>(gpu: G, percent: u32) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_a_replaced_frame_leaves_no_trace() {
-    a_replaced_frame_leaves_no_trace(|| CudaDevice::open(0).unwrap());
-    a_viewer_recovers_from_lost_frames(|| CudaDevice::open(0).unwrap());
-    a_recovered_picture_refines_as_far(|| CudaDevice::open(0).unwrap());
-    replaced_frames_are_not_recovered_from(|| CudaDevice::open(0).unwrap());
+    a_replaced_frame_leaves_no_trace::<u8, _>(|| CudaDevice::open(0).unwrap());
+    a_replaced_frame_leaves_no_trace::<u16, _>(|| CudaDevice::open(0).unwrap());
+    a_viewer_recovers_from_lost_frames::<u8, _>(|| CudaDevice::open(0).unwrap());
+    a_viewer_recovers_from_lost_frames::<u16, _>(|| CudaDevice::open(0).unwrap());
+    a_recovered_picture_refines_as_far::<u8, _>(|| CudaDevice::open(0).unwrap());
+    a_recovered_picture_refines_as_far::<u16, _>(|| CudaDevice::open(0).unwrap());
+    replaced_frames_are_not_recovered_from::<u8, _>(|| CudaDevice::open(0).unwrap());
+    replaced_frames_are_not_recovered_from::<u16, _>(|| CudaDevice::open(0).unwrap());
 }
 
 #[test]
@@ -304,10 +366,14 @@ fn cuda_a_replaced_frame_leaves_no_trace() {
 fn vulkan_a_replaced_frame_leaves_no_trace() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        a_replaced_frame_leaves_no_trace(|| instance.open(device).unwrap());
-        a_viewer_recovers_from_lost_frames(|| instance.open(device).unwrap());
-        a_recovered_picture_refines_as_far(|| instance.open(device).unwrap());
-        replaced_frames_are_not_recovered_from(|| instance.open(device).unwrap());
+        a_replaced_frame_leaves_no_trace::<u8, _>(|| instance.open(device).unwrap());
+        a_replaced_frame_leaves_no_trace::<u16, _>(|| instance.open(device).unwrap());
+        a_viewer_recovers_from_lost_frames::<u8, _>(|| instance.open(device).unwrap());
+        a_viewer_recovers_from_lost_frames::<u16, _>(|| instance.open(device).unwrap());
+        a_recovered_picture_refines_as_far::<u8, _>(|| instance.open(device).unwrap());
+        a_recovered_picture_refines_as_far::<u16, _>(|| instance.open(device).unwrap());
+        replaced_frames_are_not_recovered_from::<u8, _>(|| instance.open(device).unwrap());
+        replaced_frames_are_not_recovered_from::<u16, _>(|| instance.open(device).unwrap());
     }
 }
 
@@ -325,7 +391,7 @@ fn unkept(frame: &[u8]) -> Vec<u8> {
 /// cap replaces, then the flat picture again: the frames after the noise must code byte for byte
 /// as those of a stream that never had it, but for the slots they are kept in, and decode as their
 /// reconstructions.
-fn a_replaced_frame_leaves_no_trace<G: Gpu>(open: impl Fn() -> G) {
+fn a_replaced_frame_leaves_no_trace<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x0074_7261_6365);
     let (first, second) = (flat(width, height, 60), flat(width, height, 160));
@@ -334,9 +400,10 @@ fn a_replaced_frame_leaves_no_trace<G: Gpu>(open: impl Fn() -> G) {
     rate.max_frame_percent = 3;
     let params = SessionParams {
         readback: true,
+        profile: S::PROFILE,
         ..SessionParams::new(width, height, rate)
     };
-    let mut with: Vec<(&Source, bool)> = vec![(&first, false)];
+    let mut with: Vec<(&Source<S>, bool)> = vec![(&first, false)];
     with.extend((0..10).map(|_| (&second, false)));
     let without = with.clone();
     with.push((&hiss, false));
@@ -380,8 +447,8 @@ impl Viewer {
 
     /// It shows each frame it decodes as the session reconstructed it, `recons` by ticket, but for
     /// those replaced.
-    fn shows(&self, recons: &[Option<[Vec<u8>; 3]>], what: &str) {
-        for (n, picture) in self.has.iter().zip(decode(&self.bytes)) {
+    fn shows<S: Sample>(&self, recons: &[Option<[Vec<S>; 3]>], what: &str) {
+        for (n, picture) in self.has.iter().zip(decode::<S>(&self.bytes)) {
             if let Some(recon) = &recons[*n as usize] {
                 assert!(picture == *recon, "{what}: frame {n} decodes differently");
             }
@@ -393,9 +460,9 @@ impl Viewer {
 /// says the viewer lacks, if any, for a viewer that the frames of `lost` never reach and for one
 /// that they all do; both show what they can decode as it was coded. Each frame's reference, and
 /// whether it was replaced; and the frames the first viewer decoded.
-fn code_for_viewers<G: Gpu>(
+fn code_for_viewers<S: Sample, G: Gpu>(
     session: &Session<G>,
-    pictures: &[&Source],
+    pictures: &[&Source<S>],
     lost: &[u64],
     reports: &[(u64, u64, u64)],
 ) -> (Vec<(u64, bool)>, Vec<u64>) {
@@ -417,7 +484,7 @@ fn code_for_viewers<G: Gpu>(
             output
                 .readback()
                 .unwrap()
-                .map(|back| visible(back.recon, back.strides, width, height)),
+                .map(|back| visible::<S>(back.recon, back.strides, width, height)),
         );
         if !lost.contains(&ticket.0) {
             viewer.take(info, output.bytes());
@@ -429,12 +496,7 @@ fn code_for_viewers<G: Gpu>(
         if let Some(&(_, first, last)) = reports.iter().find(|r| r.0 == n) {
             assert_eq!(session.invalidate(Ticket(first), Ticket(last)), Ok(()));
         }
-        let input = Input {
-            picture: nv12(picture, width),
-            timestamp: n,
-            force_key: false,
-        };
-        waiting.push_back(session.encode(&input).unwrap());
+        waiting.push_back(encode(session, picture, n, false).unwrap());
         if waiting.len() == frames_in_flight {
             take(waiting.pop_front().unwrap());
         }
@@ -447,9 +509,9 @@ fn code_for_viewers<G: Gpu>(
     let flat = 240 * width + width / 2;
     for (n, (recon, picture)) in recons.iter().zip(pictures).enumerate() {
         if let Some([luma, ..]) = recon {
-            let (shown, there) = (luma[flat], picture.luma[flat]);
+            let [shown, there] = [luma[flat], picture.luma[flat]].map(S::value);
             assert!(
-                shown.abs_diff(there) < 24,
+                shown.abs_diff(there) >> (S::BIT_DEPTH - 8) < 24,
                 "{what}: {n}: {shown} for {there}"
             );
         }
@@ -465,13 +527,13 @@ fn code_for_viewers<G: Gpu>(
 /// frame again; one of every frame there was takes a key frame, which is kept too. The first
 /// recovery frame's vectors are its reference's own, so that predicting them from that frame's
 /// blocks, which an error resilient frame may not, would show.
-fn a_viewer_recovers_from_lost_frames<G: Gpu>(open: impl Fn() -> G) {
+fn a_viewer_recovers_from_lost_frames<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     assert_eq!((INTERVAL, KEPT), (4, 7), "the tickets below follow them");
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x6c6f_7374);
-    let tall = source(width, height + 4 * 36, &mut rng);
+    let tall = source::<S>(width, height + 4 * 36, &mut rng);
     let still = source(width, height, &mut rng);
-    let pictures: Vec<Source> = (0..36)
+    let pictures: Vec<Source<S>> = (0..36)
         .map(|n| {
             // Frame 13 is as far from frame 8 as each frame is from the one before.
             let top = 4 * width * if n < 13 { n } else { n - 4 };
@@ -483,7 +545,7 @@ fn a_viewer_recovers_from_lost_frames<G: Gpu>(open: impl Fn() -> G) {
                 20..28 => 100,
                 _ => 220,
             };
-            luma[192 * width..].fill(strip);
+            luma[192 * width..].fill(level(strip));
             Source {
                 luma,
                 uv: still.uv.clone(),
@@ -495,9 +557,10 @@ fn a_viewer_recovers_from_lost_frames<G: Gpu>(open: impl Fn() -> G) {
         content: Content::Screen,
         readback: true,
         frames_in_flight,
+        profile: S::PROFILE,
         ..SessionParams::new(width, height, Rate::cbr(2_000_000, (30, 1)))
     };
-    let order: Vec<&Source> = pictures.iter().collect();
+    let order: Vec<&Source<S>> = pictures.iter().collect();
     let lost = [10, 17, 19, 27];
     let reports = [
         (13, 10, 12),
@@ -540,15 +603,16 @@ fn a_viewer_recovers_from_lost_frames<G: Gpu>(open: impl Fn() -> G) {
 /// A still picture under a bitrate, refined from a coarse key frame on, run by the replaced frames'
 /// tests: a viewer that loses frames of the refinement starts again from a coarser one, and is
 /// shown the picture as fine in the end as one that lost nothing.
-fn a_recovered_picture_refines_as_far<G: Gpu>(open: impl Fn() -> G) {
+fn a_recovered_picture_refines_as_far<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x6c6f_7374_0071);
-    let still = source(width, height, &mut rng);
+    let still = source::<S>(width, height, &mut rng);
     let mut rate = Rate::cbr(600_000, (30, 1));
     rate.q_range = (80, 255);
     let params = SessionParams {
         content: Content::Screen,
         readback: true,
+        profile: S::PROFILE,
         ..SessionParams::new(width, height, rate)
     };
     // The frames until nothing is left to refine, and the last one's summed squared error.
@@ -558,23 +622,17 @@ fn a_recovered_picture_refines_as_far<G: Gpu>(open: impl Fn() -> G) {
             if lost && n == 21 {
                 session.invalidate(Ticket(13), Ticket(20)).unwrap();
             }
-            let input = Input {
-                picture: nv12(&still, width),
-                timestamp: n,
-                force_key: false,
-            };
-            let output = session
-                .lock(session.encode(&input).unwrap(), Duration::MAX)
-                .unwrap();
+            let ticket = encode(&session, &still, n, false).unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
             let info = output.info();
             assert!(!lost || n != 21 || info.reference == Ticket(12));
             if n > 21 && !info.refinement_pending {
                 let back = output.readback().unwrap().unwrap();
-                let [luma, ..] = visible(back.recon, back.strides, width, height);
+                let [luma, ..] = visible::<S>(back.recon, back.strides, width, height);
                 let error: u64 = luma
                     .iter()
                     .zip(&still.luma)
-                    .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+                    .map(|(a, b)| u64::from(a.value().abs_diff(b.value())).pow(2))
                     .sum();
                 return (n, error);
             }
@@ -595,18 +653,21 @@ fn a_recovered_picture_refines_as_far<G: Gpu>(open: impl Fn() -> G) {
 /// older frame is left: the next loss takes a key frame. With more frames in flight, the losses are
 /// reported before it is known that frame 12, a kept one, and the recovery frame 19 are replaced:
 /// the one is passed over, and nothing from before the other is taken.
-fn replaced_frames_are_not_recovered_from<G: Gpu>(open: impl Fn() -> G) {
+fn replaced_frames_are_not_recovered_from<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x6c6f_7374_2121);
-    let (first, second) = (flat(width, height, 60), flat(width, height, 160));
+    let (first, second) = (flat::<S>(width, height, 60), flat(width, height, 160));
     let hiss = noise(width, height, &mut rng);
     let mut rate = Rate::constant_q(100);
-    rate.max_frame_percent = 3;
+    // Under what noise takes at the coarsest quantizer: about 3% of the raw picture, 2% at 10 bits,
+    // where libvpx's reciprocal of the step is less exact.
+    rate.max_frame_percent = 1;
     // The references of the frames after the reports, and the frames the viewer decodes.
     let run = |frames_in_flight, noisy: [usize; 2], lost: &[u64], reports: &[(u64, u64, u64)]| {
         let params = SessionParams {
             readback: true,
             frames_in_flight,
+            profile: S::PROFILE,
             ..SessionParams::new(width, height, rate)
         };
         let session = Session::new(open(), params).unwrap();
@@ -637,11 +698,15 @@ fn replaced_frames_are_not_recovered_from<G: Gpu>(open: impl Fn() -> G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_bitrate_streams_carry_their_quantizers() {
-    bitrate_streams_carry_their_quantizers(CudaDevice::open(0).unwrap());
-    scene_changes_take_the_quantizers_their_bounds_fit(CudaDevice::open(0).unwrap());
-    a_frame_far_over_the_vbv_is_coded_again(|| CudaDevice::open(0).unwrap());
+    bitrate_streams_carry_their_quantizers::<u8, _>(CudaDevice::open(0).unwrap());
+    bitrate_streams_carry_their_quantizers::<u16, _>(CudaDevice::open(0).unwrap());
+    scene_changes_take_the_quantizers_their_bounds_fit::<u8, _>(CudaDevice::open(0).unwrap());
+    scene_changes_take_the_quantizers_their_bounds_fit::<u16, _>(CudaDevice::open(0).unwrap());
+    a_frame_far_over_the_vbv_is_coded_again::<u8, _>(|| CudaDevice::open(0).unwrap());
+    a_frame_far_over_the_vbv_is_coded_again::<u16, _>(|| CudaDevice::open(0).unwrap());
     a_session_changes_its_rates_between_frames(|| CudaDevice::open(0).unwrap());
-    a_stream_past_its_bitrate_keeps_up(|| CudaDevice::open(0).unwrap());
+    a_stream_past_its_bitrate_keeps_up::<u8, _>(|| CudaDevice::open(0).unwrap());
+    a_stream_past_its_bitrate_keeps_up::<u16, _>(|| CudaDevice::open(0).unwrap());
 }
 
 /// With the scene change, the frame coded again, the changed rates and the stream past its
@@ -652,21 +717,27 @@ fn cuda_bitrate_streams_carry_their_quantizers() {
 fn vulkan_bitrate_streams_carry_their_quantizers() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        bitrate_streams_carry_their_quantizers(instance.open(device).unwrap());
-        scene_changes_take_the_quantizers_their_bounds_fit(instance.open(device).unwrap());
-        a_frame_far_over_the_vbv_is_coded_again(|| instance.open(device).unwrap());
+        bitrate_streams_carry_their_quantizers::<u8, _>(instance.open(device).unwrap());
+        bitrate_streams_carry_their_quantizers::<u16, _>(instance.open(device).unwrap());
+        scene_changes_take_the_quantizers_their_bounds_fit::<u8, _>(instance.open(device).unwrap());
+        scene_changes_take_the_quantizers_their_bounds_fit::<u16, _>(
+            instance.open(device).unwrap(),
+        );
+        a_frame_far_over_the_vbv_is_coded_again::<u8, _>(|| instance.open(device).unwrap());
+        a_frame_far_over_the_vbv_is_coded_again::<u16, _>(|| instance.open(device).unwrap());
         a_session_changes_its_rates_between_frames(|| instance.open(device).unwrap());
-        a_stream_past_its_bitrate_keeps_up(|| instance.open(device).unwrap());
+        a_stream_past_its_bitrate_keeps_up::<u8, _>(|| instance.open(device).unwrap());
+        a_stream_past_its_bitrate_keeps_up::<u16, _>(|| instance.open(device).unwrap());
     }
 }
 
 /// A still picture for long enough that its superblocks turn static, then another, then the
 /// second with a strip of the first: the GPU's quantizer is not the host's for the whole frame,
 /// and the header the host wrote must carry the GPU's.
-fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
+fn bitrate_streams_carry_their_quantizers<S: Sample, G: Gpu>(gpu: G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x0062_6974_7261_7465);
-    let first = source(width, height, &mut rng);
+    let first = source::<S>(width, height, &mut rng);
     let second = source(width, height, &mut rng);
     let mut mixed = Source {
         luma: second.luma.clone(),
@@ -684,30 +755,20 @@ fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
         SessionParams {
             content: Content::Screen,
             readback: true,
+            profile: S::PROFILE,
             ..SessionParams::new(width, height, rate)
         },
     )
     .unwrap();
     let what = format!("{width}x{height} on {}", session.gpu().name());
-    let order: Vec<&Source> = (0..14)
+    let order: Vec<&Source<S>> = (0..14)
         .map(|_| &first)
         .chain((0..4).map(|_| &second))
         .chain((0..4).map(|_| &mixed))
         .collect();
     let (mut frames, mut recons, mut qs) = (Vec::new(), Vec::new(), Vec::new());
     for (n, source) in order.into_iter().enumerate() {
-        let input = Input {
-            // NV12 only: BGRA converts to other samples.
-            picture: Picture::Nv12 {
-                luma: &source.luma,
-                luma_pitch: width,
-                uv: &source.uv,
-                uv_pitch: 2 * width.div_ceil(2),
-            },
-            timestamp: n as u64,
-            force_key: false,
-        };
-        let ticket = session.encode(&input).unwrap();
+        let ticket = encode(&session, source, n as u64, false).unwrap();
         let output = session.lock(ticket, Duration::MAX).unwrap();
         let back = output.readback().unwrap().unwrap();
         let header = back.header;
@@ -732,7 +793,7 @@ fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
         frames.push(output.bytes().to_vec());
         qs.push(header.quantization.base_q_idx);
     }
-    for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+    for (n, (decoded, recon)) in decode::<S>(&frames).iter().zip(&recons).enumerate() {
         assert!(decoded == recon, "{what}: frame {n} decodes differently");
     }
     qs.sort_unstable();
@@ -743,7 +804,8 @@ fn bitrate_streams_carry_their_quantizers<G: Gpu>(gpu: G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_scrolling_refreshes_moved_content() {
-    scrolling_refreshes_moved_content(CudaDevice::open(0).unwrap());
+    scrolling_refreshes_moved_content::<u8, _>(CudaDevice::open(0).unwrap());
+    scrolling_refreshes_moved_content::<u16, _>(CudaDevice::open(0).unwrap());
 }
 
 #[test]
@@ -751,7 +813,8 @@ fn cuda_scrolling_refreshes_moved_content() {
 fn vulkan_scrolling_refreshes_moved_content() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        scrolling_refreshes_moved_content(instance.open(device).unwrap());
+        scrolling_refreshes_moved_content::<u8, _>(instance.open(device).unwrap());
+        scrolling_refreshes_moved_content::<u16, _>(instance.open(device).unwrap());
     }
 }
 
@@ -759,10 +822,10 @@ fn vulkan_scrolling_refreshes_moved_content() {
 /// bitrate: P frames refresh moved content (D137), and each header carries what its frame did,
 /// the refresh segment's quantizer delta and the segment tree's probability, as written; every
 /// frame decodes to its reconstruction.
-fn scrolling_refreshes_moved_content<G: Gpu>(gpu: G) {
+fn scrolling_refreshes_moved_content<S: Sample, G: Gpu>(gpu: G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x0073_6372_6f6c_6c00);
-    let tall = source(width, height + 4 * 24, &mut rng);
+    let tall = source::<S>(width, height + 4 * 24, &mut rng);
     let chroma = 2 * width.div_ceil(2);
     let mut rate = Rate::cbr(400_000, (30, 1));
     rate.vbv = Vbv::Frames {
@@ -774,6 +837,7 @@ fn scrolling_refreshes_moved_content<G: Gpu>(gpu: G) {
         SessionParams {
             content: Content::Screen,
             readback: true,
+            profile: S::PROFILE,
             ..SessionParams::new(width, height, rate)
         },
     )
@@ -781,17 +845,11 @@ fn scrolling_refreshes_moved_content<G: Gpu>(gpu: G) {
     let what = format!("{width}x{height} on {}", session.gpu().name());
     let (mut frames, mut recons, mut refreshed) = (Vec::new(), Vec::new(), 0);
     for n in 0..24 {
-        let input = Input {
-            picture: Picture::Nv12 {
-                luma: &tall.luma[4 * n * width..(4 * n + height) * width],
-                luma_pitch: width,
-                uv: &tall.uv[2 * n * chroma..(2 * n + height / 2) * chroma],
-                uv_pitch: chroma,
-            },
-            timestamp: n as u64,
-            force_key: false,
-        };
-        let ticket = session.encode(&input).unwrap();
+        let planes = (
+            &tall.luma[4 * n * width..(4 * n + height) * width],
+            &tall.uv[2 * n * chroma..(2 * n + height / 2) * chroma],
+        );
+        let ticket = encode_planes(&session, planes, n as u64, false).unwrap();
         let output = session.lock(ticket, Duration::MAX).unwrap();
         let back = output.readback().unwrap().unwrap();
         let header = back.header;
@@ -820,7 +878,7 @@ fn scrolling_refreshes_moved_content<G: Gpu>(gpu: G) {
         recons.push(visible(back.recon, back.strides, width, height));
         frames.push(output.bytes().to_vec());
     }
-    for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+    for (n, (decoded, recon)) in decode::<S>(&frames).iter().zip(&recons).enumerate() {
         assert!(decoded == recon, "{what}: frame {n} decodes differently");
     }
     assert!(
@@ -830,15 +888,15 @@ fn scrolling_refreshes_moved_content<G: Gpu>(gpu: G) {
 }
 
 /// A slide: a flat background and lines of two-level text, dark or light 2x2 squares at random.
-fn slide(width: usize, height: usize, rng: &mut Rng) -> Source {
-    let mut luma = vec![200u8; width * height];
+fn slide<S: Sample>(width: usize, height: usize, rng: &mut Rng) -> Source<S> {
+    let mut luma = vec![level(200); width * height];
     for line in 0..height.saturating_sub(40) / 40 {
         for y in 40 + line * 40..52 + line * 40 {
             for x in 40..width.saturating_sub(40) {
                 if (x + y) % 2 == 0 && rng.below(3) == 0 {
                     for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
                         if y + dy < height && x + dx < width {
-                            luma[(y + dy) * width + x + dx] = 30;
+                            luma[(y + dy) * width + x + dx] = level(30);
                         }
                     }
                 }
@@ -847,8 +905,8 @@ fn slide(width: usize, height: usize, rng: &mut Rng) -> Source {
     }
     Source {
         luma,
-        uv: vec![128; 2 * width.div_ceil(2) * height.div_ceil(2)],
-        bgra: vec![0; 4 * width * height],
+        uv: vec![level(128); 2 * width.div_ceil(2) * height.div_ceil(2)],
+        bgra: Vec::new(),
     }
 }
 
@@ -859,10 +917,10 @@ fn slide(width: usize, height: usize, rng: &mut Rng) -> Source {
 /// worst; the new picture, random runs, is one whose bound fits no finer quantizer, coded at the
 /// worst; the slide is one coded finer, inside the buffer (D270). Headers carry the quantizers,
 /// and every frame decodes to its reconstruction.
-fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
+fn scene_changes_take_the_quantizers_their_bounds_fit<S: Sample, G: Gpu>(gpu: G) {
     let (width, height) = (640, 360);
     let mut rng = Rng::new(0x0073_6365_6e65);
-    let mut first = source(width, height, &mut rng);
+    let mut first = source::<S>(width, height, &mut rng);
     // Its left half flat: a key frame of nothing but random runs has more symbols than the entropy
     // coder has room for.
     for row in first
@@ -870,7 +928,7 @@ fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
         .chunks_mut(width)
         .chain(first.uv.chunks_mut(width))
     {
-        row[..width / 2].fill(128);
+        row[..width / 2].fill(level(128));
     }
     let other = source(width, height, &mut rng);
     let third = source(width, height, &mut rng);
@@ -895,12 +953,13 @@ fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
         SessionParams {
             content: Content::Screen,
             readback: true,
+            profile: S::PROFILE,
             ..SessionParams::new(width, height, rate)
         },
     )
     .unwrap();
     let what = format!("{width}x{height} on {}", session.gpu().name());
-    let order: Vec<&Source> = (0..6)
+    let order: Vec<&Source<S>> = (0..6)
         .map(|_| &first)
         .chain((0..7).map(|_| &half))
         .chain((0..12).map(|_| &third))
@@ -908,12 +967,7 @@ fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
         .collect();
     let (mut frames, mut recons, mut qs) = (Vec::new(), Vec::new(), Vec::new());
     for (n, source) in order.into_iter().enumerate() {
-        let input = Input {
-            picture: nv12(source, width),
-            timestamp: n as u64,
-            force_key: false,
-        };
-        let ticket = session.encode(&input).unwrap();
+        let ticket = encode(&session, source, n as u64, false).unwrap();
         let output = session.lock(ticket, Duration::MAX).unwrap();
         assert!(!output.info().replaced, "{what}: frame {n}");
         let back = output.readback().unwrap().unwrap();
@@ -952,7 +1006,7 @@ fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
         qs[25],
         frames[25].len()
     );
-    for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+    for (n, (decoded, recon)) in decode::<S>(&frames).iter().zip(&recons).enumerate() {
         assert!(decoded == recon, "{what}: frame {n} decodes differently");
     }
 }
@@ -965,17 +1019,17 @@ fn scene_changes_take_the_quantizers_their_bounds_fit<G: Gpu>(gpu: G) {
 /// its scroll by its reference's own vectors, which neither attempt may predict from that frame's.
 /// Either way every frame decodes to its reconstruction, while the picture refines and turns
 /// static.
-fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
+fn a_frame_far_over_the_vbv_is_coded_again<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x0073_6563_6f6e_6421);
-    let strips: Vec<Source> = (0..3).map(|_| source(width, 64, &mut rng)).collect();
+    let strips: Vec<Source<S>> = (0..3).map(|_| source(width, 64, &mut rng)).collect();
     let mut runs = source(width, height, &mut rng);
     let tall = source(width, 64 + 4 * 12, &mut rng);
-    let scroll = |picture: &mut Source, n: usize| {
+    let scroll = |picture: &mut Source<S>, n: usize| {
         let shown = &tall.luma[4 * n * width..][..64 * width];
         picture.luma[..64 * width].copy_from_slice(shown);
     };
-    let pictures: Vec<Source> = (0..12)
+    let pictures: Vec<Source<S>> = (0..12)
         .map(|n| {
             let mut picture = flat(width, height, 200);
             let at = 64 * width;
@@ -986,7 +1040,7 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
         .collect();
     // As far from frame 8, which the recovery frame predicts from, as that is from the one before.
     scroll(&mut runs, 9);
-    let order: Vec<&Source> = pictures.iter().chain((0..14).map(|_| &runs)).collect();
+    let order: Vec<&Source<S>> = pictures.iter().chain((0..14).map(|_| &runs)).collect();
     let runs_at = pictures.len();
     let rate = Rate::cbr(4_000_000, (30, 1));
     let vbv = 4_000_000 / 30 / 8;
@@ -997,19 +1051,13 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
             open(),
             SessionParams {
                 readback: true,
+                profile: S::PROFILE,
                 ..SessionParams::new(width, height, rate)
             },
         )
         .unwrap();
         let what = format!("later {later} on {}", session.gpu().name());
-        let encode = |n: usize| {
-            let input = Input {
-                picture: nv12(order[n], width),
-                timestamp: n as u64,
-                force_key: false,
-            };
-            session.encode(&input).unwrap()
-        };
+        let encode = |n: usize| encode(&session, order[n], n as u64, false).unwrap();
         let (mut frames, mut recons, mut infos) = (Vec::new(), Vec::new(), Vec::new());
         let mut next = encode(0);
         for n in 0..order.len() {
@@ -1044,7 +1092,7 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
                 next = encode(n + 1);
             }
         }
-        for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+        for (n, (decoded, recon)) in decode::<S>(&frames).iter().zip(&recons).enumerate() {
             assert!(decoded == recon, "{what}: frame {n} decodes differently");
         }
         infos
@@ -1067,7 +1115,7 @@ fn a_frame_far_over_the_vbv_is_coded_again<G: Gpu>(open: impl Fn() -> G) {
 
 /// A smooth picture of `width` by `height` whose 16x16 blocks each show a place of `texture`, of
 /// twice the size both ways, up to 8 samples from their own: no two frames' blocks move alike.
-fn turbulence(texture: &[u8], width: usize, height: usize, rng: &mut Rng) -> Source {
+fn turbulence<S: Sample>(texture: &[S], width: usize, height: usize, rng: &mut Rng) -> Source<S> {
     let mut picture = flat(width, height, 128);
     for (row, col) in (0..height / 16).flat_map(|r| (0..width / 16).map(move |c| (r, c))) {
         let (dy, dx) = (rng.below(17) as usize, rng.below(17) as usize);
@@ -1085,22 +1133,24 @@ fn turbulence(texture: &[u8], width: usize, height: usize, rng: &mut Rng) -> Sou
 /// with each. A bit weighs more the further it is behind (D290), for games and screens alike:
 /// frames at the same quantizer come out smaller, until the link falls no further behind, and each
 /// still decodes to its reconstruction.
-fn a_stream_past_its_bitrate_keeps_up<G: Gpu>(open: impl Fn() -> G) {
+fn a_stream_past_its_bitrate_keeps_up<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x6265_6869_6e64);
     // Random levels 12 samples apart, and straight lines between them.
     let (cols, rows) = (2 * width / 12 + 2, 2 * height / 12 + 2);
-    let levels: Vec<usize> = (0..cols * rows).map(|_| rng.below(256) as usize).collect();
-    let texture: Vec<u8> = (0..4 * width * height)
+    let levels: Vec<usize> = (0..cols * rows)
+        .map(|_| rng.below(1 << S::BIT_DEPTH) as usize)
+        .collect();
+    let texture: Vec<S> = (0..4 * width * height)
         .map(|i| {
             let (y, x) = (i / (2 * width), i % (2 * width));
             let (r, fy, c, fx) = (y / 12, y % 12, x / 12, x % 12);
             let at = |r: usize, c: usize| levels[r * cols + c];
             let line = |r: usize| at(r, c) * (12 - fx) + at(r, c + 1) * fx;
-            ((line(r) * (12 - fy) + line(r + 1) * fy) / 144) as u8
+            S::clip(((line(r) * (12 - fy) + line(r + 1) * fy) / 144) as i64)
         })
         .collect();
-    let pictures: Vec<Source> = (0..24)
+    let pictures: Vec<Source<S>> = (0..24)
         .map(|_| turbulence(&texture, width, height, &mut rng))
         .collect();
     let stream = |rate: Rate, content: Content| -> Vec<(u8, usize)> {
@@ -1109,25 +1159,21 @@ fn a_stream_past_its_bitrate_keeps_up<G: Gpu>(open: impl Fn() -> G) {
             SessionParams {
                 content,
                 readback: true,
+                profile: S::PROFILE,
                 ..SessionParams::new(width, height, rate)
             },
         )
         .unwrap();
         let (mut frames, mut recons, mut infos) = (Vec::new(), Vec::new(), Vec::new());
         for (n, source) in pictures.iter().enumerate() {
-            let input = Input {
-                picture: nv12(source, width),
-                timestamp: n as u64,
-                force_key: false,
-            };
-            let ticket = session.encode(&input).unwrap();
+            let ticket = encode(&session, source, n as u64, false).unwrap();
             let output = session.lock(ticket, Duration::MAX).unwrap();
             infos.push((output.info().base_q_idx, output.bytes().len()));
             let back = output.readback().unwrap().unwrap();
             recons.push(visible(back.recon, back.strides, width, height));
             frames.push(output.bytes().to_vec());
         }
-        for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+        for (n, (decoded, recon)) in decode::<S>(&frames).iter().zip(&recons).enumerate() {
             let what = session.gpu().name();
             assert!(decoded == recon, "frame {n} on {what} decodes differently");
         }
@@ -1190,12 +1236,7 @@ fn a_session_changes_its_rates_between_frames<G: Gpu>(open: impl Fn() -> G) {
         let session = Session::new(open(), params).unwrap();
         let (mut out, mut recons) = (Vec::new(), Vec::new());
         for n in 0..frames {
-            let input = Input {
-                picture: nv12(&pictures[n % 3], width),
-                timestamp: n as u64,
-                force_key: false,
-            };
-            let ticket = session.encode(&input).unwrap();
+            let ticket = encode(&session, &pictures[n % 3], n as u64, false).unwrap();
             changes(&session, n);
             let output = session.lock(ticket, Duration::MAX).unwrap();
             assert_eq!(output.info().key, n == 0);
@@ -1204,7 +1245,7 @@ fn a_session_changes_its_rates_between_frames<G: Gpu>(open: impl Fn() -> G) {
             out.push((output.bytes().to_vec(), output.info().coded_again));
         }
         let bytes: Vec<Vec<u8>> = out.iter().map(|(bytes, _)| bytes.clone()).collect();
-        for (n, (decoded, recon)) in decode(&bytes).iter().zip(&recons).enumerate() {
+        for (n, (decoded, recon)) in decode::<u8>(&bytes).iter().zip(&recons).enumerate() {
             assert!(decoded == recon, "frame {n} decodes differently");
         }
         out
@@ -1264,7 +1305,8 @@ fn a_session_changes_its_rates_between_frames<G: Gpu>(open: impl Fn() -> G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_refinement_is_pending_until_a_still_picture_settles() {
-    refinement_is_pending_until_a_still_picture_settles(|| CudaDevice::open(0).unwrap());
+    refinement_is_pending_until_a_still_picture_settles::<u8, _>(|| CudaDevice::open(0).unwrap());
+    refinement_is_pending_until_a_still_picture_settles::<u16, _>(|| CudaDevice::open(0).unwrap());
 }
 
 #[test]
@@ -1272,7 +1314,12 @@ fn cuda_refinement_is_pending_until_a_still_picture_settles() {
 fn vulkan_refinement_is_pending_until_a_still_picture_settles() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        refinement_is_pending_until_a_still_picture_settles(|| instance.open(device).unwrap());
+        refinement_is_pending_until_a_still_picture_settles::<u8, _>(|| {
+            instance.open(device).unwrap()
+        });
+        refinement_is_pending_until_a_still_picture_settles::<u16, _>(|| {
+            instance.open(device).unwrap()
+        });
     }
 }
 
@@ -1280,10 +1327,10 @@ fn vulkan_refinement_is_pending_until_a_still_picture_settles() {
 /// quantizer until its superblocks settle, under a bitrate from a coarse key frame down to the
 /// session's best quantizer, refined within the budget on the way. Then the flag clears, and the
 /// picture coded once more is all static.
-fn refinement_is_pending_until_a_still_picture_settles<G: Gpu>(open: impl Fn() -> G) {
+fn refinement_is_pending_until_a_still_picture_settles<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     let (width, height) = (352, 288);
     let mut rng = Rng::new(0x0070_656e_6469_6e67);
-    let still = source(width, height, &mut rng);
+    let still = source::<S>(width, height, &mut rng);
     let mut cbr = Rate::cbr(300_000, (30, 1));
     cbr.q_range = (80, 255);
     // The rate, the frames it may take, and the best quantizer it refines down to.
@@ -1293,24 +1340,19 @@ fn refinement_is_pending_until_a_still_picture_settles<G: Gpu>(open: impl Fn() -
             SessionParams {
                 content: Content::Screen,
                 readback: true,
+                profile: S::PROFILE,
                 ..SessionParams::new(width, height, rate)
             },
         )
         .unwrap();
         let what = format!("{:?} on {}", rate.mode, session.gpu().name());
-        let mut frames: Vec<Coded> = Vec::new();
+        let mut frames: Vec<Coded<S>> = Vec::new();
         let mut qs = Vec::new();
         let mut cleared = None;
         // The frames while it holds, then one more.
         for n in 0..=limit {
-            let input = Input {
-                picture: nv12(&still, width),
-                timestamp: n as u64,
-                force_key: false,
-            };
-            let output = session
-                .lock(session.encode(&input).unwrap(), Duration::MAX)
-                .unwrap();
+            let ticket = encode(&session, &still, n as u64, false).unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
             let info = *output.info();
             assert!(!info.replaced, "{what}: frame {n} was replaced");
             if n == 0 {
@@ -1358,7 +1400,8 @@ fn refinement_is_pending_until_a_still_picture_settles<G: Gpu>(open: impl Fn() -
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_sessions_code_streams() {
-    sessions_code_streams(|| CudaDevice::open(0).unwrap());
+    sessions_code_streams::<u8, _>(|| CudaDevice::open(0).unwrap());
+    sessions_code_streams::<u16, _>(|| CudaDevice::open(0).unwrap());
 }
 
 #[test]
@@ -1366,28 +1409,43 @@ fn cuda_sessions_code_streams() {
 fn vulkan_sessions_code_streams() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        sessions_code_streams(|| instance.open(device).unwrap());
+        sessions_code_streams::<u8, _>(|| instance.open(device).unwrap());
+        sessions_code_streams::<u16, _>(|| instance.open(device).unwrap());
     }
 }
 
-/// Seven frames at two sizes, with two and three frames in flight: pictures new, repeated and in
-/// BGRA, and a key frame asked for at frame 4.
-fn sessions_code_streams<G: Gpu>(open: impl Fn() -> G) {
+/// Seven frames at two sizes and quantizers, with two and three frames in flight: pictures new,
+/// repeated and, of 8 bits, in BGRA, and a key frame asked for at frame 4. Each frame decodes to
+/// its reconstruction, which shows the picture: each plane is off by an eighth of a quantizer step
+/// on average at most, where two such pictures are a third of the samples' range apart.
+fn sessions_code_streams<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     let mut rng = Rng::new(0x0073_6573_7369_6f6e);
-    for ((width, height), in_flight) in [((130, 70), 2), ((352, 288), 3)] {
+    for ((width, height), in_flight, q) in [((130, 70), 2, 30), ((352, 288), 3, 120)] {
         let session = Session::new(
             open(),
             SessionParams {
                 frames_in_flight: in_flight,
                 readback: true,
-                ..SessionParams::new(width, height, Rate::constant_q(120))
+                profile: S::PROFILE,
+                ..SessionParams::new(width, height, Rate::constant_q(q))
             },
         )
         .unwrap();
         let what = format!("{width}x{height} on {}", session.gpu().name());
-        let sources: Vec<Source> = (0..3).map(|_| source(width, height, &mut rng)).collect();
-        // Which source each frame takes.
+        let sources: Vec<Source<S>> = (0..3).map(|_| source(width, height, &mut rng)).collect();
+        // Which source each frame takes, every third in BGRA where the session takes it.
         let order = [0, 1, 1, 2, 0, 0, 1];
+        let submit = |n: usize, timestamp: u64, force_key: bool| {
+            let source = &sources[order[n]];
+            if S::PROFILE != Profile::Zero || n % 3 != 2 {
+                return encode(&session, source, timestamp, force_key);
+            }
+            session.encode(&Input {
+                picture: bgra(source, width),
+                timestamp,
+                force_key,
+            })
+        };
         let mut waiting = VecDeque::new();
         let (mut frames, mut recons) = (Vec::new(), Vec::new());
         let mut take = |ticket: Ticket, frames: &mut Vec<Vec<u8>>| {
@@ -1405,34 +1463,36 @@ fn sessions_code_streams<G: Gpu>(open: impl Fn() -> G) {
             recons.push(visible(back.recon, back.strides, width, height));
             frames.push(output.bytes().to_vec());
         };
-        for (n, &s) in order.iter().enumerate() {
+        for n in 0..order.len() {
             if waiting.len() == in_flight {
-                let input = Input {
-                    picture: picture(&sources[s], width, n),
-                    timestamp: 0,
-                    force_key: false,
-                };
-                assert_eq!(
-                    session.encode(&input),
-                    Err(Error::Busy),
-                    "{what}: frame {n}"
-                );
+                assert_eq!(submit(n, 0, false), Err(Error::Busy), "{what}: frame {n}");
                 take(waiting.pop_front().unwrap(), &mut frames);
             }
-            let input = Input {
-                picture: picture(&sources[s], width, n),
-                timestamp: 1000 + n as u64,
-                force_key: n == 4,
-            };
-            let ticket = session.encode(&input).unwrap();
+            let ticket = submit(n, 1000 + n as u64, n == 4).unwrap();
             assert_eq!(ticket, Ticket(n as u64), "{what}");
             waiting.push_back(ticket);
         }
         while let Some(ticket) = waiting.pop_front() {
             take(ticket, &mut frames);
         }
-        for (n, (decoded, recon)) in decode(&frames).iter().zip(&recons).enumerate() {
+        for (n, (decoded, recon)) in decode::<S>(&frames).iter().zip(&recons).enumerate() {
             assert!(decoded == recon, "{what}: frame {n} decodes differently");
+            // What BGRA pictures convert to is the converter's tests' to say.
+            if S::PROFILE == Profile::Zero && n % 3 == 2 {
+                continue;
+            }
+            let Source { luma, uv, .. } = &sources[order[n]];
+            let chroma = |at: usize| uv.iter().skip(at).step_by(2).copied().collect();
+            for (plane, there) in recon.iter().zip([luma.clone(), chroma(0), chroma(1)]) {
+                let off = |(a, b): (&S, &S)| u64::from(a.value().abs_diff(b.value()));
+                let error: u64 = plane.iter().zip(&there).map(off).sum();
+                let step = u64::from(steps(S::PROFILE)[1][usize::from(q)].unsigned_abs());
+                assert!(
+                    8 * error <= step * plane.len() as u64,
+                    "{what}: frame {n} is off by {error} over {} samples",
+                    plane.len()
+                );
+            }
         }
         // A ticket already taken, or never given, is refused.
         assert_eq!(
@@ -1451,7 +1511,8 @@ fn sessions_code_streams<G: Gpu>(open: impl Fn() -> G) {
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_presets_code_what_they_search() {
-    presets_code_what_they_search(|| CudaDevice::open(0).unwrap());
+    presets_code_what_they_search::<u8, _>(|| CudaDevice::open(0).unwrap());
+    presets_code_what_they_search::<u16, _>(|| CudaDevice::open(0).unwrap());
 }
 
 #[test]
@@ -1459,7 +1520,8 @@ fn cuda_presets_code_what_they_search() {
 fn vulkan_presets_code_what_they_search() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        presets_code_what_they_search(|| instance.open(device).unwrap());
+        presets_code_what_they_search::<u8, _>(|| instance.open(device).unwrap());
+        presets_code_what_they_search::<u16, _>(|| instance.open(device).unwrap());
     }
 }
 
@@ -1467,11 +1529,11 @@ fn vulkan_presets_code_what_they_search() {
 /// preset (D292): each stream decodes as coded; the finest step of P1's vectors is a whole
 /// sample, of P2's a half and of P3's and P4's a quarter; and P5 to P7 code P4's stream byte for
 /// byte.
-fn presets_code_what_they_search<G: Gpu>(open: impl Fn() -> G) {
+fn presets_code_what_they_search<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     let (width, height): (usize, usize) = (352, 288);
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-    let base = textured_picture(width, height, &mut Rng::new(0x7072_6573_6574));
-    let sources: Vec<Source> = (0..6)
+    let base = textured_picture::<S>(width, height, &mut Rng::new(0x7072_6573_6574));
+    let sources: Vec<Source<S>> = (0..6)
         .map(|n| {
             let mv = Mv {
                 row: 2 * n,
@@ -1508,6 +1570,7 @@ fn presets_code_what_they_search<G: Gpu>(open: impl Fn() -> G) {
             SessionParams {
                 preset,
                 readback: true,
+                profile: S::PROFILE,
                 ..SessionParams::new(width, height, Rate::constant_q(100))
             },
         )
@@ -1515,12 +1578,7 @@ fn presets_code_what_they_search<G: Gpu>(open: impl Fn() -> G) {
         let what = format!("{preset:?} on {}", session.gpu().name());
         let (mut frames, mut finest) = (Vec::new(), 8);
         for (n, source) in sources.iter().enumerate() {
-            let input = Input {
-                picture: nv12(source, width),
-                timestamp: n as u64,
-                force_key: false,
-            };
-            let ticket = session.encode(&input).unwrap();
+            let ticket = encode(&session, source, n as u64, false).unwrap();
             let output = session.lock(ticket, Duration::MAX).unwrap();
             let back = output.readback().unwrap().unwrap();
             let (cells, mvs) = (back.cells.as_chunks::<4>().0, back.mvs.as_chunks::<4>().0);
@@ -1539,7 +1597,7 @@ fn presets_code_what_they_search<G: Gpu>(open: impl Fn() -> G) {
                     finest = finest.min(step(mv.row)).min(step(mv.col));
                 }
             }
-            let recon = visible(back.recon, back.strides, width, height);
+            let recon = visible::<S>(back.recon, back.strides, width, height);
             frames.push((output.bytes().to_vec(), false, Some(recon)));
         }
         decodes_as_coded(&frames, &what);
@@ -1626,6 +1684,12 @@ fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
             input_size: Some((64, 63)),
             ..params
         },
+        // Pictures of 10-bit frames are not scaled.
+        SessionParams {
+            profile: Profile::Two,
+            input_size: Some((65, 64)),
+            ..params
+        },
     ] {
         assert_eq!(Session::new(open(), bad).err(), Some(Error::InvalidParams));
     }
@@ -1648,14 +1712,59 @@ fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
         pixels: &luma,
         pitch: 32,
     };
-    for picture in [short, narrow] {
+    // Bytes enough for NV12's rows, or for all but the last of P010's.
+    let words = vec![0u8; 2 * 64 * 64];
+    let p010 = |luma, luma_pitch, uv, uv_pitch| Picture::P010 {
+        luma,
+        luma_pitch,
+        uv,
+        uv_pitch,
+    };
+    let whole = p010(&words, 128, &words, 128);
+    let refuses = |session: &Session<G>, picture, error| {
         let input = Input {
             picture,
             timestamp: 0,
             force_key: false,
         };
-        assert_eq!(session.encode(&input), Err(Error::InvalidInput));
+        assert_eq!(session.encode(&input), Err(error));
+    };
+    refuses(&session, short, Error::InvalidInput);
+    refuses(&session, narrow, Error::InvalidInput);
+    // Each depth takes its own pictures alone.
+    refuses(&session, whole, Error::Unsupported);
+    let ten = SessionParams {
+        profile: Profile::Two,
+        ..params
+    };
+    let ten = Session::new(open(), ten).unwrap();
+    for picture in [
+        p010(&words, 64, &words, 128),
+        p010(&words, 128, &words, 64),
+        p010(&words[1..], 128, &words, 128),
+        p010(&words, 128, &words[..128 * 32 - 1], 128),
+    ] {
+        refuses(&ten, picture, Error::InvalidInput);
     }
+    let eight = Picture::Nv12 {
+        luma: &words,
+        luma_pitch: 128,
+        uv: &words,
+        uv_pitch: 128,
+    };
+    let pixels = vec![0u8; 4 * 64 * 64];
+    let bgra = Picture::Bgra {
+        pixels: &pixels,
+        pitch: 256,
+    };
+    refuses(&ten, eight, Error::Unsupported);
+    refuses(&ten, bgra, Error::Unsupported);
+    let input = Input {
+        picture: whole,
+        timestamp: 0,
+        force_key: false,
+    };
+    assert_eq!(ten.encode(&input), Ok(Ticket(0)));
     // A refused picture takes no ticket: the next frame is still the first.
     let input = Input {
         picture: Picture::Nv12 {
@@ -1731,7 +1840,7 @@ fn sessions_encode_and_lock_on_different_threads() {
         locker.join().unwrap()
     });
     assert_eq!(frames.len(), 12);
-    assert_eq!(decode(&frames).len(), 12);
+    assert_eq!(decode::<u8>(&frames).len(), 12);
 }
 
 #[test]

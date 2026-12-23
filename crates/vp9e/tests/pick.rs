@@ -18,7 +18,8 @@
 //! some refinements (D163). Frames that change a few superblocks, under 1% of their macroblocks,
 //! are planned as frames with nothing changed, their targets paying the change at the
 //! refinement's quantizer or not, so that the quantizer rises until it does (D169). At the range's
-//! coarsest quantizer, and there alone, a bit weighs what the pick says, random here (D290).
+//! coarsest quantizer, and there alone, a bit weighs what the pick says, random here (D290). All of
+//! it at both bit depths, whose residual errors, residual model and bounds differ (D333).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -26,6 +27,7 @@
 use vp9e::estimate::{BINS, bound_weights};
 use vp9e::pick::{PickOutput, QuantizerPick, Table};
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_TREE_PROB, StaticMap};
+use vp9e_core::header::Profile;
 use vp9e_core::rate::{
     Change, Choice, History, Pick, Scene, Superblock, Weights, Window, change_q, detect_scene,
     few_changed, pick_frame, pick_q, refinement_cost, refinement_q,
@@ -42,7 +44,9 @@ use vp9e_ref::streams::Rng;
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_picks_as_the_host_does() {
-    picks_as_the_host_does(&CudaDevice::open(0).unwrap());
+    let gpu = CudaDevice::open(0).unwrap();
+    picks_as_the_host_does(&gpu, Profile::Zero);
+    picks_as_the_host_does(&gpu, Profile::Two);
 }
 
 #[test]
@@ -50,7 +54,9 @@ fn cuda_picks_as_the_host_does() {
 fn vulkan_picks_as_the_host_does() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        picks_as_the_host_does(&instance.open(device).unwrap());
+        let gpu = instance.open(device).unwrap();
+        picks_as_the_host_does(&gpu, Profile::Zero);
+        picks_as_the_host_does(&gpu, Profile::Two);
     }
 }
 
@@ -106,7 +112,7 @@ fn random_bits(rng: &mut Rng) -> [i32; 256] {
     bits
 }
 
-fn random_pick(rng: &mut Rng) -> Pick {
+fn random_pick(rng: &mut Rng, profile: Profile) -> Pick {
     let q = |rng: &mut Rng| 1 + rng.below(255) as u8;
     let choice = if rng.below(5) == 0 {
         Choice::Fixed(q(rng))
@@ -157,6 +163,7 @@ fn random_pick(rng: &mut Rng) -> Pick {
         // The round's (picks_as_the_host_does).
         scene: Scene::Off,
         coarsest: Weights::default(),
+        profile,
     }
 }
 
@@ -257,7 +264,13 @@ fn kind(change: Change) -> u32 {
 /// A frame's superblocks: none changed, all, or each with a chance of its own, the others half
 /// settled; their last quantizers from a handful of values most rounds, so that a quantizer holds
 /// several and refinement takes some of them, or each its own.
-fn random_superblocks(width: usize, height: usize, rng: &mut Rng) -> Vec<Superblock> {
+fn random_superblocks(
+    width: usize,
+    height: usize,
+    profile: Profile,
+    rng: &mut Rng,
+) -> Vec<Superblock> {
+    let most = (1u64 << profile.bit_depth()) - 1;
     let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
     let sb_cols = mi_cols.div_ceil(8);
     let count = sb_cols * mi_rows.div_ceil(8);
@@ -299,7 +312,7 @@ fn random_superblocks(width: usize, height: usize, rng: &mut Rng) -> Vec<Superbl
             let mut error = |samples: u64| match rng.below(3) {
                 0 => 0,
                 1 => rng.below(samples * 64) as u32,
-                _ => rng.below(samples * 255 * 255 + 1) as u32,
+                _ => rng.below(samples * most * most + 1) as u32,
             };
             let sse = [error(samples), error(samples / 4), error(samples / 4)];
             Superblock {
@@ -589,19 +602,19 @@ fn few_changes(pick: &mut Pick, superblocks: &mut [Superblock], rng: &mut Rng) {
     };
 }
 
-fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
+fn picks_as_the_host_does<G: Gpu>(gpu: &G, profile: Profile) {
     let mut rng = Rng::new(0x7069_636b_5f71);
     // Scene detection's inputs draw from their own sequence.
     let mut scene_rng = Rng::new(0x0073_6365_6e65);
     // And the weights at the coarsest quantizer.
     let mut weight_rng = Rng::new(0x7765_6967_6874);
     let table = random_table(&mut rng);
-    let kernel = QuantizerPick::new(gpu, &table).unwrap();
+    let kernel = QuantizerPick::new(gpu, &table, profile).unwrap();
     let out = PickOutput::new(gpu).unwrap();
     let (mut partial, mut whole, mut none, mut done, mut reserved, mut held) = (0, 0, 0, 0, 0, 0);
     let (mut refreshes, mut wraps) = (0, 0);
     let (mut scenes, mut quiet, mut finer) = (0, 0, 0);
-    let weights = bound_weights();
+    let weights = bound_weights(profile);
     // The bound of `total` at quantizer index q, in bits.
     let bound = |total: &[u64; BINS], q: u8| -> i64 {
         let sum: u64 = total
@@ -626,8 +639,8 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
             (width, height)
         };
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
-        let mut superblocks = random_superblocks(width, height, &mut rng);
-        let mut pick = random_pick(&mut rng);
+        let mut superblocks = random_superblocks(width, height, profile, &mut rng);
+        let mut pick = random_pick(&mut rng, profile);
         pick.coarsest = Weights {
             sad_per_bit: word(&mut weight_rng),
             rdmult: word(&mut weight_rng),
@@ -705,7 +718,7 @@ fn picks_as_the_host_does<G: Gpu>(gpu: &G) {
         gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
 
         let name = gpu.name();
-        let what = format!("round {round} on {name}");
+        let what = format!("round {round} in {profile:?} on {name}");
         let mut coded = vec![false; superblocks.len()];
         let detected = detect_scene(pick.scene, &sads, sb_cols, average);
         let pick = if detected.change {

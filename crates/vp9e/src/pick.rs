@@ -17,6 +17,7 @@
 //! change detection leaves in the [`StaticMap`] and the model's tables, which the kernel reads
 //! from device memory.
 
+use vp9e_core::header::Profile;
 use vp9e_core::rate::{
     Choice, FramePick, Pick, RECODE_MB_BITS, RESIDUAL_RATE_Q10, RESIDUAL_XSQ_Q10, Scene,
     residual_step,
@@ -43,6 +44,7 @@ pub struct QuantizerPick<K, B> {
     table: B,
     residual: B,
     bounds: B,
+    profile: Profile,
 }
 
 /// Where one frame's pick goes.
@@ -95,26 +97,32 @@ impl<B: GpuBuffer> PickOutput<B> {
     }
 }
 
-/// The residual model's tables as the kernel reads them (D163).
-fn residual_tables() -> rate_pick::ResidualTables {
+/// The residual model's tables for frames of `profile` as the kernel reads them (D163).
+fn residual_tables(profile: Profile) -> rate_pick::ResidualTables {
     let mut words = [0u32; 464];
     let (rate, rest) = words.split_at_mut(104);
     let (xsq, steps) = rest.split_at_mut(104);
     rate.copy_from_slice(&RESIDUAL_RATE_Q10);
     xsq.copy_from_slice(&RESIDUAL_XSQ_Q10);
     for (q, step) in (0..=u8::MAX).zip(steps.iter_mut()) {
-        *step = residual_step(q);
+        *step = residual_step(q, profile);
     }
     rate_pick::ResidualTables { words }
 }
 
 impl<K, B: GpuBuffer> QuantizerPick<K, B> {
-    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(gpu: &G, table: &Table) -> Result<Self, Error> {
+    /// Loads the kernel, for frames of `profile`, with `table` for its quantizers.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(
+        gpu: &G,
+        table: &Table,
+        profile: Profile,
+    ) -> Result<Self, Error> {
         Ok(Self {
             kernel: gpu.load(&rate_pick::KERNEL)?,
             table: crate::inter::upload(gpu, table)?,
-            residual: crate::inter::upload(gpu, &residual_tables())?,
-            bounds: crate::inter::upload(gpu, &*crate::estimate::bounds())?,
+            residual: crate::inter::upload(gpu, &residual_tables(profile))?,
+            bounds: crate::inter::upload(gpu, &*crate::estimate::bounds(profile))?,
+            profile,
         })
     }
 
@@ -133,6 +141,10 @@ impl<K, B: GpuBuffer> QuantizerPick<K, B> {
         (mi_rows, mi_cols): (usize, usize),
         out: &PickOutput<B>,
     ) -> Result<(), Error> {
+        // Its tables would price a pick of another depth on the wrong scale.
+        if pick.profile != self.profile {
+            return Err(Error::OutOfBounds);
+        }
         let (sb_rows, sb_cols) = (mi_rows.div_ceil(8), mi_cols.div_ceil(8));
         let (fixed, fixed_q) = match pick.choice {
             Choice::Fixed(q) => (1, u32::from(q)),

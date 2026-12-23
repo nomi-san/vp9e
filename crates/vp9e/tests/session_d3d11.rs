@@ -5,9 +5,9 @@
 //! the frame waits for on the GPU, and sets the completion event it is given; a lock that only checks, made once the
 //! event is set, finds the frame done. What a session does not take is refused: an NV12 texture,
 //! textures of another size or not shareable, inputs not registered or no longer, a wait in a
-//! session without the application's fence, textures in a session not made on a D3D11 device. A
-//! session that scales larger pictures down takes textures of their size, and codes them as it
-//! codes the same pictures from host memory (D315).
+//! session without the application's fence, textures in a session not made on a D3D11 device or of
+//! 10-bit frames (D333). A session that scales larger pictures down takes textures of their size,
+//! and codes them as it codes the same pictures from host memory (D315).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use vp9e::rate::Rate;
 use vp9e::session::{Error, Input, InputId, Picture, Session, SessionParams, Ticket};
+use vp9e_core::header::Profile;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -278,6 +279,49 @@ fn sessions_take_d3d11_textures<G: Gpu>(open: impl Fn() -> G, luid: [u8; 8]) {
         Err(Error::Unsupported),
         "{name}"
     );
+
+    // Nor does one of 10-bit frames, which codes P010 pictures and sets their events all the same.
+    let ten_params = SessionParams {
+        profile: Profile::Two,
+        ..small_params
+    };
+    // SAFETY: as above, without a fence.
+    let ten = unsafe {
+        Session::with_d3d11(
+            open(),
+            ten_params,
+            device.as_ptr().cast(),
+            core::ptr::null_mut(),
+        )
+    }
+    .unwrap();
+    // SAFETY: as above.
+    let registered = unsafe { ten.register_input(small_texture.as_ptr().cast()) };
+    assert_eq!(registered, Err(Error::Unsupported), "{name}");
+    assert_eq!(
+        ten.encode(&texture_input(0)),
+        Err(Error::UnknownInput),
+        "{name}"
+    );
+    let p010 = vec![128u8; 2 * 64 * 64];
+    let input_10 = Input {
+        picture: Picture::P010 {
+            luma: &p010,
+            luma_pitch: 128,
+            uv: &p010,
+            uv_pitch: 128,
+        },
+        timestamp: 0,
+        force_key: false,
+    };
+    let ticket = ten.encode(&input_10).unwrap();
+    let done = event();
+    // SAFETY: the event stays open until it is waited for.
+    unsafe { ten.completion_event(ticket, done.as_raw()) }.unwrap();
+    // SAFETY: the event is live.
+    let set = unsafe { WaitForSingleObject(done.as_raw(), 10_000) };
+    assert_eq!(set, WAIT_OBJECT_0, "{name}: a 10-bit frame never completed");
+    assert!(ten.lock(ticket, Duration::ZERO).is_ok(), "{name}");
 
     // Under a bitrate, the lock after a frame's event codes a frame far over the VBV again (D279),
     // and does not time out meanwhile: a strip that changes every frame, then noise.

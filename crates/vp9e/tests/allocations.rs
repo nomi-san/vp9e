@@ -1,8 +1,8 @@
 //! The session's per-frame path takes nothing from the heap. Once a session has coded a few
 //! frames, so that the runtime keeps a batch's resources for each frame in flight, encoding and
 //! locking more frames allocates nothing on the calling thread: P frames, a key frame asked for,
-//! NV12 and BGRA pictures, two frames in flight, on every runtime; and so do frames from
-//! Direct3D 11 textures, with their fence waits and completion events.
+//! NV12 and BGRA pictures, or P010 ones at 10 bits, two frames in flight, on every runtime; and so
+//! do frames from Direct3D 11 textures, with their fence waits and completion events.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use vp9e::rate::Rate;
 use vp9e::session::{Input, InputId, Picture, Session, SessionParams};
+use vp9e_core::header::Profile;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
@@ -69,7 +70,8 @@ static GLOBAL: Counting = Counting;
 #[test]
 #[ignore = "needs an NVIDIA GPU"]
 fn cuda_frames_allocate_nothing() {
-    frames_allocate_nothing(CudaDevice::open(0).unwrap());
+    frames_allocate_nothing(CudaDevice::open(0).unwrap(), Profile::Zero);
+    frames_allocate_nothing(CudaDevice::open(0).unwrap(), Profile::Two);
 }
 
 #[test]
@@ -77,20 +79,23 @@ fn cuda_frames_allocate_nothing() {
 fn vulkan_frames_allocate_nothing() {
     let instance = VulkanInstance::new().unwrap();
     for device in instance.physical_devices().unwrap() {
-        frames_allocate_nothing(instance.open(device).unwrap());
+        frames_allocate_nothing(instance.open(device).unwrap(), Profile::Zero);
+        frames_allocate_nothing(instance.open(device).unwrap(), Profile::Two);
     }
 }
 
-fn frames_allocate_nothing<G: Gpu>(gpu: G) {
+fn frames_allocate_nothing<G: Gpu>(gpu: G, profile: Profile) {
     let (width, height) = (352, 288);
-    let session = Session::new(
-        gpu,
-        SessionParams::new(width, height, Rate::cbr(5_000_000, (60, 1))),
-    )
-    .unwrap();
+    let params = SessionParams {
+        profile,
+        ..SessionParams::new(width, height, Rate::cbr(5_000_000, (60, 1)))
+    };
+    let session = Session::new(gpu, params).unwrap();
     let name = session.gpu().name().to_owned();
-    let luma: Vec<u8> = (0..width * height).map(|i| (i * 7 % 251) as u8).collect();
-    let uv: Vec<u8> = (0..width * height / 2)
+    // Rows of NV12, or of P010.
+    let pitch = if profile == Profile::Two { 2 } else { 1 } * width;
+    let luma: Vec<u8> = (0..pitch * height).map(|i| (i * 7 % 251) as u8).collect();
+    let uv: Vec<u8> = (0..pitch * height / 2)
         .map(|i| (i * 3 % 241) as u8)
         .collect();
     let bgra: Vec<u8> = (0..4 * width * height)
@@ -101,7 +106,14 @@ fn frames_allocate_nothing<G: Gpu>(gpu: G) {
     let frames = |first: u64, count: u64| {
         let mut held = None;
         for n in first..first + count {
-            let picture = if n % 4 == 2 {
+            let picture = if profile == Profile::Two {
+                Picture::P010 {
+                    luma: &luma,
+                    luma_pitch: pitch,
+                    uv: &uv,
+                    uv_pitch: pitch,
+                }
+            } else if n % 4 == 2 {
                 Picture::Bgra {
                     pixels: &bgra,
                     pitch: 4 * width,
@@ -109,9 +121,9 @@ fn frames_allocate_nothing<G: Gpu>(gpu: G) {
             } else {
                 Picture::Nv12 {
                     luma: &luma,
-                    luma_pitch: width,
+                    luma_pitch: pitch,
                     uv: &uv,
-                    uv_pitch: width,
+                    uv_pitch: pitch,
                 }
             };
             let input = Input {
@@ -136,7 +148,7 @@ fn frames_allocate_nothing<G: Gpu>(gpu: G) {
     let allocations = ALLOCATIONS.load(Ordering::Relaxed);
     assert_eq!(
         allocations, 0,
-        "{name}: 8 frames allocated {allocations} times"
+        "{name}: 8 frames in {profile:?} allocated {allocations} times"
     );
 }
 

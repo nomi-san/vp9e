@@ -2,6 +2,50 @@
 
 Working log, newest first.
 
+## 2026-12-23 - M8.5: sessions code at 10 bits
+
+- `SessionParams::profile` chooses the frames' bit depth: 8 bits (`Profile::Zero`), the default, or
+  10 (`Profile::Two`), coded from P010 pictures in host memory (`Picture::P010`) of the frame size.
+  Refinement, refreshes, scene changes, frames coded again, recovery, replaced frames and completion
+  events work as at 8 bits. A session refuses pictures of the other depth. Textures, HDR formats and
+  scaling at 10 bits come next, and the C API codes 8 bits until then.
+- The rate control reads the 10-bit steps by libvpx's rules for them, its tables checked against
+  what libvpx's own functions print. What a bit weighs once the link falls behind is worked out in
+  64 bits: against 10-bit squared errors it passes 32 on the way.
+- A bitrate's finest quantizer index should be 46 at 10 bits (`DEFAULT_MIN_Q_10`), not 40: 10-bit
+  steps are finer there, and 46 has the step that 40 has at 8 bits. At 40 a dense key frame had more
+  to code than the entropy coder has room for.
+- The cap on a frame's size counts a byte a sample at both depths, as the decoders' limits do not
+  grow with the depth.
+- `vp9e-cli encode --bit-depth 10` codes raw 10-bit sequences (yuv420p10le), and `oracle --gpu`
+  takes `--bit-depth 10`.
+- Eight 1080p clips coded at both depths, 48 frames each: at constant quantizers 10 bits take 0.6%
+  fewer bits for the same luma PSNR, between 2.0% fewer and 0.5% more from clip to clip, and 3.4%
+  fewer for the same chroma PSNR; at 2 to 16 Mbps, 0.6% and 3.6% fewer. At the coarsest quantizers
+  desktops lose up to 0.6 dB for up to 4% fewer bits: libvpx's reciprocal of a step, rounded down,
+  is up to 11% off there at 10 bits.
+- A P frame at 20 Mbps, the same 1080p content at both depths in turn, p50 from handing in the
+  picture to having its bytes, 8 bits -> 10:
+
+  | GPU | A game | An animated desktop |
+  |---|---|---|
+  | RTX 5060, CUDA | 4.70 -> 5.11 ms | 3.30 -> 3.64 ms |
+  | RTX 5060, Vulkan | 4.90 -> 5.35 ms | 3.45 -> 3.94 ms |
+  | RX 9060 XT | 5.39 -> 5.98 ms | 4.10 -> 4.74 ms |
+  | Radeon 780M | 12.46 -> 14.09 ms | 7.51 -> 8.69 ms |
+  | Arc A380 | 18.41 -> 20.07 ms | 11.14 -> 12.29 ms |
+
+  On the RTX 5060 and the RX 9060 XT 38 to 92% of the added GPU time goes to reading the picture,
+  twice the size, from host memory. Every GPU gave the same streams.
+- `vp9e.dll` grows from 7.4 to 12.6 MB with the 10-bit kernels. 8-bit streams are byte for byte the
+  previous build's.
+- Tests: the sessions' tests run at both depths, but for those of scaling and of changes of the
+  bitrate, on an RTX 5060 on CUDA and Vulkan, an RX 9060 XT, a Radeon 780M and an Arc A380. 10-bit
+  streams coded on the GPU decode to their reconstructions in rusty_vp9, FFmpeg's decoder, libvpx,
+  NVDEC, D3D11VA on NVIDIA, AMD and Intel, Intel's QSV and Chrome; AMD's decoder alone refused one
+  test key frame at index 1, over the 2.5 MB it takes, which the cap keeps sessions under. Each of
+  59 mistakes made in turn in the 10-bit rules fails a test.
+
 ## 2026-12-23 - M8.5: inter frames code at 10 bits on the GPU
 
 - Every kernel that reads or writes an inter frame's samples is built for 10-bit pictures too, from

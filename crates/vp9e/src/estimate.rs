@@ -13,8 +13,8 @@
 //! functions here are the kernel's on the CPU, for tests.
 
 use vp9e_core::header::Profile;
+use vp9e_core::quant::steps;
 use vp9e_core::rate::{ESTIMATE_BINS, Scene};
-use vp9e_core::tables::quant::AC_QLOOKUP;
 use vp9e_gpu::{Error, Gpu, GpuBuffer};
 use vp9e_kernels::rate_pick::Bounds;
 use vp9e_kernels::scene_estimate;
@@ -71,17 +71,20 @@ fn factor(q: u8) -> f64 {
     last.1
 }
 
-/// For each quantizer index, the bits each bin's coefficient may take there, scaled by 2^8: the
-/// table the pick bounds a scene change with.
+/// For each quantizer index of `profile`, the bits each bin's coefficient may take there, scaled by
+/// 2^8: the table the pick bounds a scene change with. The bins are on the scale of 8-bit samples,
+/// and so are the steps here.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    reason = "a weight is at least 0 and under 2^16: 256 x 10.8 x log2(1 + 16320 / 16)"
+    reason = "a weight is at least 0 and under 2^16: 256 x 10.8 x log2(1 + 16320 / 4)"
 )]
-pub fn bound_weights() -> Box<[[u32; BINS]; 256]> {
+pub fn bound_weights(profile: Profile) -> Box<[[u32; BINS]; 256]> {
+    let [_, ac_steps] = steps(profile);
+    let scale = f64::from(1 << (profile.bit_depth() - 8));
     let mut weights = Box::new([[0u32; BINS]; 256]);
     for (q, row) in (0..=u8::MAX).zip(weights.iter_mut()) {
-        let step = 4.0 * f64::from(AC_QLOOKUP[usize::from(q)]);
+        let step = 4.0 * f64::from(ac_steps[usize::from(q)]) / scale;
         for (b, weight) in row.iter_mut().enumerate() {
             let bits = factor(q) * (1.0 + center(b) / step).log2();
             *weight = (256.0 * bits).round() as u32;
@@ -254,9 +257,9 @@ impl<K> SceneEstimate<K> {
 }
 
 /// The weights as the pick kernel reads them.
-pub(crate) fn bounds() -> Box<Bounds> {
+pub(crate) fn bounds(profile: Profile) -> Box<Bounds> {
     Box::new(Bounds {
-        weights: *bound_weights(),
+        weights: *bound_weights(profile),
     })
 }
 
@@ -284,22 +287,35 @@ mod tests {
 
     #[test]
     fn the_bound_falls_with_the_quantizer() {
-        let weights = bound_weights();
-        assert!(weights.iter().all(|row| row[0] == 0));
-        for b in 1..BINS {
-            for q in 1..256 {
-                assert!(
-                    weights[q][b] <= weights[q - 1][b] || factor(q as u8) > factor(q as u8 - 1),
-                    "bin {b} at {q}"
-                );
+        for profile in [Profile::Zero, Profile::Two] {
+            let weights = bound_weights(profile);
+            assert!(weights.iter().all(|row| row[0] == 0));
+            for b in 1..BINS {
+                for q in 1..256 {
+                    assert!(
+                        weights[q][b] <= weights[q - 1][b] || factor(q as u8) > factor(q as u8 - 1),
+                        "bin {b} at {q}"
+                    );
+                }
+                assert!(weights[255][b] < weights[0][b], "bin {b}");
             }
-            assert!(weights[255][b] < weights[0][b], "bin {b}");
+            // A magnitude at the step's four times takes the factor's bit.
+            let depth = f64::from(1 << (profile.bit_depth() - 8));
+            let step = 4.0 * f64::from(steps(profile)[1][180]) / depth;
+            let b = bin(step as u32);
+            let expected = 256.0 * 7.0 * (1.0 + center(b) / step).log2();
+            assert!((f64::from(weights[180][b]) - expected).abs() <= 0.5);
         }
-        // A magnitude at the step's four times takes the factor's bit.
-        let step = 4 * i64::from(AC_QLOOKUP[180]);
-        let b = bin(step as u32);
-        let expected = 256.0 * 7.0 * (1.0 + center(b) / step as f64).log2();
-        assert!((f64::from(weights[180][b]) - expected).abs() <= 0.5);
+        // Where the two depths' steps are alike, so are the bounds; at 50 a 10-bit step is finer,
+        // and a coefficient takes more bits.
+        let [eight, ten] = [Profile::Zero, Profile::Two].map(bound_weights);
+        for b in 1..BINS {
+            assert!(
+                ten[180][b].abs_diff(eight[180][b]) * 100 <= eight[180][b],
+                "bin {b}"
+            );
+            assert!(ten[50][b] > eight[50][b], "bin {b}");
+        }
     }
 
     #[test]

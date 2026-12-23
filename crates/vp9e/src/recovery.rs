@@ -55,12 +55,18 @@ pub struct Kept<B> {
 }
 
 impl<B: GpuBuffer> Kept<B> {
-    pub fn new<G: Gpu<Buffer = B>>(gpu: &G, width: usize, height: usize) -> Result<Self, Error> {
+    /// Room for a frame of `width` by `height` in `profile`.
+    pub fn new<G: Gpu<Buffer = B>>(
+        gpu: &G,
+        width: usize,
+        height: usize,
+        profile: Profile,
+    ) -> Result<Self, Error> {
         let cells = 4 * width.div_ceil(8) * height.div_ceil(8);
         let superblocks = 4 * width.div_ceil(64) * height.div_ceil(64);
         Ok(Self {
-            source: GpuPicture::new(gpu, width, height, Profile::Zero)?,
-            recon: GpuPicture::new(gpu, width, height, Profile::Zero)?,
+            source: GpuPicture::new(gpu, width, height, profile)?,
+            recon: GpuPicture::new(gpu, width, height, profile)?,
             grid: gpu.alloc(cells, Memory::Device)?,
             mvs: gpu.alloc(cells, Memory::Device)?,
             ages: gpu.alloc(superblocks, Memory::Device)?,

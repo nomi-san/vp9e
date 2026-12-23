@@ -18,7 +18,7 @@ pub struct GpuPicture<B> {
 }
 
 /// The bytes of a sample in a picture of `profile`.
-fn sample_bytes(profile: Profile) -> usize {
+pub(crate) fn sample_bytes(profile: Profile) -> usize {
     match profile {
         Profile::Zero => 1,
         Profile::Two => 2,
@@ -98,11 +98,20 @@ pub fn nv12_layout(width: usize, height: usize) -> Nv12Layout {
     }
 }
 
-/// The bytes of a picture packed in either format: BGRA8 rows of 4 bytes a pixel, or NV12 as
-/// [`nv12_layout`] lays it out.
-pub fn packed_bytes(width: usize, height: usize) -> usize {
-    let layout = nv12_layout(width, height);
-    (4 * width * height).max(layout.uv_offset + layout.uv_pitch * height.div_ceil(2))
+/// The P010 layout of a picture packed likewise: that of NV12 rows of twice as many samples.
+pub fn p010_layout(width: usize, height: usize) -> Nv12Layout {
+    nv12_layout(2 * width, height)
+}
+
+/// The bytes of a picture packed in any format frames of `profile` are converted from: BGRA8 rows
+/// of 4 bytes a pixel, or NV12 as [`nv12_layout`] lays it out; at 10 bits P010, as [`p010_layout`]
+/// does.
+pub fn packed_bytes(width: usize, height: usize, profile: Profile) -> usize {
+    let bytes = |layout: Nv12Layout| layout.uv_offset + layout.uv_pitch * height.div_ceil(2);
+    match profile {
+        Profile::Zero => (4 * width * height).max(bytes(nv12_layout(width, height))),
+        Profile::Two => bytes(p010_layout(width, height)),
+    }
 }
 
 /// The conversion kernels, loaded, for pictures of one size.
@@ -194,7 +203,8 @@ impl<K, B: GpuBuffer> Converter<K, B> {
         let scaled = if input == frame {
             None
         } else {
-            Some(gpu.alloc(packed_bytes(frame.0, frame.1), Memory::Device)?)
+            let bytes = packed_bytes(frame.0, frame.1, Profile::Zero);
+            Some(gpu.alloc(bytes, Memory::Device)?)
         };
         Ok(Self {
             bgra: gpu.load(&convert_bgra::KERNEL)?,

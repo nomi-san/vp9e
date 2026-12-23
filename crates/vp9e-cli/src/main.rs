@@ -17,12 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 #[cfg(windows)]
-use vp9e::rate::{DEFAULT_MIN_Q, Rate, Vbv};
+use vp9e::rate::{DEFAULT_MIN_Q, DEFAULT_MIN_Q_10, Rate, Vbv};
 #[cfg(windows)]
 use vp9e::session::Content;
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
-use vp9e_core::header::{TileLayout, tile_cols_log2_range};
+use vp9e_core::header::{Profile, TileLayout, tile_cols_log2_range};
 use vp9e_core::ivf;
 #[cfg(windows)]
 use vp9e_ref::encoder::Picture;
@@ -34,8 +34,8 @@ use vp9e_ref::streams::{
 
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
-       vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--frames N] [--check]
-                       [--gpu-priority CLASS] INPUT OUTPUT.ivf
+       vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--bit-depth N] [--frames N]
+                       [--check] [--gpu-priority CLASS] INPUT OUTPUT.ivf
        vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--frames N] [--serve PORT]
                         [--gpu-priority CLASS] OUTPUT.ivf
        vp9e-cli browsers [--chrome PATH] [--firefox PATH] [--only BROWSER] STREAM.ivf...
@@ -50,8 +50,8 @@ options:
                    missing, unless named)
   --ffmpeg PATH    the FFmpeg executable (default: $VP9E_FFMPEG, then ffmpeg on PATH)
   --seeds N        streams per size and quantizer (default 1)
-  --bit-depth N    the streams' samples, 8 bits (default) or 10, profile 2, which the GPU does not
-                   code; at 10 bits one more stream has levels that only 10 bits have
+  --bit-depth N    the streams' samples, 8 bits (default) or 10, profile 2; at 10 bits one more
+                   stream, on the CPU only, has levels that only 10 bits have
   --gpu RUNTIME    code the streams on the GPU, on `cuda` or on `vulkan:N`, the Vulkan loader's
                    Nth device: the key frames on the GPU's decisions, the P frames on random
                    ones, each frame checked against the CPU reference encoder given the same
@@ -68,6 +68,8 @@ which skip whole in a segment of their own. --frames codes at most N frames, and
 every frame against the CPU reference encoder given the same decisions, and its static superblocks
 against the CPU's comparison of the sources. The frames are --fps a second, which the IVF file
 says; a .md5 file beside it holds each reconstruction's MD5, as oracle --keep writes them.
+--bit-depth 10 takes 10-bit frames, each sample a little-endian 16-bit word (yuv420p10le), and
+codes them in profile 2.
 
 rate, for encode and capture:
   --q Q            every frame's quantizer index, 1 to 255 (default 100)
@@ -77,8 +79,9 @@ rate, for encode and capture:
                    desktop's from there
   --vbv N          the VBV, N frames at that rate (default 1), full at the start
   --vbv-ms N       the VBV in milliseconds instead
-  --min-q Q        the best and worst quantizer index a bitrate may choose (default 40, or the
-                   worst if finer, and 255); refinement of a still picture stops at the best
+  --min-q Q        the best and worst quantizer index a bitrate may choose (default 40, at 10 bits
+                   46, or the worst if finer, and 255); refinement of a still picture stops at
+                   the best
   --max-q Q
   --content KIND   default or screen: screen content takes libvpx's screen rate control
   --max-frame P    the largest frame, P percent of the raw picture (default 75); a frame that
@@ -183,7 +186,8 @@ struct Options {
     named: bool,
     ffmpeg: PathBuf,
     seeds: usize,
-    bit_depth: u32,
+    /// The streams' profile, by their samples' bit depth.
+    profile: Profile,
     gpu: Option<String>,
     keep: Option<PathBuf>,
 }
@@ -195,7 +199,7 @@ impl Options {
             named: false,
             ffmpeg: std::env::var_os("VP9E_FFMPEG").map_or_else(|| "ffmpeg".into(), PathBuf::from),
             seeds: 1,
-            bit_depth: 8,
+            profile: Profile::Zero,
             gpu: None,
             keep: None,
         };
@@ -224,22 +228,22 @@ impl Options {
                         .parse()
                         .map_err(|_| format!("--seeds needs a count\n\n{USAGE}"))?;
                 }
-                "--bit-depth" => {
-                    options.bit_depth = match value()?.as_str() {
-                        "8" => 8,
-                        "10" => 10,
-                        other => return Err(format!("--bit-depth is 8 or 10, not {other}")),
-                    };
-                }
+                "--bit-depth" => options.profile = profile_of(value()?)?,
                 "--gpu" => options.gpu = Some(value()?.clone()),
                 "--keep" => options.keep = Some(value()?.into()),
                 _ => return Err(format!("unknown option {flag}\n\n{USAGE}")),
             }
         }
-        if options.gpu.is_some() && options.bit_depth != 8 {
-            return Err("the GPU codes 8-bit streams only".to_owned());
-        }
         Ok(options)
+    }
+}
+
+/// The profile of the samples --bit-depth names.
+fn profile_of(bit_depth: &str) -> Result<Profile, String> {
+    match bit_depth {
+        "8" => Ok(Profile::Zero),
+        "10" => Ok(Profile::Two),
+        other => Err(format!("--bit-depth is 8 or 10, not {other}")),
     }
 }
 
@@ -271,11 +275,11 @@ impl<S: Sample> From<TestStream<S>> for OracleStream {
     }
 }
 
-/// The test stream of `config`, coded on the CPU at `bit_depth`.
-fn cpu_stream(config: &StreamConfig, bit_depth: u32) -> Result<OracleStream, String> {
-    match bit_depth {
-        10 => test_stream::<u16>(config).map(OracleStream::from),
-        _ => test_stream::<u8>(config).map(OracleStream::from),
+/// The test stream of `config`, coded on the CPU in `profile`.
+fn cpu_stream(config: &StreamConfig, profile: Profile) -> Result<OracleStream, String> {
+    match profile {
+        Profile::Zero => test_stream::<u8>(config).map(OracleStream::from),
+        Profile::Two => test_stream::<u16>(config).map(OracleStream::from),
     }
     .map_err(|e| format!("{e:?}"))
 }
@@ -300,7 +304,11 @@ fn oracle(options: &Options) -> Result<bool, String> {
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     #[cfg(windows)]
-    let gpu = options.gpu.as_deref().map(gpu::coders).transpose()?;
+    let gpu = options
+        .gpu
+        .as_deref()
+        .map(|runtime| gpu::coders(runtime, options.profile))
+        .transpose()?;
     #[cfg(windows)]
     if let Some((_, name)) = &gpu {
         println!("coded on {name}");
@@ -342,11 +350,11 @@ fn oracle(options: &Options) -> Result<bool, String> {
                 let block = GPU_BLOCKS[streams % GPU_BLOCKS.len()];
                 #[cfg(windows)]
                 let stream = match &gpu {
-                    Some((coders, _)) => coders.stream(&config, block).map(OracleStream::from),
-                    None => cpu_stream(&config, options.bit_depth),
+                    Some((coders, _)) => coders.stream(&config, block),
+                    None => cpu_stream(&config, options.profile),
                 };
                 #[cfg(not(windows))]
-                let stream = cpu_stream(&config, options.bit_depth);
+                let stream = cpu_stream(&config, options.profile);
                 let stream = stream.map_err(|e| format!("{config:?}: {e}"))?;
                 let what = format!(
                     "{width}x{height} q {base_q_idx} {:?} tiles {}x{}{}",
@@ -359,7 +367,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
                         String::new()
                     }
                 );
-                let depth = if options.bit_depth == 10 {
+                let depth = if options.profile == Profile::Two {
                     "_10bit"
                 } else {
                     ""
@@ -373,7 +381,7 @@ fn oracle(options: &Options) -> Result<bool, String> {
             }
         }
     }
-    if options.bit_depth == 10 {
+    if options.profile == Profile::Two && options.gpu.is_none() {
         let stream = high_level_stream().map_err(|e| format!("{e:?}"))?.into();
         let path = dir.join("levels_past_14_bits.ivf");
         failures += check(options, &decoders, &path, "levels past 14 bits", &stream)?;
@@ -426,29 +434,42 @@ fn check(
     Ok(failures)
 }
 
-/// Reads one raw I420 frame of `width` by `height`; `None` at the end of the input.
+/// Reads one raw I420 frame of `width` by `height`, of `S`'s samples; `None` at the end of the
+/// input.
 #[cfg(windows)]
-fn read_frame(
+fn read_frame<S: Sample>(
     input: &mut impl std::io::Read,
     width: usize,
     height: usize,
-) -> Result<Option<Picture>, String> {
-    let mut picture = Picture::new(width, height, 0);
+) -> Result<Option<Picture<S>>, String> {
+    let mut picture = Picture::new(width, height, S::default());
     for p in 0..3 {
         let (w, h) = picture.plane_size(p);
+        let mut line = vec![0; w * size_of::<S>()];
         for row in 0..h {
-            let start = row * picture.strides[p];
-            let line = &mut picture.planes[p][start..start + w];
-            if let Err(e) = input.read_exact(line) {
+            if let Err(e) = input.read_exact(&mut line) {
                 if p == 0 && row == 0 && e.kind() == std::io::ErrorKind::UnexpectedEof {
                     return Ok(None);
                 }
                 return Err(format!("reading a frame: {e}"));
             }
+            let start = row * picture.strides[p];
+            picture.planes[p][start..start + w].copy_from_slice(&S::read(&line));
         }
     }
     picture.extend_edges();
     Ok(Some(picture))
+}
+
+/// The first `limit` raw frames of `input`, of `settings`' size.
+#[cfg(windows)]
+fn raw_frames<S: Sample>(
+    input: &mut impl std::io::Read,
+    settings: &gpu::EncodeSettings,
+    limit: usize,
+) -> impl Iterator<Item = Result<Picture<S>, String>> {
+    let (width, height) = (settings.width, settings.height);
+    std::iter::from_fn(move || read_frame(input, width, height).transpose()).take(limit)
 }
 
 /// What the rate options set (see the usage).
@@ -545,16 +566,18 @@ impl RateArgs {
         Ok(true)
     }
 
-    fn rate(&self) -> Rate {
+    /// The rate control of frames of `profile`.
+    fn rate(&self, profile: Profile) -> Rate {
         let mut rate = match self.bitrate {
             Some(bitrate) => Rate::cbr(bitrate, (self.fps, 1)),
             None => Rate::constant_q(self.q),
         };
         rate.frame_rate = (self.fps, 1);
-        rate.q_range = (
-            self.min_q.unwrap_or(DEFAULT_MIN_Q.min(self.max_q)),
-            self.max_q,
-        );
+        let min_q = match profile {
+            Profile::Zero => DEFAULT_MIN_Q,
+            Profile::Two => DEFAULT_MIN_Q_10,
+        };
+        rate.q_range = (self.min_q.unwrap_or(min_q.min(self.max_q)), self.max_q);
         if let Some(vbv) = self.vbv {
             rate.vbv = vbv;
         }
@@ -636,6 +659,7 @@ impl RateArgs {
 fn encode(args: &[String]) -> Result<bool, String> {
     let (mut runtime, mut limit, mut check, mut priority) = (None, usize::MAX, false, None);
     let mut rate = RateArgs::default();
+    let mut profile = Profile::Zero;
     let mut size: Option<(usize, usize)> = None;
     let mut paths = Vec::new();
     let mut args = args.iter();
@@ -662,6 +686,7 @@ fn encode(args: &[String]) -> Result<bool, String> {
                     .parse()
                     .map_err(|_| format!("--frames needs a count\n\n{USAGE}"))?;
             }
+            "--bit-depth" => profile = profile_of(&value()?)?,
             "--check" => check = true,
             "--gpu-priority" => priority = Some(value()?),
             flag if flag.starts_with("--") => {
@@ -679,16 +704,25 @@ fn encode(args: &[String]) -> Result<bool, String> {
     }
     let file = std::fs::File::open(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let mut reader = std::io::BufReader::new(file);
-    let mut sources =
-        std::iter::from_fn(|| read_frame(&mut reader, width, height).transpose()).take(limit);
     let settings = gpu::EncodeSettings {
         width,
         height,
-        rate: rate.rate(),
+        rate: rate.rate(profile),
         content: rate.content(),
         check,
     };
-    let (encoded, name) = gpu::encode(&runtime, &settings, &mut sources)?;
+    let (encoded, name) = match profile {
+        Profile::Zero => gpu::encode::<u8>(
+            &runtime,
+            &settings,
+            &mut raw_frames(&mut reader, &settings, limit),
+        ),
+        Profile::Two => gpu::encode::<u16>(
+            &runtime,
+            &settings,
+            &mut raw_frames(&mut reader, &settings, limit),
+        ),
+    }?;
     let frames: Vec<Vec<u8>> = encoded.iter().map(|e| e.bytes.clone()).collect();
     write_ivf(output, &frames, width, height, rate.fps)?;
     write_md5(&output.with_extension("md5"), encoded.iter().map(|e| e.md5))?;
@@ -809,7 +843,7 @@ fn capture(args: &[String]) -> Result<bool, String> {
     let settings = capture::CaptureSettings {
         output,
         runtime,
-        rate: rate.rate(),
+        rate: rate.rate(Profile::Zero),
         content: rate.content(),
         frames,
         serve,

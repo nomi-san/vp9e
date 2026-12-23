@@ -36,15 +36,18 @@ use vp9e_ref::encoder::{
     Layout, Picture, encode_inter_frame, encode_key_frame, superblock_changes, tints,
 };
 use vp9e_ref::loopfilter::loop_filter;
+use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{
     DecoderState, GPU_INTRA_MODES, Rng, StreamConfig, TestStream, assign_segments, copy_frame,
     inter_header, key_header, key_tx_mode, random_gpu_inter_grid, random_gpu_segmentation,
     random_inter_params, random_loop_filter, synthetic_picture,
 };
 
+use crate::OracleStream;
+
 /// What the GPU made of a frame, read back.
-struct Coded {
-    recon: Picture,
+struct Coded<S> {
+    recon: Picture<S>,
     levels: [Vec<i32>; 3],
     grid: Vec<BlockInfo>,
     /// The uncompressed header the host wrote, then the compressed header and the tiles the GPU
@@ -73,25 +76,31 @@ pub(crate) struct Encoded {
 }
 
 /// The MD5 of a flat grey picture's visible samples: a replaced key frame's.
-fn grey_md5(width: usize, height: usize) -> [u8; 16] {
-    Picture::new(width, height, 128_u8).md5()
+fn grey_md5<S: Sample>(width: usize, height: usize) -> [u8; 16] {
+    Picture::new(width, height, S::clip(1 << (S::BIT_DEPTH - 1))).md5()
 }
 
 /// The GPU's coders on one device.
 pub(crate) trait GpuCoders {
     /// The test stream of `config`, its key frame in squares of `block`.
-    fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<TestStream, String>;
+    fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<OracleStream, String>;
 }
 
-/// The coders on `runtime`, `cuda` or `vulkan:N` for the loader's Nth Vulkan device, and the
-/// device's name.
-pub(crate) fn coders(runtime: &str) -> Result<(Box<dyn GpuCoders>, String), String> {
-    fn boxed<G: Gpu + 'static>(gpu: G) -> Result<(Box<dyn GpuCoders>, String), String> {
+/// The coders of `profile`'s frames on `runtime`, `cuda` or `vulkan:N` for the loader's Nth Vulkan
+/// device, and the device's name.
+pub(crate) fn coders(
+    runtime: &str,
+    profile: Profile,
+) -> Result<(Box<dyn GpuCoders>, String), String> {
+    fn boxed<G: Gpu + 'static>(
+        gpu: G,
+        profile: Profile,
+    ) -> Result<(Box<dyn GpuCoders>, String), String> {
         let name = gpu.name().to_owned();
-        Ok((Box::new(Coders::new(gpu)?), name))
+        Ok((Box::new(Coders::new(gpu, profile)?), name))
     }
     match runtime.split_once(':') {
-        None if runtime == "cuda" => boxed(CudaDevice::open(0).map_err(gpu_error)?),
+        None if runtime == "cuda" => boxed(CudaDevice::open(0).map_err(gpu_error)?, profile),
         Some(("vulkan", index)) => {
             let index: usize = index
                 .parse()
@@ -101,7 +110,7 @@ pub(crate) fn coders(runtime: &str) -> Result<(Box<dyn GpuCoders>, String), Stri
             let device = *physical
                 .get(index)
                 .ok_or(format!("no Vulkan device {index}"))?;
-            boxed(instance.open(device).map_err(gpu_error)?)
+            boxed(instance.open(device).map_err(gpu_error)?, profile)
         }
         _ => Err(format!("unknown GPU runtime {runtime}")),
     }
@@ -109,6 +118,7 @@ pub(crate) fn coders(runtime: &str) -> Result<(Box<dyn GpuCoders>, String), Stri
 
 struct Coders<G: Gpu> {
     gpu: G,
+    profile: Profile,
     intra: IntraCoder<G::Kernel, G::Buffer>,
     inter: InterCoder<G::Kernel, G::Buffer>,
     filter: FrameFilter<G::Kernel>,
@@ -140,16 +150,21 @@ fn filter_params(header: &FrameHeader, deltas: &mut Deltas, tx_mode: TxMode) -> 
 }
 
 /// `recon`, a frame of `grid`'s blocks, loop filtered on the CPU as `filter` says.
-fn cpu_filter(recon: &mut Picture, grid: &[BlockInfo], layout: &Layout, filter: &FilterParams) {
+fn cpu_filter<S: Sample>(
+    recon: &mut Picture<S>,
+    grid: &[BlockInfo],
+    layout: &Layout,
+    filter: &FilterParams,
+) {
     loop_filter(recon, grid, layout, &filter.levels, filter.sharpness);
 }
 
 /// The bytes the CPU writer makes of a coded frame, after a frame with the grid `prev`, and with
 /// `prev_segment_ids` the decoder's segment map before it.
-fn cpu_bytes(
+fn cpu_bytes<S: Sample>(
     header: FrameHeader,
     tx_mode: TxMode,
-    coded: &Coded,
+    coded: &Coded<S>,
     prev: Option<&[BlockInfo]>,
     prev_segment_ids: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
@@ -177,10 +192,10 @@ fn cpu_bytes(
 
 /// Codes `sources` through a session on `runtime`, `cuda` or `vulkan:N`, and returns each frame
 /// with its reconstruction's MD5, and the device's name.
-pub(crate) fn encode(
+pub(crate) fn encode<S: Sample>(
     runtime: &str,
     settings: &EncodeSettings,
-    sources: &mut dyn Iterator<Item = Result<Picture, String>>,
+    sources: &mut dyn Iterator<Item = Result<Picture<S>, String>>,
 ) -> Result<(Vec<Encoded>, String), String> {
     match runtime.split_once(':') {
         None if runtime == "cuda" => {
@@ -205,12 +220,23 @@ fn session_error(e: SessionError) -> String {
     format!("session: {e:?}")
 }
 
-/// [`encode`] on `gpu`: the session's NV12 input is the picture's luma as it is and its chroma
-/// interleaved, and each frame is read back.
-fn encode_on<G: Gpu>(
+/// The bytes of `samples` as sessions take them: NV12's, or P010's words, whose upper ten bits hold
+/// a sample.
+fn input_bytes<S: Sample>(samples: impl Iterator<Item = S>) -> Vec<u8> {
+    match S::PROFILE {
+        Profile::Zero => samples.flat_map(S::bytes).collect(),
+        Profile::Two => samples
+            .flat_map(|s| (s.value() << 6).to_le_bytes().into_iter().take(2))
+            .collect(),
+    }
+}
+
+/// [`encode`] on `gpu`: the session's NV12 or P010 input is the picture's luma as it is and its
+/// chroma interleaved, and each frame is read back.
+fn encode_on<S: Sample, G: Gpu>(
     gpu: G,
     settings: &EncodeSettings,
-    sources: &mut dyn Iterator<Item = Result<Picture, String>>,
+    sources: &mut dyn Iterator<Item = Result<Picture<S>, String>>,
 ) -> Result<(Vec<Encoded>, String), String> {
     let &EncodeSettings {
         width,
@@ -220,6 +246,7 @@ fn encode_on<G: Gpu>(
         check,
     } = settings;
     let params = SessionParams {
+        profile: S::PROFILE,
         content,
         readback: true,
         ..SessionParams::new(width, height, rate)
@@ -235,18 +262,28 @@ fn encode_on<G: Gpu>(
             return Err(format!("frame {n} is not {width}x{height}"));
         }
         let (cw, ch) = source.plane_size(1);
-        let mut uv = Vec::with_capacity(2 * cw * ch);
-        for row in 0..ch {
+        let luma = &input_bytes(source.planes[0].iter().copied());
+        let uv = &input_bytes((0..ch).flat_map(|row| {
             let start = row * source.strides[1];
             let (u, v) = (&source.planes[1][start..], &source.planes[2][start..]);
-            uv.extend(u.iter().zip(v).take(cw).flat_map(|(&u, &v)| [u, v]));
-        }
+            u.iter().zip(v).take(cw).flat_map(|(&u, &v)| [u, v])
+        }));
+        let luma_pitch = source.strides[0] * size_of::<S>();
+        let uv_pitch = 2 * cw * size_of::<S>();
         let input = Input {
-            picture: SessionPicture::Nv12 {
-                luma: &source.planes[0],
-                luma_pitch: source.strides[0],
-                uv: &uv,
-                uv_pitch: 2 * cw,
+            picture: match S::PROFILE {
+                Profile::Zero => SessionPicture::Nv12 {
+                    luma,
+                    luma_pitch,
+                    uv,
+                    uv_pitch,
+                },
+                Profile::Two => SessionPicture::P010 {
+                    luma,
+                    luma_pitch,
+                    uv,
+                    uv_pitch,
+                },
             },
             timestamp: n,
             force_key: false,
@@ -260,7 +297,7 @@ fn encode_on<G: Gpu>(
             // the checker does not model.
             let md5 = match frames.last() {
                 Some(Encoded { md5, .. }) if !info.key => *md5,
-                _ => grey_md5(width, height),
+                _ => grey_md5::<S>(width, height),
             };
             if info.key && checker.take().is_some() {
                 eprintln!("frame {n}: a key frame over the cap was replaced; the checks end");
@@ -277,7 +314,7 @@ fn encode_on<G: Gpu>(
             .readback()
             .map_err(session_error)?
             .ok_or("the session read nothing back")?;
-        let coded = coded_of(&back, width, height, output.bytes())?;
+        let coded = coded_of::<S>(&back, width, height, output.bytes())?;
         if let Some(checker) = &mut checker {
             checker
                 .check(&source, &coded, back.header)
@@ -294,12 +331,12 @@ fn encode_on<G: Gpu>(
 }
 
 /// A frame as the session read it back.
-fn coded_of(
+fn coded_of<S: Sample>(
     back: &Readback<'_>,
     width: usize,
     height: usize,
     frame: &[u8],
-) -> Result<Coded, String> {
+) -> Result<Coded<S>, String> {
     let words = |bytes: &[u8]| -> Vec<u32> {
         bytes
             .as_chunks::<4>()
@@ -308,10 +345,10 @@ fn coded_of(
             .map(|w| u32::from_le_bytes(*w))
             .collect()
     };
-    let mut recon = Picture::new(width, height, 0);
+    let mut recon = Picture::new(width, height, S::default());
     for (plane, from) in recon.planes.iter_mut().zip(back.recon) {
-        let len = plane.len();
-        plane.copy_from_slice(from.get(..len).ok_or("a short reconstruction")?);
+        let len = plane.len() * size_of::<S>();
+        plane.copy_from_slice(&S::read(from.get(..len).ok_or("a short reconstruction")?));
     }
     let levels = back
         .levels
@@ -332,7 +369,7 @@ fn coded_of(
 
 /// What `encode --check` keeps from frame to frame: the CPU's view of the decoder's state and of
 /// the session's.
-struct Checker {
+struct Checker<S> {
     width: usize,
     height: usize,
     /// A constant quantizer: every superblock a frame may refine or settle is coded.
@@ -346,10 +383,10 @@ struct Checker {
     blocks: Vec<BlockSize>,
     largest: Vec<BlockSize>,
     /// The previous frame as the GPU coded it, and its source.
-    prev: Option<(Coded, Picture)>,
+    prev: Option<(Coded<S>, Picture<S>)>,
 }
 
-impl Checker {
+impl<S: Sample> Checker<S> {
     fn new(width: usize, height: usize, constant_q: bool) -> Self {
         let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
         let superblocks = width.div_ceil(64) * height.div_ceil(64);
@@ -376,8 +413,8 @@ impl Checker {
     /// rotating scan took the check does not follow.
     fn check(
         &mut self,
-        source: &Picture,
-        coded: &Coded,
+        source: &Picture<S>,
+        coded: &Coded<S>,
         header: FrameHeader,
     ) -> Result<(), String> {
         let key = matches!(header.frame_type, FrameType::Key);
@@ -535,22 +572,36 @@ impl Checker {
 }
 
 impl<G: Gpu> Coders<G> {
-    fn new(gpu: G) -> Result<Self, String> {
+    fn new(gpu: G, profile: Profile) -> Result<Self, String> {
         Ok(Self {
-            intra: IntraCoder::new(&gpu, Profile::Zero).map_err(gpu_error)?,
-            inter: InterCoder::new(&gpu, Profile::Zero).map_err(gpu_error)?,
-            filter: FrameFilter::new(&gpu, Profile::Zero).map_err(gpu_error)?,
-            entropy: EntropyCoder::new(&gpu, Profile::Zero).map_err(gpu_error)?,
+            intra: IntraCoder::new(&gpu, profile).map_err(gpu_error)?,
+            inter: InterCoder::new(&gpu, profile).map_err(gpu_error)?,
+            filter: FrameFilter::new(&gpu, profile).map_err(gpu_error)?,
+            entropy: EntropyCoder::new(&gpu, profile).map_err(gpu_error)?,
+            profile,
             gpu,
         })
     }
 }
 
 impl<G: Gpu> GpuCoders for Coders<G> {
+    fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<OracleStream, String> {
+        match self.profile {
+            Profile::Zero => self.stream_of::<u8>(config, block).map(OracleStream::from),
+            Profile::Two => self.stream_of::<u16>(config, block).map(OracleStream::from),
+        }
+    }
+}
+
+impl<G: Gpu> Coders<G> {
     /// The test stream of `config`: its key frame coded by the GPU in squares of `block`, its P
     /// frames on the GPU for decisions of [`random_gpu_inter_grid`], each checked against the CPU
     /// reference, then the CPU's repeat P frame. Under `Select` the key frame takes `Allow32x32`.
-    fn stream(&self, config: &StreamConfig, block: BlockSize) -> Result<TestStream, String> {
+    fn stream_of<S: Sample>(
+        &self,
+        config: &StreamConfig,
+        block: BlockSize,
+    ) -> Result<TestStream<S>, String> {
         let (width, height, tx_mode) = (config.width, config.height, config.tx_mode);
         let mut rng = Rng::new(config.seed);
         let layout = Layout::new(width, height, config.tiles.log2_cols, tx_mode);
@@ -559,12 +610,13 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             ..layout
         };
         let outputs = [
-            FrameOutput::new(&self.gpu, width, height, Profile::Zero).map_err(gpu_error)?,
-            FrameOutput::new(&self.gpu, width, height, Profile::Zero).map_err(gpu_error)?,
+            FrameOutput::new(&self.gpu, width, height, self.profile).map_err(gpu_error)?,
+            FrameOutput::new(&self.gpu, width, height, self.profile).map_err(gpu_error)?,
         ];
 
-        let source = synthetic_picture(width, height, &mut rng);
+        let source = synthetic_picture::<S>(width, height, &mut rng);
         let mut header = key_header(width, height, config.tiles, config.base_q_idx);
+        header.profile = S::PROFILE;
         header.loop_filter = random_loop_filter(&mut rng, config.base_q_idx);
         // A key frame resets what the decoder keeps: the loop filter's adjustments and the
         // segment map.
@@ -621,6 +673,7 @@ impl<G: Gpu> GpuCoders for Coders<G> {
             let mut decisions = random_gpu_inter_grid(&layout, &mut rng);
             let inter = random_inter_params(&mut rng);
             let mut header = inter_header(width, height, config.tiles, config.base_q_idx, inter);
+            header.profile = S::PROFILE;
             header.loop_filter = random_loop_filter(&mut rng, config.base_q_idx);
             // Segmentation updated in every GPU frame, so that its cells hold the decoder's map.
             header.segmentation = random_gpu_segmentation(&mut rng, false);
@@ -682,37 +735,37 @@ impl<G: Gpu> GpuCoders for Coders<G> {
         }
         Ok(stream)
     }
-}
 
-impl<G: Gpu> Coders<G> {
     /// Uploads `source`, codes it into `out`, loop filters it as `filter` says, and reads
     /// everything back.
-    fn code(
+    fn code<S: Sample>(
         &self,
-        source: &Picture,
+        source: &Picture<S>,
         header: &FrameHeader,
         tx_mode: TxMode,
         kind: &Kind<'_, G::Buffer>,
         filter: &FilterParams,
         out: &FrameOutput<G::Buffer>,
-    ) -> Result<Coded, String> {
+    ) -> Result<Coded<S>, String> {
         let gpu = &self.gpu;
         let (width, height) = (source.width, source.height);
-        let gpu_source = GpuPicture::new(gpu, width, height, Profile::Zero).map_err(gpu_error)?;
+        let gpu_source = GpuPicture::new(gpu, width, height, self.profile).map_err(gpu_error)?;
         let tiles = 1 << (header.tiles.log2_cols + header.tiles.log2_rows);
         // Twice a tile's share of the frame at 16 bytes a pixel, which no tile comes near.
         let capacity = (1 << 16) + 32 * width * height / tiles;
         // The random streams' frames take up to 13 symbols a sample, and the smallest more, coded
-        // past their edges.
-        let room = SymbolRoom::new((16 * width * height).max(1 << 20));
+        // past their edges; at 10 bits, up to twice as many.
+        let symbols = if S::PROFILE == Profile::Two { 32 } else { 16 };
+        let room = SymbolRoom::new((symbols * width * height).max(1 << 20));
         let tile_out = EntropyOutput::with_room(gpu, width, height, tiles, capacity, room)
             .map_err(gpu_error)?;
         let mut batch = gpu.batch().map_err(gpu_error)?;
         let mut keep = Vec::new();
         for (plane, dst) in source.planes.iter().zip(&gpu_source.planes) {
-            let host = gpu.alloc(plane.len(), Memory::Host).map_err(gpu_error)?;
-            host.write(0, plane).map_err(gpu_error)?;
-            gpu.copy(&mut batch, &host, 0, dst, 0, plane.len())
+            let bytes: Vec<u8> = plane.iter().flat_map(|s| s.bytes()).collect();
+            let host = gpu.alloc(bytes.len(), Memory::Host).map_err(gpu_error)?;
+            host.write(0, &bytes).map_err(gpu_error)?;
+            gpu.copy(&mut batch, &host, 0, dst, 0, bytes.len())
                 .map_err(gpu_error)?;
             keep.push(host);
         }
@@ -775,9 +828,11 @@ impl<G: Gpu> Coders<G> {
                 .map(|w| u32::from_le_bytes(*w))
                 .collect())
         };
-        let mut picture = Picture::new(width, height, 0);
+        let mut picture = Picture::new(width, height, S::default());
         for (plane, host) in picture.planes.iter_mut().zip(&recon) {
-            host.read(0, plane).map_err(gpu_error)?;
+            let mut bytes = vec![0; host.size()];
+            host.read(0, &mut bytes).map_err(gpu_error)?;
+            *plane = S::read(&bytes);
         }
         let mut levels_read = Vec::with_capacity(3);
         for host in &levels {
