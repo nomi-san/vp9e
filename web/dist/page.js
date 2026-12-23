@@ -312,17 +312,7 @@ function live(socket2, canvas, status2) {
     const at = (t) => t === null ? "-" : String(server(t));
     socket2.send(`frame ${index} ${r.md5} ${at(r.arrived)} ${at(r.decoded)} ${at(r.drawn)}`);
   };
-  let newest = null;
-  let scheduled = false;
-  const draw = () => {
-    scheduled = false;
-    const frame = newest;
-    if (frame === null) return;
-    newest = null;
-    context.drawImage(frame, 0, 0, canvas.width, canvas.height);
-    const now = performance.now();
-    const index = frame.timestamp;
-    frame.close();
+  const shown = (index, now) => {
     const r = records.get(index);
     if (r !== void 0) {
       r.drawn = now;
@@ -338,10 +328,44 @@ function live(socket2, canvas, status2) {
       );
     }
   };
+  let newest = null;
+  let scheduled = false;
+  const draw = () => {
+    scheduled = false;
+    const frame = newest;
+    if (frame === null) return;
+    newest = null;
+    context.drawImage(frame, 0, 0, canvas.width, canvas.height);
+    const now = performance.now();
+    const index = frame.timestamp;
+    frame.close();
+    shown(index, now);
+  };
+  let video = null;
+  const hdr = () => {
+    const generator = new MediaStreamTrackGenerator({ kind: "video" });
+    const element = document.createElement("video");
+    element.muted = true;
+    element.autoplay = true;
+    element.srcObject = new MediaStream([generator]);
+    const each = (_, frame) => {
+      const index = Math.round(frame.mediaTime * 1e6);
+      for (const [older, r] of records) if (older < index && r.decoded !== null) report(older);
+      shown(index, frame.presentationTime);
+      element.requestVideoFrameCallback(each);
+    };
+    element.requestVideoFrameCallback(each);
+    canvas.replaceWith(element);
+    return generator.writable.getWriter();
+  };
   const decoder = new VideoDecoder({
     output: (frame) => {
       const r = records.get(frame.timestamp);
       if (r !== void 0) r.decoded = performance.now();
+      if (video !== null) {
+        void video.write(frame);
+        return;
+      }
       if (newest !== null) {
         report(newest.timestamp);
         newest.close();
@@ -394,13 +418,19 @@ function live(socket2, canvas, status2) {
       } else if (message.type === "live") {
         canvas.width = message.width;
         canvas.height = message.height;
-        decoder.configure({
-          codec: "vp09.00.10.08",
-          codedWidth: message.width,
-          codedHeight: message.height,
-          optimizeForLatency: true,
-          hardwareAcceleration: "no-preference"
-        });
+        try {
+          decoder.configure({
+            codec: message.codec,
+            codedWidth: message.width,
+            codedHeight: message.height,
+            optimizeForLatency: true,
+            hardwareAcceleration: "no-preference"
+          });
+          if (message.codec.split(".")[6] === "16") video = hdr();
+        } catch (e) {
+          socket2.send(`error ${message.codec}: ${String(e).replace(/\s+/g, " ")}`);
+          status2(`this browser does not show ${message.codec}: ${String(e)}`);
+        }
       } else if (message.type === "end") {
         void end();
       }

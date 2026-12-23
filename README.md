@@ -53,7 +53,8 @@ Pre-alpha. This works today:
   (BGRA) on an RTX 5060.
 - There is a Rust API and a C ABI, in `include/vp9e.h`. Several frames can be in flight.
 - `vp9e-cli capture` codes a display live, through Desktop Duplication, and with `--hdr` an HDR
-  display in HDR.
+  display in HDR. With `--serve` a browser on the same PC can follow it, in HDR in Chrome on an HDR
+  screen.
 - Each frame says whether refinement is still pending. A capture that codes only changed frames
   can then code the last one again until it is done.
 

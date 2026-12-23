@@ -220,10 +220,6 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         ticks_per_second: u64::try_from(frequency).unwrap_or(0),
         ..settings.rate
     };
-    let mut live = settings
-        .serve
-        .map(|port| Live::start(port, frequency, width, height))
-        .transpose()?;
     let params = SessionParams {
         profile: settings.profile,
         color: settings.color,
@@ -240,6 +236,10 @@ pub(crate) fn capture(settings: &CaptureSettings) -> Result<Captured, String> {
         )
     }
     .map_err(|e| format!("{}: {e}", adapter_info.name()))?;
+    let mut live = settings
+        .serve
+        .map(|port| Live::start(port, frequency, width, height, session.codec()))
+        .transpose()?;
     let shared = D3D11_TEXTURE2D_DESC {
         Width: desc.Width,
         Height: desc.Height,

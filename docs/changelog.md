@@ -2,6 +2,21 @@
 
 Working log, newest first.
 
+## 2026-12-23 - M8.7: HDR live in Chrome
+
+- `vp9e-cli capture --hdr --serve PORT` serves an HDR stream to the live page; before, `--serve`
+  took 8 bits alone. The server sends the page the stream's codec string, and the page configures
+  its decoder with it, for 8-bit streams too.
+- Chrome 159 tone-maps whatever a canvas draws to SDR, even a half-float one, so the page shows an
+  HDR stream in a video element that it feeds frame by frame. Firefox 161 has no way to: its
+  WebCodecs refuse 10-bit VP9, which the page and the tool then say.
+- Checked on two HDR virtual displays: known colours drawn on one were captured, coded at a fine
+  quantizer and served, and Chrome showed them on the other, whose desktop was captured in turn.
+  Greys from 5 to 2,000 nits came out within 2% of the light drawn and 10,000 as 9,632, and colours
+  within about 3%, out to BT.2020's primaries.
+- A picture reached the second display two refreshes after the first, 16.7 ms at 120 Hz at the
+  median, in HDR through the video element and at 8 bits through the canvas alike.
+
 ## 2026-12-23 - M8.7: the codec string, and 10 bits and HDR in the C API
 
 - `vp9e_get_codec_string`, `Session::codec` in Rust, gives the codec string to configure a viewer's

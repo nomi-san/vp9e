@@ -1,8 +1,13 @@
 // Live mode, which `vp9e-cli capture --serve` drives. The page maps its clock to the server's by
-// pings, the shortest round trip winning, then joins: the server answers with the picture's size
-// and a key frame, then sends every frame as it is coded. Each frame is decoded and the newest one
-// drawn at each animation frame; each is reported back with the times it arrived, came out of the
-// decoder and was drawn, in the server's clock, and the MD5 of the bytes received.
+// pings, the shortest round trip winning, then joins: the server answers with the picture's size,
+// the stream's codec string and a key frame, then sends every frame as it is coded. Each frame is
+// decoded and the newest one drawn at each animation frame; each is reported back with the times it
+// arrived, came out of the decoder and was drawn, in the server's clock, and the MD5 of the bytes
+// received.
+//
+// Whatever a canvas draws, Chrome tone-maps to SDR, so the frames of an HDR stream go to a video
+// element instead, through a track generator, and count as drawn when the element hands them to the
+// compositor. Chrome alone has one, and Firefox's WebCodecs do not take these streams.
 //
 // Messages to the server: "ping T" (the page's clock, milliseconds), "clock RTT" whenever the
 // shortest round trip shrinks (microseconds), "join", "frame INDEX MD5 ARRIVED DECODED DRAWN"
@@ -19,6 +24,12 @@ const HEADER = 24
 const PINGS = 50
 // Frames the status line's latency covers.
 const WINDOW = 60
+
+// Not in the DOM's types: Chrome's own.
+declare class MediaStreamTrackGenerator extends MediaStreamTrack {
+  constructor(init: { kind: 'video' })
+  readonly writable: WritableStream<VideoFrame>
+}
 
 interface Record {
   md5: string
@@ -53,19 +64,7 @@ export function live(socket: WebSocket, canvas: HTMLCanvasElement, status: (line
     socket.send(`frame ${index} ${r.md5} ${at(r.arrived)} ${at(r.decoded)} ${at(r.drawn)}`)
   }
 
-  // The newest decoded frame not drawn yet; an older one is reported undrawn when a newer one
-  // comes out before the next animation frame.
-  let newest: VideoFrame | null = null
-  let scheduled = false
-  const draw = (): void => {
-    scheduled = false
-    const frame = newest
-    if (frame === null) return
-    newest = null
-    context.drawImage(frame, 0, 0, canvas.width, canvas.height)
-    const now = performance.now()
-    const index = frame.timestamp
-    frame.close()
+  const shown = (index: number, now: number): void => {
     const r = records.get(index)
     if (r !== undefined) {
       r.drawn = now
@@ -83,10 +82,52 @@ export function live(socket: WebSocket, canvas: HTMLCanvasElement, status: (line
     }
   }
 
+  // The newest decoded frame not drawn yet; an older one is reported undrawn when a newer one
+  // comes out before the next animation frame.
+  let newest: VideoFrame | null = null
+  let scheduled = false
+  const draw = (): void => {
+    scheduled = false
+    const frame = newest
+    if (frame === null) return
+    newest = null
+    context.drawImage(frame, 0, 0, canvas.width, canvas.height)
+    const now = performance.now()
+    const index = frame.timestamp
+    frame.close()
+    shown(index, now)
+  }
+
+  // An HDR stream's way to the screen: puts a video element in the canvas's place, and gives where
+  // its frames are written.
+  let video: WritableStreamDefaultWriter<VideoFrame> | null = null
+  const hdr = (): WritableStreamDefaultWriter<VideoFrame> => {
+    const generator = new MediaStreamTrackGenerator({ kind: 'video' })
+    const element = document.createElement('video')
+    element.muted = true
+    element.autoplay = true
+    element.srcObject = new MediaStream([generator])
+    const each = (_: number, frame: VideoFrameCallbackMetadata): void => {
+      // The media time is the frame's timestamp: its index, in microseconds. Those before it that
+      // the element passed over are reported undrawn.
+      const index = Math.round(frame.mediaTime * 1e6)
+      for (const [older, r] of records) if (older < index && r.decoded !== null) report(older)
+      shown(index, frame.presentationTime)
+      element.requestVideoFrameCallback(each)
+    }
+    element.requestVideoFrameCallback(each)
+    canvas.replaceWith(element)
+    return generator.writable.getWriter()
+  }
+
   const decoder = new VideoDecoder({
     output: (frame) => {
       const r = records.get(frame.timestamp)
       if (r !== undefined) r.decoded = performance.now()
+      if (video !== null) {
+        void video.write(frame)
+        return
+      }
       if (newest !== null) {
         report(newest.timestamp)
         newest.close()
@@ -142,13 +183,20 @@ export function live(socket: WebSocket, canvas: HTMLCanvasElement, status: (line
       } else if (message.type === 'live') {
         canvas.width = message.width
         canvas.height = message.height
-        decoder.configure({
-          codec: 'vp09.00.10.08',
-          codedWidth: message.width,
-          codedHeight: message.height,
-          optimizeForLatency: true,
-          hardwareAcceleration: 'no-preference',
-        })
+        try {
+          decoder.configure({
+            codec: message.codec,
+            codedWidth: message.width,
+            codedHeight: message.height,
+            optimizeForLatency: true,
+            hardwareAcceleration: 'no-preference',
+          })
+          // The string's seventh field is the transfer, 16 for PQ.
+          if (message.codec.split('.')[6] === '16') video = hdr()
+        } catch (e) {
+          socket.send(`error ${message.codec}: ${String(e).replace(/\s+/g, ' ')}`)
+          status(`this browser does not show ${message.codec}: ${String(e)}`)
+        }
       } else if (message.type === 'end') {
         void end()
       }

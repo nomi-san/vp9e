@@ -103,11 +103,12 @@ adapter, with `cuda` or `vulkan`, each frame as soon as the desktop changes, --f
 a frame interval passes without a new one. It prints each frame's GPU time and its latency from
 the desktop to the bitstream, p50, p95 and p99, the desktop frames it skipped and the frames it
 coded again. --hdr codes the desktop of an HDR display as it is, in 10-bit frames in BT.2020 with
-PQ; without it Windows hands that desktop over in 8 bits, its highlights cut. --serve PORT serves an
-8-bit stream live on that port of 127.0.0.1 to pages opened at http://127.0.0.1:PORT/?live: a page
-that joins gets a key frame, then every frame, which it decodes and draws. Each page's latency from
-the desktop to the bitstream, to the frame's arrival, to its decoded output and to its drawing is
-printed at the end, in the performance counter's clock, which each page maps its own to by pings.
+PQ; without it Windows hands that desktop over in 8 bits, its highlights cut. --serve PORT serves
+the stream live on that port of 127.0.0.1 to pages opened at http://127.0.0.1:PORT/?live: a page
+that joins gets a key frame, then every frame, which it decodes and draws, those of an HDR stream in
+HDR where Chrome has an HDR screen. Each page's latency from the desktop to the bitstream, to the
+frame's arrival, to its decoded output and to its drawing is printed at the end, in the performance
+counter's clock, which each page maps its own to by pings.
 
 Both print the stream's bitrate, its largest frame against the VBV, the frames replaced, and
 its quantizers.
@@ -840,9 +841,6 @@ fn capture(args: &[String]) -> Result<bool, String> {
     let (Some(output), Some(runtime), [path]) = (output, runtime, &paths[..]) else {
         return Err(USAGE.to_owned());
     };
-    if color == Color::Bt2020Pq && serve.is_some() {
-        return Err("--serve serves 8-bit streams, not --hdr's".to_owned());
-    }
     let runtime = match runtime.as_str() {
         "cuda" => vp9e::runtime::Runtime::Cuda,
         "vulkan" => vp9e::runtime::Runtime::Vulkan,

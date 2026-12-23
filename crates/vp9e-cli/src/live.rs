@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use vp9e::codec::Codec;
 use vp9e_ref::md5::{hex, md5};
 
 use crate::capture::now;
@@ -66,6 +67,8 @@ pub(crate) struct Live {
     frequency: i64,
     width: usize,
     height: usize,
+    /// The codec string the pages configure their decoders with.
+    codec: String,
     /// Each frame's present and ready times, in microseconds.
     stamps: Vec<(i64, i64)>,
 }
@@ -75,13 +78,14 @@ fn micros(ticks: i64, frequency: i64) -> i64 {
 }
 
 impl Live {
-    /// Serves the page on `port` of 127.0.0.1 for a `width` x `height` stream; `frequency` is the
-    /// performance counter's.
+    /// Serves the page on `port` of 127.0.0.1 for a `width` x `height` stream of `codec`;
+    /// `frequency` is the performance counter's.
     pub(crate) fn start(
         port: u16,
         frequency: i64,
         width: usize,
         height: usize,
+        codec: Codec,
     ) -> Result<Self, String> {
         let server = Server::start(port).map_err(|e| format!("--serve {port}: {e}"))?;
         println!("serving the stream at http://{}/?live", server.address);
@@ -91,6 +95,7 @@ impl Live {
             frequency,
             width,
             height,
+            codec: codec.to_string(),
             stamps: Vec::new(),
         })
     }
@@ -145,8 +150,8 @@ impl Live {
         message.extend(ready.to_le_bytes());
         message.extend(bytes);
         let size = format!(
-            "{{\"type\":\"live\",\"width\":{},\"height\":{}}}",
-            self.width, self.height
+            "{{\"type\":\"live\",\"width\":{},\"height\":{},\"codec\":\"{}\"}}",
+            self.width, self.height, self.codec
         );
         for page in &self.pages {
             let first = {
