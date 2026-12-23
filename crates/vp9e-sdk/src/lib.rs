@@ -50,8 +50,9 @@ pub enum vp9e_status {
     VP9E_ERROR_UNKNOWN_TICKET = 6,
     /// The frame was not done in time. It may be locked again.
     VP9E_ERROR_TIMEOUT = 7,
-    /// The session does not take this input: a texture other than BGRA8, or a texture or a
-    /// completion event in a session not made on a Direct3D 11 device.
+    /// The session does not take this input: a picture or a texture in a format of another bit
+    /// depth or colour, a P010 picture to scale down, or a texture or a completion event in a
+    /// session not made on a Direct3D 11 device.
     VP9E_ERROR_UNSUPPORTED = 9,
 }
 

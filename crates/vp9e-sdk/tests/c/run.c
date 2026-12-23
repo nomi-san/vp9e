@@ -2,8 +2,9 @@
  *
  *   run checks        the checks calls make of their arguments, which need no GPU
  *   run encode DIR    those, then on every device of each runtime the checks that need a
- *                     session, and a sequence encoded into DIR/RUNTIME-DEVICE.bin: each frame's
- *                     length as a little-endian 32-bit integer, then its bytes
+ *                     session, and a sequence of each kind encoded into
+ *                     DIR/RUNTIME-DEVICE-KIND.bin: each frame's length as a little-endian 32-bit
+ *                     integer, then its bytes
  *   run d3d11         those of `checks`, then Direct3D 11 input on the default adapter
  *
  * The first check that fails is printed with the library's message, and the program exits 1.
@@ -20,8 +21,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The sequence, which tests/abi.rs encodes again through the Rust API: odd sizes, rows longer
- * than the picture's, the two formats in turn, and a key frame asked for. */
+/* The sequences, which tests/abi.rs encodes again through the Rust API: odd sizes, rows longer
+ * than the picture's, the formats of a kind in turn, and a key frame asked for. */
 #define WIDTH 331
 #define HEIGHT 193
 #define FRAMES 10
@@ -31,10 +32,22 @@
 #define LUMA_PITCH (WIDTH + 13)
 #define UV_PITCH (2 * ((WIDTH + 1) / 2) + 6)
 #define BGRA_PITCH (4 * WIDTH + 12)
+/* In samples of 16 bits, and of 32. */
+#define LUMA_16_PITCH (WIDTH + 13)
+#define UV_16_PITCH (2 * ((WIDTH + 1) / 2) + 6)
+#define HALF_PITCH (4 * WIDTH + 8)
+#define RGB_10_PITCH (WIDTH + 5)
 
 static uint8_t luma[LUMA_PITCH * HEIGHT];
 static uint8_t uv[UV_PITCH * ((HEIGHT + 1) / 2)];
 static uint8_t bgra[BGRA_PITCH * HEIGHT];
+static uint16_t luma_16[LUMA_16_PITCH * HEIGHT];
+static uint16_t uv_16[UV_16_PITCH * ((HEIGHT + 1) / 2)];
+static uint16_t half[HALF_PITCH * HEIGHT];
+static uint32_t rgb_10[RGB_10_PITCH * HEIGHT];
+
+/* What a session codes: 8 bits, 10 bits in SDR, or HDR. */
+enum { SDR_8, SDR_10, HDR, KINDS };
 
 static void check(int line, const char *call, vp9e_status status, vp9e_status expected) {
     if (status != expected) {
@@ -65,7 +78,7 @@ static void message(int line, const char *function) {
 #define EXPECT(condition) expect(__LINE__, #condition, (condition) != 0)
 #define MESSAGE(function) message(__LINE__, function)
 
-/* Frame `n` of the sequence, in both formats. */
+/* Frame `n` of the sequences, in every format. */
 static void make(unsigned n) {
     unsigned x, y;
     for (y = 0; y < HEIGHT; y++) {
@@ -76,36 +89,84 @@ static void make(unsigned n) {
             pixel[1] = (uint8_t)(x + y);
             pixel[2] = (uint8_t)(y * 2 + n);
             pixel[3] = 255;
+            /* P010's low six bits count for nothing. */
+            luma_16[y * LUMA_16_PITCH + x] =
+                (uint16_t)(luma[y * LUMA_PITCH + x] << 8 | ((x * 7 + y) & 255));
+            /* Half floats from 0.25 to 4, 20 to 320 nits. */
+            half[y * HALF_PITCH + 4 * x] = (uint16_t)(0x3400 + (pixel[2] << 4));
+            half[y * HALF_PITCH + 4 * x + 1] = (uint16_t)(0x3400 + (pixel[1] << 4));
+            half[y * HALF_PITCH + 4 * x + 2] = (uint16_t)(0x3400 + (pixel[0] << 4));
+            half[y * HALF_PITCH + 4 * x + 3] = 0x3c00;
+            rgb_10[y * RGB_10_PITCH + x] = (uint32_t)pixel[2] << 2 | (uint32_t)pixel[1] << 12 |
+                                           (uint32_t)pixel[0] << 22 | 3u << 30;
         }
     }
     for (y = 0; y < (HEIGHT + 1) / 2; y++) {
         for (x = 0; x < (WIDTH + 1) / 2; x++) {
             uv[y * UV_PITCH + 2 * x] = (uint8_t)(128 + ((x + n) & 31));
             uv[y * UV_PITCH + 2 * x + 1] = (uint8_t)(96 + ((y * 3) & 63));
+            uv_16[y * UV_16_PITCH + 2 * x] = (uint16_t)(uv[y * UV_PITCH + 2 * x] << 8 | 64);
+            uv_16[y * UV_16_PITCH + 2 * x + 1] =
+                (uint16_t)(uv[y * UV_PITCH + 2 * x + 1] << 8 | 255);
         }
     }
 }
 
-/* Frame `n` to encode: NV12 when even, BGRA when odd. */
-static vp9e_encode_params frame(unsigned n) {
+/* Frame `n` to encode, in `format`. */
+static vp9e_encode_params picture(vp9e_format format, unsigned n) {
     vp9e_encode_params params;
     memset(&params, 0, sizeof params);
     params.size = (uint32_t)sizeof params;
     params.flags = n == FORCED_KEY ? VP9E_ENCODE_FORCE_KEY : 0;
     params.timestamp = n * 1000ull + 1;
+    params.format = format;
     make(n);
-    if (n % 2 == 0) {
-        params.format = VP9E_FORMAT_NV12;
+    switch (format) {
+    case VP9E_FORMAT_NV12:
         params.planes[0] = luma;
         params.pitches[0] = LUMA_PITCH;
         params.planes[1] = uv;
         params.pitches[1] = UV_PITCH;
-    } else {
-        params.format = VP9E_FORMAT_BGRA;
+        break;
+    case VP9E_FORMAT_BGRA:
         params.planes[0] = bgra;
         params.pitches[0] = BGRA_PITCH;
+        break;
+    case VP9E_FORMAT_P010:
+        params.planes[0] = (const uint8_t *)luma_16;
+        params.pitches[0] = 2 * LUMA_16_PITCH;
+        params.planes[1] = (const uint8_t *)uv_16;
+        params.pitches[1] = 2 * UV_16_PITCH;
+        break;
+    case VP9E_FORMAT_RGBA16F:
+        params.planes[0] = (const uint8_t *)half;
+        params.pitches[0] = 2 * HALF_PITCH;
+        break;
+    case VP9E_FORMAT_RGB10A2:
+        params.planes[0] = (const uint8_t *)rgb_10;
+        params.pitches[0] = 4 * RGB_10_PITCH;
+        break;
     }
     return params;
+}
+
+/* Frame `n` to encode in 8 bits: NV12 when even, BGRA when odd. */
+static vp9e_encode_params frame(unsigned n) {
+    return picture(n % 2 == 0 ? VP9E_FORMAT_NV12 : VP9E_FORMAT_BGRA, n);
+}
+
+/* Frame `n` of a kind's sequence, its formats in turn. */
+static vp9e_encode_params frame_of(unsigned kind, unsigned n) {
+    static const vp9e_format hdr[3] = {VP9E_FORMAT_P010, VP9E_FORMAT_RGBA16F,
+                                       VP9E_FORMAT_RGB10A2};
+    switch (kind) {
+    case SDR_10:
+        return picture(VP9E_FORMAT_P010, n);
+    case HDR:
+        return picture(hdr[n % 3], n);
+    default:
+        return frame(n);
+    }
 }
 
 static vp9e_session_params session_params(vp9e_runtime runtime, uint32_t device) {
@@ -119,6 +180,14 @@ static vp9e_session_params session_params(vp9e_runtime runtime, uint32_t device)
     params.rate_mode = VP9E_RATE_CONSTANT_Q;
     params.base_q_idx = Q;
     params.frames_in_flight = IN_FLIGHT;
+    return params;
+}
+
+/* The same for a kind: HDR's bit depth is its own without being named. */
+static vp9e_session_params params_of(unsigned kind, vp9e_runtime runtime, uint32_t device) {
+    vp9e_session_params params = session_params(runtime, device);
+    params.bit_depth = kind == SDR_10 ? 10 : 0;
+    params.color = kind == HDR ? VP9E_COLOR_BT2020_PQ : VP9E_COLOR_BT709;
     return params;
 }
 
@@ -147,6 +216,7 @@ static void checks(void) {
     vp9e_session *session = NULL;
     uint64_t ticket = 0;
     vp9e_gpu_priority priority = VP9E_GPU_PRIORITY_DEFAULT;
+    char codec[VP9E_CODEC_STRING_SIZE];
 
     /* The process's GPU class: refused arguments, then NORMAL, every process's, which no kernel
      * refuses. */
@@ -186,6 +256,8 @@ static void checks(void) {
     /* Calls without a session. */
     CHECK(vp9e_reconfigure(NULL, &change), VP9E_ERROR_INVALID_ARGUMENT);
     MESSAGE("vp9e_reconfigure");
+    CHECK(vp9e_get_codec_string(NULL, codec, sizeof codec), VP9E_ERROR_INVALID_ARGUMENT);
+    MESSAGE("vp9e_get_codec_string");
     CHECK(vp9e_invalidate_frames(NULL, 0, 0), VP9E_ERROR_INVALID_ARGUMENT);
     MESSAGE("vp9e_invalidate_frames");
     CHECK(vp9e_encode(NULL, &encode, &ticket), VP9E_ERROR_INVALID_ARGUMENT);
@@ -206,6 +278,7 @@ static void misuse(vp9e_runtime runtime, uint32_t device) {
     vp9e_output output = empty_output();
     vp9e_session *session = NULL;
     uint64_t ticket = 0;
+    char codec[VP9E_CODEC_STRING_SIZE];
 
     params.width = 0;
     CHECK(vp9e_session_create(&params, &session), VP9E_ERROR_INVALID_ARGUMENT);
@@ -245,9 +318,26 @@ static void misuse(vp9e_runtime runtime, uint32_t device) {
     params.tuning = VP9E_TUNING_LOW_LATENCY;
     params.content = VP9E_CONTENT_SCREEN + 1;
     CHECK(vp9e_session_create(&params, &session), VP9E_ERROR_INVALID_ARGUMENT);
+    params = session_params(runtime, device);
+    params.color = VP9E_COLOR_BT2020_PQ + 1;
+    CHECK(vp9e_session_create(&params, &session), VP9E_ERROR_INVALID_ARGUMENT);
+    params.color = VP9E_COLOR_BT2020_PQ;
+    params.bit_depth = 8;
+    CHECK(vp9e_session_create(&params, &session), VP9E_ERROR_INVALID_ARGUMENT);
+    params.color = VP9E_COLOR_BT709;
+    params.bit_depth = 12;
+    CHECK(vp9e_session_create(&params, &session), VP9E_ERROR_INVALID_ARGUMENT);
     EXPECT(session == NULL);
     /* A bitrate session, with every other field set; a worst quantizer finer than the default
        best takes the best along. */
+    params = session_params(runtime, device);
+    params.rate_mode = VP9E_RATE_CBR;
+    params.bitrate = 1000000;
+    params.vbv_unit = VP9E_VBV_MILLISECONDS;
+    params.vbv_size = 5;
+    params.preset = VP9E_PRESET_P7;
+    params.tuning = VP9E_TUNING_LOW_LATENCY;
+    params.bit_depth = 8;
     params.content = VP9E_CONTENT_SCREEN;
     params.frame_rate_num = 30000;
     params.frame_rate_den = 1001;
@@ -263,7 +353,15 @@ static void misuse(vp9e_runtime runtime, uint32_t device) {
     change.frame_rate_den = 1;
     change.vbv_unit = VP9E_VBV_FRAMES;
     change.vbv_size = 2;
+    /* The codec string's level is that of the rates the session has. */
+    CHECK(vp9e_get_codec_string(session, codec, sizeof codec), VP9E_OK);
+    EXPECT(strcmp(codec, "vp09.00.20.08.00.01.01.01.00") == 0);
     CHECK(vp9e_reconfigure(session, &change), VP9E_OK);
+    CHECK(vp9e_get_codec_string(session, codec, sizeof codec), VP9E_OK);
+    EXPECT(strcmp(codec, "vp09.00.21.08.00.01.01.01.00") == 0);
+    CHECK(vp9e_get_codec_string(session, NULL, sizeof codec), VP9E_ERROR_INVALID_ARGUMENT);
+    CHECK(vp9e_get_codec_string(session, codec, sizeof codec - 1), VP9E_ERROR_INVALID_ARGUMENT);
+    MESSAGE("vp9e_get_codec_string");
     bad = frame(0);
     CHECK(vp9e_encode(session, &bad, &ticket), VP9E_OK);
     change = rate_change();
@@ -372,16 +470,35 @@ static void take(vp9e_session *session, uint64_t ticket, FILE *out) {
     CHECK(vp9e_unlock_output(session, ticket), VP9E_ERROR_UNKNOWN_TICKET);
 }
 
-/* Encodes the sequence into `out`, a frame in flight in every slot. */
-static void sequence(vp9e_runtime runtime, uint32_t device, FILE *out) {
-    vp9e_session_params params = session_params(runtime, device);
+/* Encodes the sequence of `kind` into `out`, a frame in flight in every slot, after checking the
+ * session's codec string and that it refuses the pictures of other kinds. */
+static void sequence(unsigned kind, vp9e_runtime runtime, uint32_t device, FILE *out) {
+    static const char *const strings[KINDS] = {
+        "vp09.00.20.08.00.01.01.01.00",
+        "vp09.02.20.10.00.01.01.01.00",
+        "vp09.02.20.10.00.09.16.09.00",
+    };
+    vp9e_session_params params = params_of(kind, runtime, device);
     vp9e_session *session = NULL;
     uint64_t ticket = 0;
+    char codec[VP9E_CODEC_STRING_SIZE + 3];
     unsigned n;
 
     CHECK(vp9e_session_create(&params, &session), VP9E_OK);
+    CHECK(vp9e_get_codec_string(session, codec, sizeof codec), VP9E_OK);
+    EXPECT(strcmp(codec, strings[kind]) == 0);
+    for (n = VP9E_FORMAT_NV12; n <= VP9E_FORMAT_RGB10A2; n++) {
+        vp9e_encode_params other = picture(n, 0);
+        int taken = kind == SDR_8 ? n == VP9E_FORMAT_NV12 || n == VP9E_FORMAT_BGRA
+                                  : n == VP9E_FORMAT_P010 ||
+                                        (kind == HDR && n > VP9E_FORMAT_P010);
+        if (!taken) {
+            CHECK(vp9e_encode(session, &other, &ticket), VP9E_ERROR_UNSUPPORTED);
+            MESSAGE("vp9e_encode");
+        }
+    }
     for (n = 0; n < FRAMES; n++) {
-        vp9e_encode_params encode = frame(n);
+        vp9e_encode_params encode = frame_of(kind, n);
         if (n >= IN_FLIGHT) {
             /* Every slot holds a frame until the oldest is unlocked. */
             CHECK(vp9e_encode(session, &encode, &ticket), VP9E_ERROR_BUSY);
@@ -408,6 +525,7 @@ static void encode_all(const char *dir) {
             vp9e_status status;
             char path[1024];
             FILE *out;
+            unsigned kind;
 
             memset(&caps, 0, sizeof caps);
             caps.size = (uint32_t)sizeof caps;
@@ -423,23 +541,35 @@ static void encode_all(const char *dir) {
             printf("%s %u: %s\n", names[r], device, caps.device_name);
 
             misuse(runtimes[r], device);
-            snprintf(path, sizeof path, "%s/%s-%u.bin", dir, names[r], device);
-            out = fopen(path, "wb");
-            EXPECT(out != NULL);
-            sequence(runtimes[r], device, out);
-            EXPECT(fclose(out) == 0);
+            for (kind = 0; kind < KINDS; kind++) {
+                snprintf(path, sizeof path, "%s/%s-%u-%u.bin", dir, names[r], device, kind);
+                out = fopen(path, "wb");
+                EXPECT(out != NULL);
+                sequence(kind, runtimes[r], device, out);
+                EXPECT(fclose(out) == 0);
+            }
         }
     }
 }
 
 /* Direct3D 11 input, as an application on its own device gives it, with each runtime its adapter
- * has: frames drawn into three registered textures after they are submitted, waiting for the
- * application's fence, each with a completion event, code to the bytes the same pictures give
- * from host memory; NV12 textures and inputs not registered are refused, and so are textures and
- * events in a session not made on a device. */
+ * has, in 8 bits and in HDR: frames drawn into three registered textures after they are submitted,
+ * waiting for the application's fence, each with a completion event, code to the bytes the same
+ * pictures give from host memory; NV12 textures, those of the other kind and inputs not registered
+ * are refused, and so are textures and events in a session not made on a device. */
 static void d3d11(void) {
     static const vp9e_runtime runtimes[2] = {VP9E_RUNTIME_CUDA, VP9E_RUNTIME_VULKAN};
     static const char *const names[2] = {"cuda", "vulkan"};
+    /* The three textures' formats and the pictures' they match, in 8 bits and in HDR, then the
+       other kind's. */
+    static const DXGI_FORMAT dxgi[2][4] = {
+        {DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM,
+         DXGI_FORMAT_R16G16B16A16_FLOAT},
+        {DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R10G10B10A2_UNORM,
+         DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM}};
+    static const vp9e_format formats[2][3] = {
+        {VP9E_FORMAT_BGRA, VP9E_FORMAT_BGRA, VP9E_FORMAT_BGRA},
+        {VP9E_FORMAT_RGBA16F, VP9E_FORMAT_RGB10A2, VP9E_FORMAT_RGBA16F}};
     ID3D11Device *device = NULL;
     ID3D11DeviceContext *context = NULL;
     ID3D11Device5 *device5 = NULL;
@@ -447,7 +577,7 @@ static void d3d11(void) {
     ID3D11Fence *fence = NULL;
     D3D11_TEXTURE2D_DESC desc;
     uint64_t value = 0;
-    unsigned r, opened = 0;
+    unsigned run, opened = 0;
 
     EXPECT(SUCCEEDED(D3D11CreateDevice(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL,
                                        D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0,
@@ -462,16 +592,16 @@ static void d3d11(void) {
     desc.Height = HEIGHT;
     desc.MipLevels = 1;
     desc.ArraySize = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
 
-    for (r = 0; r < 2; r++) {
-        vp9e_session_params params = session_params(runtimes[r], 0);
+    for (run = 0; run < 4; run++) {
+        unsigned r = run % 2, hdr = run / 2;
+        vp9e_session_params params = params_of(hdr ? HDR : SDR_8, runtimes[r], 0);
         vp9e_session *session = NULL, *host = NULL, *plain = NULL;
-        ID3D11Texture2D *textures[3];
+        ID3D11Texture2D *textures[4];
         ID3D11Texture2D *nv12 = NULL;
         D3D11_TEXTURE2D_DESC nv12_desc = desc;
         uint32_t inputs[3], unused = 0;
@@ -491,27 +621,28 @@ static void d3d11(void) {
         /* Host-memory frames, through a session on the same device. */
         CHECK(vp9e_session_create(&params, &host), VP9E_OK);
         opened++;
-        for (k = 0; k < 3; k++) {
+        for (k = 0; k < 4; k++) {
+            desc.Format = dxgi[hdr][k];
             EXPECT(SUCCEEDED(ID3D11Device_CreateTexture2D(device, &desc, NULL, &textures[k])));
-            CHECK(vp9e_register_input(session, textures[k], &inputs[k]), VP9E_OK);
+            if (k < 3) {
+                CHECK(vp9e_register_input(session, textures[k], &inputs[k]), VP9E_OK);
+            } else {
+                CHECK(vp9e_register_input(session, textures[k], &unused),
+                      VP9E_ERROR_UNSUPPORTED);
+            }
         }
         for (n = 0; n < 6; n++) {
-            vp9e_encode_params texture, picture;
+            vp9e_encode_params texture, same = picture(formats[hdr][n % 3], n);
             vp9e_output output = empty_output(), reference = empty_output();
             uint64_t ticket = 0, host_ticket = 0;
 
-            make(n);
+            same.flags = n == 4 ? VP9E_ENCODE_FORCE_KEY : 0;
             memset(&texture, 0, sizeof texture);
             texture.size = (uint32_t)sizeof texture;
-            texture.flags = n == 4 ? VP9E_ENCODE_FORCE_KEY : 0;
+            texture.flags = same.flags;
             texture.format = VP9E_FORMAT_D3D11_TEXTURE;
             texture.input = inputs[n % 3];
             texture.wait_value = ++value;
-            picture = texture;
-            picture.format = VP9E_FORMAT_BGRA;
-            picture.planes[0] = bgra;
-            picture.pitches[0] = BGRA_PITCH;
-            picture.wait_value = 0;
 
             /* Submitted before D3D11 draws the picture: the frame waits for the fence. */
             CHECK(vp9e_encode(session, &texture, &ticket), VP9E_OK);
@@ -520,7 +651,8 @@ static void d3d11(void) {
             EXPECT(event != NULL);
             CHECK(vp9e_set_completion_event(session, ticket, event), VP9E_OK);
             ID3D11DeviceContext_UpdateSubresource(context, (ID3D11Resource *)textures[n % 3], 0,
-                                                  NULL, bgra, BGRA_PITCH, 0);
+                                                  NULL, same.planes[0], (UINT)same.pitches[0],
+                                                  0);
             EXPECT(SUCCEEDED(ID3D11DeviceContext4_Signal(context4, fence, value)));
             ID3D11DeviceContext_Flush(context);
             EXPECT(WaitForSingleObject(event, 10000) == WAIT_OBJECT_0);
@@ -528,7 +660,7 @@ static void d3d11(void) {
             /* The event says the frame is done: a lock that only checks finds it. */
             CHECK(vp9e_lock_output(session, ticket, 0, &output), VP9E_OK);
 
-            CHECK(vp9e_encode(host, &picture, &host_ticket), VP9E_OK);
+            CHECK(vp9e_encode(host, &same, &host_ticket), VP9E_OK);
             CHECK(vp9e_lock_output(host, host_ticket, VP9E_INFINITE, &reference), VP9E_OK);
             EXPECT(output.length == reference.length);
             EXPECT(memcmp(output.data, reference.data, output.length) == 0);
@@ -536,7 +668,8 @@ static void d3d11(void) {
             CHECK(vp9e_unlock_output(session, ticket), VP9E_OK);
             CHECK(vp9e_unlock_output(host, host_ticket), VP9E_OK);
         }
-        printf("%s: 6 texture frames coded as from host memory\n", names[r]);
+        printf("%s: 6 texture frames coded as from host memory, %s\n", names[r],
+               hdr ? "HDR" : "8 bits");
 
         /* An NV12 texture is not taken, nor an input never registered. */
         nv12_desc.Width = WIDTH + 1;
@@ -566,6 +699,8 @@ static void d3d11(void) {
 
         for (k = 0; k < 3; k++) {
             CHECK(vp9e_unregister_input(session, inputs[k]), VP9E_OK);
+        }
+        for (k = 0; k < 4; k++) {
             ID3D11Texture2D_Release(textures[k]);
         }
         CHECK(vp9e_unregister_input(session, inputs[0]), VP9E_ERROR_INVALID_ARGUMENT);

@@ -12,14 +12,17 @@
 )]
 
 use std::ffi::{c_char, c_void};
+use std::io::Write as _;
 use std::ptr::null_mut;
 use std::time::Duration;
 
-use api::rate::{DEFAULT_MIN_Q, Rate, RateChange, RateMode, Vbv};
+use api::rate::{
+    DEFAULT_MIN_Q, DEFAULT_MIN_Q_10, DEFAULT_MIN_Q_HDR, Rate, RateChange, RateMode, Vbv,
+};
 use api::runtime::{AnySession, Runtime, devices};
 use api::session::{
-    Content, Error, FrameInfo, Input, InputId, MAX_DIMENSION, MAX_FRAMES_IN_FLIGHT, Picture,
-    Preset, SessionParams, StageTimes, Ticket, Tuning,
+    Color, Content, Error, FrameInfo, Input, InputId, MAX_DIMENSION, MAX_FRAMES_IN_FLIGHT, Picture,
+    Preset, Profile, SessionParams, StageTimes, Ticket, Tuning,
 };
 
 use crate::{Failure, call, guard, vp9e_status};
@@ -87,20 +90,47 @@ pub const VP9E_CONTENT_DEFAULT: vp9e_content = 0;
 /// Screen content, which takes libvpx's rate control for screen content.
 pub const VP9E_CONTENT_SCREEN: vp9e_content = 1;
 
-/// A picture format: a `VP9E_FORMAT_` value.
+/// The colour of a session's frames: a `VP9E_COLOR_` value.
+pub type vp9e_color = u32;
+
+/// SDR: BT.709, limited range. The default.
+pub const VP9E_COLOR_BT709: vp9e_color = 0;
+
+/// HDR, of 10-bit samples: BT.2020 with PQ (SMPTE ST 2084), limited range, as HDR10 has it. A
+/// screen in SDR shows such a stream dim or washed out: send its viewer one in SDR.
+pub const VP9E_COLOR_BT2020_PQ: vp9e_color = 1;
+
+/// The room `vp9e_get_codec_string` asks for, the terminating NUL included.
+pub const VP9E_CODEC_STRING_SIZE: usize = 29;
+
+/// A picture format: a `VP9E_FORMAT_` value. A session takes those of its bit depth and colour.
 pub type vp9e_format = u32;
 
 /// NV12: `planes[0]` holds `height` rows of `width` luma samples; `planes[1]` holds
-/// `(height + 1) / 2` rows of `(width + 1) / 2` interleaved U and V sample pairs.
+/// `(height + 1) / 2` rows of `(width + 1) / 2` interleaved U and V sample pairs. 8-bit sessions.
 pub const VP9E_FORMAT_NV12: vp9e_format = 1;
 
 /// BGRA8: `planes[0]` holds `height` rows of `width` pixels, 4 bytes each, coded in BT.709 studio
-/// range. `planes[1]` is not read.
+/// range. `planes[1]` is not read. 8-bit sessions.
 pub const VP9E_FORMAT_BGRA: vp9e_format = 2;
 
-/// A BGRA8 Direct3D 11 texture registered with the session (`vp9e_register_input`): `input` names
-/// it, coded as `VP9E_FORMAT_BGRA` is. The planes and pitches are not read.
+/// A Direct3D 11 texture registered with the session (`vp9e_register_input`): `input` names it,
+/// coded as the pictures of its format are. The planes and pitches are not read.
 pub const VP9E_FORMAT_D3D11_TEXTURE: vp9e_format = 3;
+
+/// P010: NV12's planes with samples of 16 bits, little-endian, whose upper ten bits count, in the
+/// session's colour. 10-bit sessions, at the frame size: it is not scaled down.
+pub const VP9E_FORMAT_P010: vp9e_format = 4;
+
+/// Half floats, `DXGI_FORMAT_R16G16B16A16_FLOAT` in scRGB, what Windows gives an HDR desktop in:
+/// `planes[0]` holds `height` rows of `width` pixels, 8 bytes each, of linear red, green, blue and
+/// alpha in BT.709's primaries, 1.0 at 80 nits, negative where a colour lies outside them. Light
+/// past 10,000 nits is held to them. `planes[1]` is not read. HDR sessions.
+pub const VP9E_FORMAT_RGBA16F: vp9e_format = 5;
+
+/// HDR10, `DXGI_FORMAT_R10G10B10A2_UNORM` in BT.2020 with PQ: `planes[0]` holds `height` rows of
+/// `width` pixels, 4 bytes each, red in the lowest ten bits. `planes[1]` is not read. HDR sessions.
+pub const VP9E_FORMAT_RGB10A2: vp9e_format = 6;
 
 /// `vp9e_encode_params.flags`: code the frame as a key frame.
 pub const VP9E_ENCODE_FORCE_KEY: u32 = 1;
@@ -159,7 +189,8 @@ pub struct vp9e_session_params {
     /// The size of the pictures `vp9e_encode` takes, where larger than the frame size, up to the
     /// device's `max_width` and `max_height`: each is scaled down to the frame size on the GPU
     /// before it is converted, by area averaging (each pixel the mean of the input's over the
-    /// area it covers; NV12's luma and chroma planes apart). Zero is the frame's width or height.
+    /// area it covers; NV12's luma and chroma planes apart, an HDR picture by its light). Zero is
+    /// the frame's width or height.
     pub input_width: u32,
     pub input_height: u32,
     /// How frames get their quantizer.
@@ -180,9 +211,9 @@ pub struct vp9e_session_params {
     pub vbv_unit: vp9e_vbv_unit,
     pub vbv_size: u32,
     pub vbv_initial: u32,
-    /// The best and worst quantizer index a bitrate may choose, 1 to 255. A zero best is 40, or the
-    /// worst if that is finer, and a zero worst is 255. Refinement of a still picture stops at
-    /// the best.
+    /// The best and worst quantizer index a bitrate may choose, 1 to 255. A zero best is 40, for
+    /// 10-bit samples 46 and in HDR 24, or the worst if that is finer, and a zero worst is 255.
+    /// Refinement of a still picture stops at the best.
     pub min_q: u32,
     pub max_q: u32,
     /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture and this many
@@ -204,6 +235,10 @@ pub struct vp9e_session_params {
     /// The application's `ID3D11Fence`, or null: created shared, on the same adapter, and
     /// signalled once a texture input holds its picture (`vp9e_encode_params.wait_value`).
     pub d3d11_fence: *mut c_void,
+    /// The bits of a frame's samples: 8, VP9's profile 0, or 10, its profile 2. Zero is 8, or 10 in
+    /// HDR, which has no other.
+    pub bit_depth: u32,
+    pub color: vp9e_color,
 }
 
 /// What `vp9e_reconfigure` changes. Zero fields keep what the session has.
@@ -408,6 +443,23 @@ fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure
             ));
         }
     };
+    let color = match params.color {
+        VP9E_COLOR_BT709 => Color::Bt709,
+        VP9E_COLOR_BT2020_PQ => Color::Bt2020Pq,
+        _ => {
+            return Err(Failure::Invalid("params->color is not a VP9E_COLOR_ value"));
+        }
+    };
+    let (profile, min_q) = match (params.bit_depth, color) {
+        (0 | 8, Color::Bt709) => (Profile::Zero, DEFAULT_MIN_Q),
+        (10, Color::Bt709) => (Profile::Two, DEFAULT_MIN_Q_10),
+        (0 | 10, Color::Bt2020Pq) => (Profile::Two, DEFAULT_MIN_Q_HDR),
+        _ => {
+            return Err(Failure::Invalid(
+                "params->bit_depth is not 8 or 10, or not 10 in HDR",
+            ));
+        }
+    };
     let rate = Rate {
         mode,
         frame_rate: match (params.frame_rate_num, params.frame_rate_den) {
@@ -418,7 +470,7 @@ fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure
         vbv,
         q_range: {
             let worst = q(params.max_q, 255)?;
-            (q(params.min_q, DEFAULT_MIN_Q.min(worst))?, worst)
+            (q(params.min_q, min_q.min(worst))?, worst)
         },
         max_frame_percent: match params.max_frame_percent {
             0 => 75,
@@ -439,6 +491,8 @@ fn session_params(params: &vp9e_session_params) -> Result<SessionParams, Failure
         input(params.input_height, height),
     );
     Ok(SessionParams {
+        profile,
+        color,
         preset,
         tuning,
         content,
@@ -580,6 +634,38 @@ pub unsafe extern "C" fn vp9e_reconfigure(
     })
 }
 
+/// Writes the codec string of the session's stream to `codec`, `size` bytes of room, at least
+/// `VP9E_CODEC_STRING_SIZE`: what a viewer configures its decoder with (`VideoDecoderConfig.codec`
+/// in WebCodecs), such as `vp09.02.41.10.00.09.16.09.00`. It names the profile, the level, the bit
+/// depth and the colour, NUL-terminated. A stream itself names only its colour's matrix, and Chrome
+/// takes the rest from the string. The level is the first that holds the frame size and the rates
+/// the session has now.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vp9e_get_codec_string(
+    session: *mut vp9e_session,
+    codec: *mut c_char,
+    size: usize,
+) -> vp9e_status {
+    call("vp9e_get_codec_string", || {
+        // SAFETY: as the caller promises.
+        let session = unsafe { session_of(session) }?;
+        if codec.is_null() {
+            return Err(Failure::Null("codec"));
+        }
+        if size < VP9E_CODEC_STRING_SIZE {
+            return Err(Failure::Invalid("size is under VP9E_CODEC_STRING_SIZE"));
+        }
+        // All but the last byte, which stays zero and ends the string.
+        let mut text = [0; VP9E_CODEC_STRING_SIZE];
+        let mut room = text.split_last_mut().map_or(&mut [][..], |(_, room)| room);
+        write!(room, "{}", session.codec())
+            .map_err(|_| Failure::Invalid("the codec string has no room"))?;
+        // SAFETY: the caller's room is at least the string's.
+        unsafe { codec.cast::<[u8; VP9E_CODEC_STRING_SIZE]>().write(text) };
+        Ok(())
+    })
+}
+
 /// Tells the session that the viewer has none of the frames `first` to `last`, by their tickets:
 /// they were lost, or not decoded for want of one that was. The next frame then predicts from an
 /// older one that the viewer has, if the session still keeps one, and is a key frame if not: the
@@ -630,6 +716,27 @@ unsafe fn picture<'a>(
             uv_pitch: second_pitch,
         }),
         VP9E_FORMAT_BGRA => Ok(Picture::Bgra {
+            // SAFETY: as the caller promises.
+            pixels: unsafe { plane(first, first_pitch, height, 4 * width, "params->planes[0]") }?,
+            pitch: first_pitch,
+        }),
+        VP9E_FORMAT_P010 => Ok(Picture::P010 {
+            // SAFETY: as the caller promises.
+            luma: unsafe { plane(first, first_pitch, height, 2 * width, "params->planes[0]") }?,
+            luma_pitch: first_pitch,
+            // SAFETY: as the caller promises.
+            uv: unsafe {
+                let (rows, row_bytes) = (height.div_ceil(2), 4 * width.div_ceil(2));
+                plane(second, second_pitch, rows, row_bytes, "params->planes[1]")
+            }?,
+            uv_pitch: second_pitch,
+        }),
+        VP9E_FORMAT_RGBA16F => Ok(Picture::Rgba16f {
+            // SAFETY: as the caller promises.
+            pixels: unsafe { plane(first, first_pitch, height, 8 * width, "params->planes[0]") }?,
+            pitch: first_pitch,
+        }),
+        VP9E_FORMAT_RGB10A2 => Ok(Picture::Rgb10a2 {
             // SAFETY: as the caller promises.
             pixels: unsafe { plane(first, first_pitch, height, 4 * width, "params->planes[0]") }?,
             pitch: first_pitch,
@@ -785,10 +892,11 @@ pub unsafe extern "C" fn vp9e_lock_output(
 }
 
 /// Registers the `ID3D11Texture2D` `texture` as an input and writes its number to `*input`: a
-/// BGRA8 texture of the session's input size, created with
+/// BGRA8 texture or, in HDR, one of `DXGI_FORMAT_R16G16B16A16_FLOAT` or
+/// `DXGI_FORMAT_R10G10B10A2_UNORM`, of the session's input size, created with
 /// `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, on the session's adapter, from any Direct3D 11 device.
-/// Other formats are `VP9E_ERROR_UNSUPPORTED`, and so is a session not made on a Direct3D 11
-/// device.
+/// Other formats are `VP9E_ERROR_UNSUPPORTED`, and so is any texture in a session of 10-bit samples
+/// in SDR or one not made on a Direct3D 11 device.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vp9e_register_input(
     session: *mut vp9e_session,
@@ -857,4 +965,62 @@ pub unsafe extern "C" fn vp9e_unlock_output(
         let session = unsafe { session_of(session) }?;
         Ok(session.unlock(Ticket(ticket))?)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// Zeroes, but for what the caller must choose: a bitrate session of 1080p.
+    fn params() -> vp9e_session_params {
+        // SAFETY: integers and null pointers, for which zeroes are values.
+        let zeroes: vp9e_session_params = unsafe { std::mem::zeroed() };
+        vp9e_session_params {
+            width: 1920,
+            height: 1080,
+            rate_mode: VP9E_RATE_CBR,
+            bitrate: 20_000_000,
+            ..zeroes
+        }
+    }
+
+    /// Fields left at zero mean 8 bits in SDR; the bit depth follows the colour, and the finest
+    /// quantizer both, unless they are given.
+    #[test]
+    fn fields_left_at_zero_follow_the_depth_and_the_colour() {
+        let (sdr, hdr) = (VP9E_COLOR_BT709, VP9E_COLOR_BT2020_PQ);
+        for (bit_depth, color, expected) in [
+            (0, sdr, (Profile::Zero, Color::Bt709, 40)),
+            (8, sdr, (Profile::Zero, Color::Bt709, 40)),
+            (10, sdr, (Profile::Two, Color::Bt709, 46)),
+            (0, hdr, (Profile::Two, Color::Bt2020Pq, 24)),
+            (10, hdr, (Profile::Two, Color::Bt2020Pq, 24)),
+        ] {
+            let given = |min_q, max_q| {
+                let params = vp9e_session_params {
+                    bit_depth,
+                    color,
+                    min_q,
+                    max_q,
+                    ..params()
+                };
+                let session = session_params(&params).unwrap();
+                (session.profile, session.color, session.rate.q_range)
+            };
+            let (profile, color, best) = expected;
+            assert_eq!(given(0, 0), (profile, color, (best, 255)));
+            assert_eq!(given(0, 20), (profile, color, (20, 20)));
+            assert_eq!(given(60, 100), (profile, color, (60, 100)));
+        }
+        for (bit_depth, color) in [(9, sdr), (12, sdr), (8, hdr), (12, hdr), (0, 2), (10, 2)] {
+            let params = vp9e_session_params {
+                bit_depth,
+                color,
+                ..params()
+            };
+            assert!(session_params(&params).is_err(), "{bit_depth}, {color}");
+        }
+    }
 }

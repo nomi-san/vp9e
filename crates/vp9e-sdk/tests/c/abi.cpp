@@ -8,6 +8,8 @@ static_assert(noexcept(vp9e_query_caps(0, 0, nullptr)), "vp9e_query_caps is noex
 static_assert(noexcept(vp9e_session_create(nullptr, nullptr)), "vp9e_session_create is noexcept");
 static_assert(noexcept(vp9e_session_destroy(nullptr)), "vp9e_session_destroy is noexcept");
 static_assert(noexcept(vp9e_reconfigure(nullptr, nullptr)), "vp9e_reconfigure is noexcept");
+static_assert(noexcept(vp9e_get_codec_string(nullptr, nullptr, 0)),
+              "vp9e_get_codec_string is noexcept");
 static_assert(noexcept(vp9e_invalidate_frames(nullptr, 0, 0)),
               "vp9e_invalidate_frames is noexcept");
 static_assert(noexcept(vp9e_encode(nullptr, nullptr, nullptr)), "vp9e_encode is noexcept");
@@ -31,6 +33,7 @@ int vp9e_abi_check_cpp() {
         vp9e_session_create;
     void (*session_destroy)(vp9e_session *) = vp9e_session_destroy;
     vp9e_status (*reconfigure)(vp9e_session *, const vp9e_rate_change *) = vp9e_reconfigure;
+    vp9e_status (*get_codec_string)(vp9e_session *, char *, size_t) = vp9e_get_codec_string;
     vp9e_status (*invalidate_frames)(vp9e_session *, uint64_t, uint64_t) = vp9e_invalidate_frames;
     vp9e_status (*encode)(vp9e_session *, const vp9e_encode_params *, uint64_t *) = vp9e_encode;
     vp9e_status (*lock_output)(vp9e_session *, uint64_t, uint32_t, vp9e_output *) =
@@ -44,7 +47,10 @@ int vp9e_abi_check_cpp() {
         vp9e_set_process_gpu_priority;
     vp9e_status status = VP9E_ERROR_UNSUPPORTED;
     vp9e_runtime runtime = VP9E_RUNTIME_CUDA + VP9E_RUNTIME_VULKAN;
-    vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE;
+    vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE +
+                         VP9E_FORMAT_P010 + VP9E_FORMAT_RGBA16F + VP9E_FORMAT_RGB10A2;
+    vp9e_color color = VP9E_COLOR_BT709 + VP9E_COLOR_BT2020_PQ;
+    size_t codec_string_size = VP9E_CODEC_STRING_SIZE;
     uint32_t flags = VP9E_ENCODE_FORCE_KEY | VP9E_FRAME_KEY | VP9E_FRAME_REPLACED |
                      VP9E_FRAME_REFINEMENT_PENDING | VP9E_FRAME_CODED_AGAIN;
     uint32_t timeout = VP9E_INFINITE;
@@ -61,10 +67,11 @@ int vp9e_abi_check_cpp() {
     return static_cast<int>(status) + (get_version != nullptr) +
            (get_last_error_message != nullptr) + (query_caps != nullptr) +
            (session_create != nullptr) + (session_destroy != nullptr) +
-           (reconfigure != nullptr) + (invalidate_frames != nullptr) + (encode != nullptr) +
+           (reconfigure != nullptr) + (get_codec_string != nullptr) +
+           (invalidate_frames != nullptr) + (encode != nullptr) +
            (lock_output != nullptr) +
            (unlock_output != nullptr) +
            (register_input != nullptr) + (unregister_input != nullptr) +
            (set_completion_event != nullptr) + (set_process_gpu_priority != nullptr) +
-           static_cast<int>(runtime + format + flags + timeout + rate_mode + vbv_unit + preset + tuning + content + priority);
+           static_cast<int>(runtime + format + color + static_cast<uint32_t>(codec_string_size) + flags + timeout + rate_mode + vbv_unit + preset + tuning + content + priority);
 }

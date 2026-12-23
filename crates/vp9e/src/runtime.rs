@@ -11,6 +11,7 @@ use vp9e_gpu::{DeviceInfo, Gpu};
 use vp9e_sys::d3d11::Com;
 use vp9e_sys::ffi::windows::d3d11::ID3D11Device;
 
+use crate::codec::Codec;
 use crate::rate::RateChange;
 use crate::session::{Error, Input, InputId, RawOutput, Session, SessionParams, Ticket};
 
@@ -135,6 +136,14 @@ impl AnySession {
         match self {
             Self::Cuda(session) => session.params(),
             Self::Vulkan(session) => session.params(),
+        }
+    }
+
+    /// [`Session::codec`].
+    pub fn codec(&self) -> Codec {
+        match self {
+            Self::Cuda(session) => session.codec(),
+            Self::Vulkan(session) => session.codec(),
         }
     }
 

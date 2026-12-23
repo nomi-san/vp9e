@@ -716,7 +716,7 @@ fn encode(args: &[String]) -> Result<bool, String> {
         content: rate.content(),
         check,
     };
-    let (encoded, name) = match profile {
+    let (encoded, name, codec) = match profile {
         Profile::Zero => gpu::encode::<u8>(
             &runtime,
             &settings,
@@ -742,6 +742,7 @@ fn encode(args: &[String]) -> Result<bool, String> {
             ""
         }
     );
+    println!("codec string: {codec}");
     let sizes: Vec<usize> = frames.iter().map(Vec::len).collect();
     let qs: Vec<u8> = encoded.iter().map(|e| e.q).collect();
     let replaced = encoded.iter().filter(|e| e.replaced).count();

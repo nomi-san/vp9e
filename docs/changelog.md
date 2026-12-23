@@ -2,6 +2,24 @@
 
 Working log, newest first.
 
+## 2026-12-23 - M8.7: the codec string, and 10 bits and HDR in the C API
+
+- `vp9e_get_codec_string`, `Session::codec` in Rust, gives the codec string to configure a viewer's
+  decoder with: `vp09.02.41.10.00.09.16.09.00` for 1080p60 in HDR at 20 Mbps. It always names the
+  colour. A VP9 stream carries its colour's matrix alone, and Chrome 159 takes an HDR stream whose
+  string leaves the colour out for BT.709. The level is the first that holds the frame size and the
+  frame rate and bitrate the session has. `vp9e-cli encode` prints the string.
+- `vp9e_session_params` ends with two new fields, `bit_depth` (8 or 10) and `color`
+  (`VP9E_COLOR_BT709`, or `VP9E_COLOR_BT2020_PQ` for HDR). Both zero are 8-bit SDR, as before, but
+  the structure is longer: applications must be compiled again. A zero `min_q` is 46 at 10 bits and
+  24 in HDR.
+- New picture formats: `VP9E_FORMAT_P010`, `VP9E_FORMAT_RGBA16F` and `VP9E_FORMAT_RGB10A2`. An HDR
+  session's textures are half floats or R10G10B10A2. A session refuses pictures and textures of
+  another bit depth or colour with `VP9E_ERROR_UNSUPPORTED`.
+- Checked: a C program's streams at 8 bits, at 10 and in HDR are byte for byte those of the Rust
+  API, from pictures and from textures. Chrome 159 decodes each kind of stream by its string in the
+  right colours, and Firefox 161 the 8-bit one; its WebCodecs refuse 10-bit VP9.
+
 ## 2026-12-23 - M8.6: HDR streams start with the bits SDR ones do
 
 - At a bitrate, an HDR stream started soft: its first key frame took half of the bits of the same

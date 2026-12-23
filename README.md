@@ -42,8 +42,12 @@ Pre-alpha. This works today:
 ### Input and output
 
 - Pictures come from host memory (NV12 or BGRA) or from Direct3D 11 textures (BGRA), which never
-  pass through the host. In the Rust API a session can also code HDR, from pictures or textures in
-  half-float scRGB, the format of an HDR desktop, or in HDR10's R10G10B10A2.
+  pass through the host.
+- A session can also code 10 bits, from P010 pictures, and HDR (BT.2020 with PQ), from pictures or
+  textures in half-float scRGB, the format of an HDR desktop, or in HDR10's R10G10B10A2.
+- A session gives the codec string to configure a viewer's decoder with, such as
+  `vp09.02.41.10.00.09.16.09.00`. Always send it along: a VP9 stream does not name its primaries or
+  its transfer, and Chrome shows an HDR stream without the string in the wrong colours.
 - A session can code a smaller size than its pictures: it scales them down on the GPU by area
   averaging. From 1080p to 720p, scaling and colour conversion take 0.16 ms (NV12) or 0.36 ms
   (BGRA) on an RTX 5060.
@@ -160,10 +164,11 @@ CPU reference encoder:
 cargo run --release -p vp9e-cli -- encode --gpu cuda --size 1920x1080 --check input.yuv out.ivf
 ```
 
-`--bit-depth 10` codes a 10-bit one (yuv420p10le), and `--hdr` one in BT.2020 with PQ. In the Rust
-API a session's profile chooses its bit depth, and its colour SDR or HDR. 10-bit sessions take P010
+`--bit-depth 10` codes a 10-bit one (yuv420p10le), and `--hdr` one in BT.2020 with PQ. In the APIs a
+session's parameters choose its bit depth and its colour, SDR or HDR. 10-bit sessions take P010
 pictures in host memory, those in HDR also half-float scRGB and R10G10B10A2, in host memory or
-Direct3D 11 textures; the C API codes 8 bits.
+Direct3D 11 textures. HDR streams are for viewers on HDR screens: on an SDR one Chrome shows them
+dimmer than the source, and Firefox washed out.
 
 Regenerating the committed artifacts:
 

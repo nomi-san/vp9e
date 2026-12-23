@@ -92,11 +92,11 @@ mod program {
 
     use api::rate::Rate;
     use api::runtime::{AnySession, Runtime, devices};
-    use api::session::{Input, Picture, SessionParams};
+    use api::session::{Color, Input, Picture, Profile, SessionParams};
 
     use super::{crate_dir, include_dir};
 
-    // The sequence run.c encodes.
+    // The sequences run.c encodes.
     const WIDTH: usize = 331;
     const HEIGHT: usize = 193;
     const FRAMES: u64 = 10;
@@ -106,6 +106,18 @@ mod program {
     const LUMA_PITCH: usize = WIDTH + 13;
     const UV_PITCH: usize = 2 * WIDTH.div_ceil(2) + 6;
     const BGRA_PITCH: usize = 4 * WIDTH + 12;
+    /// In samples of 16 bits, and of 32.
+    const LUMA_16_PITCH: usize = WIDTH + 13;
+    const UV_16_PITCH: usize = 2 * WIDTH.div_ceil(2) + 6;
+    const HALF_PITCH: usize = 4 * WIDTH + 8;
+    const RGB_10_PITCH: usize = WIDTH + 5;
+
+    /// What a session codes: 8 bits, 10 bits in SDR, or HDR, numbered as run.c names its files.
+    const KINDS: [(Profile, Color); 3] = [
+        (Profile::Zero, Color::Bt709),
+        (Profile::Two, Color::Bt709),
+        (Profile::Two, Color::Bt2020Pq),
+    ];
 
     /// The profile directory, where cargo puts vp9e.dll and its import library. Found by name: a
     /// test executable's depth below it differs between cargo versions.
@@ -182,8 +194,18 @@ mod program {
         printed
     }
 
-    /// Frame `n` of the sequence as run.c makes it: NV12 planes and BGRA pixels.
-    fn planes(n: u64) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    /// A frame of the sequences in every format, as run.c makes it.
+    struct Planes {
+        luma: Vec<u8>,
+        uv: Vec<u8>,
+        bgra: Vec<u8>,
+        luma_16: Vec<u8>,
+        uv_16: Vec<u8>,
+        half: Vec<u8>,
+        rgb_10: Vec<u8>,
+    }
+
+    fn planes(n: u64) -> Planes {
         let n = n as usize;
         let mut luma = vec![0; LUMA_PITCH * HEIGHT];
         let mut uv = vec![0; UV_PITCH * HEIGHT.div_ceil(2)];
@@ -202,31 +224,83 @@ mod program {
                 uv[y * UV_PITCH + 2 * x + 1] = (96 + ((y * 3) & 63)) as u8;
             }
         }
-        (luma, uv, bgra)
+        let mut luma_16 = vec![0u16; LUMA_16_PITCH * HEIGHT];
+        let mut uv_16 = vec![0u16; UV_16_PITCH * HEIGHT.div_ceil(2)];
+        let mut half = vec![0u16; HALF_PITCH * HEIGHT];
+        let mut rgb_10 = vec![0u32; RGB_10_PITCH * HEIGHT];
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                luma_16[y * LUMA_16_PITCH + x] =
+                    u16::from(luma[y * LUMA_PITCH + x]) << 8 | (x * 7 + y) as u16 & 255;
+                let at = y * BGRA_PITCH + 4 * x;
+                let [blue, green, red] = [0, 1, 2].map(|c| bgra[at + c]);
+                let light = [red, green, blue].map(|c| 0x3400 + (u16::from(c) << 4));
+                let at = y * HALF_PITCH + 4 * x;
+                half[at..at + 3].copy_from_slice(&light);
+                half[at + 3] = 0x3c00;
+                rgb_10[y * RGB_10_PITCH + x] =
+                    u32::from(red) << 2 | u32::from(green) << 12 | u32::from(blue) << 22 | 3 << 30;
+            }
+        }
+        for y in 0..HEIGHT.div_ceil(2) {
+            for x in 0..WIDTH.div_ceil(2) {
+                for (c, low) in [64, 255].into_iter().enumerate() {
+                    uv_16[y * UV_16_PITCH + 2 * x + c] =
+                        u16::from(uv[y * UV_PITCH + 2 * x + c]) << 8 | low;
+                }
+            }
+        }
+        let bytes = |words: Vec<u16>| words.into_iter().flat_map(u16::to_le_bytes).collect();
+        Planes {
+            luma,
+            uv,
+            bgra,
+            luma_16: bytes(luma_16),
+            uv_16: bytes(uv_16),
+            half: bytes(half),
+            rgb_10: rgb_10.into_iter().flat_map(u32::to_le_bytes).collect(),
+        }
     }
 
-    /// The sequence encoded through the Rust API on `device` of `runtime`, a frame at a time.
-    fn encode_in_rust(runtime: Runtime, device: usize) -> Vec<Vec<u8>> {
+    /// The sequence of `kind` encoded through the Rust API on `device` of `runtime`, a frame at a
+    /// time.
+    fn encode_in_rust(kind: usize, runtime: Runtime, device: usize) -> Vec<Vec<u8>> {
+        let (profile, color) = KINDS[kind];
         let params = SessionParams {
+            profile,
+            color,
             frames_in_flight: IN_FLIGHT,
             ..SessionParams::new(WIDTH, HEIGHT, Rate::constant_q(Q))
         };
         let session = AnySession::open(runtime, device, params).expect("the session opens");
         (0..FRAMES)
             .map(|n| {
-                let (luma, uv, bgra) = planes(n);
-                let picture = if n % 2 == 0 {
-                    Picture::Nv12 {
-                        luma: &luma,
+                let planes = planes(n);
+                let picture = match (kind, n % 2, n % 3) {
+                    (0, 0, _) => Picture::Nv12 {
+                        luma: &planes.luma,
                         luma_pitch: LUMA_PITCH,
-                        uv: &uv,
+                        uv: &planes.uv,
                         uv_pitch: UV_PITCH,
-                    }
-                } else {
-                    Picture::Bgra {
-                        pixels: &bgra,
+                    },
+                    (0, ..) => Picture::Bgra {
+                        pixels: &planes.bgra,
                         pitch: BGRA_PITCH,
-                    }
+                    },
+                    (1, ..) | (_, _, 0) => Picture::P010 {
+                        luma: &planes.luma_16,
+                        luma_pitch: 2 * LUMA_16_PITCH,
+                        uv: &planes.uv_16,
+                        uv_pitch: 2 * UV_16_PITCH,
+                    },
+                    (_, _, 1) => Picture::Rgba16f {
+                        pixels: &planes.half,
+                        pitch: 2 * HALF_PITCH,
+                    },
+                    _ => Picture::Rgb10a2 {
+                        pixels: &planes.rgb_10,
+                        pitch: 4 * RGB_10_PITCH,
+                    },
                 };
                 let input = Input {
                     picture,
@@ -273,11 +347,15 @@ mod program {
     fn a_c_program_encodes_d3d11_textures() {
         let dir = build_program("run-d3d11");
         let printed = run(&dir, &[OsStr::new("d3d11")]);
-        assert!(printed.contains("texture frames coded"), "{printed}");
+        for kind in ["8 bits", "HDR"] {
+            let coded = format!("6 texture frames coded as from host memory, {kind}");
+            assert!(printed.contains(&coded), "{printed}");
+        }
     }
 
-    /// On every device of each runtime: the checks that need a session, and a sequence encoded
-    /// through the C ABI, frames in flight, byte for byte as the Rust API encodes it.
+    /// On every device of each runtime: the checks that need a session, and sequences in 8 bits, in
+    /// 10 and in HDR encoded through the C ABI, frames in flight, byte for byte as the Rust API
+    /// encodes them.
     #[test]
     #[ignore = "needs a GPU"]
     fn a_c_program_encodes_as_the_rust_api_does() {
@@ -289,17 +367,19 @@ mod program {
         for (runtime, name) in [(Runtime::Cuda, "cuda"), (Runtime::Vulkan, "vulkan")] {
             let listed = devices(runtime).expect("the runtime lists its devices");
             for (device, info) in listed.iter().enumerate() {
-                let device_name = &info.name;
-                let from_c = frames_of(&frames.join(format!("{name}-{device}.bin")));
-                let from_rust = encode_in_rust(runtime, device);
-                assert_eq!(from_c.len(), from_rust.len(), "{device_name} ({name})");
-                for (n, (c, rust)) in from_c.iter().zip(&from_rust).enumerate() {
-                    assert!(
-                        c == rust,
-                        "{device_name} ({name}): frame {n} differs, {} bytes from C, {} from Rust",
-                        c.len(),
-                        rust.len()
-                    );
+                for (kind, named) in KINDS.iter().enumerate() {
+                    let what = format!("{} ({name}), {named:?}", info.name);
+                    let from_c = frames_of(&frames.join(format!("{name}-{device}-{kind}.bin")));
+                    let from_rust = encode_in_rust(kind, runtime, device);
+                    assert_eq!(from_c.len(), from_rust.len(), "{what}");
+                    for (n, (c, rust)) in from_c.iter().zip(&from_rust).enumerate() {
+                        assert!(
+                            c == rust,
+                            "{what}: frame {n} differs, {} bytes from C, {} from Rust",
+                            c.len(),
+                            rust.len()
+                        );
+                    }
                 }
                 compared += 1;
             }

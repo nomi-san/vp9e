@@ -11,6 +11,7 @@ int vp9e_abi_check_c(void) {
         vp9e_session_create;
     void (*session_destroy)(vp9e_session *) = vp9e_session_destroy;
     vp9e_status (*reconfigure)(vp9e_session *, const vp9e_rate_change *) = vp9e_reconfigure;
+    vp9e_status (*get_codec_string)(vp9e_session *, char *, size_t) = vp9e_get_codec_string;
     vp9e_status (*invalidate_frames)(vp9e_session *, uint64_t, uint64_t) = vp9e_invalidate_frames;
     vp9e_status (*encode)(vp9e_session *, const vp9e_encode_params *, uint64_t *) = vp9e_encode;
     vp9e_status (*lock_output)(vp9e_session *, uint64_t, uint32_t, vp9e_output *) =
@@ -24,7 +25,10 @@ int vp9e_abi_check_c(void) {
         vp9e_set_process_gpu_priority;
     vp9e_status status = VP9E_ERROR_UNSUPPORTED;
     vp9e_runtime runtime = VP9E_RUNTIME_CUDA + VP9E_RUNTIME_VULKAN;
-    vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE;
+    vp9e_format format = VP9E_FORMAT_NV12 + VP9E_FORMAT_BGRA + VP9E_FORMAT_D3D11_TEXTURE +
+                         VP9E_FORMAT_P010 + VP9E_FORMAT_RGBA16F + VP9E_FORMAT_RGB10A2;
+    vp9e_color color = VP9E_COLOR_BT709 + VP9E_COLOR_BT2020_PQ;
+    size_t codec_string_size = VP9E_CODEC_STRING_SIZE;
     uint32_t flags = VP9E_ENCODE_FORCE_KEY | VP9E_FRAME_KEY | VP9E_FRAME_REPLACED |
                      VP9E_FRAME_REFINEMENT_PENDING | VP9E_FRAME_CODED_AGAIN;
     uint32_t timeout = VP9E_INFINITE;
@@ -40,8 +44,8 @@ int vp9e_abi_check_c(void) {
                                  VP9E_GPU_PRIORITY_REALTIME;
     return (int)status + (get_version != 0) + (get_last_error_message != 0) + (query_caps != 0) +
            (session_create != 0) + (session_destroy != 0) + (reconfigure != 0) +
-           (invalidate_frames != 0) + (encode != 0) +
+           (get_codec_string != 0) + (invalidate_frames != 0) + (encode != 0) +
            (lock_output != 0) + (unlock_output != 0) + (register_input != 0) +
            (unregister_input != 0) +
-           (set_completion_event != 0) + (set_process_gpu_priority != 0) + (int)(runtime + format + flags + timeout + rate_mode + vbv_unit + preset + tuning + content + priority);
+           (set_completion_event != 0) + (set_process_gpu_priority != 0) + (int)(runtime + format + color + (uint32_t)codec_string_size + flags + timeout + rate_mode + vbv_unit + preset + tuning + content + priority);
 }

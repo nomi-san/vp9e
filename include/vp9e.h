@@ -19,6 +19,11 @@
 #endif
 
 /**
+ * The room `vp9e_get_codec_string` asks for, the terminating NUL included.
+ */
+#define VP9E_CODEC_STRING_SIZE 29
+
+/**
  * `vp9e_encode_params.flags`: code the frame as a key frame.
  */
 #define VP9E_ENCODE_FORCE_KEY 1
@@ -92,8 +97,9 @@ typedef enum vp9e_status {
    */
   VP9E_ERROR_TIMEOUT = 7,
   /**
-   * The session does not take this input: a texture other than BGRA8, or a texture or a
-   * completion event in a session not made on a Direct3D 11 device.
+   * The session does not take this input: a picture or a texture in a format of another bit
+   * depth or colour, a P010 picture to scale down, or a texture or a completion event in a
+   * session not made on a Direct3D 11 device.
    */
   VP9E_ERROR_UNSUPPORTED = 9,
 } vp9e_status;
@@ -165,6 +171,11 @@ typedef uint32_t vp9e_tuning;
 typedef uint32_t vp9e_content;
 
 /**
+ * The colour of a session's frames: a `VP9E_COLOR_` value.
+ */
+typedef uint32_t vp9e_color;
+
+/**
  * A session's parameters. The bitrate, the frame rate and the VBV may change while it runs
  * (`vp9e_reconfigure`); the rest is fixed for its life.
  */
@@ -187,7 +198,8 @@ typedef struct vp9e_session_params {
    * The size of the pictures `vp9e_encode` takes, where larger than the frame size, up to the
    * device's `max_width` and `max_height`: each is scaled down to the frame size on the GPU
    * before it is converted, by area averaging (each pixel the mean of the input's over the
-   * area it covers; NV12's luma and chroma planes apart). Zero is the frame's width or height.
+   * area it covers; NV12's luma and chroma planes apart, an HDR picture by its light). Zero is
+   * the frame's width or height.
    */
   uint32_t input_width;
   uint32_t input_height;
@@ -222,9 +234,9 @@ typedef struct vp9e_session_params {
   uint32_t vbv_size;
   uint32_t vbv_initial;
   /**
-   * The best and worst quantizer index a bitrate may choose, 1 to 255. A zero best is 40, or the
-   * worst if that is finer, and a zero worst is 255. Refinement of a still picture stops at
-   * the best.
+   * The best and worst quantizer index a bitrate may choose, 1 to 255. A zero best is 40, for
+   * 10-bit samples 46 and in HDR 24, or the worst if that is finer, and a zero worst is 255.
+   * Refinement of a still picture stops at the best.
    */
   uint32_t min_q;
   uint32_t max_q;
@@ -255,6 +267,12 @@ typedef struct vp9e_session_params {
    * signalled once a texture input holds its picture (`vp9e_encode_params.wait_value`).
    */
   void *d3d11_fence;
+  /**
+   * The bits of a frame's samples: 8, VP9's profile 0, or 10, its profile 2. Zero is 8, or 10 in
+   * HDR, which has no other.
+   */
+  uint32_t bit_depth;
+  vp9e_color color;
 } vp9e_session_params;
 
 /**
@@ -284,7 +302,7 @@ typedef struct vp9e_rate_change {
 } vp9e_rate_change;
 
 /**
- * A picture format: a `VP9E_FORMAT_` value.
+ * A picture format: a `VP9E_FORMAT_` value. A session takes those of its bit depth and colour.
  */
 typedef uint32_t vp9e_format;
 
@@ -488,22 +506,53 @@ typedef struct vp9e_output {
 #define VP9E_CONTENT_SCREEN 1
 
 /**
+ * SDR: BT.709, limited range. The default.
+ */
+#define VP9E_COLOR_BT709 0
+
+/**
+ * HDR, of 10-bit samples: BT.2020 with PQ (SMPTE ST 2084), limited range, as HDR10 has it. A
+ * screen in SDR shows such a stream dim or washed out: send its viewer one in SDR.
+ */
+#define VP9E_COLOR_BT2020_PQ 1
+
+/**
  * NV12: `planes[0]` holds `height` rows of `width` luma samples; `planes[1]` holds
- * `(height + 1) / 2` rows of `(width + 1) / 2` interleaved U and V sample pairs.
+ * `(height + 1) / 2` rows of `(width + 1) / 2` interleaved U and V sample pairs. 8-bit sessions.
  */
 #define VP9E_FORMAT_NV12 1
 
 /**
  * BGRA8: `planes[0]` holds `height` rows of `width` pixels, 4 bytes each, coded in BT.709 studio
- * range. `planes[1]` is not read.
+ * range. `planes[1]` is not read. 8-bit sessions.
  */
 #define VP9E_FORMAT_BGRA 2
 
 /**
- * A BGRA8 Direct3D 11 texture registered with the session (`vp9e_register_input`): `input` names
- * it, coded as `VP9E_FORMAT_BGRA` is. The planes and pitches are not read.
+ * A Direct3D 11 texture registered with the session (`vp9e_register_input`): `input` names it,
+ * coded as the pictures of its format are. The planes and pitches are not read.
  */
 #define VP9E_FORMAT_D3D11_TEXTURE 3
+
+/**
+ * P010: NV12's planes with samples of 16 bits, little-endian, whose upper ten bits count, in the
+ * session's colour. 10-bit sessions, at the frame size: it is not scaled down.
+ */
+#define VP9E_FORMAT_P010 4
+
+/**
+ * Half floats, `DXGI_FORMAT_R16G16B16A16_FLOAT` in scRGB, what Windows gives an HDR desktop in:
+ * `planes[0]` holds `height` rows of `width` pixels, 8 bytes each, of linear red, green, blue and
+ * alpha in BT.709's primaries, 1.0 at 80 nits, negative where a colour lies outside them. Light
+ * past 10,000 nits is held to them. `planes[1]` is not read. HDR sessions.
+ */
+#define VP9E_FORMAT_RGBA16F 5
+
+/**
+ * HDR10, `DXGI_FORMAT_R10G10B10A2_UNORM` in BT.2020 with PQ: `planes[0]` holds `height` rows of
+ * `width` pixels, 4 bytes each, red in the lowest ten bits. `planes[1]` is not read. HDR sessions.
+ */
+#define VP9E_FORMAT_RGB10A2 6
 
 #ifdef __cplusplus
 extern "C" {
@@ -569,6 +618,18 @@ enum vp9e_status vp9e_reconfigure(struct vp9e_session *session,
                                   const struct vp9e_rate_change *change) VP9E_NOEXCEPT;
 
 /**
+ * Writes the codec string of the session's stream to `codec`, `size` bytes of room, at least
+ * `VP9E_CODEC_STRING_SIZE`: what a viewer configures its decoder with (`VideoDecoderConfig.codec`
+ * in WebCodecs), such as `vp09.02.41.10.00.09.16.09.00`. It names the profile, the level, the bit
+ * depth and the colour, NUL-terminated. A stream itself names only its colour's matrix, and Chrome
+ * takes the rest from the string. The level is the first that holds the frame size and the rates
+ * the session has now.
+ */
+enum vp9e_status vp9e_get_codec_string(struct vp9e_session *session,
+                                       char *codec,
+                                       size_t size) VP9E_NOEXCEPT;
+
+/**
  * Tells the session that the viewer has none of the frames `first` to `last`, by their tickets:
  * they were lost, or not decoded for want of one that was. The next frame then predicts from an
  * older one that the viewer has, if the session still keeps one, and is a key frame if not: the
@@ -610,10 +671,11 @@ enum vp9e_status vp9e_lock_output(struct vp9e_session *session,
 
 /**
  * Registers the `ID3D11Texture2D` `texture` as an input and writes its number to `*input`: a
- * BGRA8 texture of the session's input size, created with
+ * BGRA8 texture or, in HDR, one of `DXGI_FORMAT_R16G16B16A16_FLOAT` or
+ * `DXGI_FORMAT_R10G10B10A2_UNORM`, of the session's input size, created with
  * `D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, on the session's adapter, from any Direct3D 11 device.
- * Other formats are `VP9E_ERROR_UNSUPPORTED`, and so is a session not made on a Direct3D 11
- * device.
+ * Other formats are `VP9E_ERROR_UNSUPPORTED`, and so is any texture in a session of 10-bit samples
+ * in SDR or one not made on a Direct3D 11 device.
  */
 enum vp9e_status vp9e_register_input(struct vp9e_session *session,
                                      void *texture,

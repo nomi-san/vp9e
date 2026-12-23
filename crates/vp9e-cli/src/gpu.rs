@@ -9,6 +9,7 @@
 
 use std::time::Duration;
 
+use vp9e::codec::Codec;
 use vp9e::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, SymbolRoom};
 use vp9e::frame::{Decisions, FrameOutput, block_info};
 use vp9e::inter::{InterCoder, InterFrameParams};
@@ -192,12 +193,12 @@ fn cpu_bytes<S: Sample>(
 }
 
 /// Codes `sources` through a session on `runtime`, `cuda` or `vulkan:N`, and returns each frame
-/// with its reconstruction's MD5, and the device's name.
+/// with its reconstruction's MD5, the device's name and the stream's codec.
 pub(crate) fn encode<S: Sample>(
     runtime: &str,
     settings: &EncodeSettings,
     sources: &mut dyn Iterator<Item = Result<Picture<S>, String>>,
-) -> Result<(Vec<Encoded>, String), String> {
+) -> Result<(Vec<Encoded>, String, Codec), String> {
     match runtime.split_once(':') {
         None if runtime == "cuda" => {
             encode_on(CudaDevice::open(0).map_err(gpu_error)?, settings, sources)
@@ -238,7 +239,7 @@ fn encode_on<S: Sample, G: Gpu>(
     gpu: G,
     settings: &EncodeSettings,
     sources: &mut dyn Iterator<Item = Result<Picture<S>, String>>,
-) -> Result<(Vec<Encoded>, String), String> {
+) -> Result<(Vec<Encoded>, String, Codec), String> {
     let &EncodeSettings {
         width,
         height,
@@ -330,7 +331,7 @@ fn encode_on<S: Sample, G: Gpu>(
             replaced: false,
         });
     }
-    Ok((frames, name))
+    Ok((frames, name, session.codec()))
 }
 
 /// A frame as the session read it back.

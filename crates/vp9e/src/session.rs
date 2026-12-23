@@ -57,11 +57,11 @@ use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::cost;
 use vp9e_core::frame::{Frame, write_uncompressed_header};
+pub use vp9e_core::header::Profile;
 use vp9e_core::header::write_show_existing;
 use vp9e_core::header::{
     ColorConfig, ColorSpace, FrameHeader, FrameType, InterParams, InterpFilter, LoopFilter,
-    LoopFilterDeltas, Profile, Quantization, RefSlot, Segmentation, TileLayout,
-    tile_cols_log2_range,
+    LoopFilterDeltas, Quantization, RefSlot, Segmentation, TileLayout, tile_cols_log2_range,
 };
 use vp9e_core::loopfilter::{Deltas, levels};
 use vp9e_core::modes::{BlockInfo, InterMode, IntraMode, Mv, Prediction, RefFrame};
@@ -74,6 +74,7 @@ use vp9e_gpu::{Gpu, GpuBuffer, Memory, TextureFormat};
 use vp9e_kernels::loop_filter::Levels;
 use vp9e_kernels::rate_pick::Picked;
 
+use crate::codec::Codec;
 use crate::entropy::{EntropyCoder, EntropyFrame, EntropyOutput, HEADER_ROOM, byte_room};
 use crate::estimate::SceneEstimate;
 use crate::frame::{Decisions, FrameOutput};
@@ -1221,6 +1222,15 @@ impl<G: Gpu> Session<G> {
     /// The parameters the session was made with.
     pub fn params(&self) -> &SessionParams {
         &self.params
+    }
+
+    /// What a viewer's decoder is configured with, as a codec string: [`Codec`]'s [`Display`]. Its
+    /// level is that of the rates the session has now ([`Self::reconfigure`]).
+    ///
+    /// [`Display`]: std::fmt::Display
+    pub fn codec(&self) -> Codec {
+        let settings = self.settings.lock().unwrap_or_else(PoisonError::into_inner);
+        Codec::new(&self.params, &settings)
     }
 
     /// Changes the bitrate, frame rate or VBV from the next frame encoded on, without a key frame
