@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use vp9e::rate::Rate;
-use vp9e::session::{Input, InputId, Picture, Session, SessionParams};
+use vp9e::session::{Color, Input, InputId, Picture, Session, SessionParams};
 use vp9e_core::header::Profile;
 use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
@@ -88,6 +88,10 @@ fn frames_allocate_nothing<G: Gpu>(gpu: G, profile: Profile) {
     let (width, height) = (352, 288);
     let params = SessionParams {
         profile,
+        color: match profile {
+            Profile::Zero => Color::Bt709,
+            Profile::Two => Color::Bt2020Pq,
+        },
         ..SessionParams::new(width, height, Rate::cbr(5_000_000, (60, 1)))
     };
     let session = Session::new(gpu, params).unwrap();
@@ -98,33 +102,39 @@ fn frames_allocate_nothing<G: Gpu>(gpu: G, profile: Profile) {
     let uv: Vec<u8> = (0..pitch * height / 2)
         .map(|i| (i * 3 % 241) as u8)
         .collect();
-    let bgra: Vec<u8> = (0..4 * width * height)
+    let pixels: Vec<u8> = (0..8 * width * height)
         .map(|i| (i * 5 % 239) as u8)
         .collect();
-    // Two frames in flight, each locked after the next is encoded; a key frame at 9, BGRA at 6
-    // and 10.
+    // Two frames in flight, each locked after the next is encoded; a key frame at 9, BGRA or half
+    // floats at 6 and 10, HDR10 at 7 and 11.
     let frames = |first: u64, count: u64| {
         let mut held = None;
         for n in first..first + count {
-            let picture = if profile == Profile::Two {
-                Picture::P010 {
-                    luma: &luma,
-                    luma_pitch: pitch,
-                    uv: &uv,
-                    uv_pitch: pitch,
-                }
-            } else if n % 4 == 2 {
-                Picture::Bgra {
-                    pixels: &bgra,
+            let picture = match (profile, n % 4) {
+                (Profile::Zero, 2) => Picture::Bgra {
+                    pixels: &pixels,
                     pitch: 4 * width,
-                }
-            } else {
-                Picture::Nv12 {
+                },
+                (Profile::Zero, _) => Picture::Nv12 {
                     luma: &luma,
                     luma_pitch: pitch,
                     uv: &uv,
                     uv_pitch: pitch,
-                }
+                },
+                (Profile::Two, 2) => Picture::Rgba16f {
+                    pixels: &pixels,
+                    pitch: 8 * width,
+                },
+                (Profile::Two, 3) => Picture::Rgb10a2 {
+                    pixels: &pixels,
+                    pitch: 4 * width,
+                },
+                (Profile::Two, _) => Picture::P010 {
+                    luma: &luma,
+                    luma_pitch: pitch,
+                    uv: &uv,
+                    uv_pitch: pitch,
+                },
             };
             let input = Input {
                 picture,

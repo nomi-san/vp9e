@@ -190,6 +190,92 @@ pub mod scale_down {
     const _: () = assert!(size_of::<Params>() == 48);
 }
 
+/// `kernels/lib/hdr.slang`: the tables the kernels for HDR pictures read.
+pub mod hdr {
+    use super::KernelParams;
+
+    /// vp9e-core's `PQ_SIGNALS` and `PQ_LIGHTS`.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Tables {
+        pub signals: [u32; 863],
+        pub lights: [u32; 1024],
+    }
+
+    // SAFETY: repr(C), arrays of 32-bit words only, no padding.
+    unsafe impl KernelParams for Tables {}
+    const _: () = assert!(size_of::<Tables>() == (863 + 1024) * 4);
+}
+
+/// `kernels/lib/convert_hdr.slang`: HDR pictures, a kernel for each pixel format, to the encoder's
+/// planar source picture of 10-bit samples in BT.2020 with PQ. One thread per 4x2 luma samples.
+pub mod convert_hdr {
+    use super::{CStr, Kernel, KernelParams};
+
+    /// Half-float scRGB.
+    pub const RGBA16F: Kernel = kernel!("convert_rgba16f", group = [16, 8, 1]);
+    /// HDR10's R10G10B10A2.
+    pub const RGB10A2: Kernel = kernel!("convert_rgb10a2", group = [16, 8, 1]);
+
+    /// `ConvertHdrParams`. Pitches and strides count 32-bit words.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub input: u64,
+        /// [`super::hdr::Tables::signals`].
+        pub signals: u64,
+        pub y: u64,
+        pub u: u64,
+        pub v: u64,
+        pub width: u32,
+        pub height: u32,
+        pub pitch: u32,
+        pub y_stride: u32,
+        pub uv_stride: u32,
+        /// Luma rows of the padded planes.
+        pub rows: u32,
+    }
+
+    // SAFETY: repr(C), five 8-byte addresses then six 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 64);
+}
+
+/// `kernels/lib/scale_hdr.slang`: HDR pictures, a kernel for each pixel format, scaled down by area
+/// averaging of their light into R10G10B10A2. One thread per output pixel.
+pub mod scale_hdr {
+    use super::{CStr, Kernel, KernelParams};
+
+    /// Half-float scRGB.
+    pub const RGBA16F: Kernel = kernel!("scale_rgba16f", group = [8, 8, 1]);
+    /// HDR10's R10G10B10A2.
+    pub const RGB10A2: Kernel = kernel!("scale_rgb10a2", group = [8, 8, 1]);
+
+    /// `ScaleHdrParams`. Pitches count 32-bit words.
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    pub struct Params {
+        pub input: u64,
+        pub output: u64,
+        /// [`super::hdr::Tables::signals`].
+        pub signals: u64,
+        /// [`super::hdr::Tables::lights`].
+        pub lights: u64,
+        pub in_width: u32,
+        pub in_height: u32,
+        pub in_pitch: u32,
+        pub width: u32,
+        pub height: u32,
+        pub out_pitch: u32,
+    }
+
+    // SAFETY: repr(C), four 8-byte addresses then six 4-byte words, no padding, the order of the
+    // Slang struct.
+    unsafe impl KernelParams for Params {}
+    const _: () = assert!(size_of::<Params>() == 56);
+}
+
 /// `kernels/test_transform.slang`: the transform module on one block per workgroup, forward from
 /// residuals or back from levels with `reconstruct_levels`, for property tests against vp9e-ref.
 pub mod test_transform {

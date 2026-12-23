@@ -14,6 +14,12 @@ pub const DEFAULT_MIN_Q: u8 = 40;
 /// coder has room for ([`crate::entropy::symbol_room`]).
 pub const DEFAULT_MIN_Q_10: u8 = 46;
 
+/// The same for HDR frames ([`crate::session::Color::Bt2020Pq`]). PQ spreads its codes evenly over
+/// what an eye tells apart, where SDR's lie closest near white, so at one index an HDR picture
+/// comes out further from its source as it is seen, a white page most of all. At this one it is as
+/// close as an SDR picture at [`DEFAULT_MIN_Q_10`], for as many bits.
+pub const DEFAULT_MIN_Q_HDR: u8 = 24;
+
 /// How a session's frames get their quantizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -52,8 +58,8 @@ pub struct Rate {
     pub ticks_per_second: u64,
     pub vbv: Vbv,
     /// The quantizer indices a bitrate may choose from, best first: [`DEFAULT_MIN_Q`] and 255 by
-    /// default; 10-bit frames should start from [`DEFAULT_MIN_Q_10`]. Refinement of unchanged
-    /// content stops at the best (D45).
+    /// default; 10-bit frames should start from [`DEFAULT_MIN_Q_10`], or in HDR
+    /// [`DEFAULT_MIN_Q_HDR`]. Refinement of unchanged content stops at the best (D45).
     pub q_range: (u8, u8),
     /// The largest frame: the smaller of this percentage of the raw 4:2:0 picture, a byte a sample
     /// at 10 bits too, and this many bytes, 75% and 6,000,000 by default, under every hardware

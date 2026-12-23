@@ -16,7 +16,7 @@ use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
 use vp9e::loopfilter::{FilterParams, FrameFilter};
 use vp9e::rate::{Rate, RateMode};
 use vp9e::session::{
-    Content, Error as SessionError, Input, Picture as SessionPicture, Readback, Session,
+    Color, Content, Error as SessionError, Input, Picture as SessionPicture, Readback, Session,
     SessionParams, tx_mode,
 };
 use vp9e::source::GpuPicture;
@@ -61,6 +61,7 @@ pub(crate) struct EncodeSettings {
     pub width: usize,
     pub height: usize,
     pub rate: Rate,
+    pub color: Color,
     pub content: Content,
     /// Check every frame against the CPU reference encoder given the same decisions.
     pub check: bool,
@@ -242,11 +243,13 @@ fn encode_on<S: Sample, G: Gpu>(
         width,
         height,
         rate,
+        color,
         content,
         check,
     } = settings;
     let params = SessionParams {
         profile: S::PROFILE,
+        color,
         content,
         readback: true,
         ..SessionParams::new(width, height, rate)

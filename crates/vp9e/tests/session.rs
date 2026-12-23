@@ -16,7 +16,8 @@
 //! stream that passes its bitrate at the coarsest quantizer keeps up all the same (D290). Each
 //! preset codes vectors as fine as its search goes (D292). Pictures larger than the frames are
 //! scaled down to them as vp9e-ref scales them (D315). Sessions of 10-bit frames do all but the
-//! last alike, from P010 pictures (D333).
+//! last alike, from P010 pictures (D333), and in HDR code half-float and HDR10 ones, of the frame
+//! size or larger, as vp9e-ref converts them (D334).
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -28,7 +29,7 @@ use vp9e::frame::block_info;
 use vp9e::rate::{Rate, RateChange, Vbv};
 use vp9e::recovery::{INTERVAL, KEPT};
 use vp9e::session::{
-    Content, Error, FrameInfo, Input, Picture, Preset, Session, SessionParams, Ticket,
+    Color, Content, Error, FrameInfo, Input, Picture, Preset, Session, SessionParams, Ticket,
 };
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, STATIC_SEGMENT};
 use vp9e_core::compressed::TxMode;
@@ -40,6 +41,7 @@ use vp9e_gpu::Gpu;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_ref::color::scale_down;
+use vp9e_ref::hdr::{Format, hdr_to_picture, scale_hdr};
 use vp9e_ref::inter::translate;
 use vp9e_ref::sample::Sample;
 use vp9e_ref::streams::{Rng, textured_picture};
@@ -147,6 +149,14 @@ fn picture(source: &Source, width: usize, n: usize) -> Picture<'_> {
             uv_pitch: 2 * width.div_ceil(2),
         }
     }
+}
+
+/// The colour space a key frame's header names: 2 for BT.709, 5 for BT.2020.
+fn color_space(frame: &[u8]) -> u32 {
+    let mut reader = rusty_vp9::BitReader::new(frame);
+    let parsed = rusty_vp9::parse_uncompressed_header(&mut reader, &[(0, 0); 8]).unwrap();
+    assert!(parsed.key_frame);
+    parsed.color_space
 }
 
 /// Decodes a stream with rusty_vp9 into each frame's visible planes.
@@ -280,7 +290,8 @@ fn decodes_as_coded<S: Sample>(frames: &[Coded<S>], what: &str) {
 /// frame asked for midway is replaced too. A flat key frame before it sets the key frames' rate
 /// model low, so that the noise overshoots its prediction: one the model predicts comes in under
 /// the cap. No frame is larger than the cap. And all the same with a cap no frame comes near,
-/// for want of room in the entropy coder: the frames have more symbols than it holds.
+/// for want of room in the entropy coder: the frames have more symbols than it holds. The grey key
+/// frames name the session's colour, HDR's at 10 bits.
 fn frames_over_the_cap_are_replaced<S: Sample, G: Gpu>(open: impl Fn() -> G) {
     for percent in [5, 1000] {
         frames_over_a_cap_are_replaced::<S, _>(open(), percent);
@@ -293,11 +304,16 @@ fn frames_over_a_cap_are_replaced<S: Sample, G: Gpu>(gpu: G, percent: u32) {
     let sources: Vec<Source<S>> = (0..4).map(|_| noise(width, height, &mut rng)).collect();
     let mut rate = Rate::constant_q(1);
     rate.max_frame_percent = percent;
+    let (color, space) = match S::PROFILE {
+        Profile::Zero => (Color::Bt709, 2),
+        Profile::Two => (Color::Bt2020Pq, 5),
+    };
     let session = Session::new(
         gpu,
         SessionParams {
             readback: true,
             profile: S::PROFILE,
+            color,
             ..SessionParams::new(width, height, rate)
         },
     )
@@ -323,6 +339,9 @@ fn frames_over_a_cap_are_replaced<S: Sample, G: Gpu>(gpu: G, percent: u32) {
         frames[0].1 && frames[6].1,
         "{what}: the key frames came out"
     );
+    for n in [0, 5, 6] {
+        assert_eq!(color_space(&frames[n].0), space, "{what}: frame {n}");
+    }
     // The frame marker, the profile, show_existing_frame and slot 0.
     let last = match S::PROFILE {
         Profile::Zero => 0x88,
@@ -1494,6 +1513,7 @@ fn sessions_code_streams<S: Sample, G: Gpu>(open: impl Fn() -> G) {
                 );
             }
         }
+        assert_eq!([0, 4].map(|n| color_space(&frames[n])), [2, 2], "{what}");
         // A ticket already taken, or never given, is refused.
         assert_eq!(
             session.lock(Ticket(6), Duration::MAX).err(),
@@ -1684,10 +1704,14 @@ fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
             input_size: Some((64, 63)),
             ..params
         },
-        // Pictures of 10-bit frames are not scaled.
+        // P010 pictures are not scaled, and frames in HDR have 10 bits.
         SessionParams {
             profile: Profile::Two,
             input_size: Some((65, 64)),
+            ..params
+        },
+        SessionParams {
+            color: Color::Bt2020Pq,
             ..params
         },
     ] {
@@ -1759,6 +1783,31 @@ fn sessions_refuse_what_they_cannot_take<G: Gpu>(open: impl Fn() -> G) {
     };
     refuses(&ten, eight, Error::Unsupported);
     refuses(&ten, bgra, Error::Unsupported);
+    // And HDR its own: of whole rows, and P010 of the frame size.
+    let halves = |pixels, pitch| Picture::Rgba16f { pixels, pitch };
+    let hdr10 = |pixels, pitch| Picture::Rgb10a2 { pixels, pitch };
+    let wide = vec![0u8; 8 * 65 * 64];
+    refuses(&ten, halves(&wide, 512), Error::Unsupported);
+    refuses(&ten, hdr10(&wide, 256), Error::Unsupported);
+    let hdr = |input| SessionParams {
+        profile: Profile::Two,
+        color: Color::Bt2020Pq,
+        input_size: Some(input),
+        ..params
+    };
+    let larger = Session::new(open(), hdr((65, 64))).unwrap();
+    let hdr = Session::new(open(), hdr((64, 64))).unwrap();
+    refuses(&hdr, eight, Error::Unsupported);
+    refuses(&hdr, bgra, Error::Unsupported);
+    refuses(&hdr, halves(&wide, 504), Error::InvalidInput);
+    refuses(
+        &hdr,
+        halves(&wide[..512 * 64 - 1], 512),
+        Error::InvalidInput,
+    );
+    refuses(&hdr, hdr10(&wide, 252), Error::InvalidInput);
+    refuses(&hdr, hdr10(&wide[..256 * 64 - 1], 256), Error::InvalidInput);
+    refuses(&larger, p010(&wide, 132, &wide, 132), Error::Unsupported);
     let input = Input {
         picture: whole,
         timestamp: 0,
@@ -1962,5 +2011,98 @@ fn larger_pictures_are_scaled_down<G: Gpu>(open: impl Fn() -> G) {
                 larger.gpu().name()
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn cuda_hdr_pictures_code_as_converted() {
+    hdr_pictures_code_as_converted(|| CudaDevice::open(0).unwrap());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn vulkan_hdr_pictures_code_as_converted() {
+    let instance = VulkanInstance::new().unwrap();
+    for device in instance.physical_devices().unwrap() {
+        hdr_pictures_code_as_converted(|| instance.open(device).unwrap());
+    }
+}
+
+/// An HDR session given half-float and HDR10 pictures codes them as one given what vp9e-ref makes
+/// of them in P010 does, byte for byte: pictures of the frame size, and larger ones scaled down.
+/// Its key frame names BT.2020, and its frames decode to their reconstructions.
+fn hdr_pictures_code_as_converted<G: Gpu>(open: impl Fn() -> G) {
+    let mut rng = Rng::new(0x6864_7270);
+    for (size, (width, height)) in [((130, 70), (130, 70)), ((240, 136), (160, 90))] {
+        let params = SessionParams {
+            profile: Profile::Two,
+            color: Color::Bt2020Pq,
+            readback: true,
+            ..SessionParams::new(width, height, Rate::constant_q(60))
+        };
+        let larger = SessionParams {
+            input_size: Some(size),
+            ..params
+        };
+        let session = Session::new(open(), larger).unwrap();
+        let reference = Session::new(open(), params).unwrap();
+        let what = format!("{size:?} to {width}x{height} on {}", session.gpu().name());
+        let mut frames = Vec::new();
+        for n in 0..4u64 {
+            let format = if n % 2 == 0 {
+                Format::Rgba16f
+            } else {
+                Format::Rgb10a2
+            };
+            // Runs of one colour, in half floats of the light a screen shows.
+            let pitch = format.bytes() * size.0;
+            let mut pixels = Vec::with_capacity(pitch * size.1);
+            while pixels.len() < pitch * size.1 {
+                let bits = rng.next_u64();
+                let bits = match format {
+                    Format::Rgba16f => (bits & 0x0fff_0fff_0fff_0fff) + 0x3400_3400_3400_3400,
+                    Format::Rgb10a2 => bits,
+                };
+                let left = (pitch * size.1 - pixels.len()) / format.bytes();
+                let run = left.min(1 + rng.below(24) as usize);
+                pixels.extend(bits.to_le_bytes()[..format.bytes()].repeat(run));
+            }
+            let input = Input {
+                picture: match format {
+                    Format::Rgba16f => Picture::Rgba16f {
+                        pixels: &pixels,
+                        pitch,
+                    },
+                    Format::Rgb10a2 => Picture::Rgb10a2 {
+                        pixels: &pixels,
+                        pitch,
+                    },
+                },
+                timestamp: n,
+                force_key: false,
+            };
+            let converted = if size == (width, height) {
+                hdr_to_picture(format, &pixels, pitch, width, height)
+            } else {
+                let scaled = scale_hdr(format, &pixels, pitch, size, (width, height));
+                hdr_to_picture(Format::Rgb10a2, &scaled, 4 * width, width, height)
+            };
+            let [luma, u, v] = [0, 1, 2].map(|p| converted.visible(p));
+            let uv: Vec<u16> = u.into_iter().zip(v).flat_map(|(u, v)| [u, v]).collect();
+            let ticket = session.encode(&input).unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
+            let ticket = encode_planes(&reference, (&luma, &uv), n, false).unwrap();
+            let expected = reference.lock(ticket, Duration::MAX).unwrap();
+            assert!(
+                output.bytes() == expected.bytes(),
+                "{what}: frame {n}, {format:?}"
+            );
+            let back = output.readback().unwrap().unwrap();
+            let recon = visible(back.recon, back.strides, width, height);
+            frames.push((output.bytes().to_vec(), false, Some(recon)));
+        }
+        assert_eq!(color_space(&frames[0].0), 5, "{what}");
+        decodes_as_coded::<u16>(&frames, &what);
     }
 }

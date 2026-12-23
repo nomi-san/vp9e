@@ -11,6 +11,7 @@
 pub mod color;
 pub mod encoder;
 pub mod fdct;
+pub mod hdr;
 pub mod inter;
 pub mod intra;
 pub mod loopfilter;

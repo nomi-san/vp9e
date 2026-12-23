@@ -1,7 +1,7 @@
 //! Colour conversion into the encoder's source picture: BGRA8 or NV12 to planar 4:2:0 with
 //! BT.709 limited-range values, or P010 to 10-bit planar 4:2:0, its planes padded to 64 luma
 //! samples by repeating the last visible column and row. The GPU conversion kernels must produce
-//! exactly these samples.
+//! exactly these samples. HDR pictures' colours are [`crate::hdr`]'s.
 //!
 //! The arithmetic is integer fixed point, so that every backend agrees bit for bit. Each chroma
 //! sample averages the four pixels it covers (libyuv's box filter, chroma centred between them);
@@ -35,6 +35,26 @@ fn clamp_u8(value: i32) -> u8 {
     value.clamp(0, 255) as u8
 }
 
+/// An axis scaled from `n` samples to `m`, both divided by their greatest common divisor.
+pub(crate) fn axis(n: usize, m: usize) -> (usize, usize) {
+    let (mut a, mut b) = (n, m);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    (n / a, m / a)
+}
+
+/// The input samples output sample `i` covers along an axis, each with its weight.
+pub(crate) fn weights(i: usize, (n, m): (usize, usize)) -> impl Iterator<Item = (usize, usize)> {
+    let (start, end) = (i * n, (i + 1) * n);
+    (start / m..=(end - 1) / m).map(move |j| (j, end.min((j + 1) * m) - start.max(j * m)))
+}
+
+/// The mean, rounded half up, of samples whose weighed `sum` has weights adding up to `total`.
+pub(crate) fn mean(sum: usize, total: usize) -> usize {
+    (sum + total / 2) / total
+}
+
 /// Scales a plane of `channels` interleaved channels down from `width` by `height` samples, rows
 /// `pitch` bytes apart, to `to_width` by `to_height`, no larger either way, by area averaging: each
 /// output sample is the mean of the input over the area it covers, rounded along each input row
@@ -50,20 +70,6 @@ pub fn scale_down(
     (width, height): (usize, usize),
     (to_width, to_height): (usize, usize),
 ) -> Vec<u8> {
-    // An axis from `n` samples to `m`, reduced.
-    let axis = |n: usize, m: usize| {
-        let (mut a, mut b) = (n, m);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        (n / a, m / a)
-    };
-    // Each output sample's input samples along an axis and their weights.
-    let weights = |i: usize, (n, m): (usize, usize)| {
-        let (start, end) = (i * n, (i + 1) * n);
-        (start / m..=(end - 1) / m).map(move |j| (j, end.min((j + 1) * m) - start.max(j * m)))
-    };
-    let mean = |sum: usize, total: usize| (sum + total / 2) / total;
     let (sx, sy) = (axis(width, to_width), axis(height, to_height));
     let mut out = vec![0u8; to_width * to_height * channels];
     for y in 0..to_height {
@@ -86,19 +92,32 @@ pub fn scale_down(
 
 /// Converts a `width` by `height` BGRA8 picture, rows `pitch` bytes apart.
 pub fn bgra_to_picture(bgra: &[u8], width: usize, height: usize, pitch: usize) -> Picture {
-    let mut picture = Picture::new(width, height, 0);
     let pixel = |x: usize, y: usize| {
-        let at = y.min(height - 1) * pitch + x.min(width - 1) * 4;
-        (bgra[at + 2], bgra[at + 1], bgra[at])
+        let at = y * pitch + x * 4;
+        [bgra[at + 2], bgra[at + 1], bgra[at]]
     };
+    let uv = |[r, g, b]: [i32; 3]| [chroma(&U, r, g, b), chroma(&V, r, g, b)];
+    rgb_to_picture(width, height, pixel, |[r, g, b]| luma(r, g, b), uv)
+}
+
+/// Converts a picture of `width` by `height` pixels, each of three components: `luma` of a pixel,
+/// and U and V, `chroma` of the sums of the four pixels a sample covers.
+pub(crate) fn rgb_to_picture<T: Copy + Into<i32>, S: Sample>(
+    width: usize,
+    height: usize,
+    pixel: impl Fn(usize, usize) -> [T; 3],
+    luma: impl Fn([T; 3]) -> S,
+    chroma: impl Fn([i32; 3]) -> [S; 2],
+) -> Picture<S> {
+    let mut picture = Picture::new(width, height, S::default());
+    let pixel = |x: usize, y: usize| pixel(x.min(width - 1), y.min(height - 1));
     let (stride, rows) = (
         picture.strides[0],
         picture.planes[0].len() / picture.strides[0],
     );
     for y in 0..rows {
         for x in 0..stride {
-            let (r, g, b) = pixel(x, y);
-            picture.planes[0][y * stride + x] = luma(r, g, b);
+            picture.planes[0][y * stride + x] = luma(pixel(x, y));
         }
     }
     let (chroma_width, chroma_height) = picture.plane_size(1);
@@ -107,15 +126,15 @@ pub fn bgra_to_picture(bgra: &[u8], width: usize, height: usize, pitch: usize) -
         for cx in 0..stride {
             // Padding repeats the last visible chroma sample.
             let (x, y) = (2 * cx.min(chroma_width - 1), 2 * cy.min(chroma_height - 1));
-            let (mut r, mut g, mut b) = (0, 0, 0);
+            let mut sums = [0; 3];
             for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let (pr, pg, pb) = pixel(x + dx, y + dy);
-                r += i32::from(pr);
-                g += i32::from(pg);
-                b += i32::from(pb);
+                for (sum, component) in sums.iter_mut().zip(pixel(x + dx, y + dy)) {
+                    *sum += component.into();
+                }
             }
-            picture.planes[1][cy * stride + cx] = chroma(&U, r, g, b);
-            picture.planes[2][cy * stride + cx] = chroma(&V, r, g, b);
+            let [u, v] = chroma(sums);
+            picture.planes[1][cy * stride + cx] = u;
+            picture.planes[2][cy * stride + cx] = v;
         }
     }
     picture

@@ -1,8 +1,13 @@
 //! The source picture on the GPU, and its conversion from the input formats.
 
 use vp9e_core::header::Profile;
+use vp9e_core::tables::pq::{PQ_LIGHTS, PQ_SIGNALS};
 use vp9e_gpu::{Error, Gpu, GpuBuffer, Memory};
-use vp9e_kernels::{Kernel, convert_bgra, convert_nv12, convert_p010, scale_down};
+use vp9e_kernels::{
+    Kernel, convert_bgra, convert_hdr, convert_nv12, convert_p010, hdr, scale_down, scale_hdr,
+};
+
+use crate::inter::upload;
 
 /// The encoder's source picture on the GPU: planar 4:2:0, each plane padded to 64 luma samples by
 /// repeating its last visible column and row. Plane `p` holds `strides()[p]` samples per row, a
@@ -68,7 +73,7 @@ impl<B: GpuBuffer> GpuPicture<B> {
         self.height.next_multiple_of(64)
     }
 
-    /// The workgroups of a conversion kernel: one thread per 8x2 luma samples.
+    /// The workgroups of a conversion kernel, each of 64x16 luma samples.
     fn groups(&self) -> [u32; 3] {
         let threads = [self.strides()[0] / 8, self.rows() / 2];
         let [x, y] = threads.map(|t| u32::try_from(t.div_ceil(8)).unwrap_or(u32::MAX));
@@ -399,6 +404,141 @@ impl<K> P010Converter<K> {
     }
 }
 
+/// The pixels of an HDR picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HdrFormat {
+    /// scRGB in half floats, R, G, B and A: linear light in BT.709's primaries, 1.0 at 80 nits.
+    Rgba16f,
+    /// R10G10B10A2, red in the lowest bits: PQ in BT.2020's primaries, full range.
+    Rgb10a2,
+}
+
+impl HdrFormat {
+    /// The bytes of a pixel.
+    pub const fn pixel_bytes(self) -> usize {
+        match self {
+            Self::Rgba16f => 8,
+            Self::Rgb10a2 => 4,
+        }
+    }
+}
+
+/// The kernels that convert HDR pictures of one size into 10-bit ones in BT.2020 with PQ, loaded,
+/// and their tables.
+#[derive(Debug)]
+pub struct HdrConverter<K, B> {
+    rgba16f: K,
+    rgb10a2: K,
+    scale_rgba16f: K,
+    scale_rgb10a2: K,
+    /// A [`hdr::Tables`].
+    tables: B,
+    /// The pictures' size.
+    input: (usize, usize),
+    /// Where a picture larger than the frame is scaled down to the frame size before it is
+    /// converted, in R10G10B10A2, packed. Frames convert one after another, so one serves every
+    /// frame in flight.
+    scaled: Option<B>,
+}
+
+impl<K, B: GpuBuffer> HdrConverter<K, B> {
+    /// Loads the kernels and uploads their tables, for pictures of `input` size converted into
+    /// frames of `frame` size, no larger either way.
+    pub fn new<G: Gpu<Kernel = K, Buffer = B>>(
+        gpu: &G,
+        frame: (usize, usize),
+        input: (usize, usize),
+    ) -> Result<Self, Error> {
+        if input.0 < frame.0 || input.1 < frame.1 {
+            return Err(Error::OutOfBounds);
+        }
+        let scaled = if input == frame {
+            None
+        } else {
+            let bytes = HdrFormat::Rgb10a2.pixel_bytes() * frame.0 * frame.1;
+            Some(gpu.alloc(bytes, Memory::Device)?)
+        };
+        let tables = hdr::Tables {
+            signals: PQ_SIGNALS,
+            lights: PQ_LIGHTS,
+        };
+        Ok(Self {
+            rgba16f: gpu.load(&convert_hdr::RGBA16F)?,
+            rgb10a2: gpu.load(&convert_hdr::RGB10A2)?,
+            scale_rgba16f: gpu.load(&scale_hdr::RGBA16F)?,
+            scale_rgb10a2: gpu.load(&scale_hdr::RGB10A2)?,
+            tables: upload(gpu, &tables)?,
+            input,
+            scaled,
+        })
+    }
+
+    /// Records the conversion of a picture in `format`, rows `pitch` bytes apart in `input`, into
+    /// `picture`, of 10 bits and the frame size: a larger picture is first scaled down to it, by
+    /// area averaging of its light (vp9e-ref's `hdr::scale_hdr`).
+    pub fn record<G: Gpu<Kernel = K, Buffer = B>>(
+        &self,
+        gpu: &G,
+        batch: &mut G::Batch,
+        format: HdrFormat,
+        input: &B,
+        pitch: usize,
+        picture: &GpuPicture<B>,
+    ) -> Result<(), Error> {
+        let bytes = format.pixel_bytes();
+        check_profile(picture, Profile::Two)?;
+        check_plane(input, 0, pitch, self.input.1, self.input.0 * bytes)?;
+        if !pitch.is_multiple_of(bytes) {
+            return Err(Error::Unaligned);
+        }
+        let signals = self.tables.address();
+        let (width, height) = (word(picture.width)?, word(picture.height)?);
+        let (format, input, pitch) = match &self.scaled {
+            Some(scaled) => {
+                let params = scale_hdr::Params {
+                    input: input.address(),
+                    output: scaled.address(),
+                    signals,
+                    lights: signals + core::mem::offset_of!(hdr::Tables, lights) as u64,
+                    in_width: word(self.input.0)?,
+                    in_height: word(self.input.1)?,
+                    in_pitch: word(pitch / 4)?,
+                    width,
+                    height,
+                    out_pitch: width,
+                };
+                let kernel = match format {
+                    HdrFormat::Rgba16f => &self.scale_rgba16f,
+                    HdrFormat::Rgb10a2 => &self.scale_rgb10a2,
+                };
+                let groups = [width.div_ceil(8), height.div_ceil(8), 1];
+                gpu.dispatch(batch, kernel, groups, &params)?;
+                (HdrFormat::Rgb10a2, scaled, 4 * picture.width)
+            }
+            None => (format, input, pitch),
+        };
+        let strides = picture.word_strides();
+        let params = convert_hdr::Params {
+            input: input.address(),
+            signals,
+            y: picture.planes[0].address(),
+            u: picture.planes[1].address(),
+            v: picture.planes[2].address(),
+            width,
+            height,
+            pitch: word(pitch / 4)?,
+            y_stride: word(strides[0])?,
+            uv_stride: word(strides[1])?,
+            rows: word(picture.rows())?,
+        };
+        let kernel = match format {
+            HdrFormat::Rgba16f => &self.rgba16f,
+            HdrFormat::Rgb10a2 => &self.rgb10a2,
+        };
+        gpu.dispatch(batch, kernel, picture.groups(), &params)
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -406,6 +546,7 @@ mod tests {
     use vp9e_gpu::vulkan::VulkanInstance;
     use vp9e_ref::color::{bgra_to_picture, nv12_to_picture, p010_to_picture, scale_down};
     use vp9e_ref::encoder::Picture;
+    use vp9e_ref::hdr::{Format, hdr_to_picture, scale_hdr};
     use vp9e_ref::sample::Sample;
     use vp9e_ref::streams::Rng;
 
@@ -491,6 +632,74 @@ mod tests {
         let instance = VulkanInstance::new().unwrap();
         for device in instance.physical_devices().unwrap() {
             conversions_match_the_reference(&instance.open(device).unwrap());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn cuda_hdr_conversions_match_the_reference() {
+        hdr_conversions_match_the_reference(&CudaDevice::open(0).unwrap());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn vulkan_hdr_conversions_match_the_reference() {
+        let instance = VulkanInstance::new().unwrap();
+        for device in instance.physical_devices().unwrap() {
+            hdr_conversions_match_the_reference(&instance.open(device).unwrap());
+        }
+    }
+
+    /// `len` bytes of half floats, a random one each: of any bits, so also NaN, infinite, negative
+    /// and tiny; or of light a screen shows, a little of it outside BT.709.
+    fn random_halves(len: usize, any: bool, rng: &mut Rng) -> Vec<u8> {
+        let mut half = || {
+            if any {
+                return rng.below(1 << 16);
+            }
+            let sign = if rng.below(16) == 0 { 0x8000 } else { 0 };
+            sign | (0x3000 + rng.below(0x2400))
+        };
+        (0..len / 2)
+            .flat_map(|_| half().to_le_bytes().into_iter().take(2))
+            .collect()
+    }
+
+    fn hdr_conversions_match_the_reference<G: Gpu>(gpu: &G) {
+        let mut rng = Rng::new(0x6864_7221);
+        let cases = SIZES.iter().map(|&size| (size, size)).chain(SCALED);
+        for (input, (width, height)) in cases {
+            let converter = HdrConverter::new(gpu, (width, height), input).unwrap();
+            for (format, reference, any) in [
+                (HdrFormat::Rgba16f, Format::Rgba16f, true),
+                (HdrFormat::Rgba16f, Format::Rgba16f, false),
+                (HdrFormat::Rgb10a2, Format::Rgb10a2, true),
+            ] {
+                let pitch = format.pixel_bytes() * (input.0 + rng.below(4) as usize);
+                let pixels = random_halves(pitch * input.1, any, &mut rng);
+                let got = convert(
+                    gpu,
+                    &pixels,
+                    width,
+                    height,
+                    |gpu, batch, buffer, picture| {
+                        converter.record(gpu, batch, format, buffer, pitch, picture)
+                    },
+                );
+                let expected = if input == (width, height) {
+                    hdr_to_picture(reference, &pixels, pitch, width, height)
+                } else {
+                    let scaled = scale_hdr(reference, &pixels, pitch, input, (width, height));
+                    hdr_to_picture(Format::Rgb10a2, &scaled, 4 * width, width, height)
+                };
+                assert!(
+                    got == expected,
+                    "{format:?} {}x{} to {width}x{height}, any bits {any}, on {}",
+                    input.0,
+                    input.1,
+                    gpu.name()
+                );
+            }
         }
     }
 

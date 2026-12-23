@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 #[cfg(windows)]
-use vp9e::rate::{DEFAULT_MIN_Q, DEFAULT_MIN_Q_10, Rate, Vbv};
+use vp9e::rate::{DEFAULT_MIN_Q, DEFAULT_MIN_Q_10, DEFAULT_MIN_Q_HDR, Rate, Vbv};
 #[cfg(windows)]
-use vp9e::session::Content;
+use vp9e::session::{Color, Content};
 use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::header::{Profile, TileLayout, tile_cols_log2_range};
@@ -34,7 +34,7 @@ use vp9e_ref::streams::{
 
 const USAGE: &str = "\
 usage: vp9e-cli oracle [options]
-       vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--bit-depth N] [--frames N]
+       vp9e-cli encode --gpu RUNTIME --size WxH [rate] [--bit-depth N] [--hdr] [--frames N]
                        [--check] [--gpu-priority CLASS] INPUT OUTPUT.ivf
        vp9e-cli capture --output DISPLAY --gpu RUNTIME [rate] [--frames N] [--serve PORT]
                         [--gpu-priority CLASS] OUTPUT.ivf
@@ -69,7 +69,8 @@ every frame against the CPU reference encoder given the same decisions, and its 
 against the CPU's comparison of the sources. The frames are --fps a second, which the IVF file
 says; a .md5 file beside it holds each reconstruction's MD5, as oracle --keep writes them.
 --bit-depth 10 takes 10-bit frames, each sample a little-endian 16-bit word (yuv420p10le), and
-codes them in profile 2.
+codes them in profile 2. --hdr takes the same in BT.2020 with PQ, limited range, and the stream
+names BT.2020.
 
 rate, for encode and capture:
   --q Q            every frame's quantizer index, 1 to 255 (default 100)
@@ -80,8 +81,8 @@ rate, for encode and capture:
   --vbv N          the VBV, N frames at that rate (default 1), full at the start
   --vbv-ms N       the VBV in milliseconds instead
   --min-q Q        the best and worst quantizer index a bitrate may choose (default 40, at 10 bits
-                   46, or the worst if finer, and 255); refinement of a still picture stops at
-                   the best
+                   46, in HDR 24, or the worst if finer, and 255); refinement of a still picture
+                   stops at the best
   --max-q Q
   --content KIND   default or screen: screen content takes libvpx's screen rate control
   --max-frame P    the largest frame, P percent of the raw picture (default 75); a frame that
@@ -566,16 +567,17 @@ impl RateArgs {
         Ok(true)
     }
 
-    /// The rate control of frames of `profile`.
-    fn rate(&self, profile: Profile) -> Rate {
+    /// The rate control of frames of `profile` in `color`.
+    fn rate(&self, profile: Profile, color: Color) -> Rate {
         let mut rate = match self.bitrate {
             Some(bitrate) => Rate::cbr(bitrate, (self.fps, 1)),
             None => Rate::constant_q(self.q),
         };
         rate.frame_rate = (self.fps, 1);
-        let min_q = match profile {
-            Profile::Zero => DEFAULT_MIN_Q,
-            Profile::Two => DEFAULT_MIN_Q_10,
+        let min_q = match (profile, color) {
+            (_, Color::Bt2020Pq) => DEFAULT_MIN_Q_HDR,
+            (Profile::Zero, _) => DEFAULT_MIN_Q,
+            (Profile::Two, _) => DEFAULT_MIN_Q_10,
         };
         rate.q_range = (self.min_q.unwrap_or(min_q.min(self.max_q)), self.max_q);
         if let Some(vbv) = self.vbv {
@@ -659,7 +661,7 @@ impl RateArgs {
 fn encode(args: &[String]) -> Result<bool, String> {
     let (mut runtime, mut limit, mut check, mut priority) = (None, usize::MAX, false, None);
     let mut rate = RateArgs::default();
-    let mut profile = Profile::Zero;
+    let (mut profile, mut color) = (Profile::Zero, Color::Bt709);
     let mut size: Option<(usize, usize)> = None;
     let mut paths = Vec::new();
     let mut args = args.iter();
@@ -687,6 +689,7 @@ fn encode(args: &[String]) -> Result<bool, String> {
                     .map_err(|_| format!("--frames needs a count\n\n{USAGE}"))?;
             }
             "--bit-depth" => profile = profile_of(&value()?)?,
+            "--hdr" => (profile, color) = (Profile::Two, Color::Bt2020Pq),
             "--check" => check = true,
             "--gpu-priority" => priority = Some(value()?),
             flag if flag.starts_with("--") => {
@@ -707,7 +710,8 @@ fn encode(args: &[String]) -> Result<bool, String> {
     let settings = gpu::EncodeSettings {
         width,
         height,
-        rate: rate.rate(profile),
+        rate: rate.rate(profile, color),
+        color,
         content: rate.content(),
         check,
     };
@@ -843,7 +847,7 @@ fn capture(args: &[String]) -> Result<bool, String> {
     let settings = capture::CaptureSettings {
         output,
         runtime,
-        rate: rate.rate(Profile::Zero),
+        rate: rate.rate(Profile::Zero, Color::Bt709),
         content: rate.content(),
         frames,
         serve,

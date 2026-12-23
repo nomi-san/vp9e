@@ -6,7 +6,8 @@
 //! slot stays taken, until the [`Output`] is dropped. A session has a fixed number of slots, the
 //! frames in flight: encoding while every slot is taken fails with [`Error::Busy`].
 //!
-//! Frames are of 8 bits a sample or, in profile 2, of 10 ([`SessionParams::profile`]), coded alike.
+//! Frames are of 8 bits a sample or, in profile 2, of 10 ([`SessionParams::profile`]), coded alike,
+//! and those of 10 bits SDR or HDR ([`Color`]).
 //!
 //! Encoding and locking may run on different threads. Each slot owns everything its frame writes:
 //! its upload, source picture, coded blocks, motion search, coded tiles and the staging memory
@@ -86,7 +87,8 @@ use crate::rate::{Rate, RateChange, RateMode};
 use crate::recovery::{Base, Chain, KEPT, Kept, Sent};
 use crate::replace::{FrameReplace, Restore, copy, fill, grey};
 use crate::source::{
-    Converter, GpuPicture, P010Converter, nv12_layout, p010_layout, packed_bytes, sample_bytes,
+    Converter, GpuPicture, HdrConverter, HdrFormat, P010Converter, nv12_layout, p010_layout,
+    packed_bytes, sample_bytes,
 };
 use crate::statics::{
     ChangeDetector, PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, StaticMap, segmentation,
@@ -152,8 +154,9 @@ pub enum Error {
     UnknownTicket,
     /// The frame was not done within the time given; it may be locked again.
     Timeout,
-    /// The session does not take this input: a picture of another bit depth than its frames, a
-    /// texture other than BGRA8, or a texture in a session not made on a Direct3D 11 device.
+    /// The session does not take this input: a picture of another bit depth or colour than its
+    /// frames, a P010 picture to scale down, a texture other than BGRA8, or a texture in a session
+    /// not made on a Direct3D 11 device.
     Unsupported,
     /// The input is not a texture registered with the session.
     UnknownInput,
@@ -213,15 +216,18 @@ pub struct SessionParams {
     pub width: usize,
     pub height: usize,
     /// The bitstream profile, by the frames' bit depth: [`Profile::Zero`] of 8 bits, coded from
-    /// NV12 and BGRA8 pictures, or [`Profile::Two`] of 10, coded from P010 pictures in host memory
-    /// of the frame size. A bitrate's finest quantizer index should then be
-    /// [`crate::rate::DEFAULT_MIN_Q_10`] or coarser.
+    /// NV12 and BGRA8 pictures, or [`Profile::Two`] of 10, coded from P010 pictures of the frame
+    /// size and, in HDR, from those of [`Color::Bt2020Pq`], all in host memory. A bitrate's finest
+    /// quantizer index should then be [`crate::rate::DEFAULT_MIN_Q_10`] or coarser, in HDR
+    /// [`crate::rate::DEFAULT_MIN_Q_HDR`].
     pub profile: Profile,
+    pub color: Color,
     /// The size of the pictures [`Session::encode`] takes, where larger than the frame size, up
     /// to [`MAX_DIMENSION`] each way: each is scaled down to the frame size on the GPU before it
     /// is converted, by area averaging (each pixel the mean of the input's over the area it
-    /// covers; NV12's luma and chroma planes apart; vp9e-ref's `color::scale_down`). `None` takes
-    /// pictures of the frame size.
+    /// covers; NV12's luma and chroma planes apart; vp9e-ref's `color::scale_down`; an HDR
+    /// picture's light, `hdr::scale_hdr`). P010 pictures are not scaled, so 10-bit frames in SDR
+    /// take none but theirs. `None` takes pictures of the frame size.
     pub input_size: Option<(usize, usize)>,
     /// How frames get their quantizer; lossless coding is not supported.
     pub rate: Rate,
@@ -236,13 +242,14 @@ pub struct SessionParams {
 }
 
 impl SessionParams {
-    /// Frames of `width` by `height` at `rate`, of 8 bits, with the default preset, tuning and
-    /// content, two frames in flight and nothing read back.
+    /// Frames of `width` by `height` at `rate`, of 8 bits in BT.709, with the default preset,
+    /// tuning and content, two frames in flight and nothing read back.
     pub fn new(width: usize, height: usize, rate: Rate) -> Self {
         Self {
             width,
             height,
             profile: Profile::Zero,
+            color: Color::default(),
             input_size: None,
             rate,
             preset: Preset::default(),
@@ -257,6 +264,19 @@ impl SessionParams {
     pub fn input(&self) -> (usize, usize) {
         self.input_size.unwrap_or((self.width, self.height))
     }
+}
+
+/// The colour of a session's frames, which every picture it takes comes in or is converted to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum Color {
+    /// SDR: BT.709, limited range.
+    #[default]
+    Bt709,
+    /// HDR, of 10-bit frames only: BT.2020 with PQ (SMPTE ST 2084), limited range, as HDR10 has
+    /// it. The bitstream names BT.2020's matrix alone: its primaries and PQ reach a viewer beside
+    /// the stream.
+    Bt2020Pq,
 }
 
 /// Speed against quality, NVENC's way: P1 the fastest to P7 the best (D8, D292, D295). P1 to P3
@@ -334,8 +354,8 @@ pub enum Picture<'a> {
         uv: &'a [u8],
         uv_pitch: usize,
     },
-    /// P010: NV12's planes with samples of 16 bits, little-endian, whose upper ten bits count.
-    /// Pitches are in bytes.
+    /// P010: NV12's planes with samples of 16 bits, little-endian, whose upper ten bits count, in
+    /// the session's colour. Pitches are in bytes.
     P010 {
         luma: &'a [u8],
         luma_pitch: usize,
@@ -344,6 +364,14 @@ pub enum Picture<'a> {
     },
     /// BGRA8, `pitch` bytes per row, converted to BT.709 studio range.
     Bgra { pixels: &'a [u8], pitch: usize },
+    /// scRGB in half floats (`DXGI_FORMAT_R16G16B16A16_FLOAT`), what Windows gives an HDR desktop
+    /// in, `pitch` bytes per row: R, G, B and A of linear light in BT.709's primaries, 1.0 at 80
+    /// nits, negative where a colour lies outside them. Converted to [`Color::Bt2020Pq`], light
+    /// past 10,000 nits held to them and a NaN taken as black.
+    Rgba16f { pixels: &'a [u8], pitch: usize },
+    /// HDR10's pixels (`DXGI_FORMAT_R10G10B10A2_UNORM`), `pitch` bytes per row: PQ in BT.2020's
+    /// primaries, full range. Converted to [`Color::Bt2020Pq`].
+    Rgb10a2 { pixels: &'a [u8], pitch: usize },
     /// A BGRA8 texture registered with the session ([`Session::register_input`]), converted like
     /// `Bgra`. The session waits on the GPU for the application's fence to reach `wait` before
     /// reading it; zero waits for nothing. The texture stays in use until the frame is done.
@@ -603,6 +631,7 @@ impl<G: Gpu> Slot<G> {
 enum Conversion<G: Gpu> {
     Eight(Converter<G::Kernel, G::Buffer>),
     Ten(P010Converter<G::Kernel>),
+    Hdr(P010Converter<G::Kernel>, HdrConverter<G::Kernel, G::Buffer>),
 }
 
 /// The kernels and their tables.
@@ -732,21 +761,26 @@ fn p_frame_table((best, worst): (u8, u8), profile: Profile) -> Box<Table> {
     Box::new(Table { picked })
 }
 
-/// The header of a frame of `width` by `height` of `profile` in `tiles` at quantizer `base_q_idx`:
-/// in BT.709 studio range, shown, coded with the default probabilities and refreshing none, loop
-/// filtered at libvpx's realtime level for the quantizer with the default adjustments; P frames
-/// predict from LAST, store themselves in its slot, and in the one of their `place` among the
-/// frames kept, and carry the static segment. A recovery frame's LAST is the slot of the frame it
-/// starts from; it is error resilient, and predicts no segment ids ([`crate::recovery`]).
+/// The header of a frame of a session of `params`, in `tiles` at quantizer `base_q_idx`: shown,
+/// coded with the default probabilities and refreshing none, loop filtered at libvpx's realtime
+/// level for the quantizer with the default adjustments; P frames predict from LAST, store
+/// themselves in its slot, and in the one of their `place` among the frames kept, and carry the
+/// static segment. A recovery frame's LAST is the slot of the frame it starts from; it is error
+/// resilient, and predicts no segment ids ([`crate::recovery`]).
 fn frame_header(
-    width: usize,
-    height: usize,
-    profile: Profile,
+    params: &SessionParams,
     tiles: TileLayout,
     base: Base,
     place: Option<usize>,
     base_q_idx: u8,
 ) -> FrameHeader {
+    let SessionParams {
+        width,
+        height,
+        profile,
+        color,
+        ..
+    } = *params;
     let key = base == Base::Key;
     let slots = match base {
         Base::Kept(at) => [kept_slot(at); 3],
@@ -781,7 +815,10 @@ fn frame_header(
         show_frame: true,
         error_resilient: recovers,
         color: ColorConfig {
-            space: ColorSpace::Bt709,
+            space: match color {
+                Color::Bt709 => ColorSpace::Bt709,
+                Color::Bt2020Pq => ColorSpace::Bt2020,
+            },
             full_range: false,
         },
         width: u32::try_from(width).unwrap_or(u32::MAX),
@@ -807,12 +844,10 @@ fn kept_slot(at: usize) -> u8 {
 /// DC with no residual, which with nothing to predict from is mid grey, and stays so, filtered
 /// or not. Its blocks, and its bytes.
 fn grey_key_frame(
-    width: usize,
-    height: usize,
-    profile: Profile,
+    params: &SessionParams,
     tiles: TileLayout,
 ) -> Result<(Vec<BlockInfo>, Vec<u8>), Error> {
-    let (mi_rows, mi_cols) = (height.div_ceil(8), width.div_ceil(8));
+    let (mi_rows, mi_cols) = (params.height.div_ceil(8), params.width.div_ceil(8));
     let blocks: Vec<BlockInfo> = partition(mi_rows, mi_cols, BlockSize::B16x16)
         .into_iter()
         .map(|size| BlockInfo {
@@ -827,7 +862,7 @@ fn grey_key_frame(
         })
         .collect();
     let frame = Frame {
-        header: frame_header(width, height, profile, tiles, Base::Key, None, 255),
+        header: frame_header(params, tiles, Base::Key, None, 255),
         tx_mode: tx_mode(true),
         probs: &FrameContext::DEFAULT,
         updates: true,
@@ -910,6 +945,7 @@ impl<G: Gpu> Session<G> {
             width,
             height,
             profile,
+            color,
             rate,
             content,
             frames_in_flight,
@@ -922,9 +958,15 @@ impl<G: Gpu> Session<G> {
             || !(width..=MAX_DIMENSION).contains(&input_width)
             || !(height..=MAX_DIMENSION).contains(&input_height)
             || !(2..=MAX_FRAMES_IN_FLIGHT).contains(&frames_in_flight)
-            || (profile == Profile::Two && (input_width, input_height) != (width, height))
         {
             return Err(Error::InvalidParams);
+        }
+        let (frame, input) = ((width, height), (input_width, input_height));
+        match (profile, color) {
+            (Profile::Zero, Color::Bt2020Pq) => return Err(Error::InvalidParams),
+            // P010 pictures, all these frames are coded from, are not scaled.
+            (Profile::Two, Color::Bt709) if input != frame => return Err(Error::InvalidParams),
+            _ => {}
         }
         // As many tile columns as the width allows, up to four, and four tile rows from a
         // megapixel on: one GPU thread follows each tile from its start (entropy_walk).
@@ -934,7 +976,7 @@ impl<G: Gpu> Session<G> {
             log2_cols: max_cols.min(2),
             log2_rows: if width * height >= 1 << 20 { 2 } else { 0 },
         };
-        let (grey_blocks, grey_bytes) = grey_key_frame(width, height, profile, tiles)?;
+        let (grey_blocks, grey_bytes) = grey_key_frame(&params, tiles)?;
         let mut replacements = [0u8; 4];
         let mut w = BitWriter::new(&mut replacements);
         write_show_existing(&mut w, profile, 0)?;
@@ -973,12 +1015,13 @@ impl<G: Gpu> Session<G> {
             .collect();
         let blocks = Decisions::new(&gpu, width, height, &blocks)?;
         let key_blocks = Decisions::partition(&gpu, width, height, BlockSize::B16x16)?;
-        let conversion = match profile {
-            Profile::Zero => {
-                let input = (input_width, input_height);
-                Conversion::Eight(Converter::new(&gpu, (width, height), input)?)
-            }
-            Profile::Two => Conversion::Ten(P010Converter::new(&gpu)?),
+        let conversion = match (profile, color) {
+            (Profile::Zero, _) => Conversion::Eight(Converter::new(&gpu, frame, input)?),
+            (Profile::Two, Color::Bt709) => Conversion::Ten(P010Converter::new(&gpu)?),
+            (Profile::Two, Color::Bt2020Pq) => Conversion::Hdr(
+                P010Converter::new(&gpu)?,
+                HdrConverter::new(&gpu, frame, input)?,
+            ),
         };
         let coders = Coders {
             conversion,
@@ -992,7 +1035,11 @@ impl<G: Gpu> Session<G> {
             pick: QuantizerPick::new(&gpu, &p_frame_table(q_range, profile), profile)?,
             replace: FrameReplace::new(&gpu)?,
         };
-        let upload_bytes = packed_bytes(input_width, input_height, profile);
+        let upload_bytes = match color {
+            Color::Bt709 => packed_bytes(input_width, input_height, profile),
+            // Half floats take the most room; P010 no more, its rows padded.
+            Color::Bt2020Pq => HdrFormat::Rgba16f.pixel_bytes() * input_width * input_height,
+        };
         let tile_count = 1 << (tiles.log2_cols + tiles.log2_rows);
         let capacity = tile_capacity(width, height, tiles);
         let slots = (0..frames_in_flight)
@@ -1184,13 +1231,7 @@ impl<G: Gpu> Session<G> {
     /// The header of a frame of the session from `base`, kept at `place`, at quantizer
     /// `base_q_idx` ([`frame_header`]).
     fn header(&self, base: Base, place: Option<usize>, base_q_idx: u8) -> FrameHeader {
-        let SessionParams {
-            width,
-            height,
-            profile,
-            ..
-        } = self.params;
-        frame_header(width, height, profile, self.tiles, base, place, base_q_idx)
+        frame_header(&self.params, self.tiles, base, place, base_q_idx)
     }
 
     /// Copies `picture` into `slot`'s upload, checking that the session takes it and that it fits.
@@ -1198,7 +1239,16 @@ impl<G: Gpu> Session<G> {
         let (width, height) = self.params.input();
         let to = &slot.upload;
         let ten = self.params.profile == Profile::Two;
-        if ten != matches!(picture, Picture::P010 { .. }) {
+        let taken = match picture {
+            Picture::Nv12 { .. } | Picture::Bgra { .. } | Picture::Texture { .. } => !ten,
+            Picture::P010 { .. } => {
+                ten && (width, height) == (self.params.width, self.params.height)
+            }
+            Picture::Rgba16f { .. } | Picture::Rgb10a2 { .. } => {
+                self.params.color == Color::Bt2020Pq
+            }
+        };
+        if !taken {
             return Err(Error::Unsupported);
         }
         match *picture {
@@ -1225,8 +1275,11 @@ impl<G: Gpu> Session<G> {
                 let at = layout.uv_offset;
                 copy_rows(to, at, layout.uv_pitch, uv, uv_pitch, rows, row)
             }
-            Picture::Bgra { pixels, pitch } => {
+            Picture::Bgra { pixels, pitch } | Picture::Rgb10a2 { pixels, pitch } => {
                 copy_rows(to, 0, 4 * width, pixels, pitch, height, 4 * width)
+            }
+            Picture::Rgba16f { pixels, pitch } => {
+                copy_rows(to, 0, 8 * width, pixels, pitch, height, 8 * width)
             }
             Picture::Texture { .. } => Ok(()),
         }
@@ -1248,9 +1301,17 @@ impl<G: Gpu> Session<G> {
                 let layout = nv12_layout(width, height);
                 converter.nv12(gpu, batch, &slot.upload, layout, &slot.source)?;
             }
-            (Picture::P010 { .. }, Conversion::Ten(converter)) => {
+            (Picture::P010 { .. }, Conversion::Ten(converter) | Conversion::Hdr(converter, _)) => {
                 let layout = p010_layout(width, height);
                 converter.record(gpu, batch, &slot.upload, layout, &slot.source)?;
+            }
+            (Picture::Rgba16f { .. }, Conversion::Hdr(_, converter)) => {
+                let format = HdrFormat::Rgba16f;
+                converter.record(gpu, batch, format, &slot.upload, 8 * width, &slot.source)?;
+            }
+            (Picture::Rgb10a2 { .. }, Conversion::Hdr(_, converter)) => {
+                let format = HdrFormat::Rgb10a2;
+                converter.record(gpu, batch, format, &slot.upload, 4 * width, &slot.source)?;
             }
             (Picture::Bgra { .. }, Conversion::Eight(converter)) => {
                 converter.bgra(gpu, batch, &slot.upload, 4 * width, &slot.source)?;

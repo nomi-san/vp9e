@@ -158,8 +158,10 @@ CPU reference encoder:
 cargo run --release -p vp9e-cli -- encode --gpu cuda --size 1920x1080 --check input.yuv out.ivf
 ```
 
-`--bit-depth 10` codes a 10-bit one (yuv420p10le). In the Rust API a session's profile chooses its
-bit depth, and 10-bit sessions take P010 pictures in host memory; the C API codes 8 bits.
+`--bit-depth 10` codes a 10-bit one (yuv420p10le), and `--hdr` one in BT.2020 with PQ. In the Rust
+API a session's profile chooses its bit depth, and its colour SDR or HDR. 10-bit sessions take P010
+pictures, those in HDR also half-float scRGB, an HDR desktop's format, and HDR10's R10G10B10A2, all
+in host memory; the C API codes 8 bits.
 
 Regenerating the committed artifacts:
 

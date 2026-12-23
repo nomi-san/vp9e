@@ -2,6 +2,44 @@
 
 Working log, newest first.
 
+## 2026-12-23 - M8.6: sessions code HDR pictures
+
+- `SessionParams::color` chooses the colour of a session's frames: SDR in BT.709, the default, or
+  HDR (`Color::Bt2020Pq`), 10-bit frames in BT.2020 with PQ and limited range, as HDR10 has it. Key
+  frames name BT.2020's matrix, a grey one in the place of one too large too. VP9 has no field for
+  PQ or the primaries: a viewer learns them beside the stream.
+- HDR sessions take, from host memory, P010 in that colour, half-float scRGB
+  (`Picture::Rgba16f`), the format of an HDR desktop, and HDR10's R10G10B10A2 (`Picture::Rgb10a2`).
+  Textures come next, and the C API codes 8 bits until then.
+- The GPU converts both RGB formats in 32-bit integers, PQ from a table that
+  `scripts/gen-pq-tables.py` makes, so every GPU gives the same samples. Inside BT.709 none is
+  further than 0.54 of a 10-bit code from the exact value, and greys stay grey. Light past 10,000
+  nits is held to them, and what a colour has outside BT.2020 is dropped.
+- HDR pictures larger than the frame are scaled down by the mean of their light. The mean of a white
+  and a black pixel's PQ signals has 8% of their light, which would thin white text on black.
+- A bitrate's finest quantizer index should be 24 in HDR (`DEFAULT_MIN_Q_HDR`), not 46. PQ's codes
+  are spread evenly over what an eye tells apart, SDR's lie closest near white, so at one index an
+  HDR picture is further from its source as it is seen. Eight 1080p clips, as a desktop with SDR
+  white at 240 nits shows them, coded by both kinds of session on an RTX 5060: at 46 HDR's mean
+  difference in displayed light (dE_ITP, ITU-R BT.2124) was 54% larger than SDR's at 46; at 24 it
+  was 11% larger, the hundredth of the pixels furthest off 29% closer, for 2% more bits.
+- `vp9e-cli encode --hdr` codes raw 10-bit sequences in BT.2020 with PQ.
+- Converting a picture to a 1080p frame, p50 in ms, from device memory; the 8-bit BGRA8 conversion
+  is there to compare. From host memory half floats, 8 bytes a pixel, take 1.0 to 2.9 ms at 1080p
+  where the picture crosses a bus:
+
+  | GPU | BGRA8 | Half floats | R10G10B10A2 | BGRA8, from 4K | Half floats | R10G10B10A2 |
+  |---|---|---|---|---|---|---|
+  | RTX 5060, CUDA | 0.013 | 0.047 | 0.016 | 0.174 | 0.263 | 0.219 |
+  | RTX 5060, Vulkan | 0.012 | 0.050 | 0.014 | 0.165 | 0.275 | 0.211 |
+  | RX 9060 XT | 0.016 | 0.069 | 0.023 | 0.236 | 0.438 | 0.333 |
+  | Radeon 780M | 0.144 | 0.357 | 0.188 | 0.827 | 1.581 | 1.244 |
+  | Arc A380 | 0.148 | 0.366 | 0.269 | 0.934 | 1.850 | 1.664 |
+
+- Intel's Vulkan driver steps along a buffer by the narrower type where a pointer is offset first
+  and then cast to a wider one, so the kernels cast first and offset after.
+- 8-bit and 10-bit SDR streams are byte for byte the last version's.
+
 ## 2026-12-23 - M8.5: sessions code at 10 bits
 
 - `SessionParams::profile` chooses the frames' bit depth: 8 bits (`Profile::Zero`), the default, or
