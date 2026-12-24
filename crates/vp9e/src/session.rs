@@ -333,7 +333,9 @@ pub enum Tuning {
     UltraLowLatency,
 }
 
-/// What the frames show (D8): screen content takes libvpx's rate control for screen content.
+/// What the frames show (D8): screen content takes libvpx's rate control for screen content, and
+/// its new content is coded in the block sizes, transforms and modes that cost least
+/// ([`InterFrameParams::shape_intra`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum Content {
@@ -1450,6 +1452,7 @@ impl<G: Gpu> Session<G> {
             allow_high_precision_mv: HIGH_PRECISION_MV,
             merge: Some(MERGE),
             choice_rounds,
+            shape_intra: self.params.content == Content::Screen,
         };
         coders
             .inter

@@ -18,5 +18,6 @@ pub mod loopfilter;
 pub mod md5;
 pub mod quant;
 pub mod sample;
+pub mod shape;
 pub mod streams;
 pub mod transform;

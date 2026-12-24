@@ -1545,6 +1545,40 @@ public void forward_4x4_batch(uint thread, uint tx_type)
     GroupMemoryBarrierWithGroupSync();
 }
 
+// forward_2d for four 8x8 blocks, in place likewise: block b's values from 64 b on, thread 8 b + i
+// taking its column i, then its row i.
+public void forward_8x8_batch(uint thread, uint tx_type)
+{
+    bool adst_columns = tx_type == ADST_DCT || tx_type == ADST_ADST;
+    bool adst_rows = tx_type == DCT_ADST || tx_type == ADST_ADST;
+    uint at = (thread / 8) * 64;
+    uint i = thread % 8;
+    {
+        int tin[32];
+        int tout[32];
+        [ForceUnroll]
+        for (uint j = 0; j < 32; j++)
+            tin[j] = j < 8 ? g_block[at + j * 8 + i] * 4 : 0;
+        forward_1d<8>(adst_columns, tin, tout);
+        [ForceUnroll]
+        for (uint j = 0; j < 8; j++)
+            g_block[at + j * 8 + i] = tout[j];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    {
+        int tin[32];
+        int tout[32];
+        [ForceUnroll]
+        for (uint j = 0; j < 32; j++)
+            tin[j] = j < 8 ? g_block[at + i * 8 + j] : 0;
+        forward_1d<8>(adst_rows, tin, tout);
+        [ForceUnroll]
+        for (uint j = 0; j < 8; j++)
+            g_block[at + i * 8 + j] = (tout[j] + int(tout[j] < 0)) >> 1;
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
 static groupshared uint g_conformant8[8];
 
 // inverse_2d for the 4x4 blocks whose bits are set in `blocks`: returns those of them that

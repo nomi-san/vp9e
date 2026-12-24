@@ -494,6 +494,21 @@ pub mod inter_sb {
         file = "inter_sb_code8x8_10",
         group = [32, 1, 1]
     );
+    /// Codes the squares of 16x16 samples of the intra blocks [`CODE`] listed roughly into the
+    /// reconstruction, with [`Frame::shape_intra`]: one dispatch of any number of workgroups.
+    pub const ROUGH: Kernel = kernel!("inter_sb_rough", group = [32, 1, 1]);
+    pub const ROUGH_10: Kernel = kernel!(
+        "inter_sb_rough",
+        file = "inter_sb_rough_10",
+        group = [32, 1, 1]
+    );
+    /// Chooses the listed blocks' sizes, transforms and modes, after [`ROUGH`], likewise.
+    pub const SHAPE: Kernel = kernel!("inter_sb_shape", group = [32, 1, 1]);
+    pub const SHAPE_10: Kernel = kernel!(
+        "inter_sb_shape",
+        file = "inter_sb_shape_10",
+        group = [32, 1, 1]
+    );
     /// Counts each intra block's intra neighbours and queues the blocks with none, one dispatch,
     /// a 64-thread workgroup per superblock, after [`Frame::intra_queue`] is filled with
     /// `u32::MAX` and [`Frame::intra_counters`] with 0.
@@ -561,7 +576,7 @@ pub mod inter_sb {
         pub grid: u64,
         pub mvs: u64,
         /// A copy of `mvs` the CHOOSE passes read while they rewrite `mvs`, as many words; and
-        /// ten words per cell: each decided block's candidates.
+        /// ten words per cell: each decided block's candidates, then what [`SHAPE`] sums up.
         pub round_mvs: u64,
         pub choices: u64,
         /// The previous frame's cells and vectors, read when `use_prev` is set.
@@ -581,7 +596,8 @@ pub mod inter_sb {
         pub scans: u64,
         /// The intra blocks' order, PREPARE's and INTRA's: a word per cell (the neighbours an
         /// intra block still waits for, at its first cell), a queue of a word per cell, and
-        /// [`INTRA_COUNTERS`] words.
+        /// [`INTRA_COUNTERS`] words. The last two list the squares for [`ROUGH`] and [`SHAPE`]
+        /// first.
         pub intra_waits: u64,
         pub intra_queue: u64,
         pub intra_counters: u64,
@@ -619,12 +635,16 @@ pub mod inter_sb {
         /// address of the pick's second [`rate_pick::Picked`](super::rate_pick::Picked), or 0
         /// where no superblock is refreshed.
         pub refresh: u64,
+        /// With `decide` under TX_MODE_SELECT, whether CODE lists the intra blocks for [`ROUGH`]
+        /// and [`SHAPE`], [`Frame::intra_counters`] then filled with 0 before it too.
+        pub shape_intra: u32,
+        pub pad: u32,
     }
 
     // SAFETY: repr(C), thirty 8-byte addresses, eighteen 4-byte words, two structs of six 4-byte
-    // words and an 8-byte address, no padding, the order of the Slang struct.
+    // words, an 8-byte address and two 4-byte words, no padding, the order of the Slang struct.
     unsafe impl KernelParams for Frame {}
-    const _: () = assert!(size_of::<Frame>() == 368);
+    const _: () = assert!(size_of::<Frame>() == 376);
 
     /// The intra blocks' counters, [`Frame::intra_counters`]: the queue's slots taken and filled,
     /// the status, and the blocks PREPARE counted (lib/inter_sb's `INTRA_` constants).

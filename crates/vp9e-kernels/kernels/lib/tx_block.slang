@@ -33,7 +33,7 @@ static groupshared int g_above[65];
 static groupshared int g_left[64];
 
 // The middle of the samples' range, and the largest sample.
-static const int MIDDLE = 128 << DEPTH_SHIFT;
+public static const int MIDDLE = 128 << DEPTH_SHIFT;
 public static const int LARGEST = (256 << DEPTH_SHIFT) - 1;
 
 // The sample at (x, y) of a plane with `stride` samples per row.
@@ -518,7 +518,7 @@ public void store_prediction_batch(uint* recon, uint stride, uint x, uint y, boo
 // in their default, column and row scans, then 32x32's default. A block takes the column scan for
 // DCT_ADST, the row scan for ADST_DCT and the default otherwise. Its forward scan is
 // FORWARD_SCANS words further.
-uint inverse_scan_at(uint tx_log2, uint tx_type)
+public uint inverse_scan_at(uint tx_log2, uint tx_type)
 {
     uint first = tx_log2 == 2 ? 0 : (tx_log2 == 3 ? 48 : (tx_log2 == 4 ? 240 : 1008));
     uint kind = tx_type == DCT_ADST ? 1 : (tx_type == ADST_DCT ? 2 : 0);

@@ -73,11 +73,12 @@ pub struct FrameOutput<B> {
     pub grid: B,
     pub mvs: B,
     /// The inter coder's own: a copy of `mvs` it reads while it rewrites them, and ten words per
-    /// cell for its choice of vectors.
+    /// cell for its choice of vectors, then of new blocks' shapes.
     pub(crate) round_mvs: B,
     pub(crate) choices: B,
     /// The inter coder's order of intra blocks: a word per cell for the neighbours each still
-    /// waits for, a queue of as many words, and four counters (lib/inter_sb's `INTRA_`).
+    /// waits for, a queue of as many words, and four counters (lib/inter_sb's `INTRA_`). The last
+    /// two list the squares to shape first.
     pub(crate) intra_waits: B,
     pub(crate) intra_queue: B,
     /// After an inter frame, `vp9e_kernels::inter_sb::INTRA_STATUS` is 0 unless its intra blocks

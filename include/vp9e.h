@@ -501,7 +501,8 @@ typedef struct vp9e_output {
 #define VP9E_CONTENT_DEFAULT 0
 
 /**
- * Screen content, which takes libvpx's rate control for screen content.
+ * Screen content, which takes libvpx's rate control for screen content, and codes new content in
+ * the block sizes and transforms that cost least.
  */
 #define VP9E_CONTENT_SCREEN 1
 

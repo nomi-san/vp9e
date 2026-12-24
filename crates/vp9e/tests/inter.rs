@@ -4,9 +4,9 @@
 //! writer's, and the stream must decode to the reconstructions. Each frame predicts from the one
 //! before it, which stays on the GPU, as in the encoder. The GPU's decisions must follow known
 //! motion, and be the same on every runtime. Where the search finds one vector for 16x16 blocks,
-//! they must merge as the CPU reference merges them. Superblocks whose source has not changed must
-//! be coded as static blocks. All of it at 8 bits and at 10, the same picture decided much the same way
-//! at both.
+//! they must merge as the CPU reference merges them, and new content must take the shapes the
+//! reference gives it. Superblocks whose source has not changed must be coded as static blocks. All
+//! of it at 8 bits and at 10, the same picture decided much the same way at both.
 
 #![cfg(windows)]
 #![allow(clippy::cast_possible_truncation)]
@@ -17,14 +17,16 @@ use vp9e::inter::{InterCoder, InterFrameParams, Merge};
 use vp9e::intra::{IntraCoder, IntraFrameParams, partition};
 use vp9e::motion::{MotionOutput, MotionParams, MotionSearch, SearchDepth};
 use vp9e::source::GpuPicture;
-use vp9e::statics::{ChangeDetector, SETTLE_FRAMES, StaticMap, segmentation, static_block};
+use vp9e::statics::{
+    ChangeDetector, REFRESH_SEGMENT, SETTLE_FRAMES, StaticMap, segmentation, static_block,
+};
 use vp9e_core::block::{BlockSize, TxSize, TxType};
 use vp9e_core::compressed::TxMode;
-use vp9e_core::cost::sad_per_bit;
+use vp9e_core::cost::{self, sad_per_bit};
 use vp9e_core::frame::{Frame, Levels, write_uncompressed_header};
 use vp9e_core::header::{
-    FrameHeader, FrameType, InterParams, InterpFilter, Profile, Quantization, Segmentation,
-    TileLayout, tile_cols_log2_range,
+    FrameHeader, FrameType, InterParams, InterpFilter, Profile, Quantization, SegmentData,
+    SegmentFeatures, SegmentMapUpdate, Segmentation, TileLayout, tile_cols_log2_range,
 };
 use vp9e_core::modes::{BlockInfo, InterMode, Mv, Prediction, RefFrame};
 use vp9e_core::mvref::{MvRefContext, find_mv_refs};
@@ -34,7 +36,8 @@ use vp9e_core::rate::Change;
 use vp9e_gpu::cuda::CudaDevice;
 use vp9e_gpu::vulkan::VulkanInstance;
 use vp9e_gpu::{Gpu, GpuBuffer, Memory};
-use vp9e_kernels::inter_sb;
+use vp9e_kernels::rate_pick::Picked;
+use vp9e_kernels::{inter_sb, intra_sb, loop_filter, param_bytes};
 use vp9e_ref::encoder::{
     Layout, Picture, blocks_in_order, encode_inter_frame, encode_key_frame, merge_blocks,
     nonzero_maps, superblock_changes, tints,
@@ -43,9 +46,10 @@ use vp9e_ref::fdct::forward_transform;
 use vp9e_ref::inter::{predict_inter, translate};
 use vp9e_ref::quant::quantize;
 use vp9e_ref::sample::Sample;
+use vp9e_ref::shape::shape_intra_blocks;
 use vp9e_ref::streams::{
-    Rng, STREAM_TX_MODES, inter_header, key_header, last_only, random_gpu_inter_grid,
-    random_inter_params, random_tiles, synthetic_picture, textured_picture,
+    GPU_INTRA_MODES, Rng, STREAM_TX_MODES, inter_header, key_header, last_only,
+    random_gpu_inter_grid, random_inter_params, random_tiles, synthetic_picture, textured_picture,
 };
 use vp9e_ref::transform::reconstruct;
 
@@ -95,7 +99,8 @@ fn words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
 }
 
 /// What a frame is: a key frame, or an inter frame and its decisions, predicting from the previous
-/// frame; with `Searched`, the motion search's vectors given instead of searched.
+/// frame; with `Searched`, the motion search's vectors given instead of searched, and its static
+/// map's words as they are.
 enum Kind<'a, B> {
     Key(IntraFrameParams),
     Inter(InterFrameParams<'a, B>),
@@ -165,7 +170,7 @@ fn code_on_gpu<S: Sample, G: Gpu>(
             None
         }
         Kind::Inter(params) | Kind::Searched(params, ..) => {
-            if let Some(statics) = params.statics {
+            if let (Kind::Inter(_), Some(statics)) = (kind, params.statics) {
                 let prev = prev_source.expect("the previous frame's source");
                 let prev_frame = params.prev.expect("the previous frame's blocks");
                 for (plane, dst) in prev.planes.iter().zip(&prev_gpu.planes) {
@@ -475,6 +480,7 @@ fn inter_frames_match_the_reference_encoder<S: Sample, G: Gpu>(gpu: &G) {
                     allow_high_precision_mv: inter.allow_high_precision_mv,
                     merge: None,
                     choice_rounds: 4,
+                    shape_intra: false,
                 };
                 let gpu_coded = code_on_gpu(
                     gpu,
@@ -657,6 +663,144 @@ fn made_up_vectors(layout: &Layout, rng: &mut Rng) -> Vec<Mv> {
     vectors
 }
 
+/// What the choice of a frame's quantizer leaves the kernels where it refreshes superblocks: the
+/// quantizers and the costs at `qs`, the frame's index and the refreshed superblocks'.
+fn picked<G: Gpu>(gpu: &G, qs: [u8; 2], profile: Profile) -> G::Buffer {
+    let rows = qs.map(|base_q_idx| {
+        let at = Quantization {
+            base_q_idx,
+            delta_q_y_dc: 0,
+            delta_q_uv_dc: 0,
+            delta_q_uv_ac: 0,
+        };
+        let [quant_y, quant_uv] = [0, 1].map(|plane| {
+            let q = quantizer(&at, plane, profile);
+            intra_sb::Quantizer {
+                dequant: q.dequant,
+                round: q.round,
+                quant: q.quant,
+            }
+        });
+        Picked {
+            quant_y,
+            quant_uv,
+            sad_per_bit: sad_per_bit(base_q_idx, profile),
+            rdmult: cost::rdmult(base_q_idx, profile),
+            refresh_q: 0,
+            pad: 0,
+            levels: loop_filter::Levels {
+                lvl: [[[0; 2]; 4]; 8],
+            },
+        }
+    });
+    let bytes: Vec<u8> = rows.iter().flat_map(param_bytes).copied().collect();
+    let buffer = gpu.alloc(bytes.len(), Memory::Device).unwrap();
+    upload(gpu, &bytes, &buffer);
+    buffer
+}
+
+/// Writes `bytes` to the start of a device's buffer.
+fn upload<G: Gpu>(gpu: &G, bytes: &[u8], buffer: &G::Buffer) {
+    let host = gpu.alloc(bytes.len(), Memory::Host).unwrap();
+    host.write(0, bytes).unwrap();
+    let mut batch = gpu.batch().unwrap();
+    gpu.copy(&mut batch, &host, 0, buffer, 0, bytes.len())
+        .unwrap();
+    gpu.wait(&gpu.submit(batch).unwrap()).unwrap();
+}
+
+fn is_intra(block: &BlockInfo) -> bool {
+    matches!(block.prediction, Prediction::Intra { .. })
+}
+
+/// The intra blocks of a decided frame as CODE labels them, before they are shaped: where `coded`,
+/// the finished frame, has intra cells, `grid`'s blocks by the modes with the least sum of absolute
+/// differences plus rate when they predict from the source itself, in the transform the colour rule
+/// gives. `per_bit` weighs the rate, in refreshed superblocks its second.
+fn label_intra<S: Sample>(
+    grid: &mut [BlockInfo],
+    coded: &[BlockInfo],
+    layout: &Layout,
+    source: &Picture<S>,
+    per_bit: [u32; 2],
+) {
+    let probs = &FrameContext::DEFAULT;
+    let intra_bit = cost::bit(probs.is_inter[0], false);
+    for at in blocks_in_order(grid, layout) {
+        let first = at.mi_row * layout.mi_cols + at.mi_col;
+        if !is_intra(&coded[first]) {
+            continue;
+        }
+        let size = grid[first].size;
+        let per_bit = per_bit[usize::from(grid[first].segment_id == REFRESH_SEGMENT)];
+        let cells = size.mi_dimensions().0 as usize;
+        // The sums of absolute differences of DC, V, H and TM over a plane of the block.
+        let sads = |plane: usize| -> [u32; 4] {
+            let (cell, stride) = (if plane == 0 { 8 } else { 4 }, source.strides[plane]);
+            let n = cells * cell;
+            let (x0, y0) = (at.mi_col * cell, at.mi_row * cell);
+            let (max_x, max_y) = (layout.mi_cols * cell - 1, layout.mi_rows * cell - 1);
+            let sample = |x: usize, y: usize| source.planes[plane][y * stride + x].value();
+            let grey = 1 << (S::BIT_DEPTH - 1);
+            let (have_above, have_left) = (at.mi_row > 0, at.mi_col > at.tile_start);
+            let above: Vec<i32> = (0..n)
+                .map(|i| match have_above {
+                    true => sample((x0 + i).min(max_x), y0 - 1),
+                    false => grey - 1,
+                })
+                .collect();
+            let left: Vec<i32> = (0..n)
+                .map(|i| match have_left {
+                    true => sample(x0 - 1, (y0 + i).min(max_y)),
+                    false => grey + 1,
+                })
+                .collect();
+            let corner = match (have_above, have_left) {
+                (true, true) => sample(x0 - 1, y0 - 1),
+                (true, false) => grey + 1,
+                (false, _) => grey - 1,
+            };
+            let edges = match (have_above, have_left) {
+                (false, false) => vec![grey],
+                (true, false) => above.clone(),
+                (false, true) => left.clone(),
+                (true, true) => [above.clone(), left.clone()].concat(),
+            };
+            let count = edges.len() as i32;
+            let dc = (edges.iter().sum::<i32>() + count / 2) / count;
+            let mut sads = [0; 4];
+            for (y, x) in (0..n).flat_map(|y| (0..n).map(move |x| (y, x))) {
+                let tm = above[x] + left[y] - corner;
+                let guesses = [dc, above[x], left[y], S::clip(i64::from(tm)).value()];
+                for (sad, guess) in sads.iter_mut().zip(guesses) {
+                    *sad += sample(x0 + x, y0 + y).abs_diff(guess);
+                }
+            }
+            sads
+        };
+        let least = |sads: [u32; 4], fixed: u32, costs: [u32; 10]| {
+            let weighed = [0, 1, 2, 3].map(|m| {
+                let rate = fixed + costs[GPU_INTRA_MODES[m] as usize];
+                (sads[m] + ((rate * per_bit + 256) >> 9), m)
+            });
+            GPU_INTRA_MODES[weighed.into_iter().min().unwrap().1]
+        };
+        let group = [1, 2, 3, 3][cells.ilog2() as usize];
+        let y = least(sads(0), intra_bit, cost::intra_modes(&probs.y_mode[group]));
+        let (u, v) = (sads(1), sads(2));
+        let both = [0, 1, 2, 3].map(|m| u[m] + v[m]);
+        let uv = least(both, 0, cost::intra_modes(&probs.uv_mode[y as usize]));
+        let tx_size = colour_rule(source, layout, at.mi_row, at.mi_col, size);
+        for r in at.mi_row..(at.mi_row + cells).min(layout.mi_rows) {
+            for c in at.mi_col..(at.mi_col + cells).min(layout.mi_cols) {
+                let cell = &mut grid[r * layout.mi_cols + c];
+                cell.prediction = Prediction::Intra { y, uv };
+                cell.tx_size = tx_size;
+            }
+        }
+    }
+}
+
 /// Decided P frames in 16x16 blocks that merge, the search's vectors [`made_up_vectors`] and the
 /// source LAST moved by the first of them, which then predicts exactly away from the edges, or a
 /// new picture, or LAST again; merges that must save nothing, a few bits, many, or that every
@@ -665,15 +809,28 @@ fn made_up_vectors(layout: &Layout, rng: &mut Rng) -> Vec<Mv> {
 /// must be those [`merge_blocks`] makes, and the frames what the CPU reference codes of the GPU's
 /// decisions, byte for byte, decoding to the reconstructions. Besides [`SIZES`], a frame of 27 by
 /// 11 8x8 cells, whose last quadrants end in a column and a row of 8x8 blocks, as 1080p's last row
-/// of superblocks does.
+/// of superblocks does. The last three frames of a size shape their intra blocks, most of them
+/// pictures of new squares among LAST's: those must take the shapes [`shape_intra_blocks`] gives
+/// them. About half of these frames refresh a third of their superblocks, at a finer quantizer in
+/// a segment of their own, and merge what saves nothing, whatever a bit costs there.
 fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
     let coders = Coders::new(gpu, S::PROFILE);
     let mut rng = Rng::new(0x006d_6572_6765);
     let mut merged = [0; 2];
-    for (i, (width, height)) in SIZES.into_iter().chain([(210, 84)]).enumerate() {
+    // The shaped cells by block size, 8x8 to 32x32, by transform size and by luma mode.
+    let mut shaped = [[0; 3], [0; 3]];
+    let mut shaped_modes = [0; 10];
+    let mut shaped_refreshed = 0;
+    let sizes = SIZES.into_iter().chain([(210, 84), (336, 208)]);
+    for (i, (width, height)) in sizes.enumerate() {
         let flat = i % 3 == 0;
         let tiles = random_tiles(width, &mut rng);
-        let tx_mode = rng.pick(&STREAM_TX_MODES);
+        // Under Select alone are blocks shaped: on the large frames, always.
+        let tx_mode = if width * height > 1 << 13 {
+            TxMode::Select
+        } else {
+            rng.pick(&STREAM_TX_MODES)
+        };
         let base_q_idx = 1 + rng.below(255) as u8;
         let quantization = Quantization {
             base_q_idx,
@@ -689,6 +846,7 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
         );
         let outputs = [0, 1].map(|_| FrameOutput::new(gpu, width, height, S::PROFILE).unwrap());
         let motion = MotionOutput::new(gpu, width, height).unwrap();
+        let statics = StaticMap::new(gpu, width, height).unwrap();
         let source: Picture<S> = if flat {
             Picture::new(width, height, grey())
         } else {
@@ -726,10 +884,38 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
             })
             .collect();
         let decisions = Decisions::new(gpu, width, height, &blocks).unwrap();
-        for n in 1..4 {
+        for n in 1..6 {
+            let shape_intra = n > 2;
+            let refresh_q = 1 + rng.below(u64::from(base_q_idx)) as u8;
+            let refreshes = shape_intra && rng.below(2) == 0;
+            let refreshed: Vec<bool> = (0..layout.mi_rows.div_ceil(8) * layout.mi_cols.div_ceil(8))
+                .map(|_| refreshes && rng.below(3) == 0)
+                .collect();
+            let words: Vec<u8> = refreshed
+                .iter()
+                .flat_map(|&r| (4 * u32::from(r)).to_le_bytes())
+                .collect();
+            upload(gpu, &words, &statics.statics);
+            let picked = picked(gpu, [base_q_idx, refresh_q], S::PROFILE);
+            let mut segments = Segmentation::default();
+            if refreshes {
+                let mut features = [SegmentFeatures::default(); 8];
+                features[usize::from(REFRESH_SEGMENT)].alt_q = Some(i16::from(refresh_q));
+                segments = Segmentation {
+                    enabled: true,
+                    map: Some(SegmentMapUpdate {
+                        tree_probs: [128; 7],
+                        temporal: None,
+                    }),
+                    data: Some(SegmentData {
+                        absolute: true,
+                        features,
+                    }),
+                };
+            }
             let inter = random_inter_params(&mut rng);
             let bits = [0, 8, 64, 1 << 16, u32::MAX];
-            let merge = if flat && n == 1 {
+            let merge = if refreshes || flat && n == 1 {
                 Merge {
                     bits32: 0,
                     bits64: 0,
@@ -753,26 +939,37 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
                 .collect();
             let source = match rng.below(3) {
                 _ if flat && n == 1 => coded.recon.clone(),
+                _ if shape_intra && rng.below(4) > 0 => {
+                    let fresh = match rng.below(3) {
+                        0 => synthetic_picture(width, height, &mut rng),
+                        1 => textured_picture(width, height, &mut rng),
+                        _ => two_level_picture(width, height, &mut rng),
+                    };
+                    let span = rng.pick(&[16, 32, 64]);
+                    mixed(&coded.recon, &fresh, span, 3, &mut rng)
+                }
                 0 => translate(&coded.recon, MADE_UP[0], inter.interp_filter),
                 1 => synthetic_picture(width, height, &mut rng),
                 _ => coded.recon.clone(),
             };
-            let header = inter_header(width, height, tiles, base_q_idx, inter);
+            let mut header = inter_header(width, height, tiles, base_q_idx, inter);
+            header.segmentation = segments;
             let (last, out) = (&outputs[(n - 1) % 2], &outputs[n % 2]);
             let params = InterFrameParams {
                 decisions: &decisions,
                 motion: Some(&motion),
-                statics: None,
+                statics: refreshes.then_some(&statics),
                 last: &last.recon,
                 prev: Some(last),
                 tiles,
                 tx_mode,
                 quantization,
-                picked: None,
+                picked: refreshes.then_some(&picked),
                 filter: inter.interp_filter,
                 allow_high_precision_mv: inter.allow_high_precision_mv,
                 merge: Some(merge),
                 choice_rounds: 4,
+                shape_intra,
             };
             let gpu_coded = code_on_gpu(
                 gpu,
@@ -786,6 +983,12 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
             );
             let what = format!("{what}, inter frame {n}, {merge:?}");
             let mut expected = blocks.clone();
+            for (i, block) in expected.iter_mut().enumerate() {
+                let (r, c) = (i / layout.mi_cols, i % layout.mi_cols);
+                if refreshed[r / 8 * layout.mi_cols.div_ceil(8) + c / 8] {
+                    block.segment_id = REFRESH_SEGMENT;
+                }
+            }
             merge_blocks(
                 &mut expected,
                 &layout,
@@ -796,17 +999,42 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
                 penalty32,
                 penalty64,
             );
+            let shapes = shape_intra && tx_mode == TxMode::Select;
+            if shapes {
+                let per_bit = [per_bit, sad_per_bit(refresh_q, S::PROFILE)];
+                label_intra(&mut expected, &gpu_coded.grid, &layout, &source, per_bit);
+                shape_intra_blocks(
+                    &mut expected,
+                    &layout,
+                    &source,
+                    &gpu_coded.recon,
+                    &quantization,
+                    &segments,
+                );
+            }
             for (i, (block, want)) in gpu_coded.grid.iter().zip(&expected).enumerate() {
+                let intra = shapes && is_intra(block);
                 assert!(
-                    block.size == want.size,
-                    "{what}: cell ({}, {}) is {:?}, the reference's {:?}",
+                    (block.size, block.segment_id) == (want.size, want.segment_id)
+                        && (!intra
+                            || (block.tx_size, block.prediction)
+                                == (want.tx_size, want.prediction)),
+                    "{what}, shaped {shapes}: cell ({}, {}) is {block:?}, the reference's {want:?}",
                     i / layout.mi_cols,
                     i % layout.mi_cols,
-                    block.size,
-                    want.size
                 );
-                merged[0] += usize::from(block.size == BlockSize::B32x32);
-                merged[1] += usize::from(block.size == BlockSize::B64x64);
+                if intra {
+                    let sizes = [BlockSize::B8x8, BlockSize::B16x16, BlockSize::B32x32];
+                    shaped[0][sizes.iter().position(|&s| s == block.size).unwrap()] += 1;
+                    shaped[1][block.tx_size as usize] += 1;
+                    shaped_refreshed += usize::from(block.segment_id == REFRESH_SEGMENT);
+                    if let Prediction::Intra { y, .. } = block.prediction {
+                        shaped_modes[y as usize] += 1;
+                    }
+                } else {
+                    merged[0] += usize::from(block.size == BlockSize::B32x32);
+                    merged[1] += usize::from(block.size == BlockSize::B64x64);
+                }
             }
             // The GPU's decisions, which the CPU must code to the same frame.
             let mut grid = gpu_coded.grid.clone();
@@ -815,7 +1043,7 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
                 &mut grid,
                 &layout,
                 &quantization,
-                &Segmentation::default(),
+                &segments,
                 &inter,
                 &coded.recon,
                 Some(&coded.grid),
@@ -828,10 +1056,9 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
                     && cpu.recon == gpu_coded.recon,
                 "{what}: the frame differs from the CPU reference's"
             );
-            assert!(
-                gpu_coded.bytes == cpu_bytes(header, tx_mode, &gpu_coded, Some(&coded.grid), None),
-                "{what}: the frame's bytes differ"
-            );
+            let ids: Vec<u8> = coded.grid.iter().map(|b| b.segment_id).collect();
+            let bytes = cpu_bytes(header, tx_mode, &gpu_coded, Some(&coded.grid), Some(&ids));
+            assert!(gpu_coded.bytes == bytes, "{what}: the frame's bytes differ");
             frames.push(gpu_coded.bytes.clone());
             pictures.push(gpu_coded.recon.clone());
             coded = gpu_coded;
@@ -851,6 +1078,13 @@ fn merged_blocks_follow_the_search<S: Sample, G: Gpu>(gpu: &G) {
         "{}: {merged:?} merged cells",
         gpu.name()
     );
+    let modes = GPU_INTRA_MODES.map(|m| shaped_modes[m as usize]);
+    assert!(
+        shaped.iter().flatten().chain(&modes).all(|&n| n > 200) && shaped_refreshed > 200,
+        "{}: cells shaped by block and transform size {shaped:?}, by mode {modes:?}, \
+         {shaped_refreshed} of them refreshed",
+        gpu.name()
+    );
 }
 
 /// Whether the 16x16 block at (bx, by) and every sample its prediction with `mv` reads lie inside
@@ -868,7 +1102,12 @@ fn clear_of_the_edges(bx: usize, by: usize, mv: Mv, width: usize, height: usize)
 
 /// A key frame of `key` at quantizer `base_q_idx`, then P frames of the pictures `sources` makes of
 /// its reconstruction, each predicting from the key frame in blocks of `size`, which the GPU merges
-/// by `merge` and whose modes it decides: every frame as the GPU coded it.
+/// by `merge` and whose modes it decides, shaping the intra ones where `shape_intra` says so: every
+/// frame as the GPU coded it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the GPU, the pictures and the decisions' terms"
+)]
 fn decided_frames<S: Sample, G: Gpu>(
     gpu: &G,
     coders: &Coders<G>,
@@ -876,6 +1115,7 @@ fn decided_frames<S: Sample, G: Gpu>(
     size: BlockSize,
     base_q_idx: u8,
     merge: Option<Merge>,
+    shape_intra: bool,
     sources: impl FnOnce(&Picture<S>) -> Vec<Picture<S>>,
 ) -> Vec<Coded<S>> {
     let (width, height) = (key.width, key.height);
@@ -941,6 +1181,7 @@ fn decided_frames<S: Sample, G: Gpu>(
             allow_high_precision_mv: inter.allow_high_precision_mv,
             merge,
             choice_rounds: 4,
+            shape_intra,
         };
         let kind = Kind::Inter(params);
         frames.push(code_on_gpu(
@@ -1091,6 +1332,7 @@ fn decisions_follow_the_content<S: Sample, G: Gpu>(gpu: &G) {
         size,
         100,
         None,
+        false,
         |recon| {
             let mut sources = MOVES
                 .map(|mv| translate(recon, mv, InterpFilter::Regular))
@@ -1228,12 +1470,15 @@ fn close_calls(last: &Picture, rng: &mut Rng) -> Picture {
 /// same size. A cost weighed on the wrong scale at one depth fails no other test, as its frames
 /// decode exactly, only larger or worse than they could be. A sad_per_bit four times too large or too
 /// small leaves blocks of the same size in 40% of the cells at quantizer 220, the right one in 80%;
-/// an rdmult four times too large halves the frame.
+/// an rdmult four times too large halves the frame. A frame of new content follows, whose blocks
+/// must be shaped much alike: 92% of the cells are at quantizer 100, 84% where one depth weighs its
+/// errors sixteen times too little.
 fn both_depths_decide_alike<G: Gpu>(gpu: &G) {
     let mut rng = Rng::new(0x0061_6c69_6b65_3130);
     let (width, height) = (352, 288);
     let key: Picture = textured_picture(width, height, &mut rng);
     let source = close_calls(&key, &mut rng);
+    let fresh: Picture = textured_picture(width, height, &mut rng);
     let ten = |p: &Picture| Picture::<u16> {
         width,
         height,
@@ -1250,30 +1495,36 @@ fn both_depths_decide_alike<G: Gpu>(gpu: &G) {
         bits64: 32,
     });
     let size = BlockSize::B16x16;
-    // The least percentages of the cells whose blocks have the same size and the same skip flag.
-    for (q, same_size, same_skip) in [(100, 90, 95), (220, 60, 70)] {
-        let a = decided_frames(gpu, &coders8, &key, size, q, merge, |_| {
-            vec![source.clone()]
+    // The least percentages of the cells whose blocks have the same size and the same skip flag,
+    // and of the new content's in blocks of the same size and transform size.
+    for (q, same_size, same_skip, same_shape) in [(100, 90, 95, 88), (220, 60, 70, 75)] {
+        let a = decided_frames(gpu, &coders8, &key, size, q, merge, true, |_| {
+            vec![source.clone(), fresh.clone()]
         });
-        let b = decided_frames(gpu, &coders10, &ten(&key), size, q, merge, |_| {
-            vec![ten(&source)]
+        let b = decided_frames(gpu, &coders10, &ten(&key), size, q, merge, true, |_| {
+            vec![ten(&source), ten(&fresh)]
         });
-        let (a, b) = (&a[1], &b[1]);
-        let percent = |same: fn(&BlockInfo, &BlockInfo) -> bool| {
-            let alike = a.grid.iter().zip(&b.grid).filter(|(a, b)| same(a, b));
-            100 * alike.count() / a.grid.len()
+        let percent = |frame: usize, same: fn(&BlockInfo, &BlockInfo) -> bool| {
+            let cells = a[frame].grid.iter().zip(&b[frame].grid);
+            100 * cells.filter(|(a, b)| same(a, b)).count() / a[frame].grid.len()
         };
-        let (sizes, skips) = (
-            percent(|a, b| a.size == b.size),
-            percent(|a, b| a.skip == b.skip),
+        let (sizes, skips, shapes) = (
+            percent(1, |a, b| a.size == b.size),
+            percent(1, |a, b| a.skip == b.skip),
+            percent(2, |a, b| (a.size, a.tx_size) == (b.size, b.tx_size)),
         );
-        let (eight, ten) = (a.bytes.len(), b.bytes.len());
+        let bytes = [1, 2].map(|frame| (a[frame].bytes.len(), b[frame].bytes.len()));
         let what = format!(
-            "q {q} on {}: sizes {sizes}%, skips {skips}%, {eight} and {ten} bytes",
+            "q {q} on {}: sizes {sizes}%, skips {skips}%, shapes {shapes}%, bytes {bytes:?}",
             gpu.name()
         );
-        assert!(sizes >= same_size && skips >= same_skip, "{what}");
-        assert!(10 * eight.abs_diff(ten) <= eight, "{what}");
+        assert!(
+            sizes >= same_size && skips >= same_skip && shapes >= same_shape,
+            "{what}"
+        );
+        for (eight, ten) in bytes {
+            assert!(10 * eight.abs_diff(ten) <= eight, "{what}");
+        }
     }
 }
 
@@ -1420,12 +1671,13 @@ fn average_colours_are_corrected<S: Sample, G: Gpu>(gpu: &G) {
                 // In halves of the 16x16 transform's smallest step.
                 let most = halves * q.dequant[0] / 16;
                 let mut sources = Vec::new();
-                let frames = decided_frames(gpu, &coders, key, size, base_q_idx, None, |recon| {
-                    sources = [32, 64]
-                        .map(|square| tinted(recon, square, most, &mut rng))
-                        .to_vec();
-                    sources.clone()
-                });
+                let frames =
+                    decided_frames(gpu, &coders, key, size, base_q_idx, None, false, |recon| {
+                        sources = [32, 64]
+                            .map(|square| tinted(recon, square, most, &mut rng))
+                            .to_vec();
+                        sources.clone()
+                    });
                 let last = &frames[0];
                 for (source, coded) in sources.iter().zip(&frames[1..]) {
                     let tints = coded.tints(&layout);
@@ -1508,6 +1760,7 @@ fn runtimes_decide_alike<S: Sample>() {
         size,
         100,
         None,
+        true,
         sources,
     );
     let instance = VulkanInstance::new().unwrap();
@@ -1520,6 +1773,7 @@ fn runtimes_decide_alike<S: Sample>() {
             size,
             100,
             None,
+            true,
             sources,
         );
         for (n, (a, b)) in expected.iter().zip(&frames).enumerate() {
@@ -1551,18 +1805,25 @@ fn vulkan_static_superblocks_are_coded_static() {
     }
 }
 
-/// `prev` with about half its superblocks taken from `fresh`, a picture of the same size.
-fn mixed<S: Sample>(prev: &Picture<S>, fresh: &Picture<S>, rng: &mut Rng) -> Picture<S> {
-    let sb_cols = prev.width.div_ceil(64);
-    let taken: Vec<bool> = (0..sb_cols * prev.height.div_ceil(64))
-        .map(|_| rng.below(2) == 0)
+/// `prev` with its squares of `size` luma samples, `share` of them to each it keeps, taken from
+/// `fresh`, a picture of the same size.
+fn mixed<S: Sample>(
+    prev: &Picture<S>,
+    fresh: &Picture<S>,
+    size: usize,
+    share: u64,
+    rng: &mut Rng,
+) -> Picture<S> {
+    let cols = prev.strides[0].div_ceil(size);
+    let taken: Vec<bool> = (0..cols * prev.height.next_multiple_of(64).div_ceil(size))
+        .map(|_| rng.below(share + 1) > 0)
         .collect();
     let mut out = prev.clone();
     for p in 0..3 {
-        let span = if p == 0 { 64 } else { 32 };
+        let span = if p == 0 { size } else { size / 2 };
         let stride = prev.strides[p];
         for (i, sample) in out.planes[p].iter_mut().enumerate() {
-            if taken[i / stride / span * sb_cols + i % stride / span] {
+            if taken[i / stride / span * cols + i % stride / span] {
                 *sample = fresh.planes[p][i];
             }
         }
@@ -1575,8 +1836,9 @@ fn mixed<S: Sample>(prev: &Picture<S>, fresh: &Picture<S>, rng: &mut Rng) -> Pic
 /// the others from a new picture, and the frames after each repeat their picture, so that the
 /// unchanged superblocks settle. Static superblocks, those the CPU reference finds, must hold
 /// static blocks, the largest squares the edges allow; the others, the GPU's decisions in segment
-/// 0. Every frame must be the CPU reference's, written as the CPU writer writes it against the
-/// previous segment map, and decode to its reconstruction. Some superblocks must turn static.
+/// 0, their intra blocks shaped. Every frame must be the CPU reference's, written as the CPU
+/// writer writes it against the previous segment map, and decode to its reconstruction. Some
+/// superblocks must turn static.
 fn static_superblocks_are_coded_static<S: Sample, G: Gpu>(gpu: &G) {
     let coders = Coders::new(gpu, S::PROFILE);
     let mut rng = Rng::new(0x0073_7461_7469_6373);
@@ -1653,11 +1915,8 @@ fn static_superblocks_are_coded_static<S: Sample, G: Gpu>(gpu: &G) {
         let mut fixed_superblocks = 0;
         for n in 1..7 {
             let next = if n % 3 == 1 {
-                mixed(
-                    &source,
-                    &synthetic_picture(width, height, &mut rng),
-                    &mut rng,
-                )
+                let fresh = synthetic_picture(width, height, &mut rng);
+                mixed(&source, &fresh, 64, 1, &mut rng)
             } else {
                 source.clone()
             };
@@ -1678,6 +1937,7 @@ fn static_superblocks_are_coded_static<S: Sample, G: Gpu>(gpu: &G) {
                 allow_high_precision_mv: inter.allow_high_precision_mv,
                 merge: None,
                 choice_rounds: 4,
+                shape_intra: true,
             };
             let gpu_coded = code_on_gpu(
                 gpu,
@@ -1704,7 +1964,7 @@ fn static_superblocks_are_coded_static<S: Sample, G: Gpu>(gpu: &G) {
                     if fixed {
                         *block == static_block(largest[i])
                     } else {
-                        block.segment_id == 0 && block.size == blocks[i].size
+                        block.segment_id == 0 && (is_intra(block) || block.size == blocks[i].size)
                     },
                     "{what}: cell ({r}, {c}) of a {} superblock: {block:?}",
                     if fixed { "static" } else { "coded" }

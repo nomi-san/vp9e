@@ -32,6 +32,7 @@ use vp9e::session::{
     Color, Content, Error, FrameInfo, Input, Picture, Preset, Session, SessionParams, Ticket,
 };
 use vp9e::statics::{PLAIN_TREE_PROB, REFRESH_SEGMENT, REFRESH_TREE_PROB, STATIC_SEGMENT};
+use vp9e_core::block::BlockSize;
 use vp9e_core::compressed::TxMode;
 use vp9e_core::frame::write_uncompressed_header;
 use vp9e_core::header::{InterpFilter, Profile};
@@ -1524,6 +1525,47 @@ fn sessions_code_streams<S: Sample, G: Gpu>(open: impl Fn() -> G) {
             session.lock(Ticket(99), Duration::MAX).err(),
             Some(Error::UnknownTicket),
             "{what}"
+        );
+    }
+    screens_alone_shape_new_content::<S, _>(open);
+}
+
+/// Run by the streams' tests: a grey picture, then a new one. Inside the frame only shaping makes
+/// blocks of 8x8 samples: screen content's P frame has some, a game's none.
+fn screens_alone_shape_new_content<S: Sample, G: Gpu>(open: impl Fn() -> G) {
+    let (width, height) = (352, 288);
+    let mut rng = Rng::new(0x0073_6861_7065);
+    let pictures: [Source<S>; 2] = [flat(width, height, 128), source(width, height, &mut rng)];
+    for content in [Content::Default, Content::Screen] {
+        let session = Session::new(
+            open(),
+            SessionParams {
+                content,
+                readback: true,
+                profile: S::PROFILE,
+                ..SessionParams::new(width, height, Rate::constant_q(100))
+            },
+        )
+        .unwrap();
+        let what = format!("{content:?} on {}", session.gpu().name());
+        let (mut frames, mut small) = (Vec::<Coded<S>>::new(), 0);
+        for (n, picture) in pictures.iter().enumerate() {
+            let ticket = encode(&session, picture, n as u64, false).unwrap();
+            let output = session.lock(ticket, Duration::MAX).unwrap();
+            let back = output.readback().unwrap().unwrap();
+            let blocks = back.cells.as_chunks::<4>().0.iter();
+            small = blocks
+                .filter_map(|&cell| block_info(u32::from_le_bytes(cell), 0, TxMode::Select))
+                .filter(|block| block.size == BlockSize::B8x8)
+                .count();
+            let recon = visible::<S>(back.recon, back.strides, width, height);
+            frames.push((output.bytes().to_vec(), false, Some(recon)));
+        }
+        decodes_as_coded(&frames, &what);
+        assert_eq!(
+            small > 0,
+            content == Content::Screen,
+            "{what}: {small} cells in blocks of 8x8 samples"
         );
     }
 }

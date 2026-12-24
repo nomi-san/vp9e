@@ -4,9 +4,11 @@
 //! where one of their search vectors predicts them about as well. Decided blocks weigh their
 //! candidate vectors, every superblock at once, then choose among them in rounds, half of the
 //! blocks at a time, so that neighbours can agree. Every superblock then predicts its inter blocks
-//! from LAST and codes their residual, decided blocks choosing skip and intra. The intra blocks,
-//! which predict from their neighbours' final reconstruction, are then each coded once those
-//! neighbours are, in one dispatch whose workgroups take them from a queue as they become ready.
+//! from LAST and codes their residual, decided blocks choosing skip and intra. The intra blocks may
+//! then be shaped, all side by side: coded roughly, and given the sizes, transforms and modes that
+//! cost least. Predicting from their neighbours' final reconstruction, they are then each coded
+//! once those neighbours are, in one dispatch whose workgroups take them from a queue as they
+//! become ready.
 //! Each decided inter block then takes the cheapest mode that gives its vector from its final
 //! candidates.
 
@@ -67,6 +69,12 @@ pub struct InterFrameParams<'a, B> {
     /// them, so that each chooses at least once in two rounds, and a vector a block takes reaches
     /// the blocks beside it the next round.
     pub choice_rounds: u32,
+    /// With `motion` and [`TxMode::Select`], whether the intra blocks are shaped, given the sizes,
+    /// transforms and modes that cost least by squared error and an estimated rate, from one 32x32
+    /// block to 8x8 ones and 4x4 transforms. Text and interface that a window or a slide brings
+    /// take fewer bits so; natural pictures hardly do. It takes `decisions` of 16x16 blocks alone,
+    /// 8x8 where the frame's edge would cut them ([`crate::intra::partition`]).
+    pub shape_intra: bool,
 }
 
 /// What a merge must save for the kernel to make it. A changed superblock's quadrant of four
@@ -88,6 +96,10 @@ pub struct Merge {
 /// few enough that those left with nothing to take cost little (with no intra block, 512 took 4
 /// us on an RTX 5060 and 4096 took 17).
 const INTRA_GROUPS: u32 = 256;
+
+/// The workgroups that take the squares of the blocks to shape: none waits for another, so as many
+/// as a large GPU runs at once.
+const SHAPE_GROUPS: u32 = 512;
 
 /// VP9's motion vector prediction tables, as the kernels read them.
 pub(crate) fn mvref_tables() -> mvref::Tables {
@@ -143,6 +155,8 @@ pub struct InterCoder<K, B> {
     partition: K,
     code: K,
     code_8x8: K,
+    rough: K,
+    shape: K,
     prepare: K,
     intra: K,
     relabel: K,
@@ -169,6 +183,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             partition: load(inter_sb::PARTITION, inter_sb::PARTITION_10)?,
             code: load(inter_sb::CODE, inter_sb::CODE_10)?,
             code_8x8: load(inter_sb::CODE_8X8, inter_sb::CODE_8X8_10)?,
+            rough: load(inter_sb::ROUGH, inter_sb::ROUGH_10)?,
+            shape: load(inter_sb::SHAPE, inter_sb::SHAPE_10)?,
             prepare: gpu.load(&inter_sb::PREPARE)?,
             intra: load(inter_sb::INTRA, inter_sb::INTRA_10)?,
             relabel: gpu.load(&inter_sb::RELABEL)?,
@@ -213,6 +229,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         {
             return Err(Error::OutOfBounds);
         }
+        let decide = params.motion.is_some();
+        let shape = params.shape_intra && decide && params.tx_mode == TxMode::Select;
         let prev = params.prev.unwrap_or(out);
         let merge = params.merge.unwrap_or(Merge {
             bits32: 0,
@@ -260,7 +278,7 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
             filter: params.filter as u32,
             allow_hp: u32::from(params.allow_high_precision_mv),
             use_prev: u32::from(params.prev.is_some()),
-            decide: u32::from(params.motion.is_some()),
+            decide: u32::from(decide),
             sad_per_bit: cost::sad_per_bit(params.quantization.base_q_idx, self.profile),
             rdmult: cost::rdmult(params.quantization.base_q_idx, self.profile),
             use_statics: u32::from(params.statics.is_some()),
@@ -275,6 +293,8 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
                 }
                 None => 0,
             },
+            shape_intra: u32::from(shape),
+            pad: 0,
         };
         let frame_bytes = param_bytes(&frame);
         out.staging.write(0, frame_bytes)?;
@@ -321,11 +341,10 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         // The host's vectors settled in order, or decided superblocks' 16x16 blocks merged and
         // their blocks' candidates weighed and their vectors chosen, each round reading a copy of
         // the round before's; then every superblock's inter blocks coded at once; the intra
-        // blocks, which predict from their neighbours' final reconstruction, each once those
-        // neighbours are: their neighbours counted and those with none queued, then INTRA_GROUPS
-        // workgroups taking them from the queue as they become ready; and decided inter blocks
-        // relabelled.
-        let decide = params.motion.is_some();
+        // blocks shaped, SHAPE_GROUPS workgroups taking their squares from CODE's list, and then
+        // coded, each once its neighbours, whose final reconstruction it predicts from, are: their
+        // neighbours counted and those with none queued, then INTRA_GROUPS workgroups taking them
+        // from the queue as they become ready; and decided inter blocks relabelled.
         let pass = |diagonal| inter_sb::Params {
             frame: out.frame.address(),
             diagonal,
@@ -360,7 +379,14 @@ impl<K, B: GpuBuffer> InterCoder<K, B> {
         } else {
             &self.code
         };
+        if shape {
+            gpu.fill(batch, &out.intra_counters, 0, out.intra_counters.size(), 0)?;
+        }
         gpu.dispatch(batch, code, superblocks, &pass(0))?;
+        if shape {
+            gpu.dispatch(batch, &self.rough, [SHAPE_GROUPS, 1, 1], &pass(0))?;
+            gpu.dispatch(batch, &self.shape, [SHAPE_GROUPS, 1, 1], &pass(0))?;
+        }
         gpu.fill(batch, &out.intra_queue, 0, out.intra_queue.size(), u32::MAX)?;
         gpu.fill(batch, &out.intra_counters, 0, out.intra_counters.size(), 0)?;
         gpu.dispatch(batch, &self.prepare, superblocks, &pass(0))?;

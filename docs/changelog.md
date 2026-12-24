@@ -2,6 +2,59 @@
 
 Working log, newest first.
 
+## 2026-12-24 - M6.13: what comes into a screen's picture takes fewer bits
+
+- In screen content, the blocks of a P frame that no motion vector predicts well, those of a window
+  that opens, of the next slide or of what something uncovers, now take the sizes, transforms and
+  prediction modes that cost least by their squared error and an estimate of their bits: one 32x32
+  block, 16x16 ones or 8x8 ones, in 16x16, 8x8 or 4x4 transforms, by DC, V, H or TM. Before, they
+  kept the size the motion search had left them, mostly 16x16, in 8x8 transforms, or in 4x4 where
+  the source has few colours.
+- Two passes between those that code the inter and the intra blocks do it, every 16x16 square on its
+  own and all of them side by side. The first codes each square roughly, so that the second predicts
+  from about what a decoder will have. Predicted from the source instead, the modes fitted edges
+  that no decoder sees, and nine tenths of the gain was gone.
+- P frames' bits for the same quality, in percent (BD-rate against the previous build over whole
+  1080p clips, PSNR-Y / SSIM / VMAF; negative: fewer):
+
+  | Clip | q 120 to 240 | 2 to 16 Mbps, one-frame VBV |
+  |---|---|---|
+  | Slides | -14.0 / -17.8 / -10.9 | -3.7 / -3.2 / -2.8 |
+  | Wikipedia | -7.0 / -7.6 / -5.9 | -8.4 / -12.2 / -8.5 |
+  | IDE | -4.0 / -4.6 / -2.5 | -3.8 / -5.3 / -1.5 |
+  | Animated desktop | -2.5 / -3.3 / -2.1 | -4.4 / -7.1 / -4.2 |
+  | Ten desktop clips, mean | -3.4 / -4.5 / -3.4 | -3.4 / -4.9 / -2.7 |
+
+  At constant quantizers VMAF is at its ceiling on two of the ten clips, which its mean leaves out.
+  At 10 bits, a slide change took 13.9% fewer bits by PSNR and Wikipedia 6.8%.
+- P frames' whole GPU time at q 160, of the slides their largest frame, a slide change, of the
+  others the median, before -> after:
+
+  | GPU | Slide change | Wikipedia | Animated desktop |
+  |---|---|---|---|
+  | RTX 5060, CUDA | 6.9 -> 6.7 ms | 2.6 -> 2.6 ms | 2.5 -> 2.6 ms |
+  | RTX 5060, Vulkan | 7.5 -> 6.9 ms | 2.5 -> 2.5 ms | 2.5 -> 2.5 ms |
+  | RX 9060 XT | 7.4 -> 7.6 ms | 3.2 -> 3.2 ms | 3.1 -> 3.2 ms |
+  | Radeon 780M | 13.1 -> 15.5 ms | 5.2 -> 5.2 ms | 5.4 -> 5.5 ms |
+  | Arc A380 | 23.1 -> 25.2 ms | 8.6 -> 8.4 ms | 8.4 -> 8.5 ms |
+
+  A captured desktop's frames became bitstream live on an RX 9060 XT in 3.87 ms at the median, 3.82
+  before, each the mean of four captures of 15 s. Beside a stand-in for a game, the animated desktop
+  at 10 Mbps and 60 frames a second took 3.56 ms on an RTX 5060 through CUDA, in the REALTIME class,
+  and 3.94 on an RX 9060 XT, 3.50 and 3.88 before.
+- Games are coded as before, byte for byte, and take the same time. New content in them is a smaller
+  share of the bits, and shaping it gained nothing beyond the noise.
+- Key frames stay as they are: 0.1 to 0.2% of a live desktop stream's bytes.
+- `vp9e.dll` grows from 12.96 to 14.59 MB, by the two passes' kernels for both bit depths and both
+  runtimes.
+- Tests: on frames of new squares among old ones, at both depths, every cell of a shaped block, its
+  size, transform and modes, is the CPU reference's, in superblocks refreshed at a finer quantizer
+  too, on an RTX 5060 on CUDA and Vulkan, an RX 9060 XT, a Radeon 780M and an Arc A380. 40 streams
+  of shaped blocks at eight sizes and both depths decode to their reconstructions in FFmpeg, libvpx,
+  rusty_vp9 and Chrome and on the 780M's and the A380's decoders, and those of the sizes it takes on
+  the RTX 5060's. Of 45 mistakes made in turn in the new code, 43 fail a test, and the other two
+  change no output.
+
 ## 2026-12-23 - M6.12: key frames take a quarter to half of the time
 
 - A key frame is coded in 16x16 squares, one anti-diagonal of squares of every tile column at a

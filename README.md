@@ -33,6 +33,10 @@ Pre-alpha. This works today:
 - P frames filter block edges more lightly than libvpx's realtime rule, at three quarters of its
   level: moving text stays sharp, and desktop content takes about 4% fewer bits for the same
   quality, panning and scrolling text 17%.
+- In screen content, what comes into the picture, such as a window that opens or the next slide, is
+  coded in the block sizes, transforms and prediction modes that cost least, all weighed on the GPU
+  side by side. Desktop content takes about 3% fewer bits for the same quality; pages of text and
+  slides gain most, up to 14%.
 - Parts of the picture that stop changing are refined for a few frames, then skipped. An unchanged
   1080p frame takes about 130 bytes.
 - So a new slide sharpens after it appears, and a still desktop sharpens around a playing video.

@@ -14,6 +14,9 @@
 //   decide their blocks under TX_MODE_SELECT, whose residuals take 4x4 and 8x8 transforms, a
 //   kernel of its own with lib/sizes8's smaller arrays (inter_sb_code8x8), several times as many
 //   at once;
+// - ROUGH and SHAPE, on frames with `shape_intra`: the squares of the intra blocks, which CODE
+//   lists there, weighed side by side as 32x32, 16x16 and 8x8 blocks in several transforms, and
+//   the blocks' cells rewritten with what costs least (lib/shape);
 // - PREPARE, a workgroup per superblock: each intra block's intra neighbours above, to the left
 //   and above left, whose final reconstruction its prediction reads, counted, and the blocks
 //   with none queued;
@@ -45,7 +48,8 @@
 // estimated rate times rdmult, but for a correction of the block's average colour (code_tint);
 // and, where the residual is worth coding, intra DC, V, H or TM instead if one costs less
 // (decide_intra), as libvpx's realtime mode decision does (vp9_pickmode.c). Its bit costs come
-// from the frame's probabilities.
+// from the frame's probabilities. INTRA then chooses an intra block's modes again, by its final
+// neighbours, but where SHAPE has chosen them.
 //
 // With `use_statics` set, a static superblock's blocks are the largest squares the frame's edges
 // allow, as the host's partitions make them, each with the host's static cell: they skip,
@@ -120,7 +124,7 @@ struct InterFrame
     uint* grid;
     uint* mvs;
     // A copy of mvs, which the CHOOSE pass reads while it rewrites mvs; and CHOICE_WORDS words
-    // per cell (start_block, choose_block).
+    // per cell (start_block, choose_block; then list_intra).
     uint* round_mvs;
     uint* choices;
     // The previous frame's cells and vectors, read when use_prev is set.
@@ -139,7 +143,7 @@ struct InterFrame
     uint* scans;
     // The intra blocks' order (PREPARE, INTRA): per cell, at an intra block's first, its intra
     // neighbours not yet coded; the blocks in the order they became ready, INTRA_EMPTY until
-    // queued; and the INTRA_ counters, zero at the start.
+    // queued; and the INTRA_ counters, zero at the start. The last two list CODE's squares first.
     uint* intra_waits;
     uint* intra_queue;
     uint* intra_counters;
@@ -175,6 +179,11 @@ struct InterFrame
     Quantizer quant_uv;
     // The refreshed superblocks' quantizers, sad per bit and rdmult, or 0 where none is refreshed.
     RefreshRow* refresh;
+    // With `decide` under TX_MODE_SELECT, whether CODE lists the intra blocks for ROUGH and SHAPE,
+    // which choose their sizes, transforms and modes; the host's decisions are then 16x16 blocks,
+    // 8x8 where the frame's edge would cut them.
+    uint shape_intra;
+    uint pad;
 };
 
 struct InterParams
@@ -196,7 +205,8 @@ static const uint PASS_CHOOSE = 5;
 // workgroups and filled, the status (nonzero if a wait ran out, 1, a block was queued twice, 2,
 // the queue held a cell past the grid, 4, or a block was counted down past zero, 8: never,
 // unless something is broken; the frame is then replaced, kernels/replace_frame.slang), and the
-// intra blocks PREPARE counted.
+// intra blocks PREPARE counted. Before PREPARE, on frames with `shape_intra`, the queue is CODE's
+// list of squares: the slots taken by ROUGH and by SHAPE, and the squares listed.
 static const uint INTRA_TAKEN = 0;
 static const uint INTRA_FILLED = 1;
 static const uint INTRA_STATUS = 2;
@@ -1368,12 +1378,56 @@ void settle_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint ti
     AllMemoryBarrierWithGroupSync();
 }
 
+// What SHAPE sums up over an aligned area of 32x32 samples, by mode: luma in 16x16, 8x8 and 4x4
+// transforms, then chroma in 8x8 and 4x4. While its squares are weighed, `choices`, which CODE has
+// read by then, holds the sums' errors, then their rates, from the area's second row of cells, the
+// squares left from its fourth, and what each square chose from the square's first cell: its cost,
+// two words, and its four cells.
+static const uint AREA_SUMS = 20;
+static groupshared uint g_listed;
+
+// Lists the squares of 16x16 samples an intra block covers for ROUGH and SHAPE, each by its first
+// cell, and starts the sums of their areas. The block lies inside the frame, as PARTITION merges
+// whole 16x16 blocks alone.
+void list_intra(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint t)
+{
+    uint mi_rows = f.mi_rows;
+    uint mi_cols = f.mi_cols;
+    uint across = mi_size / 2;
+    uint squares = across * across;
+    if (t == 0)
+    {
+        uint slot;
+        InterlockedAdd(f.intra_counters[INTRA_TOTAL], squares, slot);
+        g_listed = slot;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (t < squares)
+        f.intra_queue[g_listed + t] = (mi_row + t / across * 2) * mi_cols + mi_col + t % across * 2;
+    uint* choices = f.choices;
+    uint areas = max(mi_size / 4, 1);
+    uint words = 2 * AREA_SUMS + 1;
+    for (uint k = t; k < areas * areas * words; k += 32)
+    {
+        uint r = (mi_row & ~3u) + k / words / areas * 4;
+        uint c = (mi_col & ~3u) + k / words % areas * 4;
+        uint word = k % words;
+        if (r + 3 < mi_rows && c + 3 < mi_cols)
+        {
+            if (word < 2 * AREA_SUMS)
+                choices[((r + 1) * mi_cols + c) * CHOICE_WORDS + word] = 0;
+            else
+                choices[((r + 3) * mi_cols + c) * CHOICE_WORDS] = 4;
+        }
+    }
+}
+
 // Codes the block (CODE pass): an inter block's prediction from LAST with its vector (with
 // `decide`, the one CHOOSE left); with `decide` the skip choice, where it skips the correction of
 // its colour (code_tint), and where the residual is worth coding, whether intra beats the vector's
 // cost (decide_intra); an inter block's residual in every transform block in the residual syntax's
-// order; then its cells. An intra block is only labelled, in every cell it covers: the INTRA pass
-// codes it once its neighbours' reconstruction is final.
+// order; then its cells. An intra block is only labelled, in every cell it covers, and with
+// `shape_intra` listed: the INTRA pass codes it once its neighbours' reconstruction is final.
 void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
                 bool decide, uint t)
 {
@@ -1414,7 +1468,15 @@ void code_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile
                             f.choices[at * CHOICE_WORDS + CHOICE_COST], t))
         {
             clear_block(f, mi_row, mi_col, mi_size, t);
-            write_cells(f, mi_row, mi_col, mi_size, f.grid[at], int2(0, 0), t);
+            uint label = f.grid[at];
+            if (f.shape_intra != 0)
+            {
+                // An 8x8 block, at the frame's edge, keeps these modes and this transform.
+                label |= (tx.x - 2) << 5;
+                if (mi_size > 1)
+                    list_intra(f, mi_row, mi_col, mi_size, t);
+            }
+            write_cells(f, mi_row, mi_col, mi_size, label, int2(0, 0), t);
             return;
         }
         if (skip && mi_size >= 4 && f.tx_mode == TX_MODE_SELECT
@@ -1550,10 +1612,11 @@ bool intra_diagonals(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint
 
 // Codes the intra block (INTRA pass): with `decide` its modes first, by the luma and then the
 // chroma prediction's sum of absolute differences from the final reconstruction's edges plus the
-// mode's rate (CODE weighed intra against the source's edges only to choose it over inter); then
-// each transform block predicted from the final reconstruction's edges and coded, in the residual
-// syntax's order, or for a block in 4x4 transforms along anti-diagonals (intra_diagonals); then
-// its cells. A block the host marks skipped keeps its prediction.
+// mode's rate (CODE weighed intra against the source's edges only to choose it over inter), or
+// with `shape_intra` its cell's modes and transform; then each transform block predicted from the
+// final reconstruction's edges and coded, in the residual syntax's order, or for a block in 4x4
+// transforms along anti-diagonals (intra_diagonals); then its cells. A block the host marks
+// skipped keeps its prediction.
 void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint tile_start,
                  bool decide, uint t)
 {
@@ -1562,6 +1625,8 @@ void intra_block(InterFrame* f, uint mi_row, uint mi_col, uint mi_size, uint til
     bool skip = (cell & 0x10) != 0;
     uint y_mode = (cell >> 8) & 0xf;
     uint uv_mode = (cell >> 12) & 0xf;
+    // What SHAPE chose stays.
+    decide = decide && f.shape_intra == 0;
     // Under TX_MODE_SELECT, with `decide` 4x4 where the block is screen-like, as inter blocks
     // take them, and the largest up to 8x8 elsewhere; otherwise its cell's.
     uint2 tx = tx_sizes(f, mi_size);

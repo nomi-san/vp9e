@@ -87,7 +87,8 @@ pub type vp9e_content = u32;
 /// Games and video, the default.
 pub const VP9E_CONTENT_DEFAULT: vp9e_content = 0;
 
-/// Screen content, which takes libvpx's rate control for screen content.
+/// Screen content, which takes libvpx's rate control for screen content, and codes new content in
+/// the block sizes and transforms that cost least.
 pub const VP9E_CONTENT_SCREEN: vp9e_content = 1;
 
 /// The colour of a session's frames: a `VP9E_COLOR_` value.
