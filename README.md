@@ -53,8 +53,8 @@ Pre-alpha. This works today:
   `vp09.02.41.10.00.09.16.09.00`. Always send it along: a VP9 stream does not name its primaries or
   its transfer, and Chrome shows an HDR stream without the string in the wrong colours.
 - A session can code a smaller size than its pictures: it scales them down on the GPU by area
-  averaging. From 1080p to 720p, scaling and colour conversion take 0.16 ms (NV12) or 0.36 ms
-  (BGRA) on an RTX 5060.
+  averaging. On an RTX 5060, scaling and colour conversion take 0.16 ms (NV12) or 0.36 ms (BGRA)
+  from 1080p to 720p, and 0.44 or 0.78 ms from 1440p to 1080p.
 - There is a Rust API and a C ABI, in `include/vp9e.h`. Several frames can be in flight.
 - `vp9e-cli capture` codes a display live, through Desktop Duplication, and with `--hdr` an HDR
   display in HDR. With `--serve` a browser on the same PC can follow it, in HDR in Chrome on an HDR

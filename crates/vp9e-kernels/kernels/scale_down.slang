@@ -47,6 +47,8 @@ uint sample(ScaleDownParams p, Axis sx, Axis sy, uint x, uint y)
     return mean.x | mean.y << 8 | mean.z << 16 | mean.w << 24;
 }
 
+// Rows of 32 threads: vp9e's Converter counts on it to tell which pictures to copy out of host
+// memory first.
 [shader("compute")]
 [numthreads(32, 2, 1)]
 void scale_down(uint3 id: SV_DispatchThreadID, uniform ScaleDownParams p)

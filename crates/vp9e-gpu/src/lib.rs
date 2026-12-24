@@ -99,6 +99,11 @@ pub trait Gpu {
 
     fn vendor(&self) -> Vendor;
 
+    /// Whether the GPU caches the host memory its kernels read. Where it does not, what several
+    /// subgroups read crosses the bus for each of them, and a kernel whose subgroups share much of
+    /// a buffer reads it faster from a copy in device memory.
+    fn caches_host_memory(&self) -> bool;
+
     /// Allocates `bytes` (at least 4) of `memory`.
     fn alloc(&self, bytes: usize, memory: Memory) -> Result<Self::Buffer, Error>;
 

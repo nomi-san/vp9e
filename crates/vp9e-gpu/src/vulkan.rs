@@ -925,6 +925,10 @@ impl Gpu for VulkanDevice {
         self.device.vendor
     }
 
+    fn caches_host_memory(&self) -> bool {
+        true
+    }
+
     /// Device memory is device-local, out of the host's reach where the GPU has memory of its
     /// own. Host memory is host-visible and coherent, preferably cached for the host's reads and
     /// in system memory, as pinned memory is under CUDA.

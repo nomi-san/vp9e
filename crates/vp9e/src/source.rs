@@ -130,6 +130,8 @@ pub struct Converter<K, B> {
     /// Where a picture larger than the frame is scaled down to the frame size before it is
     /// converted, packed. Frames convert one after another, so one serves every frame in flight.
     scaled: Option<B>,
+    /// Where a picture in host memory is copied before it is scaled down, if that is faster.
+    copied: Option<B>,
 }
 
 /// A plane in a buffer: `size` samples, rows `pitch` bytes apart from `offset`.
@@ -173,25 +175,41 @@ pub(crate) fn check_profile<B>(picture: &GpuPicture<B>, profile: Profile) -> Res
 }
 
 /// Checks that rows of `pitch` bytes, `bytes_per_row` used, fit `rows` times in `buffer` from
-/// `offset`.
+/// `offset`, and gives where the last of them ends.
 fn check_plane<B: GpuBuffer>(
     buffer: &B,
     offset: usize,
     pitch: usize,
     rows: usize,
     bytes_per_row: usize,
-) -> Result<(), Error> {
+) -> Result<usize, Error> {
     if !offset.is_multiple_of(4) || !pitch.is_multiple_of(4) {
         return Err(Error::Unaligned);
     }
-    let end = pitch
+    pitch
         .checked_mul(rows - 1)
         .and_then(|v| v.checked_add(bytes_per_row))
-        .and_then(|v| v.checked_add(offset));
-    if pitch < bytes_per_row || end.is_none_or(|end| end > buffer.size()) {
-        return Err(Error::OutOfBounds);
+        .and_then(|v| v.checked_add(offset))
+        .filter(|&end| pitch >= bytes_per_row && end <= buffer.size())
+        .ok_or(Error::OutOfBounds)
+}
+
+/// Where to scale a picture down from: `input`, whose first `bytes` hold it, or their copy in
+/// `copied`, for a picture in host memory that fits there.
+fn copied_from<'a, G: Gpu>(
+    gpu: &G,
+    batch: &mut G::Batch,
+    input: &'a G::Buffer,
+    bytes: usize,
+    copied: Option<&'a G::Buffer>,
+) -> Result<&'a G::Buffer, Error> {
+    match copied {
+        Some(copied) if input.memory() == Memory::Host && bytes <= copied.size() => {
+            gpu.copy(batch, input, 0, copied, 0, bytes)?;
+            Ok(copied)
+        }
+        _ => Ok(input),
     }
-    Ok(())
 }
 
 impl<K, B: GpuBuffer> Converter<K, B> {
@@ -211,12 +229,23 @@ impl<K, B: GpuBuffer> Converter<K, B> {
             let bytes = packed_bytes(frame.0, frame.1, Profile::Zero);
             Some(gpu.alloc(bytes, Memory::Device)?)
         };
+        // Where twice the input's width is a multiple of the frame's, as from 4K to 1440p or
+        // 1080p, `scale_down`'s subgroups each read whole blocks of 64 bytes of a row: they share
+        // none, and read a picture in host memory as fast as a copy takes.
+        let shared = !(2 * input.0).is_multiple_of(frame.0);
+        let copied = if input != frame && shared && !gpu.caches_host_memory() {
+            let bytes = packed_bytes(input.0, input.1, Profile::Zero);
+            Some(gpu.alloc(bytes, Memory::Device)?)
+        } else {
+            None
+        };
         Ok(Self {
             bgra: gpu.load(&convert_bgra::KERNEL)?,
             nv12: gpu.load(&convert_nv12::KERNEL)?,
             scale: gpu.load(&scale_down::KERNEL)?,
             input,
             scaled,
+            copied,
         })
     }
 
@@ -232,9 +261,10 @@ impl<K, B: GpuBuffer> Converter<K, B> {
     ) -> Result<(), Error> {
         let (width, height) = self.input;
         check_profile(picture, Profile::Zero)?;
-        check_plane(input, 0, pitch, height, width * 4)?;
+        let end = check_plane(input, 0, pitch, height, width * 4)?;
         let (input, pitch) = match &self.scaled {
             Some(scaled) => {
+                let input = copied_from(gpu, batch, input, end, self.copied.as_ref())?;
                 let size = (picture.width, picture.height);
                 let to = Plane::new(scaled, 0, 4 * size.0, size);
                 self.scale(gpu, batch, 4, &Plane::new(input, 0, pitch, self.input), &to)?;
@@ -272,8 +302,8 @@ impl<K, B: GpuBuffer> Converter<K, B> {
         let (width, height) = self.input;
         let chroma = (width.div_ceil(2), height.div_ceil(2));
         check_profile(picture, Profile::Zero)?;
-        check_plane(input, layout.luma_offset, layout.luma_pitch, height, width)?;
-        check_plane(
+        let luma_end = check_plane(input, layout.luma_offset, layout.luma_pitch, height, width)?;
+        let uv_end = check_plane(
             input,
             layout.uv_offset,
             layout.uv_pitch,
@@ -282,6 +312,8 @@ impl<K, B: GpuBuffer> Converter<K, B> {
         )?;
         let (input, layout) = match &self.scaled {
             Some(scaled) => {
+                let end = luma_end.max(uv_end);
+                let input = copied_from(gpu, batch, input, end, self.copied.as_ref())?;
                 let size = (picture.width, picture.height);
                 let to = nv12_layout(size.0, size.1);
                 let luma = Plane::new(input, layout.luma_offset, layout.luma_pitch, self.input);
@@ -439,6 +471,8 @@ pub struct HdrConverter<K, B> {
     /// converted, in R10G10B10A2, packed. Frames convert one after another, so one serves every
     /// frame in flight.
     scaled: Option<B>,
+    /// Where a picture in host memory is copied before it is scaled down, if that is faster.
+    copied: Option<B>,
 }
 
 impl<K, B: GpuBuffer> HdrConverter<K, B> {
@@ -458,6 +492,13 @@ impl<K, B: GpuBuffer> HdrConverter<K, B> {
             let bytes = HdrFormat::Rgb10a2.pixel_bytes() * frame.0 * frame.1;
             Some(gpu.alloc(bytes, Memory::Device)?)
         };
+        // Half floats take the most room.
+        let copied = if input != frame && !gpu.caches_host_memory() {
+            let bytes = HdrFormat::Rgba16f.pixel_bytes() * input.0 * input.1;
+            Some(gpu.alloc(bytes, Memory::Device)?)
+        } else {
+            None
+        };
         let tables = hdr::Tables {
             signals: PQ_SIGNALS,
             lights: PQ_LIGHTS,
@@ -470,6 +511,7 @@ impl<K, B: GpuBuffer> HdrConverter<K, B> {
             tables: upload(gpu, &tables)?,
             input,
             scaled,
+            copied,
         })
     }
 
@@ -487,7 +529,7 @@ impl<K, B: GpuBuffer> HdrConverter<K, B> {
     ) -> Result<(), Error> {
         let bytes = format.pixel_bytes();
         check_profile(picture, Profile::Two)?;
-        check_plane(input, 0, pitch, self.input.1, self.input.0 * bytes)?;
+        let end = check_plane(input, 0, pitch, self.input.1, self.input.0 * bytes)?;
         if !pitch.is_multiple_of(bytes) {
             return Err(Error::Unaligned);
         }
@@ -495,6 +537,7 @@ impl<K, B: GpuBuffer> HdrConverter<K, B> {
         let (width, height) = (word(picture.width)?, word(picture.height)?);
         let (format, input, pitch) = match &self.scaled {
             Some(scaled) => {
+                let input = copied_from(gpu, batch, input, end, self.copied.as_ref())?;
                 let params = scale_hdr::Params {
                     input: input.address(),
                     output: scaled.address(),
@@ -665,6 +708,8 @@ mod tests {
             .collect()
     }
 
+    /// Pictures of random bits with rows padded at random, and others packed, as sessions have
+    /// them: those a converter may copy before it scales them down.
     fn hdr_conversions_match_the_reference<G: Gpu>(gpu: &G) {
         let mut rng = Rng::new(0x6864_7221);
         let cases = SIZES.iter().map(|&size| (size, size)).chain(SCALED);
@@ -675,7 +720,8 @@ mod tests {
                 (HdrFormat::Rgba16f, Format::Rgba16f, false),
                 (HdrFormat::Rgb10a2, Format::Rgb10a2, true),
             ] {
-                let pitch = format.pixel_bytes() * (input.0 + rng.below(4) as usize);
+                let pad = if any { rng.below(4) as usize } else { 0 };
+                let pitch = format.pixel_bytes() * (input.0 + pad);
                 let pixels = random_halves(pitch * input.1, any, &mut rng);
                 let got = convert(
                     gpu,
@@ -709,17 +755,21 @@ mod tests {
         for (input, (width, height)) in cases {
             let converter = Converter::new(gpu, (width, height), input).unwrap();
             let (in_width, in_height) = input;
-            let pitch = in_width * 4 + 4 * rng.below(4) as usize;
-            let bgra = random_bytes(pitch * in_height, &mut rng);
-            let got = convert(gpu, &bgra, width, height, |gpu, batch, buffer, picture| {
-                converter.bgra(gpu, batch, buffer, pitch, picture)
-            });
-            let scaled = scale_down(&bgra, pitch, 4, input, (width, height));
-            assert!(
-                got == bgra_to_picture(&scaled, width, height, 4 * width),
-                "BGRA {in_width}x{in_height} to {width}x{height} on {}",
-                gpu.name()
-            );
+            // Rows packed, as sessions have them, and padded.
+            for pad in [0, 1 + rng.below(3) as usize] {
+                let pitch = 4 * (in_width + pad);
+                let bgra = random_bytes(pitch * in_height, &mut rng);
+                let got = convert(gpu, &bgra, width, height, |gpu, batch, buffer, picture| {
+                    converter.bgra(gpu, batch, buffer, pitch, picture)
+                });
+                let scaled = scale_down(&bgra, pitch, 4, input, (width, height));
+                assert!(
+                    got == bgra_to_picture(&scaled, width, height, 4 * width),
+                    "BGRA {in_width}x{in_height} to {width}x{height}, {pad} pixels between rows, \
+                     on {}",
+                    gpu.name()
+                );
+            }
 
             let luma_pitch = in_width.next_multiple_of(4) + 4 * rng.below(3) as usize;
             let uv_pitch =

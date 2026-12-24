@@ -776,6 +776,10 @@ impl Gpu for CudaDevice {
         Vendor::Nvidia
     }
 
+    fn caches_host_memory(&self) -> bool {
+        false
+    }
+
     fn alloc(&self, bytes: usize, memory: Memory) -> Result<CudaBuffer, Error> {
         let size = bytes.max(4);
         let (address, host) = self.cx.run(|api| match memory {

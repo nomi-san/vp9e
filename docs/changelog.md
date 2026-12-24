@@ -2,6 +2,33 @@
 
 Working log, newest first.
 
+## 2026-12-24 - M6.14: CUDA scales pictures from system memory 2 to 5 times faster
+
+- A session that codes smaller frames than its pictures now copies each picture from system memory
+  to the GPU before it scales it down, on CUDA. The scaling reads pixels more than once, and CUDA
+  does not cache the system memory a kernel reads: what several subgroups share crosses the bus for
+  each of them. Direct3D 11 textures were in GPU memory already. Vulkan does cache, and still scales
+  every picture from where it lies: a copy first took 0.07 to 0.9 ms longer on a Radeon 780M and an
+  Arc A380, and on an RTX 5060 between 0.18 ms less and 0.18 more.
+- Where twice the picture's width is a multiple of the frame's, as from 4K to 1440p or 1080p, NV12
+  and BGRA pictures are still scaled from where they lie. The subgroups then read whole 64-byte
+  blocks and share none, which takes no longer than a copy.
+- The conversion stage on an RTX 5060 through CUDA, before -> after, p50:
+
+  | From, to | NV12 | BGRA | Half floats, HDR | R10G10B10A2, HDR |
+  |---|---|---|---|---|
+  | 1440p to 1080p | 1.15 -> 0.44 ms | 2.85 -> 0.78 ms | 3.60 -> 1.39 ms | 4.03 -> 0.83 ms |
+  | 1080p to 900p | 0.87 -> 0.29 ms | 2.11 -> 0.49 ms | 2.46 -> 0.85 ms | 2.66 -> 0.53 ms |
+  | 3440x1440 to 2560x1080 | 1.74 -> 0.56 ms | 4.50 -> 1.02 ms | 5.70 -> 1.89 ms | 6.03 -> 1.12 ms |
+  | 4K to 1440p | 0.53 -> 0.53 ms | 1.36 -> 1.36 ms | 6.63 -> 2.87 ms | 7.41 -> 1.64 ms |
+  | 1080p to 720p | 0.15 -> 0.15 ms | 0.35 -> 0.36 ms | 1.60 -> 0.79 ms | 1.78 -> 0.48 ms |
+
+- The copy takes GPU memory the size of a BGRA picture, 14.7 MB at 1440p, or in HDR of one in half
+  floats, 29.5 MB, for the whole session, not per frame in flight.
+- Streams are byte for byte as before: the four formats at seven pairs of sizes.
+- Tests: pictures of packed and of padded rows, scaled between eight pairs of sizes, match the CPU
+  reference on an RTX 5060 on CUDA and Vulkan, an RX 9060 XT, a Radeon 780M and an Arc A380.
+
 ## 2026-12-24 - M6.13: what comes into a screen's picture takes fewer bits
 
 - In screen content, the blocks of a P frame that no motion vector predicts well, those of a window
